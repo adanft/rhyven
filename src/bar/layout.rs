@@ -85,18 +85,6 @@ const LABEL_SIZE: f32 = 16.0;
 /// of colour around the digit — the shape stops reading as a pill and starts reading as a
 /// number with a smudge behind it. The reference makes the same exception for the same slot.
 const WORKSPACE_LABEL_SIZE: f32 = 12.0;
-const CLOCK_SIZE: f32 = 16.0;
-/// A clock face, drawn beside the time inside its plate.
-const GLYPH_CLOCK: &str = "\u{f1442}";
-/// What the time is given until a paint has shaped it, generous enough that no clock is ever
-/// ellipsized on a first frame.
-///
-/// A bootstrap and nothing more. Held as the drawn width it once was, the box was half again as
-/// wide as the digits inside it, and a centred line splits that excess in two: the face sat a
-/// gap and a half from its own numerals, further from them than two separate modules sit from
-/// each other. A mark and its reading are one thing and are spaced as one — the clock is not
-/// exempt, so it is measured like every other reading on the row.
-const CLOCK_TEXT_BUDGET: f32 = 70.0;
 /// Half a cap height as a share of the pixel size: what separates a line's centre from the
 /// baseline it is drawn from, for the faces this bar sets text in.
 const CAP_CENTRE: f32 = 0.35;
@@ -109,10 +97,6 @@ const CAP_CENTRE: f32 = 0.35;
 const fn centred_baseline(top: f32, height: f32, size: f32) -> f32 {
     top + height * 0.5 + size * CAP_CENTRE
 }
-
-/// Derived from the island rather than stated, so text stays centred in the plate it sits on
-/// however tall that plate becomes.
-const BASELINE: f32 = centred_baseline(ISLAND_TOP, ISLAND_HEIGHT, CLOCK_SIZE);
 
 /// How much an empty workspace's fill dims relative to an occupied one — the two share a hue and
 /// are told apart only by this.
@@ -224,126 +208,62 @@ pub(crate) enum BarZone {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BarContent<'a> {
     pub workspaces: &'a [Workspace],
-    pub clock: &'a str,
     pub modules: BarModules<'a>,
 }
 
-/// The two module clusters a bar draws, in each cluster's own reading order.
+/// The three module lanes a bar draws, in each lane's own reading order.
 ///
-/// Bundled rather than passed as two slices so a caller cannot silently swap them, and so the
+/// Bundled rather than passed as three slices so a caller cannot silently swap them, and so the
 /// scene, hit-test, and hover paths all take exactly the same thing.
-#[derive(Debug, Clone, Copy)]
+///
+/// Three lists of the same kind. The centre used to be a pair either side of a clock the layout
+/// carried itself, which is what made the time the one module a lane could not move.
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct BarModules<'a> {
     /// Sits after the workspace pills and grows rightward.
     pub left: &'a [ModuleContent],
+    /// Centred on the bar itself, so it stays put as workspaces come and go.
+    pub centre: &'a [ModuleContent],
     /// Anchored to the bar's right edge and grows leftward.
     pub right: &'a [ModuleContent],
-    /// What sits before the clock's plate, in reading order.
-    ///
-    /// A slice rather than the one module it used to be: the centre is a lane somebody arranges
-    /// like the other two, and a lane is a list.
-    pub before_clock: &'a [ModuleContent],
-    /// What sits after it, the same way.
-    pub after_clock: &'a [ModuleContent],
-    /// Whether the centre holds a clock at all. A lane that does not name one is a bar without
-    /// it — a choice somebody can make — and the plate must not be reserved for a time nothing
-    /// draws, or the two clusters would stop against an empty stretch of bar.
-    pub clock: bool,
-}
-
-impl Default for BarModules<'_> {
-    /// The bar as it comes: no modules named yet, and a clock, because a shell that drew none
-    /// until a file asked for one would be a shell nobody could read the time on.
-    fn default() -> Self {
-        Self {
-            left: &[],
-            right: &[],
-            before_clock: &[],
-            after_clock: &[],
-            clock: true,
-        }
-    }
 }
 
 /// Bar geometry for one output width, in logical surface coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BarLayout {
     width: f32,
-    /// What the time measures, once something has shaped it. Carried on the layout rather than
-    /// passed to the one method that draws it, because the clock's plate is what both clusters
-    /// stop against: the scene, the hit test and the hover path all have to agree about where
-    /// its edges are, and they can only do that from one number.
-    clock_text: f32,
 }
 
 impl BarLayout {
     pub(crate) const fn new(width: f32) -> Self {
-        Self {
-            width,
-            clock_text: CLOCK_TEXT_BUDGET,
-        }
+        Self { width }
     }
 
-    /// The same layout with the time's real width, as the renderer shaped it.
-    ///
-    /// `None` while nothing has measured it yet, which leaves the budget in place.
-    pub(crate) fn with_clock_text(self, measured: Option<f32>) -> Self {
-        Self {
-            clock_text: measured.unwrap_or(CLOCK_TEXT_BUDGET),
-            ..self
-        }
-    }
-
-    /// What one side of the centre takes, including the gap that separates it from the plate.
+    /// What the centre lane occupies, its plates' padding and the seams between them included.
     ///
     /// Derived from the modules the caller handed over rather than remembered on the layout. It
-    /// was remembered once, and a layout built without them placed its plate as though the centre
-    /// were empty while the geometry placed real modules beside it — two answers to one question,
-    /// which is exactly what a caller cannot check.
-    fn flank_span(modules: &[ModuleContent]) -> f32 {
-        if modules.is_empty() {
-            0.0
-        } else {
-            row_width(modules) + ISLAND_GAP
+    /// was remembered once, and a layout built without them placed its centre as though it were
+    /// empty while the geometry placed real modules there — two answers to one question, which is
+    /// exactly what a caller cannot check.
+    ///
+    /// Walked the same way [`Self::centre_row`] walks it, and a test holds the two together: the
+    /// width is what the row it produces actually spans, or the clusters stop against an edge
+    /// nothing is drawn at.
+    fn centre_width(modules: BarModules<'_>) -> f32 {
+        let mut span = 0.0;
+        for run in runs(modules.centre) {
+            span += run_padding(run) * 2.0 + row_width(run) + ISLAND_GAP;
         }
-    }
-
-    /// The whole centre — everything either side and the clock's plate — as one width.
-    fn centre_width(self, modules: BarModules<'_>) -> f32 {
-        let plate = if modules.clock {
-            self.clock_width() + ISLAND_PADDING_X_SOLO * 2.0
-        } else {
-            // Not even the gap: a centre with no clock is just its own modules, and reserving the
-            // separation for a plate nothing draws would leave a hole in the middle of the bar.
-            -ISLAND_GAP
-        };
-        Self::flank_span(modules.before_clock) + plate + Self::flank_span(modules.after_clock)
+        // The seam belongs between two runs, never past the last one.
+        (span - ISLAND_GAP).max(0.0)
     }
 
     /// Where the centre begins, which is what the left cluster and the pills stop against.
-    fn centre_left(self, modules: BarModules<'_>) -> f32 {
-        (self.width - self.centre_width(modules)) * 0.5
-    }
-
-    /// The plate's whole content: the clock glyph, the gap every module keeps, then the time.
-    fn clock_width(self) -> f32 {
-        self.clock_text + MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP
-    }
-
-    /// The time itself, inside its plate.
     ///
     /// The centre is centred on the bar itself and not on the space left over by its neighbours,
-    /// so it stays put as workspaces appear and disappear. What is centred is the whole centre —
-    /// both flanks and the plate — rather than the plate alone: with one flank present and not the
-    /// other, centring the plate left the group visibly off to one side.
-    pub(crate) fn clock(self, modules: BarModules<'_>) -> Rect {
-        let island = self.clock_island(modules);
-        Rect::new(
-            island.x + ISLAND_PADDING_X_SOLO,
-            ISLAND_TOP,
-            self.clock_width(),
-            ISLAND_HEIGHT,
-        )
+    /// so it stays put as workspaces appear and disappear.
+    fn centre_left(self, modules: BarModules<'_>) -> f32 {
+        (self.width - Self::centre_width(modules)) * 0.5
     }
 
     /// The right-side module row, placed right to left so the last module in the slice ends at
@@ -361,10 +281,8 @@ impl BarLayout {
     /// from whatever survived rather than reserved up front, so a run that loses its leftmost
     /// readings gets a shorter plate instead of the row losing the whole group at once.
     fn right_row<'a>(self, modules: BarModules<'a>) -> Vec<ModuleGeometry<'a>> {
-        // The row stops against the module floating beside the clock when one does, and against
-        // the clock's own plate when none is.
         // The row stops against the centre's own far edge, whatever the centre holds.
-        let limit = self.centre_left(modules) + self.centre_width(modules) + ISLAND_GAP;
+        let limit = self.centre_left(modules) + Self::centre_width(modules) + ISLAND_GAP;
         let modules = modules.right;
         let mut right = self.width - EDGE_PADDING;
         let mut placed = Vec::new();
@@ -412,8 +330,7 @@ impl BarLayout {
         workspaces: &[Workspace],
         modules: BarModules<'a>,
     ) -> Vec<ModuleGeometry<'a>> {
-        // Stops against the module floating beside the clock when one does, exactly as the
-        // right row does on its own side.
+        // Stops against the centre's own near edge, exactly as the right row does on its side.
         let limit = self.centre_left(modules) - ISLAND_GAP;
         // Past the workspace island's own right edge, not past the last pill: the island's
         // padding is part of it, and a reading starting inside that padding would sit on the
@@ -454,58 +371,31 @@ impl BarLayout {
         placed
     }
 
-    /// What sits before the clock's plate, placed left to right up against it.
+    /// The centre lane, laid left to right from where the centre begins.
     ///
-    /// On no plate of its own: what stands beside the clock reads as part of the clock's own
-    /// furniture, and a plate would announce it as another island of readings.
-    fn before_clock_geometry<'a>(self, modules: BarModules<'a>) -> Vec<ModuleGeometry<'a>> {
+    /// Nothing is dropped here. The centre is what the other two stop against, so a module it let
+    /// go would move the edge they measure themselves from — the crowding belongs on the clusters,
+    /// which already drop from the inside out.
+    fn centre_row<'a>(self, modules: BarModules<'a>) -> Vec<ModuleGeometry<'a>> {
+        let mut placed = Vec::with_capacity(modules.centre.len());
         let mut x = self.centre_left(modules);
-        Self::row(modules.before_clock, &mut x)
-    }
-
-    /// What sits after it, placed the same way from the plate's far edge.
-    fn after_clock_geometry<'a>(self, modules: BarModules<'a>) -> Vec<ModuleGeometry<'a>> {
-        let island = self.clock_island(modules);
-        let mut x = island.x + island.width;
-        if !modules.after_clock.is_empty() {
-            x += ISLAND_GAP;
-        }
-        Self::row(modules.after_clock, &mut x)
-    }
-
-    /// One run of the centre, laid left to right from `x`, which is left past its far edge.
-    fn row<'a>(modules: &'a [ModuleContent], x: &mut f32) -> Vec<ModuleGeometry<'a>> {
-        let mut placed = Vec::with_capacity(modules.len());
-        for (index, module) in modules.iter().enumerate() {
-            if index > 0 {
-                *x += gap_between(&modules[index - 1], module);
+        for run in runs(modules.centre) {
+            let padding = run_padding(run);
+            x += padding;
+            for (index, module) in run.iter().enumerate() {
+                if index > 0 {
+                    x += gap_between(&run[index - 1], module);
+                }
+                let width = module_width(module);
+                placed.push(ModuleGeometry {
+                    bounds: Rect::new(x, ISLAND_TOP, width, MODULE_HEIGHT),
+                    module,
+                });
+                x += width;
             }
-            let width = module_width(module);
-            placed.push(ModuleGeometry {
-                bounds: Rect::new(*x, ISLAND_TOP, width, MODULE_HEIGHT),
-                module,
-            });
-            *x += width;
-        }
-        if !modules.is_empty() {
-            *x += ISLAND_GAP;
+            x += padding + ISLAND_GAP;
         }
         placed
-    }
-
-    /// The clock's own plate. Its edges are what the two clusters stop against, so they stop
-    /// against the thing they can actually see rather than against the text inside it.
-    fn clock_island(self, modules: BarModules<'_>) -> Rect {
-        if !modules.clock {
-            let x = self.centre_left(modules) + Self::flank_span(modules.before_clock);
-            return Rect::new(x, ISLAND_TOP, 0.0, ISLAND_HEIGHT);
-        }
-        Rect::new(
-            self.centre_left(modules) + Self::flank_span(modules.before_clock),
-            ISLAND_TOP,
-            self.clock_width() + ISLAND_PADDING_X_SOLO * 2.0,
-            ISLAND_HEIGHT,
-        )
     }
 
     /// The workspace island's extent, or nothing when no pill fits and there is no island to
@@ -529,8 +419,8 @@ impl BarLayout {
         workspaces: &'a [Workspace],
         modules: BarModules<'_>,
     ) -> Vec<PillGeometry<'a>> {
-        // The centre's own left edge, not the plate's: a flank sits outside the plate, and a
-        // limit taken from the plate let the pills run under it.
+        // The centre's own left edge, not that of the first plate inside it: a limit taken from
+        // one plate let the pills run under whatever sat outside it.
         let limit = self.centre_left(modules) - ISLAND_GAP - ISLAND_PADDING_X_PILLS;
         let mut x = EDGE_PADDING + ISLAND_PADDING_X_PILLS;
         let mut pills = Vec::new();
@@ -570,7 +460,6 @@ impl BarLayout {
     ) -> BarScene<'a> {
         let BarContent {
             workspaces,
-            clock,
             modules,
         } = content;
         let pills = self.visible_pills(workspaces, modules);
@@ -578,6 +467,7 @@ impl BarLayout {
         labels.extend(pills.iter().map(|pill| pill.workspace.id.to_string()));
 
         let left_row = self.left_row(workspaces, modules);
+        let centre_row = self.centre_row(modules);
         let right_row = self.right_row(modules);
 
         let mut shapes = Vec::with_capacity(4 + pills.len());
@@ -591,10 +481,10 @@ impl BarLayout {
             RoundedRect::new(bounds, CornerRadii::all(ISLAND_RADIUS), colors.island).scaled(factor)
         };
         shapes.extend(self.pill_island_bounds(workspaces, modules).map(plate));
-        shapes.push(plate(self.clock_island(modules)));
         shapes.extend(
             module_islands(&left_row)
                 .into_iter()
+                .chain(module_islands(&centre_row))
                 .chain(module_islands(&right_row))
                 .map(plate),
         );
@@ -639,38 +529,13 @@ impl BarLayout {
             ));
         }
 
-        let clock_bounds = self.clock(modules);
-        icon_glyphs.push(mark(
-            GLYPH_CLOCK,
-            mark_box(clock_bounds.x, clock_bounds.y, MODULE_GLYPH_WIDTH),
-            CLOCK_SIZE,
-            colors.text_primary,
-            factor,
-        ));
-        text.push(label(
-            clock,
-            (
-                clock_bounds.x + MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP,
-                BASELINE,
-            ),
-            CLOCK_SIZE,
-            colors.text_primary,
-            self.clock_text,
-            // From the gap, exactly as every module reading is drawn. Centred, the box's own
-            // slack would be split and pushed between the face and its numerals — which is the
-            // whole reason the two used to read as separate things.
-            TextAlignment::Start,
-            factor,
-        ));
-
-        // Both clusters and the two modules floating beside the clock draw through the same
-        // code, so a module cannot look different for where it sits.
-        let flanks: Vec<ModuleGeometry<'_>> = self
-            .before_clock_geometry(modules)
-            .into_iter()
-            .chain(self.after_clock_geometry(modules))
-            .collect();
-        for placed in left_row.iter().chain(right_row.iter()).chain(flanks.iter()) {
+        // All three lanes draw through the same code, so a module cannot look different for
+        // where it sits. The time used to be the exception, drawn here by hand.
+        for placed in left_row
+            .iter()
+            .chain(centre_row.iter())
+            .chain(right_row.iter())
+        {
             draw_module(
                 placed,
                 factor,
@@ -754,9 +619,8 @@ impl BarLayout {
     ) -> Option<(ModuleId, Rect)> {
         self.left_row(workspaces, modules)
             .iter()
+            .chain(self.centre_row(modules).iter())
             .chain(self.right_row(modules).iter())
-            .chain(self.before_clock_geometry(modules).iter())
-            .chain(self.after_clock_geometry(modules).iter())
             .find(|placed| placed.bounds.contains(x, y))
             .map(|placed| (placed.module.id, placed.bounds))
     }
@@ -1058,17 +922,6 @@ fn mark(content: &str, box_: Rect, size: f32, color: Color, factor: f32) -> Icon
     )
 }
 
-/// A mark's box on the row: as wide as it is given, one advance tall, and centred on the same
-/// line every other mark and reading shares.
-fn mark_box(x: f32, top: f32, width: f32) -> Rect {
-    Rect::new(
-        x,
-        top + (ISLAND_HEIGHT - MODULE_GLYPH_WIDTH) * 0.5,
-        width,
-        MODULE_GLYPH_WIDTH,
-    )
-}
-
 fn label(
     content: &str,
     baseline: (f32, f32),
@@ -1196,7 +1049,6 @@ mod tests {
         let scene = BarLayout::new(1920.0).scene(
             BarContent {
                 workspaces,
-                clock: "14:32",
                 modules: right(&row),
             },
             None,
@@ -1246,6 +1098,33 @@ mod tests {
         }
     }
 
+    /// The time on a plate of its own: the centre this shell comes with, and what the tests
+    /// below mean when they say "the clock". It is an ordinary module now, so a test that wants
+    /// one in the middle has to put it there.
+    fn a_clock() -> Vec<ModuleContent> {
+        vec![crate::bar::modules::clock("14:32")]
+    }
+
+    /// That centre, with a right cluster beside it.
+    fn clock_and_right<'a>(
+        centre: &'a [ModuleContent],
+        modules: &'a [ModuleContent],
+    ) -> BarModules<'a> {
+        BarModules {
+            left: &[],
+            centre,
+            right: modules,
+        }
+    }
+
+    /// Where the centre's plate begins and ends, for a centre holding one plated run.
+    fn centre_island(layout: BarLayout, modules: BarModules<'_>) -> Rect {
+        module_islands(&layout.centre_row(modules))
+            .into_iter()
+            .next()
+            .expect("the centre draws a plate")
+    }
+
     /// Every mark the bar draws — both clusters, the pills, the clock, and the two flanks that
     /// are the only things on the row drawn a size up.
     #[test]
@@ -1263,21 +1142,21 @@ mod tests {
             crate::bar::modules::notifications(IndicatorState::Empty),
             crate::bar::modules::date("08-12"),
         ];
-        let control_centre = crate::bar::modules::control_center();
-        let profile = crate::bar::modules::power_profile(
-            crate::platform::system_services::PowerProfile::Balanced,
-        );
+        let centre = vec![
+            crate::bar::modules::control_center(),
+            crate::bar::modules::clock("14:32"),
+            crate::bar::modules::power_profile(
+                crate::platform::system_services::PowerProfile::Balanced,
+            ),
+        ];
         let mut labels = Vec::new();
         let scene = BarLayout::new(1920.0).scene(
             BarContent {
                 workspaces: &workspaces,
-                clock: "14:32",
                 modules: BarModules {
                     left: &left,
+                    centre: &centre,
                     right: &right_modules,
-                    before_clock: std::slice::from_ref(&control_centre),
-                    after_clock: std::slice::from_ref(&profile),
-                    ..Default::default()
                 },
             },
             None,
@@ -1355,20 +1234,12 @@ mod tests {
 
     /// Every mark the bar can put on the row, with the size and the slot it gets.
     fn every_mark_the_bar_draws() -> Vec<(&'static str, &'static str, f32, f32)> {
-        let mut marks = vec![
-            (
-                "the clock's face",
-                GLYPH_CLOCK,
-                CLOCK_SIZE,
-                MODULE_GLYPH_WIDTH,
-            ),
-            (
-                "the control-centre button",
-                crate::bar::modules::control_center().glyph,
-                FLANK_GLYPH_SIZE,
-                FLANK_SLOT_WIDTH,
-            ),
-        ];
+        let mut marks = vec![(
+            "the control-centre button",
+            crate::bar::modules::control_center().glyph,
+            FLANK_GLYPH_SIZE,
+            FLANK_SLOT_WIDTH,
+        )];
         // Straight out of the modules themselves, so a mark added there cannot escape this.
         let profiles = [
             crate::platform::system_services::PowerProfile::PowerSaver,
@@ -1403,6 +1274,7 @@ mod tests {
             modules::ram(61).glyph,
             modules::network_throughput(crate::platform::network::Throughput::default()).glyph,
             modules::date("08-12").glyph,
+            modules::clock("14:32").glyph,
             modules::bluetooth(BluetoothState::Powered, 0).glyph,
             modules::bluetooth(BluetoothState::Powered, 2).glyph,
             modules::bluetooth(BluetoothState::Off, 0).glyph,
@@ -1485,7 +1357,6 @@ mod tests {
         let scene = BarLayout::new(1920.0).scene(
             BarContent {
                 workspaces: &[],
-                clock: "14:32",
                 modules: right(&row),
             },
             None,
@@ -1509,15 +1380,35 @@ mod tests {
         );
     }
 
+    /// The time, measured, on a plate of its own.
+    fn measured_clock(width: f32) -> ModuleContent {
+        let mut clock = crate::bar::modules::clock("14:32");
+        clock.readings[0].width = Some(width);
+        clock
+    }
+
     /// A mark and its reading are one thing, and the clock is not the exception it used to be.
+    ///
+    /// It was drawn by hand, beside the row rather than in it, which is what let its face drift
+    /// away from its own digits. Now it goes through the same code as everything else, and this
+    /// holds the result to what that code produces.
     #[test]
     fn the_clock_is_spaced_exactly_as_a_module_and_its_reading() {
         let measured = 42.0;
-        let layout = BarLayout::new(1920.0).with_clock_text(Some(measured));
-        let island = layout.clock_island(BarModules::default());
-        let clock = layout.clock(BarModules::default());
+        let centre = vec![measured_clock(measured)];
+        let modules = BarModules {
+            centre: &centre,
+            ..Default::default()
+        };
+        let layout = BarLayout::new(1920.0);
 
         // The plate is derived from what sits on it, so it cannot end up deeper on one side.
+        let placed = layout.centre_row(modules);
+        let clock = placed.first().expect("the clock is placed").bounds;
+        let island = module_islands(&placed)
+            .into_iter()
+            .next()
+            .expect("on a plate of its own");
         assert_eq!(
             clock.x - island.x,
             (island.x + island.width) - (clock.x + clock.width)
@@ -1527,8 +1418,7 @@ mod tests {
         let scene = layout.scene(
             BarContent {
                 workspaces: &[],
-                clock: "14:32",
-                modules: BarModules::default(),
+                modules,
             },
             None,
             1.0,
@@ -1538,7 +1428,7 @@ mod tests {
         let face = scene
             .icon_glyphs
             .iter()
-            .find(|glyph| glyph.content == GLYPH_CLOCK)
+            .find(|glyph| glyph.content == crate::bar::modules::clock("").glyph)
             .expect("the clock draws its face");
         let digits = scene
             .text
@@ -1561,29 +1451,43 @@ mod tests {
     #[test]
     fn the_clock_plate_follows_the_digits_without_leaving_the_centre() {
         // A measured plate is a plate that changes width. It must still be the same plate in the
-        // same place, or the one thing on the bar that is centred would walk with the minutes.
+        // same place, or a centre holding only the time would walk with the minutes.
         for measured in [37.0, 42.0, 46.0] {
-            let island = BarLayout::new(1920.0)
-                .with_clock_text(Some(measured))
-                .clock_island(BarModules::default());
+            let centre = vec![measured_clock(measured)];
+            let modules = BarModules {
+                centre: &centre,
+                ..Default::default()
+            };
+            let island = module_islands(&BarLayout::new(1920.0).centre_row(modules))
+                .into_iter()
+                .next()
+                .expect("the time is on a plate");
             assert_eq!(island.x + island.width * 0.5, 960.0);
         }
     }
 
+    /// The time is budgeted like every other reading until something shapes it.
+    ///
+    /// It used to carry a budget of its own, twice what its digits measure, because it was the
+    /// one reading the shared per-character estimate never covered. It is covered now: it is a
+    /// reading on the row like the date beside it, which has the same five characters.
+    ///
+    /// The estimate never governs a painted frame — a paint measures every reading first, and a
+    /// bar with no renderer paints nothing — so what this holds is that the clock is not given a
+    /// different rule from the module next to it.
     #[test]
-    fn the_unmeasured_clock_keeps_the_budget_that_cannot_truncate_it() {
-        // Nothing has shaped the time on a first frame, and a box cut to an estimate would
-        // ellipsize it. The budget stands exactly until a measurement replaces it.
+    fn the_unmeasured_clock_is_budgeted_like_every_other_reading() {
+        let clock = crate::bar::modules::clock("14:32");
+        let date = crate::bar::modules::date("08-31");
+        assert!(clock.readings[0].width.is_none(), "nothing has shaped it");
         assert_eq!(
-            BarLayout::new(1920.0).clock(BarModules::default()).width,
-            CLOCK_TEXT_BUDGET + MODULE_GLYPH_WIDTH + MODULE_VALUE_GAP
+            module_width(&clock),
+            module_width(&date),
+            "the same five characters get the same room"
         );
         assert_eq!(
-            BarLayout::new(1920.0)
-                .with_clock_text(None)
-                .clock(BarModules::default())
-                .width,
-            BarLayout::new(1920.0).clock(BarModules::default()).width
+            reading_width(&clock.readings[0]),
+            "14:32".chars().count() as f32 * MODULE_VALUE_CHAR_WIDTH
         );
     }
 
@@ -1650,32 +1554,22 @@ mod tests {
             crate::platform::system_services::PowerProfile::Balanced,
         );
 
-        for (before, after) in [
-            (
-                std::slice::from_ref(&button),
-                std::slice::from_ref(&profile),
-            ),
-            (std::slice::from_ref(&button), &[][..]),
-            (&[][..], std::slice::from_ref(&profile)),
-            (&[][..], &[][..]),
+        let clock = crate::bar::modules::clock("14:32");
+        for centre in [
+            vec![button.clone(), clock.clone(), profile.clone()],
+            vec![button.clone(), clock.clone()],
+            vec![clock.clone(), profile.clone()],
+            vec![clock.clone()],
+            vec![button.clone()],
+            Vec::new(),
         ] {
             let modules = BarModules {
-                before_clock: before,
-                after_clock: after,
+                centre: &centre,
                 ..Default::default()
             };
             let layout = BarLayout::new(1920.0);
-            let island = layout.clock_island(modules);
-            let left = layout
-                .before_clock_geometry(modules)
-                .first()
-                .map_or(island.x, |placed| placed.bounds.x);
-            let right = layout
-                .after_clock_geometry(modules)
-                .last()
-                .map_or(island.x + island.width, |placed| {
-                    placed.bounds.x + placed.bounds.width
-                });
+            let left = layout.centre_left(modules);
+            let right = left + BarLayout::centre_width(modules);
             let (before_air, after_air) = (left, layout.width - right);
             assert!(
                 (before_air - after_air).abs() < 0.001,
@@ -1684,10 +1578,63 @@ mod tests {
         }
     }
 
-    /// The pills stop before whatever flanks the clock, not before the plate behind it.
+    /// The width the clusters stop against is the width the centre actually draws.
     ///
-    /// They took their limit from the plate, and a flank sits outside the plate — so the row was
-    /// allowed one pill too many and it landed under the button that opens the control centre.
+    /// Two walks over the same lane: one measures it, the other places it. They are what makes
+    /// the centre an edge at all, and nothing else can catch them drifting — a row placed wider
+    /// than the width reserved for it simply runs under whatever stops there, which reads as a
+    /// crowded bar rather than as a fault.
+    #[test]
+    fn what_the_centre_measures_is_what_it_places() {
+        let button = crate::bar::modules::control_center();
+        let profile = crate::bar::modules::power_profile(
+            crate::platform::system_services::PowerProfile::Balanced,
+        );
+        let clock = crate::bar::modules::clock("14:32");
+        let date = crate::bar::modules::date("08-31");
+
+        for centre in [
+            vec![clock.clone()],
+            vec![button.clone(), clock.clone(), profile.clone()],
+            vec![clock.clone(), date.clone()],
+            vec![button.clone(), profile.clone()],
+        ] {
+            let modules = BarModules {
+                centre: &centre,
+                ..Default::default()
+            };
+            let layout = BarLayout::new(1920.0);
+            let placed = layout.centre_row(modules);
+            assert_eq!(placed.len(), centre.len(), "the centre drops nothing");
+
+            let first = placed.first().expect("something was placed");
+            let last = placed.last().expect("something was placed");
+            // Out past each end plate's own padding, which is inside the reserved width.
+            let runs = runs(&centre);
+            let opening = run_padding(runs.first().expect("a run"));
+            let closing = run_padding(runs.last().expect("a run"));
+            let left = first.bounds.x - opening;
+            let right = last.bounds.x + last.bounds.width + closing;
+
+            assert!(
+                (left - layout.centre_left(modules)).abs() < 0.001,
+                "placed from {left}, reserved from {}",
+                layout.centre_left(modules)
+            );
+            assert!(
+                (right - left - BarLayout::centre_width(modules)).abs() < 0.001,
+                "placed {} wide, reserved {}",
+                right - left,
+                BarLayout::centre_width(modules)
+            );
+        }
+    }
+
+    /// The pills stop before the centre's first module, not before the plate behind the time.
+    ///
+    /// They took their limit from that plate, and a module beside it sits outside it — so the row
+    /// was allowed one pill too many and it landed under the button that opens the control
+    /// centre.
     ///
     /// Swept rather than asserted at one width, because at most widths the overlap is not
     /// reachable: the row has to end within a pill of the flank for the extra room to matter, and
@@ -1698,15 +1645,16 @@ mod tests {
     fn the_pills_stop_clear_of_whatever_flanks_the_clock() {
         let button = crate::bar::modules::control_center();
         let workspaces = workspaces(60, 0);
+        let centre = vec![button, crate::bar::modules::clock("14:32")];
         let modules = BarModules {
-            before_clock: std::slice::from_ref(&button),
+            centre: &centre,
             ..Default::default()
         };
 
         let mut truncated = false;
         for width in (600..=1920).step_by(10) {
             let layout = BarLayout::new(width as f32);
-            let placed = layout.before_clock_geometry(modules);
+            let placed = layout.centre_row(modules);
             let Some(flank) = placed.first() else {
                 continue;
             };
@@ -1785,7 +1733,12 @@ mod tests {
     #[test]
     fn modules_claim_their_own_edges_without_overlapping() {
         let layout = BarLayout::new(1920.0);
-        let clock = layout.clock(BarModules::default());
+        let centre = a_clock();
+        let modules = BarModules {
+            centre: &centre,
+            ..Default::default()
+        };
+        let clock = layout.centre_row(modules)[0].bounds;
         let row = bell(IndicatorState::Empty);
         let indicator = nth_module(layout, &row, 0);
         let list = workspaces(1, 0);
@@ -1794,7 +1747,7 @@ mod tests {
         // The bar itself paints nothing; it is the islands that claim the edges, and each one
         // holds its contents a padding's width in from its own.
         let pill_island = layout
-            .pill_island_bounds(&list, BarModules::default())
+            .pill_island_bounds(&list, modules)
             .expect("a pill fits");
         assert_eq!(pill_island.x, EDGE_PADDING);
         assert_eq!(first.x, EDGE_PADDING + ISLAND_PADDING_X_PILLS);
@@ -1933,17 +1886,17 @@ mod tests {
             crate::bar::modules::ram(40),
         ];
         let row = bell(IndicatorState::Empty);
+        let centre = a_clock();
         let modules = BarModules {
             left: &load,
+            centre: &centre,
             right: &row,
-            ..Default::default()
         };
 
         let mut labels = Vec::new();
         let hovered = layout.scene(
             BarContent {
                 workspaces: &[],
-                clock: "14:32",
                 modules,
             },
             Some(BarZone::Module(ModuleId::Ram)),
@@ -2049,6 +2002,8 @@ mod tests {
     #[test]
     fn the_clock_stays_put_as_workspaces_come_and_go() {
         let row = bell(IndicatorState::Empty);
+        let centre = a_clock();
+        let modules = clock_and_right(&centre, &row);
         let layout = BarLayout::new(1920.0);
         let mut labels = Vec::new();
 
@@ -2056,30 +2011,34 @@ mod tests {
             .scene(
                 BarContent {
                     workspaces: &workspaces(1, 0),
-                    clock: "14:32",
-                    modules: right(&row),
+                    modules,
                 },
                 None,
                 1.0,
                 &mut labels,
                 COLORS,
             )
-            .text[1]
+            .text
+            .iter()
+            .find(|text| text.content == "14:32")
+            .expect("the time is drawn")
             .baseline;
         let mut labels = Vec::new();
         let six = layout
             .scene(
                 BarContent {
                     workspaces: &workspaces(6, 2),
-                    clock: "14:32",
-                    modules: right(&row),
+                    modules,
                 },
                 None,
                 1.0,
                 &mut labels,
                 COLORS,
             )
-            .text[6]
+            .text
+            .iter()
+            .find(|text| text.content == "14:32")
+            .expect("the time is drawn")
             .baseline;
 
         // A centered clock that moved with its neighbours would twitch on every workspace change.
@@ -2089,20 +2048,20 @@ mod tests {
     #[test]
     fn a_narrow_bar_drops_pills_rather_than_drawing_under_the_clock() {
         let row = bell(IndicatorState::Empty);
+        let centre = a_clock();
+        let modules = clock_and_right(&centre, &row);
         let wide = BarLayout::new(1920.0);
         let narrow = BarLayout::new(200.0);
         let many = workspaces(20, 0);
 
         assert!(
-            wide.visible_pills(&many, BarModules::default()).len()
-                > narrow.visible_pills(&many, BarModules::default()).len()
+            wide.visible_pills(&many, modules).len() > narrow.visible_pills(&many, modules).len()
         );
         let mut labels = Vec::new();
         let shown = narrow.scene(
             BarContent {
                 workspaces: &many,
-                clock: "14:32",
-                modules: right(&row),
+                modules,
             },
             None,
             1.0,
@@ -2112,20 +2071,17 @@ mod tests {
         // Whatever survived stays clear of the clock's own plate, not merely of its text: the
         // plate is what a person sees, and a pill tucked under its padding still overlaps it.
         for pill in on_islands(&shown) {
-            assert!(
-                pill.bounds.x + pill.bounds.width <= narrow.clock_island(BarModules::default()).x
-            );
+            assert!(pill.bounds.x + pill.bounds.width <= centre_island(narrow, modules).x);
         }
         // Even an absurdly narrow bar still draws its clock and indicator.
         let sliver = BarLayout::new(64.0);
         let few = workspaces(4, 0);
-        assert_eq!(sliver.visible_pills(&few, BarModules::default()).len(), 0);
+        assert_eq!(sliver.visible_pills(&few, modules).len(), 0);
         let mut labels = Vec::new();
         let drawn = sliver.scene(
             BarContent {
                 workspaces: &few,
-                clock: "14:32",
-                modules: right(&row),
+                modules,
             },
             None,
             1.0,
@@ -2139,18 +2095,24 @@ mod tests {
     }
 
     #[test]
-    fn the_modules_flanking_the_clock_sit_bare_beside_its_plate() {
+    fn the_modules_beside_the_clock_sit_bare_against_its_plate() {
         let layout = BarLayout::new(1920.0);
-        let button = crate::bar::modules::control_center();
-        let profile = crate::bar::modules::power_profile(
+        let mut button = crate::bar::modules::control_center();
+        let mut profile = crate::bar::modules::power_profile(
             crate::platform::system_services::PowerProfile::Balanced,
         );
+        // Beside the time and on no plate of their own, which is where this shell puts them.
+        button.plated = false;
+        profile.plated = false;
+        let centre = vec![button, crate::bar::modules::clock("14:32"), profile];
         let modules = BarModules {
-            before_clock: std::slice::from_ref(&button),
-            after_clock: std::slice::from_ref(&profile),
+            centre: &centre,
             ..Default::default()
         };
-        let island = layout.clock_island(BarModules::default());
+        // The plate under the time alone: unplated neighbours break the run either side of it.
+        let plates = module_islands(&layout.centre_row(modules));
+        assert_eq!(plates.len(), 1, "only the time is on a plate");
+        let island = plates[0];
 
         let (id, bounds) = layout
             .module_geometry_at(island.x - ISLAND_GAP - 1.0, ISLAND_TOP + 1.0, &[], modules)
@@ -2180,7 +2142,6 @@ mod tests {
         let scene = layout.scene(
             BarContent {
                 workspaces: &list,
-                clock: "14:32",
                 modules: right(&row),
             },
             None,
@@ -2232,7 +2193,6 @@ mod tests {
         let scene = layout.scene(
             BarContent {
                 workspaces: &list,
-                clock: "14:32",
                 modules: right(&row),
             },
             None,
@@ -2285,7 +2245,6 @@ mod tests {
         let scene = layout.scene(
             BarContent {
                 workspaces: &list,
-                clock: "14:32",
                 modules: right(&row),
             },
             None,
@@ -2357,7 +2316,6 @@ mod tests {
         let scene = layout.scene(
             BarContent {
                 workspaces: &list,
-                clock: "14:32",
                 modules: right(&row),
             },
             None,
@@ -2383,7 +2341,6 @@ mod tests {
         let scene = layout.scene(
             BarContent {
                 workspaces: &list,
-                clock: "14:32",
                 modules: right(&row),
             },
             None,
@@ -2404,7 +2361,6 @@ mod tests {
             let scene = layout.scene(
                 BarContent {
                     workspaces: &[],
-                    clock: "14:32",
                     modules: right(&row),
                 },
                 None,
@@ -2434,7 +2390,6 @@ mod tests {
                 .scene(
                     BarContent {
                         workspaces: &[],
-                        clock: "14:32",
                         modules: right(&bell(state)),
                     },
                     None,
@@ -2462,7 +2417,6 @@ mod tests {
         let scene = layout.scene(
             BarContent {
                 workspaces: &[],
-                clock: "14:32",
                 modules: right(&unread_row),
             },
             None,
@@ -2545,6 +2499,8 @@ mod tests {
     #[test]
     fn hovering_any_pill_or_the_indicator_tints_it_the_active_pill_included() {
         let row = bell(IndicatorState::Empty);
+        let centre = a_clock();
+        let modules = clock_and_right(&centre, &row);
         let layout = BarLayout::new(1920.0);
         let list = workspaces(3, 1);
 
@@ -2552,8 +2508,7 @@ mod tests {
         let unhovered = layout.scene(
             BarContent {
                 workspaces: &list,
-                clock: "14:32",
-                modules: right(&row),
+                modules,
             },
             None,
             1.0,
@@ -2564,8 +2519,7 @@ mod tests {
         let idle_hovered = layout.scene(
             BarContent {
                 workspaces: &list,
-                clock: "14:32",
-                modules: right(&row),
+                modules,
             },
             Some(BarZone::WorkspacePill(0)),
             1.0,
@@ -2576,8 +2530,7 @@ mod tests {
         let focused_hovered = layout.scene(
             BarContent {
                 workspaces: &list,
-                clock: "14:32",
-                modules: right(&row),
+                modules,
             },
             Some(BarZone::WorkspacePill(1)),
             1.0,
@@ -2588,8 +2541,7 @@ mod tests {
         let indicator_hovered = layout.scene(
             BarContent {
                 workspaces: &list,
-                clock: "14:32",
-                modules: right(&row),
+                modules,
             },
             Some(BarZone::Module(ModuleId::Notifications)),
             1.0,
@@ -2634,7 +2586,6 @@ mod tests {
         let hovered = layout.scene(
             BarContent {
                 workspaces: &list,
-                clock: "14:32",
                 modules: right(&row),
             },
             Some(BarZone::WorkspacePill(1)),
@@ -2678,14 +2629,19 @@ mod tests {
         // land fully before the clock or not be drawn at all.
         let narrow = BarLayout::new(200.0);
         let list = workspaces(6, 5);
+        let centre = a_clock();
+        let modules = BarModules {
+            centre: &centre,
+            ..Default::default()
+        };
 
-        let pills = narrow.visible_pills(&list, BarModules::default());
+        let pills = narrow.visible_pills(&list, modules);
+        let clock = narrow.centre_row(modules)[0].bounds;
 
         assert!(
             pills
                 .iter()
-                .all(|pill| pill.bounds.x + pill.bounds.width
-                    <= narrow.clock(BarModules::default()).x)
+                .all(|pill| pill.bounds.x + pill.bounds.width <= clock.x)
         );
     }
 
@@ -2699,7 +2655,6 @@ mod tests {
         let plain = layout.scene(
             BarContent {
                 workspaces: &list,
-                clock: "14:32",
                 modules: right(&row),
             },
             None,
@@ -2711,7 +2666,6 @@ mod tests {
         let scaled = layout.scene(
             BarContent {
                 workspaces: &list,
-                clock: "14:32",
                 modules: right(&row),
             },
             None,

@@ -33,10 +33,6 @@ pub(crate) enum Slot {
     Fixed(ModuleId),
     /// Every tray item, keeping the order the applications were discovered in.
     Tray,
-    /// The time. Named like anything else, so a person chooses what sits either side of it — but
-    /// not built like anything else: it carries its own plate and its width comes from the text
-    /// the renderer shaped, which is why the centre asks the layout for it rather than the pool.
-    Clock,
 }
 
 impl Slot {
@@ -56,7 +52,7 @@ impl Slot {
         ("battery", Self::Fixed(ModuleId::Battery)),
         ("date", Self::Fixed(ModuleId::Date)),
         ("notifications", Self::Fixed(ModuleId::Notifications)),
-        ("clock", Self::Clock),
+        ("clock", Self::Fixed(ModuleId::Clock)),
         ("control-center", Self::Fixed(ModuleId::ControlCenter)),
         ("power-profile", Self::Fixed(ModuleId::PowerProfile)),
     ];
@@ -86,10 +82,9 @@ impl Slot {
                     | (ModuleId::Notifications, ModuleId::Notifications)
                     | (ModuleId::ControlCenter, ModuleId::ControlCenter)
                     | (ModuleId::PowerProfile, ModuleId::PowerProfile)
+                    | (ModuleId::Clock, ModuleId::Clock)
             ),
             Self::Tray => matches!(id, ModuleId::Tray(_)),
-            // The clock is not in the pool; the layout holds it.
-            Self::Clock => false,
         }
     }
 }
@@ -152,7 +147,7 @@ impl Lanes {
             ],
             centre: vec![
                 fixed(ModuleId::ControlCenter),
-                Group::alone(Slot::Clock),
+                Group::alone(Slot::Fixed(ModuleId::Clock)),
                 fixed(ModuleId::PowerProfile),
             ],
             right: vec![
@@ -213,21 +208,13 @@ impl Lanes {
         };
         // The centre first: it is what the other two stop against, so it takes what it names
         // before either cluster can claim it.
-        let clock = self
-            .centre
-            .iter()
-            .position(|group| group.slots.contains(&Slot::Clock));
-        let (before, after) = clock.map_or((&self.centre[..], &[][..]), |at| {
-            (&self.centre[..at], &self.centre[at + 1..])
-        });
-        let centre = (take(before), take(after));
+        let centre = take(&self.centre);
         let left = take(&self.left);
         let right = take(&self.right);
         Arranged {
             left,
             centre,
             right,
-            clock: clock.is_some(),
         }
     }
 }
@@ -236,12 +223,9 @@ impl Lanes {
 #[derive(Debug, Default)]
 pub(crate) struct Arranged {
     pub(crate) left: Vec<ModuleContent>,
-    /// What sits before the clock's plate and what sits after it.
-    pub(crate) centre: (Vec<ModuleContent>, Vec<ModuleContent>),
+    /// Centred on the bar itself, not on the room its neighbours left over.
+    pub(crate) centre: Vec<ModuleContent>,
     pub(crate) right: Vec<ModuleContent>,
-    /// Whether the centre names the clock at all. A file that does not is a bar without one,
-    /// which is a choice somebody can make and not a file to refuse.
-    pub(crate) clock: bool,
 }
 
 impl Arranged {
@@ -249,10 +233,8 @@ impl Arranged {
     pub(crate) fn modules(&self) -> super::layout::BarModules<'_> {
         super::layout::BarModules {
             left: &self.left,
+            centre: &self.centre,
             right: &self.right,
-            before_clock: &self.centre.0,
-            after_clock: &self.centre.1,
-            clock: self.clock,
         }
     }
 }
@@ -514,6 +496,7 @@ mod tests {
                 ModuleId::Microphone,
                 ModuleId::Date,
                 ModuleId::Notifications,
+                ModuleId::Clock,
             ]
             .map(module),
         );
@@ -603,7 +586,7 @@ mod tests {
 
     /// The centre is a lane like the other two, and the clock is a name in it.
     #[test]
-    fn the_centre_splits_at_the_clock_and_keeps_its_order() {
+    fn the_centre_keeps_the_order_it_was_written_in() {
         let (lanes, complaints) = parse(
             r#"
             [bar]
@@ -617,25 +600,57 @@ mod tests {
         pool.push(module(ModuleId::PowerProfile));
         let arranged = lanes.arrange(pool);
 
-        assert!(arranged.clock, "the centre names a clock");
-        assert!(
-            arranged.centre.0.is_empty(),
-            "nothing was written before it"
-        );
         assert_eq!(
-            ids(&arranged.centre.1),
-            vec![ModuleId::ControlCenter, ModuleId::PowerProfile],
-            "and the two after it keep the order they were written in"
+            ids(&arranged.centre),
+            vec![
+                ModuleId::Clock,
+                ModuleId::ControlCenter,
+                ModuleId::PowerProfile
+            ]
         );
     }
 
-    /// A centre that names no clock is a bar without one.
+    /// The clock goes wherever it is named, which is the whole rule: every module can sit in
+    /// every lane, and the time is not the exception it used to be.
     ///
-    /// Not a file to refuse. Somebody who wants the middle of their bar for something else is
-    /// entitled to it, and the layout is told so rather than reserving a plate for a time that
-    /// nothing draws.
+    /// It was the one thing a lane could not move. The layout carried it itself, on a plate the
+    /// two clusters were measured against, so a file naming it anywhere but the middle was read,
+    /// accepted, and then silently ignored.
     #[test]
-    fn a_centre_that_names_no_clock_leaves_the_bar_without_one() {
+    fn the_clock_sits_in_whichever_lane_names_it() {
+        for lane in ["left", "center", "right"] {
+            // Every lane written, because a lane a file leaves out keeps this shell's own — and
+            // this shell's centre names the clock, which would take it before either cluster.
+            let mut file = String::from("[bar]\n");
+            for each in ["left", "center", "right"] {
+                let names = if each == lane { "\"clock\"" } else { "" };
+                file.push_str(&format!("{each} = [{names}]\n"));
+            }
+            let (lanes, complaints) = parse(&file);
+            assert!(complaints.is_empty(), "{lane}: {complaints:?}");
+
+            let arranged = lanes.arrange(pool());
+            let (named, others) = match lane {
+                "left" => (&arranged.left, [&arranged.centre, &arranged.right]),
+                "center" => (&arranged.centre, [&arranged.left, &arranged.right]),
+                _ => (&arranged.right, [&arranged.left, &arranged.centre]),
+            };
+            assert_eq!(ids(named), vec![ModuleId::Clock], "{lane} names the clock");
+            for other in others {
+                assert!(
+                    !ids(other).contains(&ModuleId::Clock),
+                    "{lane}: no other lane also draws it"
+                );
+            }
+        }
+    }
+
+    /// A file that names no clock is a bar without one.
+    ///
+    /// Not a file to refuse. Somebody who wants their bar without a time is entitled to it, and
+    /// nothing draws one they did not ask for.
+    #[test]
+    fn a_file_that_names_no_clock_leaves_the_bar_without_one() {
         let (lanes, complaints) = parse("[bar]\ncenter = [\"control-center\"]\n");
         assert!(complaints.is_empty(), "{complaints:?}");
 
@@ -643,10 +658,10 @@ mod tests {
         pool.push(module(ModuleId::ControlCenter));
         let arranged = lanes.arrange(pool);
 
-        assert!(!arranged.clock);
-        // With no clock to split at, everything named sits before the plate that is not there.
-        assert_eq!(ids(&arranged.centre.0), vec![ModuleId::ControlCenter]);
-        assert!(arranged.centre.1.is_empty());
+        assert_eq!(ids(&arranged.centre), vec![ModuleId::ControlCenter]);
+        for lane in [&arranged.left, &arranged.centre, &arranged.right] {
+            assert!(!ids(lane).contains(&ModuleId::Clock));
+        }
     }
 
     /// Both spellings of the middle, because people write both.
@@ -655,7 +670,10 @@ mod tests {
         for key in ["centre", "center"] {
             let (lanes, complaints) = parse(&format!("[bar]\n{key} = [\"clock\"]\n"));
             assert!(complaints.is_empty(), "{key}: {complaints:?}");
-            assert_eq!(lanes.centre, vec![Group::alone(Slot::Clock)]);
+            assert_eq!(
+                lanes.centre,
+                vec![Group::alone(Slot::Fixed(ModuleId::Clock))]
+            );
         }
     }
 
@@ -670,7 +688,7 @@ mod tests {
             "#,
         );
         let arranged = lanes.arrange(pool());
-        assert_eq!(ids(&arranged.centre.1), vec![ModuleId::Date]);
+        assert_eq!(ids(&arranged.centre), vec![ModuleId::Clock, ModuleId::Date]);
         assert_eq!(ids(&arranged.right), vec![ModuleId::Sound]);
     }
 
@@ -704,20 +722,41 @@ mod tests {
 
     /// A lane written flat keeps this shell's own rule for where the plates fall.
     ///
-    /// Somebody who wrote no brackets has not asked to decide it, so the date still opens its own
-    /// plate the way it always has and nothing else does.
+    /// Somebody who wrote no brackets has not asked to decide it, so the date and the time still
+    /// open plates of their own the way they always have, and nothing else does.
+    ///
+    /// The time only arrived here when it stopped being the layout's own piece and became a
+    /// module. Sharing a plate with whatever a lane happens to name before it is exactly what its
+    /// old plate existed to prevent — it is not a reading about the machine, and a plate of its
+    /// own is how the row says so without a separator glyph.
     #[test]
     fn a_flat_lane_leaves_the_plates_where_this_shell_puts_them() {
         let (lanes, complaints) = parse(
             r#"
             [bar]
-            right = ["wifi", "bluetooth", "date", "sound"]
+            center = []
+            right = ["wifi", "bluetooth", "date", "sound", "clock", "battery"]
             "#,
         );
         assert!(complaints.is_empty(), "{complaints:?}");
         let arranged = lanes.arrange(pool());
-        let opens: Vec<bool> = arranged.right.iter().map(|m| m.opens_plate).collect();
-        assert_eq!(opens, vec![false, false, true, false], "only the date");
+        let opens: Vec<(ModuleId, bool)> = arranged
+            .right
+            .iter()
+            .map(|module| (module.id, module.opens_plate))
+            .collect();
+        assert_eq!(
+            opens,
+            vec![
+                (ModuleId::Wifi, false),
+                (ModuleId::Bluetooth, false),
+                (ModuleId::Date, true),
+                (ModuleId::Sound, false),
+                (ModuleId::Clock, true),
+                (ModuleId::Battery, false),
+            ],
+            "the date and the time, and only those two"
+        );
     }
 
     /// The complaint a nested list used to draw, and the reason this test exists.

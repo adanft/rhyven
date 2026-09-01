@@ -7120,13 +7120,11 @@ mod tests {
         assert!(complaints.is_empty(), "{complaints:?}");
         runtime.bar_lanes = centred;
         let arranged = runtime.bar_modules();
-        assert!(arranged.clock);
         assert_eq!(
-            ids(&arranged.centre.0),
-            vec![ModuleId::ControlCenter],
-            "the button that opens the control centre never reached the pool"
+            ids(&arranged.centre),
+            vec![ModuleId::ControlCenter, ModuleId::Clock],
+            "the door and the time both have to actually be in the pool"
         );
-        assert!(arranged.centre.1.is_empty());
         assert_notification_runtime_remains_alive(&mut runtime);
     }
 

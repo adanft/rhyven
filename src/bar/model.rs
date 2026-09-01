@@ -91,6 +91,12 @@ pub(crate) enum ModuleId {
     Battery,
     Date,
     Notifications,
+    /// The time.
+    ///
+    /// A module like the rest. It used to be the one thing the layout carried itself, on a plate
+    /// the two clusters were measured against — which is why it could only ever be in the middle.
+    /// Modules go where a lane names them, and the time is not the exception it looked like.
+    Clock,
     /// The button beside the clock that opens the control centre.
     ControlCenter,
 }
@@ -104,7 +110,12 @@ impl ModuleId {
     pub(crate) const fn is_control(self) -> bool {
         !matches!(
             self,
-            Self::Processor | Self::Ram | Self::NetworkThroughput | Self::Battery | Self::Date
+            Self::Processor
+                | Self::Ram
+                | Self::NetworkThroughput
+                | Self::Battery
+                | Self::Date
+                | Self::Clock
         )
     }
 }
@@ -163,10 +174,11 @@ impl ModuleReading {
 ///
 /// This shell's own answer, used where a file did not give one.
 ///
-/// The date is the one that does. It is not a reading about the machine — every other module in
-/// the row is — and sitting on its own plate is how the row says so without a separator glyph.
+/// The date and the time are the two that do. Neither is a reading about the machine — every
+/// other module in the row is — and sitting on a plate of its own is how the row says so without
+/// a separator glyph.
 pub(crate) const fn starts_island(id: ModuleId) -> bool {
-    matches!(id, ModuleId::Date)
+    matches!(id, ModuleId::Date | ModuleId::Clock)
 }
 
 /// Whether a module draws no plate of its own.

@@ -27,6 +27,8 @@ const GLYPH_NOTIFICATIONS: &str = "\u{f009a}";
 const GLYPH_NOTIFICATIONS_DND: &str = "\u{f009b}";
 /// A calendar page.
 const GLYPH_DATE: &str = "\u{f0a33}";
+/// A clock face, drawn beside the time.
+const GLYPH_CLOCK: &str = "\u{f1442}";
 /// A processor die.
 const GLYPH_PROCESSOR: &str = "\u{f04c5}";
 /// A memory module.
@@ -364,6 +366,11 @@ pub(crate) fn ram(percentage: u8) -> ModuleContent {
 /// job, and keeping the split means no timezone logic reaches presentation code.
 pub(crate) fn date(formatted: &str) -> ModuleContent {
     ModuleContent::valued(ModuleId::Date, GLYPH_DATE, formatted, ModuleTint::Normal)
+}
+
+/// The time.
+pub(crate) fn clock(formatted: &str) -> ModuleContent {
+    ModuleContent::valued(ModuleId::Clock, GLYPH_CLOCK, formatted, ModuleTint::Normal)
 }
 
 /// The notification indicator.

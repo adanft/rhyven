@@ -1468,7 +1468,8 @@ impl ResidentRuntime {
             | ModuleId::Ram
             | ModuleId::NetworkThroughput
             | ModuleId::Battery
-            | ModuleId::Date => {}
+            | ModuleId::Date
+            | ModuleId::Clock => {}
         }
     }
 
@@ -1824,6 +1825,7 @@ impl ResidentRuntime {
         // is a reading, which is why they used to sit apart beside the clock — but a lane can name
         // them now, so they join the pool like everything else and the file decides where.
         pool.push(bar_modules::control_center());
+        pool.push(bar_modules::clock(self.bars.clock()));
         pool.extend(self.services.power_profile.map(bar_modules::power_profile));
         // What this machine can show, sorted into what somebody asked to see. Both are needed: a
         // lane naming a battery a desktop does not have draws nothing, and hardware no lane names
@@ -1835,8 +1837,7 @@ impl ResidentRuntime {
         for module in arranged
             .left
             .iter_mut()
-            .chain(arranged.centre.0.iter_mut())
-            .chain(arranged.centre.1.iter_mut())
+            .chain(arranged.centre.iter_mut())
             .chain(arranged.right.iter_mut())
         {
             for reading in &mut module.readings {
@@ -1849,10 +1850,8 @@ impl ResidentRuntime {
     pub(super) fn render_bars(&mut self) {
         let mut arranged = self.bar_modules();
         self.measure_bar_values(&mut arranged.left);
-        self.measure_bar_values(&mut arranged.centre.0);
-        self.measure_bar_values(&mut arranged.centre.1);
+        self.measure_bar_values(&mut arranged.centre);
         self.measure_bar_values(&mut arranged.right);
-        self.measure_bar_clock();
         let modules = arranged.modules();
         for index in 0..self.bars.bars().len() {
             self.render_bar(index, modules);
@@ -1900,44 +1899,13 @@ impl ResidentRuntime {
         }
     }
 
-    /// Measures the time into the same cache every module reading uses.
+    /// One bar's geometry, which is the width and nothing else.
     ///
-    /// It is a mark and a reading like any other module, and it is spaced like one — which it can
-    /// only be once something knows how wide the digits actually are. Measured separately only
-    /// because the clock is not carried as a `ModuleContent`.
-    fn measure_bar_clock(&mut self) {
-        let clock = self.bars.clock().to_owned();
-        if self.bar_value_widths.contains_key(&clock) {
-            return;
-        }
-        let style = value_measure_style();
-        let Some(renderer) = self
-            .bars
-            .bars_mut()
-            .iter_mut()
-            .find_map(|bar| bar.surface.renderer.as_mut())
-        else {
-            return;
-        };
-        let Ok(width) = renderer.text_width(&clock, style) else {
-            return;
-        };
-        let width = width.ceil() + VALUE_MEASURE_SLACK;
-        self.bar_value_widths.insert(clock, width);
-    }
-
-    /// One bar's geometry, carrying whatever the time has been measured at.
-    ///
-    /// Every path that asks where the bar's parts are goes through here, because the clock's
-    /// plate is what both clusters stop against: a caller that built a layout without the
-    /// measurement would place its row against an edge the scene does not draw.
+    /// Kept as a method rather than inlined at its three call sites so the geometry every path
+    /// asks for is still built one way. It carried the time's measured width until the time
+    /// became a module and took its measurement with it.
     fn bar_layout(&self, width: f32) -> BarLayout {
-        BarLayout::new(width).with_clock_text(self.measured_clock_text())
-    }
-
-    /// What the time currently on the bar measures, if anything has shaped it yet.
-    fn measured_clock_text(&self) -> Option<f32> {
-        self.bar_value_widths.get(self.bars.clock()).copied()
+        BarLayout::new(width)
     }
 
     fn render_bar(&mut self, index: usize, modules: BarModules<'_>) {
@@ -1945,9 +1913,6 @@ impl ResidentRuntime {
         let data = (self as *mut Self).cast();
         let listener = &self.frame_listener;
         let display = self.display;
-        // Read before the surface is borrowed mutably, exactly as the display and the listener
-        // above are, and from the one accessor every other path reads it through.
-        let clock_text = self.measured_clock_text();
         let Some(bar) = self.bars.bars_mut().get_mut(index) else {
             return;
         };
@@ -1969,19 +1934,15 @@ impl ResidentRuntime {
                 FramePrep::Ready { width, height } => (width, height),
             };
         let factor = bar.surface.scale.factor();
-        let layout = BarLayout::new(bar.surface.width as f32).with_clock_text(clock_text);
+        let layout = BarLayout::new(bar.surface.width as f32);
         let output_global = self.bars.bars()[index].output_global;
         let output_name = self.output_name(output_global);
-        // The clock is cloned for this frame so the scene's borrow does not outlive the
-        // mutable renderer borrow taken immediately after it.
-        let clock = self.bars.clock().to_owned();
         let workspaces = self.bars.workspaces_for(&output_name, self.now());
         let hover = self.bars.hover_for(output_global);
         let mut labels = Vec::new();
         let composed = layout.scene(
             BarContent {
                 workspaces: &workspaces,
-                clock: &clock,
                 modules,
             },
             hover,
