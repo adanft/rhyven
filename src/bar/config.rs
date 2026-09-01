@@ -180,8 +180,8 @@ impl BarConfig {
                 fixed(ModuleId::Backlight),
                 fixed(ModuleId::Battery),
                 fixed(ModuleId::Microphone),
-                fixed(ModuleId::Date),
                 fixed(ModuleId::Notifications),
+                fixed(ModuleId::Date),
             ],
         }
     }
@@ -682,8 +682,8 @@ mod tests {
                 ModuleId::Backlight,
                 ModuleId::Battery,
                 ModuleId::Microphone,
-                ModuleId::Date,
                 ModuleId::Notifications,
+                ModuleId::Date,
             ]
         );
 
@@ -693,7 +693,7 @@ mod tests {
             [bar]
             left  = ["workspaces", "processor", "ram", "tray"]
             right = ["throughput", "wifi", "bluetooth", "sound", "backlight",
-                     "battery", "microphone", "date", "notifications"]
+                     "battery", "microphone", "notifications", "date"]
             "#,
         );
         assert!(complaints.is_empty(), "{complaints:?}");
@@ -1264,6 +1264,32 @@ mod tests {
                 (ModuleId::ControlCenter, false),
             ],
             "only the reading is plated"
+        );
+    }
+
+    /// The shell's own right lane ends with the indicator on the reading plate and the date alone.
+    ///
+    /// The indicator joins the plate before it — it is one more thing the machine is telling you,
+    /// beside the readings — and the date opens an island of its own, which is how the row says
+    /// "this one is not about the machine" without a separator glyph. Held here because it is the
+    /// arrangement a person sees with no file at all, and nothing else pins where its plates fall.
+    #[test]
+    fn the_default_lane_seats_the_indicator_with_the_readings_and_the_date_alone() {
+        let arranged = BarConfig::standard().arrange(pool());
+        let seated: Vec<(ModuleId, bool)> = arranged
+            .right
+            .iter()
+            .map(|module| (module.id, module.opens_plate))
+            .collect();
+        assert_eq!(
+            seated.last(),
+            Some(&(ModuleId::Date, true)),
+            "the date is last, on a plate of its own"
+        );
+        assert_eq!(
+            seated[seated.len() - 2],
+            (ModuleId::Notifications, false),
+            "and the indicator joins the readings' plate rather than the date's"
         );
     }
 

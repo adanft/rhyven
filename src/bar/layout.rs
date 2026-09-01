@@ -1399,9 +1399,13 @@ mod tests {
         vec![crate::bar::modules::notifications(state)]
     }
 
-    /// The product's fixed right edge, including its order and optional-indicator semantics.
+    /// The end of the shell's own right lane, stamped as a flat lane stamps it: the indicator on
+    /// the reading plate, the date alone at the edge.
     fn product_right_edge() -> Vec<ModuleContent> {
-        crate::bar::modules::right_edge("08-12", Some(IndicatorState::Empty))
+        flat(crate::bar::modules::right_edge(
+            "08-12",
+            Some(IndicatorState::Empty),
+        ))
     }
 
     fn nth_module(layout: BarLayout, modules: &[ModuleContent], index: usize) -> Rect {
@@ -2092,19 +2096,25 @@ mod tests {
         let placed = layout.right_row(right(&row));
 
         assert_eq!(placed.len(), 2);
-        // Index order matches the slice: the date reads to the left of the indicator.
-        assert_eq!(placed[0].module.id, ModuleId::Date);
-        assert_eq!(placed[1].module.id, ModuleId::Notifications);
+        // Index order matches the slice: the indicator reads to the left of the date.
+        assert_eq!(placed[0].module.id, ModuleId::Notifications);
+        assert_eq!(placed[1].module.id, ModuleId::Date);
         assert!(placed[0].bounds.x < placed[1].bounds.x);
-        // The last module in the slice is the one anchored to the edge — a padding's width in
-        // from it, which is where its island's own edge lands on the bar's.
+        // The last module in the slice is the one anchored to the edge — its own solo plate's
+        // padding in from it, which is where that island's edge lands on the bar's.
         assert_eq!(
             placed[1].bounds.x + placed[1].bounds.width,
-            1920.0 - EDGE_PADDING - slice_padding(&row)
+            1920.0 - EDGE_PADDING - ISLAND_PADDING_X_SOLO
         );
+        // Two plates, not one: the date opens an island of its own, so what separates the pair
+        // is the seam between islands and each plate's own padding rather than a module gap.
         assert_eq!(
             placed[1].bounds.x,
-            placed[0].bounds.x + placed[0].bounds.width + MODULE_GAP
+            placed[0].bounds.x
+                + placed[0].bounds.width
+                + slice_padding(&row[..1])
+                + ISLAND_GAP
+                + ISLAND_PADDING_X_SOLO
         );
     }
 
@@ -2314,29 +2324,31 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_bar_drops_the_product_date_but_never_the_indicator() {
+    fn a_narrow_bar_keeps_whatever_the_lane_put_at_its_edge() {
         let row = product_right_edge();
 
         // Wide enough for both.
         assert_eq!(BarLayout::new(1920.0).right_row(right(&row)).len(), 2);
 
-        // Too narrow for the pair: the leftmost goes first, so the survivor keeps its position
-        // against the edge rather than sliding right as its neighbour disappears.
+        // Too narrow for the pair: the inner one goes first, so the survivor keeps its position
+        // against the edge rather than sliding right as its neighbour disappears. The guarantee
+        // is positional — the lane's last module is the row's anchor — and which module that is
+        // became the file's decision when the lanes did. This shell's own lane ends at the date.
         let cramped = BarLayout::new(200.0);
         let placed = cramped.right_row(right(&row));
         assert_eq!(placed.len(), 1);
-        assert_eq!(placed[0].module.id, ModuleId::Notifications);
+        assert_eq!(placed[0].module.id, ModuleId::Date);
         assert_eq!(
             placed[0].bounds.x + placed[0].bounds.width,
-            200.0 - EDGE_PADDING - slice_padding(&row)
+            200.0 - EDGE_PADDING - ISLAND_PADDING_X_SOLO
         );
 
-        // Absurdly narrow still draws the indicator. Reaching the center is why the bar exists,
-        // so an unreachable one is the worse failure.
+        // Absurdly narrow still draws it: a bar with nothing at its own edge is a bar that reads
+        // as broken, whatever the file put there.
         let sliver = BarLayout::new(64.0);
         let placed = sliver.right_row(right(&row));
         assert_eq!(placed.len(), 1);
-        assert_eq!(placed[0].module.id, ModuleId::Notifications);
+        assert_eq!(placed[0].module.id, ModuleId::Date);
     }
 
     #[test]
@@ -3264,13 +3276,13 @@ mod tests {
     fn a_press_names_the_module_it_landed_on_not_its_position() {
         let layout = BarLayout::new(1920.0);
         let row = product_right_edge();
-        let date = nth_module(layout, &row, 0);
+        let indicator = nth_module(layout, &row, 0);
 
         // The layout reports identity, so the runtime's behavior table never depends on where a
         // module happened to be drawn.
         assert_eq!(
-            layout.hit(date.x + 1.0, date.y + 1.0, right(&row)),
-            Some(BarIntent::ActivateModule(ModuleId::Date))
+            layout.hit(indicator.x + 1.0, indicator.y + 1.0, right(&row)),
+            Some(BarIntent::ActivateModule(ModuleId::Notifications))
         );
     }
 

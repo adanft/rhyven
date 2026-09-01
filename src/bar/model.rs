@@ -191,7 +191,7 @@ impl ModuleReading {
 /// the file — so the layout states it once where runs are broken, rather than as a default that
 /// a group in a file could override.
 pub(crate) const fn starts_island(id: ModuleId) -> bool {
-    matches!(id, ModuleId::Date | ModuleId::Clock | ModuleId::Workspaces)
+    matches!(id, ModuleId::Date | ModuleId::Clock)
 }
 
 /// Whether a module draws no plate of its own.

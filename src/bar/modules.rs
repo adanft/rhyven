@@ -390,16 +390,19 @@ pub(crate) fn notifications(state: IndicatorState) -> ModuleContent {
     ModuleContent::glyph(ModuleId::Notifications, glyph, tint).with_badge(badge)
 }
 
-/// The fixed right edge of the status row, in physical reading order.
+/// The date and the indicator, in this shell's own reading order: the indicator on the reading
+/// plate, the date alone at the edge.
 ///
-/// The notification indicator stays last so the layout's rightmost-module retention guarantee
-/// protects it rather than the date when the output is narrow.
+/// A pool contribution — where either actually sits is the lane's decision, and a lane that names
+/// neither draws neither. The order here only keeps the tests that borrow this pair as a lane
+/// honest about the lane this shell ships: the layout's narrow-bar guarantee protects whatever a
+/// lane puts last, and this shell puts the date there.
 pub(crate) fn right_edge(
     formatted_date: &str,
     indicator: Option<IndicatorState>,
 ) -> Vec<ModuleContent> {
-    let mut modules = vec![date(formatted_date)];
-    modules.extend(indicator.map(notifications));
+    let mut modules: Vec<ModuleContent> = indicator.map(notifications).into_iter().collect();
+    modules.push(date(formatted_date));
     modules
 }
 
