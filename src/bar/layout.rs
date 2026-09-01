@@ -51,8 +51,6 @@ const MODULE_HEIGHT: f32 = ISLAND_HEIGHT;
 /// Between two modules sharing an island. There is no plate between them to separate — they sit
 /// on one — so this is the whole separation and it is wider than a gap between plates would be.
 const MODULE_GAP: f32 = 12.0;
-/// The gap between the workspace island and the one holding the left readings.
-const CLUSTER_GAP: f32 = ISLAND_GAP;
 /// Breathing room inside a module, on each side of its contents. Zero: a module no longer draws
 /// a plate of its own, so its bounds are exactly its contents and the island supplies the room.
 const MODULE_PADDING_X: f32 = 0.0;
@@ -200,17 +198,6 @@ pub(crate) enum BarZone {
     WorkspacePill(usize),
 }
 
-/// What one bar has to show this frame.
-///
-/// Grouped because the three are one subject — the bar's contents — while hover, scale, and
-/// palette are all statements about how to paint them. Passed flat they read as six unrelated
-/// arguments.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BarContent<'a> {
-    pub workspaces: &'a [Workspace],
-    pub modules: BarModules<'a>,
-}
-
 /// The three module lanes a bar draws, in each lane's own reading order.
 ///
 /// Bundled rather than passed as three slices so a caller cannot silently swap them, and so the
@@ -252,7 +239,7 @@ impl BarLayout {
     fn centre_width(modules: BarModules<'_>) -> f32 {
         let mut span = 0.0;
         for run in runs(modules.centre) {
-            span += run_padding(run) * 2.0 + row_width(run) + ISLAND_GAP;
+            span += slice_padding(run) * 2.0 + row_width(run) + ISLAND_GAP;
         }
         // The seam belongs between two runs, never past the last one.
         (span - ISLAND_GAP).max(0.0)
@@ -287,7 +274,7 @@ impl BarLayout {
         let mut right = self.width - EDGE_PADDING;
         let mut placed = Vec::new();
         for run in runs(modules).into_iter().rev() {
-            let padding = run_padding(run);
+            let padding = slice_padding(run);
             let mut x = right - padding;
             let mut placed_here = 0;
             let mut neighbour: Option<&ModuleContent> = None;
@@ -295,7 +282,7 @@ impl BarLayout {
                 if let Some(neighbour) = neighbour {
                     x -= gap_between(module, neighbour);
                 }
-                let width = module_width(module);
+                let width = module_width_within(module, x - limit - padding);
                 if x - width < limit + padding && !placed.is_empty() {
                     break;
                 }
@@ -325,23 +312,14 @@ impl BarLayout {
     /// many workspaces exist. A module that would reach the clock is dropped, and unlike the
     /// right cluster nothing here is exempt: these are readings, and a reading nobody can see is
     /// only a missing number, not an unreachable control.
-    fn left_row<'a>(
-        self,
-        workspaces: &[Workspace],
-        modules: BarModules<'a>,
-    ) -> Vec<ModuleGeometry<'a>> {
+    fn left_row<'a>(self, modules: BarModules<'a>) -> Vec<ModuleGeometry<'a>> {
         // Stops against the centre's own near edge, exactly as the right row does on its side.
         let limit = self.centre_left(modules) - ISLAND_GAP;
-        // Past the workspace island's own right edge, not past the last pill: the island's
-        // padding is part of it, and a reading starting inside that padding would sit on the
-        // plate the pills are floating on.
-        let mut left = self
-            .pill_island_bounds(workspaces, modules)
-            .map_or(EDGE_PADDING, |island| island.x + island.width + CLUSTER_GAP);
+        let mut left = EDGE_PADDING;
         let modules = modules.left;
         let mut placed = Vec::new();
         for run in runs(modules) {
-            let padding = run_padding(run);
+            let padding = slice_padding(run);
             let mut x = left + padding;
             let mut placed_here = 0;
             let mut neighbour: Option<&ModuleContent> = None;
@@ -349,7 +327,9 @@ impl BarLayout {
                 if let Some(neighbour) = neighbour {
                     x += gap_between(neighbour, module);
                 }
-                let width = module_width(module);
+                // Only the pills answer to the room; everything else is dropped whole by the
+                // check below rather than squeezed into what is left.
+                let width = module_width_within(module, limit - padding - x);
                 if x + width > limit - padding {
                     break;
                 }
@@ -380,12 +360,14 @@ impl BarLayout {
         let mut placed = Vec::with_capacity(modules.centre.len());
         let mut x = self.centre_left(modules);
         for run in runs(modules.centre) {
-            let padding = run_padding(run);
+            let padding = slice_padding(run);
             x += padding;
             for (index, module) in run.iter().enumerate() {
                 if index > 0 {
                     x += gap_between(&run[index - 1], module);
                 }
+                // The centre is the anchor the clusters stop against, so nothing here is
+                // crowded and every module gets the room it asks for.
                 let width = module_width(module);
                 placed.push(ModuleGeometry {
                     bounds: Rect::new(x, ISLAND_TOP, width, MODULE_HEIGHT),
@@ -398,41 +380,32 @@ impl BarLayout {
         placed
     }
 
-    /// The workspace island's extent, or nothing when no pill fits and there is no island to
-    /// draw. Derived from the pills so the plate can never disagree with what sits on it.
-    fn pill_island_bounds(self, workspaces: &[Workspace], modules: BarModules<'_>) -> Option<Rect> {
-        let pills = self.visible_pills(workspaces, modules);
-        let first = pills.first()?;
-        let last = pills.last()?;
-        let left = first.bounds.x - ISLAND_PADDING_X_PILLS;
-        let right = last.bounds.x + last.bounds.width + ISLAND_PADDING_X_PILLS;
-        Some(Rect::new(left, ISLAND_TOP, right - left, ISLAND_HEIGHT))
-    }
-
-    /// Pills that fit before the clock, left to right, in the order they are given. A bar narrow
-    /// enough to run out simply shows fewer, rather than drawing workspaces underneath the time.
-    /// The active pill is wider than the rest, so — unlike a fixed grid — a pill's position can
-    /// no longer be derived from its index alone; `scene`, `hit`, and `hover` all call this once
-    /// and share the result, so the three can never disagree about where a pill actually sits.
-    fn visible_pills<'a>(
-        self,
-        workspaces: &'a [Workspace],
-        modules: BarModules<'_>,
-    ) -> Vec<PillGeometry<'a>> {
-        // The centre's own left edge, not that of the first plate inside it: a limit taken from
-        // one plate let the pills run under whatever sat outside it.
-        let limit = self.centre_left(modules) - ISLAND_GAP - ISLAND_PADDING_X_PILLS;
-        let mut x = EDGE_PADDING + ISLAND_PADDING_X_PILLS;
+    /// The pills, laid out inside the module the lane placed for them.
+    ///
+    /// Derived from that module's own bounds rather than from an edge of the bar, because the
+    /// workspaces go wherever a lane names them now. The width was already decided when the row
+    /// placed it — a lane too narrow got a shorter module — so what is left here is only where
+    /// each pill sits inside the room that module was given.
+    ///
+    /// The active pill is wider than the rest, so — unlike a fixed grid — a pill's position
+    /// cannot be derived from its index alone; `scene`, `hit`, and `hover` all call this once and
+    /// share the result, so the three can never disagree about where a pill actually sits.
+    fn visible_pills<'a>(self, modules: BarModules<'a>) -> Vec<PillGeometry<'a>> {
+        let Some(placed) = self.workspaces_geometry(modules) else {
+            return Vec::new();
+        };
+        let limit = placed.bounds.x + placed.bounds.width;
+        let mut x = placed.bounds.x;
         let mut pills = Vec::new();
-        for workspace in workspaces {
+        for workspace in &placed.module.pills {
             let width = pill_width(workspace);
-            if x + width > limit {
+            if x + width > limit + 0.001 {
                 break;
             }
             pills.push(PillGeometry {
                 bounds: Rect::new(
                     x,
-                    ISLAND_TOP + (ISLAND_HEIGHT - PILL_HEIGHT) * 0.5,
+                    placed.bounds.y + (MODULE_HEIGHT - PILL_HEIGHT) * 0.5,
                     width,
                     PILL_HEIGHT,
                 ),
@@ -441,6 +414,15 @@ impl BarLayout {
             x += width + PILL_GAP;
         }
         pills
+    }
+
+    /// Where the lane put the workspaces, whichever lane that was.
+    fn workspaces_geometry<'a>(self, modules: BarModules<'a>) -> Option<ModuleGeometry<'a>> {
+        self.left_row(modules)
+            .into_iter()
+            .chain(self.centre_row(modules))
+            .chain(self.right_row(modules))
+            .find(|placed| placed.module.id == ModuleId::Workspaces)
     }
 
     /// `hover` names at most one control, [`Self::hover`]'s own result. Every pill tints on
@@ -452,21 +434,17 @@ impl BarLayout {
     /// label is written here first and the scene's own text borrows from this buffer instead.
     pub(crate) fn scene<'a>(
         self,
-        content: BarContent<'a>,
+        modules: BarModules<'a>,
         hover: Option<BarZone>,
         factor: f32,
         labels: &'a mut Vec<String>,
         colors: BarColors,
     ) -> BarScene<'a> {
-        let BarContent {
-            workspaces,
-            modules,
-        } = content;
-        let pills = self.visible_pills(workspaces, modules);
+        let pills = self.visible_pills(modules);
         labels.clear();
         labels.extend(pills.iter().map(|pill| pill.workspace.id.to_string()));
 
-        let left_row = self.left_row(workspaces, modules);
+        let left_row = self.left_row(modules);
         let centre_row = self.centre_row(modules);
         let right_row = self.right_row(modules);
 
@@ -480,7 +458,6 @@ impl BarLayout {
         let plate = |bounds: Rect| {
             RoundedRect::new(bounds, CornerRadii::all(ISLAND_RADIUS), colors.island).scaled(factor)
         };
-        shapes.extend(self.pill_island_bounds(workspaces, modules).map(plate));
         shapes.extend(
             module_islands(&left_row)
                 .into_iter()
@@ -556,52 +533,37 @@ impl BarLayout {
     }
 
     /// Resolves a press. Bar space that is not a control stays inert.
-    pub(crate) fn hit(
-        self,
-        x: f32,
-        y: f32,
-        workspaces: &[Workspace],
-        modules: BarModules<'_>,
-    ) -> Option<BarIntent> {
-        if let Some(id) = self.module_at(x, y, workspaces, modules) {
-            return Some(BarIntent::ActivateModule(id));
-        }
-        self.visible_pills(workspaces, modules)
+    /// The pills are asked first, because they sit inside a module of their own and a module
+    /// walk that reached the workspaces would swallow every press meant for a pill.
+    pub(crate) fn hit(self, x: f32, y: f32, modules: BarModules<'_>) -> Option<BarIntent> {
+        if let Some(pill) = self
+            .visible_pills(modules)
             .iter()
             .find(|pill| pill.bounds.contains(x, y))
-            .map(|pill| BarIntent::ActivateWorkspace(pill.workspace.id))
+        {
+            return Some(BarIntent::ActivateWorkspace(pill.workspace.id));
+        }
+        self.module_at(x, y, modules).map(BarIntent::ActivateModule)
     }
 
     /// The control under a point, mirroring [`Self::hit`] exactly. Bar space that is not a
     /// control stays inert here too.
-    pub(crate) fn hover(
-        self,
-        x: f32,
-        y: f32,
-        workspaces: &[Workspace],
-        modules: BarModules<'_>,
-    ) -> Option<BarZone> {
-        if let Some(id) = self.module_at(x, y, workspaces, modules) {
-            return Some(BarZone::Module(id));
-        }
-        self.visible_pills(workspaces, modules)
+    pub(crate) fn hover(self, x: f32, y: f32, modules: BarModules<'_>) -> Option<BarZone> {
+        if let Some((index, _)) = self
+            .visible_pills(modules)
             .iter()
             .enumerate()
             .find(|(_, pill)| pill.bounds.contains(x, y))
-            .map(|(index, _)| BarZone::WorkspacePill(index))
+        {
+            return Some(BarZone::WorkspacePill(index));
+        }
+        self.module_at(x, y, modules).map(BarZone::Module)
     }
 
     /// The module under a point, across both clusters. Shared by press and hover so the two can
     /// never resolve a point to different modules.
-    fn module_at(
-        self,
-        x: f32,
-        y: f32,
-        workspaces: &[Workspace],
-        modules: BarModules<'_>,
-    ) -> Option<ModuleId> {
-        self.module_geometry_at(x, y, workspaces, modules)
-            .map(|(id, _)| id)
+    fn module_at(self, x: f32, y: f32, modules: BarModules<'_>) -> Option<ModuleId> {
+        self.module_geometry_at(x, y, modules).map(|(id, _)| id)
     }
 
     /// The module under a point together with where it is drawn.
@@ -614,13 +576,16 @@ impl BarLayout {
         self,
         x: f32,
         y: f32,
-        workspaces: &[Workspace],
         modules: BarModules<'_>,
     ) -> Option<(ModuleId, Rect)> {
-        self.left_row(workspaces, modules)
+        self.left_row(modules)
             .iter()
             .chain(self.centre_row(modules).iter())
             .chain(self.right_row(modules).iter())
+            // The workspaces module is its pills. A point inside it that is not on one is the
+            // plate around them, as inert as the padding of any other island — and reported as a
+            // module it would have swallowed every press meant for a pill.
+            .filter(|placed| placed.module.id != ModuleId::Workspaces)
             .find(|placed| placed.bounds.contains(x, y))
             .map(|placed| (placed.module.id, placed.bounds))
     }
@@ -654,21 +619,43 @@ fn runs(modules: &[ModuleContent]) -> Vec<&[ModuleContent]> {
 /// A run breaks when a module opens an island of its own, and wherever plated and unplated
 /// modules meet — a plate cannot stretch under something that is not meant to have one.
 fn breaks_run(previous: &ModuleContent, next: &ModuleContent) -> bool {
-    next.opens_plate || previous.plated != next.plated
+    let pills = |module: &ModuleContent| module.id == ModuleId::Workspaces;
+    next.opens_plate
+        || previous.plated != next.plated
+        // The pills keep a plate of their own, at both ends. It is padded for them rather than
+        // for a reading, and it is the edge the cluster after it follows — a reading sharing it
+        // would start inside padding that belongs to the pills.
+        || pills(previous) != pills(next)
 }
 
 /// A lone module gets the narrower padding. A run's worth of room around one short reading
 /// leaves it swimming, and the clock and the date are exactly that case.
-fn run_padding(run: &[ModuleContent]) -> f32 {
+/// Taken from what the run begins with and how long it is, rather than from the slice, because
+/// the plates are derived from a row of placed geometry and the placers walk a row of content.
+/// Those were two copies of this rule and they had already drifted: the plate under the pills was
+/// drawn with the padding of a lone reading while the row placed them with their own.
+fn run_padding(first: &ModuleContent, len: usize) -> f32 {
     // Nothing to pad when there is no plate: the run's own gaps are the whole separation.
-    if run.first().is_some_and(|module| !module.plated) {
+    if !first.plated {
         return 0.0;
     }
-    if run.len() == 1 {
+    // The pills keep the wider padding they have always had. They are shorter than the plate they
+    // sit on, so the room that reads as snug around a full-height reading reads as cramped
+    // around them.
+    if first.id == ModuleId::Workspaces {
+        return ISLAND_PADDING_X_PILLS;
+    }
+    if len == 1 {
         ISLAND_PADDING_X_SOLO
     } else {
         ISLAND_PADDING_X
     }
+}
+
+/// The same answer for a run the caller holds as content.
+fn slice_padding(run: &[ModuleContent]) -> f32 {
+    run.first()
+        .map_or(0.0, |first| run_padding(first, run.len()))
 }
 
 /// The plates under one cluster, derived from the modules already placed on them.
@@ -693,11 +680,7 @@ fn module_islands(placed: &[ModuleGeometry<'_>]) -> Vec<Rect> {
             start = index;
             continue;
         }
-        let padding = if run.len() == 1 {
-            ISLAND_PADDING_X_SOLO
-        } else {
-            ISLAND_PADDING_X
-        };
+        let padding = run_padding(first.module, run.len());
         let left = first.bounds.x - padding;
         let right = last.bounds.x + last.bounds.width + padding;
         islands.push(Rect::new(left, ISLAND_TOP, right - left, ISLAND_HEIGHT));
@@ -719,6 +702,12 @@ fn draw_module<'a>(
     icon_glyphs: &mut Vec<IconGlyph<'a>>,
     bitmap_slots: &mut Vec<(ModuleId, Rect)>,
 ) {
+    // The pills are placed, plated, measured and hit-tested as this module; what they are not is
+    // a glyph and a reading, so they are painted by the one loop that knows a workspace's state
+    // colours and its label. Nothing to draw here, and an empty mark would be pushed otherwise.
+    if placed.module.id == ModuleId::Workspaces {
+        return;
+    }
     let bounds = placed.bounds;
     let slot = glyph_slot_width(placed.module);
     let ink = tint_color(placed.module.tint, colors);
@@ -842,7 +831,41 @@ fn row_width(modules: &[ModuleContent]) -> f32 {
         + modules.iter().map(module_width).sum::<f32>()
 }
 
+/// What a module measures with all the room it wants, which is every module but one.
 fn module_width(module: &ModuleContent) -> f32 {
+    module_width_within(module, f32::INFINITY)
+}
+
+/// What a module measures inside the room it is actually given.
+///
+/// Only the workspaces answer to it: a lane too narrow for every pill shows fewer rather than
+/// none, which is the behaviour the pills have always had and the reason this parameter exists.
+/// Every other module is as wide as its own content and ignores the room entirely — a module the
+/// row cannot fit is dropped by the row, not squeezed.
+fn module_width_within(module: &ModuleContent, room: f32) -> f32 {
+    if module.id == ModuleId::Workspaces {
+        return pill_span(&module.pills, room);
+    }
+    intrinsic_width(module)
+}
+
+/// What the pills that fit in `room` measure, their own gaps included.
+///
+/// Truncation proceeds rightward, so the pills nearest the start survive a narrow bar and a
+/// pill's position stays put as its neighbours come and go.
+fn pill_span(pills: &[Workspace], room: f32) -> f32 {
+    let mut span = 0.0;
+    for (index, pill) in pills.iter().enumerate() {
+        let next = span + if index > 0 { PILL_GAP } else { 0.0 } + pill_width(pill);
+        if next > room {
+            break;
+        }
+        span = next;
+    }
+    span
+}
+
+fn intrinsic_width(module: &ModuleContent) -> f32 {
     // One gap, for the one place a gap goes: between the mark and the run of readings after it.
     // Whatever separates two of those readings rides in their own text, so it is already counted.
     let gap = if module.readings.is_empty() {
@@ -1026,8 +1049,57 @@ mod tests {
             .collect()
     }
 
+    /// A lane stamped the way `arrange` stamps a flat one.
+    ///
+    /// The layout is handed a row and told where the plates open; it has no file to read. A row
+    /// built here without the stamp is a row whose runs never break, which is not a bar anybody
+    /// gets and quietly makes every plate assertion meaningless.
+    fn flat(mut lane: Vec<ModuleContent>) -> Vec<ModuleContent> {
+        for module in &mut lane {
+            module.opens_plate = crate::bar::model::starts_island(module.id);
+        }
+        lane
+    }
+
+    /// The workspaces as the module a lane holds them in — the only way onto the bar now.
+    fn pills(workspaces: &[Workspace]) -> Vec<ModuleContent> {
+        flat(vec![ModuleContent::workspaces(workspaces.to_vec())])
+    }
+
+    /// The whole bar, all three lanes: the pills on the left, the time in the middle, a row on
+    /// the right. Which is what this shell draws when nothing has said otherwise.
+    fn whole_bar<'a>(
+        held: &'a [ModuleContent],
+        centre: &'a [ModuleContent],
+        row: &'a [ModuleContent],
+    ) -> BarModules<'a> {
+        BarModules {
+            left: held,
+            centre,
+            right: row,
+        }
+    }
+
+    /// The whole bar as this shell arranges it: the pills on the left, a row on the right.
+    fn bar<'a>(held: &'a [ModuleContent], row: &'a [ModuleContent]) -> BarModules<'a> {
+        BarModules {
+            left: held,
+            centre: &[],
+            right: row,
+        }
+    }
+
+    /// That module in the left lane, which is where this shell puts it.
+    fn on_the_left(module: &[ModuleContent]) -> BarModules<'_> {
+        BarModules {
+            left: module,
+            ..Default::default()
+        }
+    }
+
     fn nth_pill(layout: BarLayout, workspaces: &[Workspace], index: usize) -> Rect {
-        layout.visible_pills(workspaces, BarModules::default())[index].bounds
+        let module = pills(workspaces);
+        layout.visible_pills(on_the_left(&module))[index].bounds
     }
 
     fn active_workspace(output: &str, output_focused: bool, windows: u32) -> Workspace {
@@ -1045,17 +1117,14 @@ mod tests {
 
     fn first_pill_fill(workspaces: &[Workspace]) -> Color {
         let row = bell(IndicatorState::Empty);
+        let module = pills(workspaces);
+        let modules = BarModules {
+            left: &module,
+            centre: &[],
+            right: &row,
+        };
         let mut labels = Vec::new();
-        let scene = BarLayout::new(1920.0).scene(
-            BarContent {
-                workspaces,
-                modules: right(&row),
-            },
-            None,
-            1.0,
-            &mut labels,
-            COLORS,
-        );
+        let scene = BarLayout::new(1920.0).scene(modules, None, 1.0, &mut labels, COLORS);
         on_islands(&scene)[0].fill
     }
 
@@ -1142,22 +1211,22 @@ mod tests {
             crate::bar::modules::notifications(IndicatorState::Empty),
             crate::bar::modules::date("08-12"),
         ];
-        let centre = vec![
+        let centre = flat(vec![
             crate::bar::modules::control_center(),
             crate::bar::modules::clock("14:32"),
             crate::bar::modules::power_profile(
                 crate::platform::system_services::PowerProfile::Balanced,
             ),
-        ];
+        ]);
+        let mut lane = vec![ModuleContent::workspaces(workspaces)];
+        lane.extend(left);
+        let lane = flat(lane);
         let mut labels = Vec::new();
         let scene = BarLayout::new(1920.0).scene(
-            BarContent {
-                workspaces: &workspaces,
-                modules: BarModules {
-                    left: &left,
-                    centre: &centre,
-                    right: &right_modules,
-                },
+            BarModules {
+                left: &lane,
+                centre: &centre,
+                right: &right_modules,
             },
             None,
             1.0,
@@ -1354,16 +1423,7 @@ mod tests {
         let placed = BarLayout::new(1920.0).right_row(right(&row));
         let module = &placed[0];
         let mut labels = Vec::new();
-        let scene = BarLayout::new(1920.0).scene(
-            BarContent {
-                workspaces: &[],
-                modules: right(&row),
-            },
-            None,
-            1.0,
-            &mut labels,
-            COLORS,
-        );
+        let scene = BarLayout::new(1920.0).scene(right(&row), None, 1.0, &mut labels, COLORS);
         let readings: Vec<&Text<'_>> = scene
             .text
             .iter()
@@ -1415,16 +1475,7 @@ mod tests {
         );
 
         let mut labels = Vec::new();
-        let scene = layout.scene(
-            BarContent {
-                workspaces: &[],
-                modules,
-            },
-            None,
-            1.0,
-            &mut labels,
-            COLORS,
-        );
+        let scene = layout.scene(modules, None, 1.0, &mut labels, COLORS);
         let face = scene
             .icon_glyphs
             .iter()
@@ -1523,7 +1574,7 @@ mod tests {
             crate::bar::modules::processor(12),
             crate::bar::modules::tray(0, &tray_item()),
         ];
-        let placed = layout.left_row(&[], left_only(&row));
+        let placed = layout.left_row(left_only(&row));
         assert_eq!(placed.len(), 2);
 
         // One plate, under the reading. The icon is an application's own mark and already a
@@ -1611,8 +1662,8 @@ mod tests {
             let last = placed.last().expect("something was placed");
             // Out past each end plate's own padding, which is inside the reserved width.
             let runs = runs(&centre);
-            let opening = run_padding(runs.first().expect("a run"));
-            let closing = run_padding(runs.last().expect("a run"));
+            let opening = slice_padding(runs.first().expect("a run"));
+            let closing = slice_padding(runs.last().expect("a run"));
             let left = first.bounds.x - opening;
             let right = last.bounds.x + last.bounds.width + closing;
 
@@ -1658,7 +1709,7 @@ mod tests {
             let Some(flank) = placed.first() else {
                 continue;
             };
-            let pills = layout.visible_pills(&workspaces, modules);
+            let pills = layout.visible_pills(modules);
             truncated |= pills.len() < workspaces.len();
             for pill in pills {
                 let end = pill.bounds.x + pill.bounds.width;
@@ -1697,7 +1748,7 @@ mod tests {
         row[2].opens_plate = true;
 
         let layout = BarLayout::new(1920.0);
-        let placed = layout.left_row(&[], left_only(&row));
+        let placed = layout.left_row(left_only(&row));
         let islands = module_islands(&placed);
         assert_eq!(islands.len(), 2, "one plate for each group named");
 
@@ -1705,7 +1756,7 @@ mod tests {
         for module in &mut row {
             module.opens_plate = false;
         }
-        let placed = layout.left_row(&[], left_only(&row));
+        let placed = layout.left_row(left_only(&row));
         assert_eq!(module_islands(&placed).len(), 1);
     }
 
@@ -1719,7 +1770,7 @@ mod tests {
             crate::bar::modules::tray(0, &tray_item()),
             crate::bar::modules::ram(40),
         ];
-        let placed = layout.left_row(&[], left_only(&row));
+        let placed = layout.left_row(left_only(&row));
         let islands = module_islands(&placed);
 
         assert_eq!(islands.len(), 2);
@@ -1746,8 +1797,10 @@ mod tests {
 
         // The bar itself paints nothing; it is the islands that claim the edges, and each one
         // holds its contents a padding's width in from its own.
-        let pill_island = layout
-            .pill_island_bounds(&list, modules)
+        let held = pills(&list);
+        let pill_island = module_islands(&layout.left_row(on_the_left(&held)))
+            .into_iter()
+            .next()
             .expect("a pill fits");
         assert_eq!(pill_island.x, EDGE_PADDING);
         assert_eq!(first.x, EDGE_PADDING + ISLAND_PADDING_X_PILLS);
@@ -1782,7 +1835,7 @@ mod tests {
         // from it, which is where its island's own edge lands on the bar's.
         assert_eq!(
             placed[1].bounds.x + placed[1].bounds.width,
-            1920.0 - EDGE_PADDING - run_padding(&row)
+            1920.0 - EDGE_PADDING - slice_padding(&row)
         );
         assert_eq!(
             placed[1].bounds.x,
@@ -1797,24 +1850,40 @@ mod tests {
             crate::bar::modules::processor(12),
             crate::bar::modules::ram(40),
         ];
+        // The lane, exactly as this shell writes it: the pills first, then the readings.
+        let lane = |count: usize| {
+            let mut lane = vec![ModuleContent::workspaces(workspaces(count, 0))];
+            lane.extend(load.iter().cloned());
+            flat(lane)
+        };
 
-        let few = layout.left_row(&workspaces(2, 0), left_only(&load));
-        let many = layout.left_row(&workspaces(6, 0), left_only(&load));
+        let (two, six) = (lane(2), lane(6));
+        let few = layout.left_row(on_the_left(&two));
+        let many = layout.left_row(on_the_left(&six));
 
-        assert_eq!(few.len(), 2);
-        assert_eq!(few[0].module.id, ModuleId::Processor);
-        assert_eq!(few[1].module.id, ModuleId::Ram);
+        let readings = |placed: &[ModuleGeometry<'_>]| {
+            placed
+                .iter()
+                .filter(|item| item.module.id != ModuleId::Workspaces)
+                .map(|item| (item.module.id, item.bounds.x))
+                .collect::<Vec<_>>()
+        };
+        let few_readings = readings(&few);
+        let many_readings = readings(&many);
+        assert_eq!(few_readings.len(), 2);
+        assert_eq!(few_readings[0].0, ModuleId::Processor);
+        assert_eq!(few_readings[1].0, ModuleId::Ram);
         // More workspaces push the cluster right; it never overlaps them or claims a fixed slot.
-        assert!(many[0].bounds.x > few[0].bounds.x);
+        assert!(many_readings[0].1 > few_readings[0].1);
         // It follows the workspace island's edge, not the last pill's: the padding between the
         // two belongs to the island, and a reading starting inside it would sit on their plate.
-        let six = workspaces(6, 0);
-        let island = layout
-            .pill_island_bounds(&six, BarModules::default())
-            .expect("pills fit");
+        let island = module_islands(&many)
+            .into_iter()
+            .next()
+            .expect("the pills are on a plate");
         assert_eq!(
-            many[0].bounds.x,
-            island.x + island.width + CLUSTER_GAP + run_padding(&load)
+            many_readings[0].1,
+            island.x + island.width + ISLAND_GAP + slice_padding(&load)
         );
     }
 
@@ -1827,24 +1896,34 @@ mod tests {
         // hanging in space where the pills would have been. Their island claims the bar's edge,
         // and the reading sits a padding's width inside it.
         assert_eq!(
-            layout.left_row(&[], left_only(&load))[0].bounds.x,
-            EDGE_PADDING + run_padding(&load)
+            layout.left_row(left_only(&load))[0].bounds.x,
+            EDGE_PADDING + slice_padding(&load)
         );
     }
 
     #[test]
     fn the_left_cluster_stops_at_the_clock_and_keeps_nothing_by_exception() {
         let layout = BarLayout::new(1920.0);
-        let load = vec![
+        let load = [
             crate::bar::modules::processor(12),
             crate::bar::modules::ram(40),
         ];
 
-        // Enough workspaces to fill the space up to the clock: unlike the indicator, a reading
+        // Enough workspaces to fill the space up to the centre: unlike the indicator, a reading
         // nobody can see is only a missing number, never an unreachable control.
-        let placed = layout.left_row(&workspaces(40, 0), left_only(&load));
+        let mut lane = vec![ModuleContent::workspaces(workspaces(40, 0))];
+        lane.extend(load.iter().cloned());
+        let lane = flat(lane);
+        let placed = layout.left_row(on_the_left(&lane));
 
-        assert!(placed.is_empty());
+        assert_eq!(
+            placed
+                .iter()
+                .filter(|item| item.module.id != ModuleId::Workspaces)
+                .count(),
+            0,
+            "the readings are dropped rather than drawn under what stops them"
+        );
     }
 
     #[test]
@@ -1857,23 +1936,22 @@ mod tests {
             right: &row,
             ..Default::default()
         };
-        let list = workspaces(2, 0);
 
-        let left = layout.left_row(&list, left_only(&load))[0].bounds;
+        let left = layout.left_row(left_only(&load))[0].bounds;
         let right = layout.right_row(right(&row))[0].bounds;
 
         assert!(left.x + left.width < right.x);
         assert_eq!(
-            layout.hit(left.x + 1.0, left.y + 1.0, &list, modules),
+            layout.hit(left.x + 1.0, left.y + 1.0, modules),
             Some(BarIntent::ActivateModule(ModuleId::Processor))
         );
         assert_eq!(
-            layout.hit(right.x + 1.0, right.y + 1.0, &list, modules),
+            layout.hit(right.x + 1.0, right.y + 1.0, modules),
             Some(BarIntent::ActivateModule(ModuleId::Notifications))
         );
         // Hover names the same identity a press resolves, on either side.
         assert_eq!(
-            layout.hover(left.x + 1.0, left.y + 1.0, &list, modules),
+            layout.hover(left.x + 1.0, left.y + 1.0, modules),
             Some(BarZone::Module(ModuleId::Processor))
         );
     }
@@ -1895,10 +1973,7 @@ mod tests {
 
         let mut labels = Vec::new();
         let hovered = layout.scene(
-            BarContent {
-                workspaces: &[],
-                modules,
-            },
+            modules,
             Some(BarZone::Module(ModuleId::Ram)),
             1.0,
             &mut labels,
@@ -1988,7 +2063,7 @@ mod tests {
         assert_eq!(placed[0].module.id, ModuleId::Notifications);
         assert_eq!(
             placed[0].bounds.x + placed[0].bounds.width,
-            200.0 - EDGE_PADDING - run_padding(&row)
+            200.0 - EDGE_PADDING - slice_padding(&row)
         );
 
         // Absurdly narrow still draws the indicator. Reaching the center is why the bar exists,
@@ -2008,16 +2083,7 @@ mod tests {
         let mut labels = Vec::new();
 
         let one = layout
-            .scene(
-                BarContent {
-                    workspaces: &workspaces(1, 0),
-                    modules,
-                },
-                None,
-                1.0,
-                &mut labels,
-                COLORS,
-            )
+            .scene(modules, None, 1.0, &mut labels, COLORS)
             .text
             .iter()
             .find(|text| text.content == "14:32")
@@ -2025,16 +2091,7 @@ mod tests {
             .baseline;
         let mut labels = Vec::new();
         let six = layout
-            .scene(
-                BarContent {
-                    workspaces: &workspaces(6, 2),
-                    modules,
-                },
-                None,
-                1.0,
-                &mut labels,
-                COLORS,
-            )
+            .scene(modules, None, 1.0, &mut labels, COLORS)
             .text
             .iter()
             .find(|text| text.content == "14:32")
@@ -2045,29 +2102,89 @@ mod tests {
         assert_eq!(one, six);
     }
 
+    /// The pills are drawn wherever the lane put them, which is the whole point of their being a
+    /// module at all.
+    ///
+    /// They were anchored to the bar's left edge, and every measurement about them started from
+    /// that edge rather than from where they sat. A lane naming them anywhere else was read,
+    /// accepted, and then drawn in the same place regardless — which is exactly what a person
+    /// writing the name would never see reported.
+    #[test]
+    fn the_pills_are_drawn_where_the_lane_puts_them() {
+        let layout = BarLayout::new(1920.0);
+        let list = workspaces(3, 0);
+        let held = pills(&list);
+        let centre = a_clock();
+
+        let on_left = layout.visible_pills(BarModules {
+            left: &held,
+            centre: &centre,
+            right: &[],
+        });
+        let on_right = layout.visible_pills(BarModules {
+            left: &[],
+            centre: &centre,
+            right: &held,
+        });
+        let in_middle = layout.visible_pills(BarModules {
+            left: &[],
+            centre: &held,
+            right: &[],
+        });
+
+        for (name, placed) in [
+            ("left", &on_left),
+            ("right", &on_right),
+            ("centre", &in_middle),
+        ] {
+            assert_eq!(placed.len(), list.len(), "{name}: every pill is drawn");
+        }
+
+        // On the left they start at the bar's own edge, past the plate's padding.
+        assert_eq!(
+            on_left[0].bounds.x,
+            EDGE_PADDING + ISLAND_PADDING_X_PILLS,
+            "the left lane still puts them exactly where they always were"
+        );
+        // On the right the last one ends against the far edge, the same distance in.
+        let last = on_right.last().expect("a pill");
+        assert_eq!(
+            last.bounds.x + last.bounds.width,
+            1920.0 - EDGE_PADDING - ISLAND_PADDING_X_PILLS,
+            "the right lane anchors them to its own edge"
+        );
+        // And in the middle they are centred on the bar with everything else the centre holds.
+        assert!(
+            in_middle[0].bounds.x > on_left[0].bounds.x && last.bounds.x > in_middle[0].bounds.x,
+            "the centre is between the two, not at either edge"
+        );
+    }
+
     #[test]
     fn a_narrow_bar_drops_pills_rather_than_drawing_under_the_clock() {
         let row = bell(IndicatorState::Empty);
         let centre = a_clock();
-        let modules = clock_and_right(&centre, &row);
+        let many = workspaces(20, 0);
+        let held = pills(&many);
+        let modules = whole_bar(&held, &centre, &row);
         let wide = BarLayout::new(1920.0);
         let narrow = BarLayout::new(200.0);
-        let many = workspaces(20, 0);
 
-        assert!(
-            wide.visible_pills(&many, modules).len() > narrow.visible_pills(&many, modules).len()
-        );
+        assert!(wide.visible_pills(modules).len() > narrow.visible_pills(modules).len());
+        // Fewer, and not all-or-nothing. A lane too narrow for every pill shows the ones that
+        // fit — the module is not dropped whole the way a reading is, because half a workspace
+        // row still tells somebody where they are and half a reading tells them nothing.
+        //
+        // Swept rather than asserted at one width, because whether a partial row is even
+        // reachable depends on what else the bar holds. A sweep that never found one would mean
+        // the pills had gone back to all-or-nothing without a single assertion noticing.
+        let partial = (200..=1920).step_by(10).any(|width| {
+            let count = BarLayout::new(width as f32).visible_pills(modules).len();
+            count > 0 && count < many.len()
+        });
+        assert!(partial, "no width ever showed part of the row");
         let mut labels = Vec::new();
-        let shown = narrow.scene(
-            BarContent {
-                workspaces: &many,
-                modules,
-            },
-            None,
-            1.0,
-            &mut labels,
-            COLORS,
-        );
+        let shown = narrow.scene(modules, None, 1.0, &mut labels, COLORS);
         // Whatever survived stays clear of the clock's own plate, not merely of its text: the
         // plate is what a person sees, and a pill tucked under its padding still overlaps it.
         for pill in on_islands(&shown) {
@@ -2075,19 +2192,9 @@ mod tests {
         }
         // Even an absurdly narrow bar still draws its clock and indicator.
         let sliver = BarLayout::new(64.0);
-        let few = workspaces(4, 0);
-        assert_eq!(sliver.visible_pills(&few, modules).len(), 0);
+        assert_eq!(sliver.visible_pills(modules).len(), 0);
         let mut labels = Vec::new();
-        let drawn = sliver.scene(
-            BarContent {
-                workspaces: &few,
-                modules,
-            },
-            None,
-            1.0,
-            &mut labels,
-            COLORS,
-        );
+        let drawn = sliver.scene(modules, None, 1.0, &mut labels, COLORS);
         // The time itself…
         assert_eq!(drawn.text.len(), 1);
         // …and the two marks: the clock's own face and the indicator.
@@ -2115,7 +2222,7 @@ mod tests {
         let island = plates[0];
 
         let (id, bounds) = layout
-            .module_geometry_at(island.x - ISLAND_GAP - 1.0, ISLAND_TOP + 1.0, &[], modules)
+            .module_geometry_at(island.x - ISLAND_GAP - 1.0, ISLAND_TOP + 1.0, modules)
             .expect("the button sits just left of the plate");
         assert_eq!(id, ModuleId::ControlCenter);
         assert!(bounds.x + bounds.width <= island.x);
@@ -2124,7 +2231,6 @@ mod tests {
             .module_geometry_at(
                 island.x + island.width + ISLAND_GAP + 1.0,
                 ISLAND_TOP + 1.0,
-                &[],
                 modules,
             )
             .expect("the profile sits just right of the plate");
@@ -2137,18 +2243,10 @@ mod tests {
         let row = bell(IndicatorState::Empty);
         let layout = BarLayout::new(1920.0);
         let list = workspaces(3, 1);
+        let held = pills(&list);
         let mut labels = Vec::new();
 
-        let scene = layout.scene(
-            BarContent {
-                workspaces: &list,
-                modules: right(&row),
-            },
-            None,
-            1.0,
-            &mut labels,
-            COLORS,
-        );
+        let scene = layout.scene(bar(&held, &row), None, 1.0, &mut labels, COLORS);
 
         let drawn = on_islands(&scene);
         let pills: Vec<_> = drawn[0..3].iter().map(|pill| pill.fill).collect();
@@ -2188,18 +2286,10 @@ mod tests {
         let layout = BarLayout::new(1920.0);
         let mut list = workspaces(1, 0);
         list[0].name = "web".into();
+        let held = pills(&list);
         let mut labels = Vec::new();
 
-        let scene = layout.scene(
-            BarContent {
-                workspaces: &list,
-                modules: right(&row),
-            },
-            None,
-            1.0,
-            &mut labels,
-            COLORS,
-        );
+        let scene = layout.scene(bar(&held, &row), None, 1.0, &mut labels, COLORS);
 
         assert_eq!(scene.text[0].content, "1");
     }
@@ -2240,18 +2330,10 @@ mod tests {
                 urgent: false,
             },
         ];
+        let held = pills(&list);
         let mut labels = Vec::new();
 
-        let scene = layout.scene(
-            BarContent {
-                workspaces: &list,
-                modules: right(&row),
-            },
-            None,
-            1.0,
-            &mut labels,
-            COLORS,
-        );
+        let scene = layout.scene(bar(&held, &row), None, 1.0, &mut labels, COLORS);
 
         let pills = on_islands(&scene);
         assert_eq!(pills[0].fill, COLORS.pill_focused);
@@ -2311,18 +2393,10 @@ mod tests {
         let mut list = workspaces(1, 0);
         list[0].focused = false;
         list[0].urgent = true;
+        let held = pills(&list);
         let mut labels = Vec::new();
 
-        let scene = layout.scene(
-            BarContent {
-                workspaces: &list,
-                modules: right(&row),
-            },
-            None,
-            1.0,
-            &mut labels,
-            COLORS,
-        );
+        let scene = layout.scene(bar(&held, &row), None, 1.0, &mut labels, COLORS);
 
         assert_eq!(on_islands(&scene)[0].fill, COLORS.pill_urgent);
         assert_eq!(scene.text[0].style.color, COLORS.text_on_focus);
@@ -2336,18 +2410,10 @@ mod tests {
         // should still resolve it sanely if it ever occurred.
         let mut list = workspaces(1, 0);
         list[0].urgent = true;
+        let held = pills(&list);
         let mut labels = Vec::new();
 
-        let scene = layout.scene(
-            BarContent {
-                workspaces: &list,
-                modules: right(&row),
-            },
-            None,
-            1.0,
-            &mut labels,
-            COLORS,
-        );
+        let scene = layout.scene(bar(&held, &row), None, 1.0, &mut labels, COLORS);
 
         assert_eq!(on_islands(&scene)[0].fill, COLORS.pill_focused);
     }
@@ -2358,16 +2424,7 @@ mod tests {
         let colour = |state| {
             let mut labels = Vec::new();
             let row = bell(state);
-            let scene = layout.scene(
-                BarContent {
-                    workspaces: &[],
-                    modules: right(&row),
-                },
-                None,
-                1.0,
-                &mut labels,
-                COLORS,
-            );
+            let scene = layout.scene(right(&row), None, 1.0, &mut labels, COLORS);
             scene.icon_glyphs[scene.icon_glyphs.len() - 1].style.color
         };
 
@@ -2387,16 +2444,7 @@ mod tests {
         let shape_count = |state| {
             let mut labels = Vec::new();
             layout
-                .scene(
-                    BarContent {
-                        workspaces: &[],
-                        modules: right(&bell(state)),
-                    },
-                    None,
-                    1.0,
-                    &mut labels,
-                    COLORS,
-                )
+                .scene(right(&bell(state)), None, 1.0, &mut labels, COLORS)
                 .shapes
                 .len()
         };
@@ -2414,16 +2462,7 @@ mod tests {
 
         let unread_row = bell(IndicatorState::Holding);
         let mut labels = Vec::new();
-        let scene = layout.scene(
-            BarContent {
-                workspaces: &[],
-                modules: right(&unread_row),
-            },
-            None,
-            1.0,
-            &mut labels,
-            COLORS,
-        );
+        let scene = layout.scene(right(&unread_row), None, 1.0, &mut labels, COLORS);
         let badge = scene.shapes.last().unwrap();
         assert_eq!(badge.fill, COLORS.module_badge);
         // Anchored to the glyph's own top-right corner, wholly inside it. A dot that sat against
@@ -2442,25 +2481,26 @@ mod tests {
     fn each_control_resolves_its_own_intent_and_bare_bar_is_inert() {
         let layout = BarLayout::new(1920.0);
         let list = workspaces(3, 0);
+        let held = pills(&list);
         let row = bell(IndicatorState::Empty);
         let indicator = nth_module(layout, &row, 0);
         let second = nth_pill(layout, &list, 1);
 
         assert_eq!(
-            layout.hit(indicator.x + 1.0, indicator.y + 1.0, &list, right(&row)),
+            layout.hit(indicator.x + 1.0, indicator.y + 1.0, bar(&held, &row)),
             Some(BarIntent::ActivateModule(ModuleId::Notifications))
         );
         assert_eq!(
-            layout.hit(second.x + 1.0, second.y + 1.0, &list, right(&row)),
+            layout.hit(second.x + 1.0, second.y + 1.0, bar(&held, &row)),
             Some(BarIntent::ActivateWorkspace(2))
         );
         // The gap between pills, the empty middle, and a point with no pill behind it at all.
         assert_eq!(
-            layout.hit(second.x - 2.0, second.y + 1.0, &list, right(&row)),
+            layout.hit(second.x - 2.0, second.y + 1.0, bar(&held, &row)),
             None
         );
-        assert_eq!(layout.hit(900.0, 16.0, &list, right(&row)), None);
-        assert_eq!(layout.hit(2000.0, 16.0, &list, right(&row)), None);
+        assert_eq!(layout.hit(900.0, 16.0, bar(&held, &row)), None);
+        assert_eq!(layout.hit(2000.0, 16.0, bar(&held, &row)), None);
     }
 
     #[test]
@@ -2472,7 +2512,7 @@ mod tests {
         // The layout reports identity, so the runtime's behavior table never depends on where a
         // module happened to be drawn.
         assert_eq!(
-            layout.hit(date.x + 1.0, date.y + 1.0, &[], right(&row)),
+            layout.hit(date.x + 1.0, date.y + 1.0, right(&row)),
             Some(BarIntent::ActivateModule(ModuleId::Date))
         );
     }
@@ -2481,46 +2521,36 @@ mod tests {
     fn hover_mirrors_hit_for_every_control() {
         let layout = BarLayout::new(1920.0);
         let list = workspaces(3, 0);
+        let held = pills(&list);
         let row = bell(IndicatorState::Empty);
         let indicator = nth_module(layout, &row, 0);
         let second = nth_pill(layout, &list, 1);
 
         assert_eq!(
-            layout.hover(indicator.x + 1.0, indicator.y + 1.0, &list, right(&row)),
+            layout.hover(indicator.x + 1.0, indicator.y + 1.0, bar(&held, &row)),
             Some(BarZone::Module(ModuleId::Notifications))
         );
         assert_eq!(
-            layout.hover(second.x + 1.0, second.y + 1.0, &list, right(&row)),
+            layout.hover(second.x + 1.0, second.y + 1.0, bar(&held, &row)),
             Some(BarZone::WorkspacePill(1))
         );
-        assert_eq!(layout.hover(900.0, 16.0, &list, right(&row)), None);
+        assert_eq!(layout.hover(900.0, 16.0, bar(&held, &row)), None);
     }
 
     #[test]
     fn hovering_any_pill_or_the_indicator_tints_it_the_active_pill_included() {
         let row = bell(IndicatorState::Empty);
         let centre = a_clock();
-        let modules = clock_and_right(&centre, &row);
-        let layout = BarLayout::new(1920.0);
         let list = workspaces(3, 1);
+        let held = pills(&list);
+        let modules = whole_bar(&held, &centre, &row);
+        let layout = BarLayout::new(1920.0);
 
         let mut labels = Vec::new();
-        let unhovered = layout.scene(
-            BarContent {
-                workspaces: &list,
-                modules,
-            },
-            None,
-            1.0,
-            &mut labels,
-            COLORS,
-        );
+        let unhovered = layout.scene(modules, None, 1.0, &mut labels, COLORS);
         let mut labels = Vec::new();
         let idle_hovered = layout.scene(
-            BarContent {
-                workspaces: &list,
-                modules,
-            },
+            modules,
             Some(BarZone::WorkspacePill(0)),
             1.0,
             &mut labels,
@@ -2528,10 +2558,7 @@ mod tests {
         );
         let mut labels = Vec::new();
         let focused_hovered = layout.scene(
-            BarContent {
-                workspaces: &list,
-                modules,
-            },
+            modules,
             Some(BarZone::WorkspacePill(1)),
             1.0,
             &mut labels,
@@ -2539,25 +2566,21 @@ mod tests {
         );
         let mut labels = Vec::new();
         let indicator_hovered = layout.scene(
-            BarContent {
-                workspaces: &list,
-                modules,
-            },
+            modules,
             Some(BarZone::Module(ModuleId::Notifications)),
             1.0,
             &mut labels,
             COLORS,
         );
 
-        // Islands are laid down first — the pills', the clock's, and the indicator's — so the
-        // pills themselves start after them.
-        const ISLANDS: usize = 3;
-        assert_eq!(unhovered.shapes[ISLANDS].fill, COLORS.pill_occupied);
-        assert_eq!(idle_hovered.shapes[ISLANDS].fill, COLORS.pill_hover);
+        // Every plate is laid down first, so the pills themselves start after them — counted
+        // rather than stated, because how many plates a bar has is what its lanes hold.
+        assert_eq!(on_islands(&unhovered)[0].fill, COLORS.pill_occupied);
+        assert_eq!(on_islands(&idle_hovered)[0].fill, COLORS.pill_hover);
         // The active pill tints too: it already reads as active from its size, so nothing is
         // lost by also acknowledging the pointer sitting over it.
-        assert_eq!(unhovered.shapes[ISLANDS + 1].fill, COLORS.pill_focused);
-        assert_eq!(focused_hovered.shapes[ISLANDS + 1].fill, COLORS.pill_hover);
+        assert_eq!(on_islands(&unhovered)[1].fill, COLORS.pill_focused);
+        assert_eq!(on_islands(&focused_hovered)[1].fill, COLORS.pill_hover);
         // The label itself never changes color — fill carries state and hover alike, hover
         // included, so the number always reads the same dark tone regardless of either.
         assert_eq!(unhovered.text[0].style.color, COLORS.text_on_focus);
@@ -2565,10 +2588,7 @@ mod tests {
         assert_eq!(unhovered.text[1].style.color, COLORS.text_on_focus);
         assert_eq!(focused_hovered.text[1].style.color, COLORS.text_on_focus);
         // No hover leaves every other shape exactly as it was.
-        assert_eq!(
-            idle_hovered.shapes[ISLANDS + 1..],
-            unhovered.shapes[ISLANDS + 1..]
-        );
+        assert_eq!(on_islands(&idle_hovered)[1..], on_islands(&unhovered)[1..]);
 
         // Hovering a module changes nothing drawn: the cursor shape is its whole hover story.
         assert_eq!(indicator_hovered.shapes, unhovered.shapes);
@@ -2581,13 +2601,11 @@ mod tests {
         let mut list = workspaces(2, 0);
         list[1].focused = false;
         list[1].urgent = true;
+        let held = pills(&list);
         let mut labels = Vec::new();
 
         let hovered = layout.scene(
-            BarContent {
-                workspaces: &list,
-                modules: right(&row),
-            },
+            bar(&held, &row),
             Some(BarZone::WorkspacePill(1)),
             1.0,
             &mut labels,
@@ -2616,7 +2634,6 @@ mod tests {
             layout.hit(
                 first.x + first.width + PILL_GAP * 0.5,
                 first.y + 1.0,
-                &list,
                 right(&row),
             ),
             None
@@ -2629,13 +2646,15 @@ mod tests {
         // land fully before the clock or not be drawn at all.
         let narrow = BarLayout::new(200.0);
         let list = workspaces(6, 5);
+        let held = pills(&list);
         let centre = a_clock();
         let modules = BarModules {
+            left: &held,
             centre: &centre,
-            ..Default::default()
+            right: &[],
         };
 
-        let pills = narrow.visible_pills(&list, modules);
+        let pills = narrow.visible_pills(modules);
         let clock = narrow.centre_row(modules)[0].bounds;
 
         assert!(
@@ -2650,29 +2669,12 @@ mod tests {
         let row = bell(IndicatorState::Empty);
         let layout = BarLayout::new(1920.0);
         let list = workspaces(2, 0);
+        let held = pills(&list);
 
         let mut labels = Vec::new();
-        let plain = layout.scene(
-            BarContent {
-                workspaces: &list,
-                modules: right(&row),
-            },
-            None,
-            1.0,
-            &mut labels,
-            COLORS,
-        );
+        let plain = layout.scene(bar(&held, &row), None, 1.0, &mut labels, COLORS);
         let mut labels = Vec::new();
-        let scaled = layout.scene(
-            BarContent {
-                workspaces: &list,
-                modules: right(&row),
-            },
-            None,
-            2.0,
-            &mut labels,
-            COLORS,
-        );
+        let scaled = layout.scene(bar(&held, &row), None, 2.0, &mut labels, COLORS);
 
         assert_eq!(
             scaled.shapes[0].bounds.height,

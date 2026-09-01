@@ -37,7 +37,7 @@ pub(crate) enum Slot {
 
 impl Slot {
     /// The name a person writes for this slot, and the only spelling this shell answers to.
-    const NAMES: [(&'static str, Self); 15] = [
+    const NAMES: [(&'static str, Self); 16] = [
         ("processor", Self::Fixed(ModuleId::Processor)),
         ("ram", Self::Fixed(ModuleId::Ram)),
         ("tray", Self::Tray),
@@ -53,6 +53,7 @@ impl Slot {
         ("date", Self::Fixed(ModuleId::Date)),
         ("notifications", Self::Fixed(ModuleId::Notifications)),
         ("clock", Self::Fixed(ModuleId::Clock)),
+        ("workspaces", Self::Fixed(ModuleId::Workspaces)),
         ("control-center", Self::Fixed(ModuleId::ControlCenter)),
         ("power-profile", Self::Fixed(ModuleId::PowerProfile)),
     ];
@@ -83,6 +84,7 @@ impl Slot {
                     | (ModuleId::ControlCenter, ModuleId::ControlCenter)
                     | (ModuleId::PowerProfile, ModuleId::PowerProfile)
                     | (ModuleId::Clock, ModuleId::Clock)
+                    | (ModuleId::Workspaces, ModuleId::Workspaces)
             ),
             Self::Tray => matches!(id, ModuleId::Tray(_)),
         }
@@ -141,6 +143,7 @@ impl Lanes {
         Self {
             bare: vec![Slot::Tray, Slot::Fixed(ModuleId::PowerProfile)],
             left: vec![
+                fixed(ModuleId::Workspaces),
                 fixed(ModuleId::Processor),
                 fixed(ModuleId::Ram),
                 Group::alone(Slot::Tray),
@@ -500,6 +503,7 @@ mod tests {
             ]
             .map(module),
         );
+        pool.push(ModuleContent::workspaces(Vec::new()));
         pool
     }
 
@@ -519,6 +523,7 @@ mod tests {
         assert_eq!(
             ids(&left),
             vec![
+                ModuleId::Workspaces,
                 ModuleId::Processor,
                 ModuleId::Ram,
                 ModuleId::Tray(1),
@@ -544,7 +549,7 @@ mod tests {
         let (written, complaints) = parse(
             r#"
             [bar]
-            left  = ["processor", "ram", "tray"]
+            left  = ["workspaces", "processor", "ram", "tray"]
             right = ["throughput", "wifi", "bluetooth", "sound", "backlight",
                      "battery", "microphone", "date", "notifications"]
             "#,

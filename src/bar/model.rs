@@ -91,6 +91,11 @@ pub(crate) enum ModuleId {
     Battery,
     Date,
     Notifications,
+    /// The workspaces of this bar's own output, drawn as a row of pills.
+    ///
+    /// The one module whose content is a list rather than a reading, and the one whose width
+    /// answers to the room it is given: a lane too narrow shows fewer pills rather than none.
+    Workspaces,
     /// The time.
     ///
     /// A module like the rest. It used to be the one thing the layout carried itself, on a plate
@@ -116,6 +121,9 @@ impl ModuleId {
                 | Self::Battery
                 | Self::Date
                 | Self::Clock
+                // The pills are pressable; the strip of plate around them is not, and each pill
+                // reports a zone of its own rather than this module's.
+                | Self::Workspaces
         )
     }
 }
@@ -177,8 +185,13 @@ impl ModuleReading {
 /// The date and the time are the two that do. Neither is a reading about the machine — every
 /// other module in the row is — and sitting on a plate of its own is how the row says so without
 /// a separator glyph.
+///
+/// The workspaces are not named here even though they too keep a plate alone. Theirs is not a
+/// choice about where a lane's plates fall — nothing may share it from either side, whoever wrote
+/// the file — so the layout states it once where runs are broken, rather than as a default that
+/// a group in a file could override.
 pub(crate) const fn starts_island(id: ModuleId) -> bool {
-    matches!(id, ModuleId::Date | ModuleId::Clock)
+    matches!(id, ModuleId::Date | ModuleId::Clock | ModuleId::Workspaces)
 }
 
 /// Whether a module draws no plate of its own.
@@ -216,6 +229,13 @@ pub(crate) struct ModuleContent {
     /// would cost more than the redraw it is trying to avoid. The layout emits the slot's bounds
     /// instead, and the host — which already owns the pixels — fills it.
     pub bitmap_slot: bool,
+    /// The pills this module draws, for the one module that draws pills.
+    ///
+    /// Empty for every other module, which costs them nothing but the empty vector's own three
+    /// words. A payload rather than a second kind of lane entry: the pills are placed by the row
+    /// placer, plated by the plate rule and hit-tested by the zone walk that every module goes
+    /// through, and a lane holding two kinds of thing would need a second one of each.
+    pub pills: Vec<Workspace>,
     /// Whether this module begins a plate rather than joining the one before it.
     ///
     /// Stamped as the lanes are arranged, from the file when it groups its modules and from this
@@ -242,6 +262,7 @@ impl ModuleContent {
             tint,
             badge: false,
             bitmap_slot: false,
+            pills: Vec::new(),
             opens_plate: false,
             plated: !floats_free(id),
         }
@@ -262,8 +283,26 @@ impl ModuleContent {
             tint,
             badge: false,
             bitmap_slot: false,
+            pills: Vec::new(),
             opens_plate: false,
             plated: !floats_free(id),
+        }
+    }
+
+    /// The workspaces of one output, as the row of pills the bar draws for them.
+    ///
+    /// No glyph and no readings: what it draws is the list, and the list is what it measures.
+    pub(crate) fn workspaces(pills: Vec<Workspace>) -> Self {
+        Self {
+            id: ModuleId::Workspaces,
+            glyph: "",
+            readings: Vec::new(),
+            tint: ModuleTint::Normal,
+            badge: false,
+            bitmap_slot: false,
+            pills,
+            opens_plate: false,
+            plated: true,
         }
     }
 

@@ -15,9 +15,7 @@ use super::{
     ICON_FALLBACK, LAYER_BOTTOM, PointerFocus, ResidentRuntime, VALUE_MEASURE_SLACK,
     cursor_shape_for_hover, focused_connector_name, scaled_rect, wall_clock_seconds,
 };
-use crate::bar::layout::{
-    BarColors, BarContent, BarIntent, BarLayout, BarModules, BarZone, value_measure_style,
-};
+use crate::bar::layout::{BarColors, BarIntent, BarLayout, BarZone, value_measure_style};
 use crate::bar::model::{IndicatorState, ModuleContent, ModuleId};
 use crate::bar::modules as bar_modules;
 use crate::features::controlcenter::model::Quick;
@@ -1391,13 +1389,12 @@ impl ResidentRuntime {
             .bars
             .find_surface(surface)
             .and_then(|index| self.bars.bars().get(index))?;
-        let arranged = self.bar_modules();
-        let layout = self.bar_layout(bar.surface.width as f32);
         let workspaces = self
             .bars
             .workspaces_for(&self.output_name(bar.output_global), self.now());
-        let modules = arranged.modules();
-        layout.module_geometry_at(x, y, &workspaces, modules)
+        let arranged = self.bar_modules(workspaces);
+        let layout = self.bar_layout(bar.surface.width as f32);
+        layout.module_geometry_at(x, y, arranged.modules())
     }
 
     pub(super) fn press_bar(&mut self, surface: *mut wl_surface, x: f32, y: f32) {
@@ -1411,13 +1408,12 @@ impl ResidentRuntime {
             return;
         };
         let origin = bar.output_global;
-        let arranged = self.bar_modules();
-        let layout = self.bar_layout(bar.surface.width as f32);
         let workspaces = self
             .bars
             .workspaces_for(&self.output_name(bar.output_global), self.now());
-        let modules = arranged.modules();
-        match layout.hit(x, y, &workspaces, modules) {
+        let arranged = self.bar_modules(workspaces);
+        let layout = self.bar_layout(bar.surface.width as f32);
+        match layout.hit(x, y, arranged.modules()) {
             Some(BarIntent::ActivateModule(id)) => {
                 // Where the pressed module sits, so a panel it opens can hang under it.
                 let anchor_x = self
@@ -1469,7 +1465,10 @@ impl ResidentRuntime {
             | ModuleId::NetworkThroughput
             | ModuleId::Battery
             | ModuleId::Date
-            | ModuleId::Clock => {}
+            | ModuleId::Clock
+            // A press on the pills is an `ActivateWorkspace`, resolved before this: what reaches
+            // here is the strip of plate around them, which activates nothing.
+            | ModuleId::Workspaces => {}
         }
     }
 
@@ -1646,13 +1645,13 @@ impl ResidentRuntime {
             return;
         };
         let output_global = bar.output_global;
-        let arranged = self.bar_modules();
-        let layout = self.bar_layout(bar.surface.width as f32);
         let workspaces = self
             .bars
             .workspaces_for(&self.output_name(output_global), self.now());
+        let arranged = self.bar_modules(workspaces);
+        let layout = self.bar_layout(bar.surface.width as f32);
         let hover = layout
-            .hover(x, y, &workspaces, arranged.modules())
+            .hover(x, y, arranged.modules())
             // Filtered at the source, so neither the plate nor the pointer cursor can ever
             // claim a reading is pressable. Presses on one already resolve to nothing.
             .filter(|zone| match zone {
@@ -1785,7 +1784,14 @@ impl ResidentRuntime {
     /// The split follows what a module is, not where it fits: the left cluster reports on this
     /// machine's own load, and the right cluster reports on everything the machine talks to —
     /// devices, links, and the notifications they produce.
-    pub(super) fn bar_modules(&self) -> crate::bar::config::Arranged {
+    ///
+    /// The workspaces come in rather than being read here, because they are the one thing on the
+    /// bar that differs between outputs: every other module reports on the machine, which is the
+    /// same machine on every screen.
+    pub(super) fn bar_modules(
+        &self,
+        workspaces: Vec<crate::bar::model::Workspace>,
+    ) -> crate::bar::config::Arranged {
         let mut pool = vec![
             bar_modules::processor(self.stats.cpu()),
             bar_modules::ram(self.stats.memory()),
@@ -1826,6 +1832,8 @@ impl ResidentRuntime {
         // them now, so they join the pool like everything else and the file decides where.
         pool.push(bar_modules::control_center());
         pool.push(bar_modules::clock(self.bars.clock()));
+        pool.push(ModuleContent::workspaces(workspaces));
+
         pool.extend(self.services.power_profile.map(bar_modules::power_profile));
         // What this machine can show, sorted into what somebody asked to see. Both are needed: a
         // lane naming a battery a desktop does not have draws nothing, and hardware no lane names
@@ -1847,14 +1855,12 @@ impl ResidentRuntime {
         arranged
     }
 
+    /// Arranged once per bar rather than once per frame, because the workspaces a bar shows are
+    /// its own output's. Everything else is the same on every screen, and the measuring cache is
+    /// shared, so the second bar's arrangement costs the walk and no shaping.
     pub(super) fn render_bars(&mut self) {
-        let mut arranged = self.bar_modules();
-        self.measure_bar_values(&mut arranged.left);
-        self.measure_bar_values(&mut arranged.centre);
-        self.measure_bar_values(&mut arranged.right);
-        let modules = arranged.modules();
         for index in 0..self.bars.bars().len() {
-            self.render_bar(index, modules);
+            self.render_bar(index);
         }
     }
 
@@ -1908,8 +1914,21 @@ impl ResidentRuntime {
         BarLayout::new(width)
     }
 
-    fn render_bar(&mut self, index: usize, modules: BarModules<'_>) {
+    fn render_bar(&mut self, index: usize) {
         let now = self.now();
+        let Some(bar) = self.bars.bars().get(index) else {
+            return;
+        };
+        let output_global = bar.output_global;
+        let workspaces = self
+            .bars
+            .workspaces_for(&self.output_name(output_global), now);
+        let mut arranged = self.bar_modules(workspaces);
+        self.measure_bar_values(&mut arranged.left);
+        self.measure_bar_values(&mut arranged.centre);
+        self.measure_bar_values(&mut arranged.right);
+        let modules = arranged.modules();
+
         let data = (self as *mut Self).cast();
         let listener = &self.frame_listener;
         let display = self.display;
@@ -1935,16 +1954,10 @@ impl ResidentRuntime {
             };
         let factor = bar.surface.scale.factor();
         let layout = BarLayout::new(bar.surface.width as f32);
-        let output_global = self.bars.bars()[index].output_global;
-        let output_name = self.output_name(output_global);
-        let workspaces = self.bars.workspaces_for(&output_name, self.now());
         let hover = self.bars.hover_for(output_global);
         let mut labels = Vec::new();
         let composed = layout.scene(
-            BarContent {
-                workspaces: &workspaces,
-                modules,
-            },
+            modules,
             hover,
             factor,
             &mut labels,

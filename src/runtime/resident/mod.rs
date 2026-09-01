@@ -7093,7 +7093,7 @@ mod tests {
             config::parse("[bar]\nleft = [\"sound\"]\nright = [\"ram\", \"processor\"]\n");
         assert!(complaints.is_empty(), "{complaints:?}");
         runtime.bar_lanes = lanes;
-        let arranged = runtime.bar_modules();
+        let arranged = runtime.bar_modules(Vec::new());
         let (left, right) = (arranged.left, arranged.right);
         assert_eq!(ids(&left), vec![ModuleId::Sound]);
         assert_eq!(ids(&right), vec![ModuleId::Ram, ModuleId::Processor]);
@@ -7101,13 +7101,13 @@ mod tests {
         // And a lane that names nothing draws nothing, which is how a module is removed.
         let (empty, _) = config::parse("[bar]\nleft = []\nright = []\n");
         runtime.bar_lanes = empty;
-        let arranged = runtime.bar_modules();
+        let arranged = runtime.bar_modules(Vec::new());
         let (left, right) = (arranged.left, arranged.right);
         assert!(left.is_empty() && right.is_empty());
 
         // The default is not the empty case in disguise: it draws both clusters.
         runtime.bar_lanes = config::Lanes::standard();
-        let arranged = runtime.bar_modules();
+        let arranged = runtime.bar_modules(Vec::new());
         let (left, right) = (arranged.left, arranged.right);
         assert!(ids(&left).contains(&ModuleId::Processor));
         assert!(ids(&right).contains(&ModuleId::Sound));
@@ -7115,15 +7115,38 @@ mod tests {
         // And the centre: the door and the stance are ordinary modules of the pool now, so a lane
         // that names them has to actually find them there.
         let (centred, complaints) = config::parse(
-            "[bar]\ncenter = [\"control-center\", \"clock\"]\nleft = []\nright = []\n",
+            "[bar]\ncenter = [\"control-center\", \"clock\", \"workspaces\"]\nleft = []\nright = []\n",
         );
         assert!(complaints.is_empty(), "{complaints:?}");
         runtime.bar_lanes = centred;
-        let arranged = runtime.bar_modules();
+        // The workspaces this bar's own output has, carried in like any other content.
+        let arranged = runtime.bar_modules(vec![crate::bar::model::Workspace {
+            id: 1,
+            name: "1".into(),
+            output: "DP-1".into(),
+            focused: true,
+            growth: 1.0,
+            output_focused: true,
+            windows: 0,
+            urgent: false,
+        }]);
         assert_eq!(
             ids(&arranged.centre),
-            vec![ModuleId::ControlCenter, ModuleId::Clock],
-            "the door and the time both have to actually be in the pool"
+            vec![
+                ModuleId::ControlCenter,
+                ModuleId::Clock,
+                ModuleId::Workspaces
+            ],
+            "the door, the time and the pills all have to actually be in the pool"
+        );
+        assert_eq!(
+            arranged
+                .centre
+                .iter()
+                .find(|module| module.id == ModuleId::Workspaces)
+                .map(|module| module.pills.len()),
+            Some(1),
+            "and the pills have to arrive with it"
         );
         assert_notification_runtime_remains_alive(&mut runtime);
     }
