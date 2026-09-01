@@ -13,7 +13,7 @@
 //! and fix, while a refused file loses every choice they made and looks exactly like the shell
 //! ignoring them.
 
-use super::model::{ModuleContent, ModuleId, starts_island};
+use super::model::{ModuleContent, ModuleId, floats_free, starts_island};
 
 /// Far past any bar anyone arranges. Read before parsing, so a replaced file is refused whole
 /// rather than half-read.
@@ -104,6 +104,10 @@ pub(crate) struct Group {
     pub(crate) slots: Vec<Slot>,
     /// Whether the file said so, as against a bare name that says nothing about plates.
     pub(crate) declared: bool,
+    /// Whether the group asked for no plate under it. `None` leaves it to this shell, which
+    /// draws none under a tray icon or the power profile — somebody else's artwork, and a plate
+    /// behind it frames that artwork in this shell's furniture.
+    pub(crate) bare: Option<bool>,
 }
 
 impl Group {
@@ -111,6 +115,7 @@ impl Group {
         Self {
             slots: vec![slot],
             declared: false,
+            bare: None,
         }
     }
 }
@@ -191,18 +196,15 @@ impl Lanes {
                 // Where the plate falls, stamped as the row is built: the file's answer when it
                 // grouped, and this shell's own when it did not. The layout is handed a row and
                 // asked where the plates go; it has no file to consult.
-                if let Some(first) = taken.get_mut(opened) {
-                    first.opens_plate = if group.declared {
-                        true
+                for (offset, module) in taken.iter_mut().skip(opened).enumerate() {
+                    module.opens_plate = if group.declared {
+                        offset == 0
                     } else {
-                        starts_island(first.id)
+                        starts_island(module.id)
                     };
-                }
-                for later in taken.iter_mut().skip(opened + 1) {
-                    later.opens_plate = if group.declared {
-                        false
-                    } else {
-                        starts_island(later.id)
+                    module.plated = match group.bare {
+                        Some(bare) => !bare,
+                        None => !floats_free(module.id),
                     };
                 }
             }
@@ -406,6 +408,34 @@ fn names(value: &str, line: usize, complaints: &mut Vec<String>) -> Option<Vec<G
         if entry.is_empty() {
             continue;
         }
+        // A table inside the list: the same group, with nothing drawn under it.
+        if let Some(table) = entry.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+            let Some(members) = table
+                .trim()
+                .strip_prefix("bare")
+                .map(str::trim_start)
+                .and_then(|rest| rest.strip_prefix('='))
+                .map(str::trim)
+                .and_then(|list| list.strip_prefix('[').and_then(|r| r.strip_suffix(']')))
+            else {
+                complaints.push(format!(
+                    "line {line}: the only thing a group may say is `bare = [ ... ]`"
+                ));
+                continue;
+            };
+            let slots = members
+                .split(',')
+                .filter_map(|member| quoted(member.trim(), line, complaints))
+                .collect::<Vec<_>>();
+            if !slots.is_empty() {
+                groups.push(Group {
+                    slots,
+                    declared: true,
+                    bare: Some(true),
+                });
+            }
+            continue;
+        }
         // A list inside the list: one plate under everything it holds.
         if let Some(members) = entry.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
             let mut slots = Vec::new();
@@ -420,6 +450,7 @@ fn names(value: &str, line: usize, complaints: &mut Vec<String>) -> Option<Vec<G
                 groups.push(Group {
                     slots,
                     declared: true,
+                    bare: Some(false),
                 });
             }
             continue;
@@ -447,8 +478,8 @@ fn split_entries(inner: &str) -> Vec<&str> {
     let (mut depth, mut start) = (0_usize, 0);
     for (index, character) in inner.char_indices() {
         match character {
-            '[' => depth += 1,
-            ']' => depth = depth.saturating_sub(1),
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => {
                 entries.push(&inner[start..index]);
                 start = index + 1;
@@ -743,6 +774,89 @@ mod tests {
             ],
             "the ends of each group went missing"
         );
+    }
+
+    /// A group may ask for nothing under it.
+    #[test]
+    fn a_bare_group_draws_no_plate_and_the_ones_beside_it_still_do() {
+        let (lanes, complaints) = parse(
+            r#"
+            [bar]
+            right = [["wifi", "bluetooth"], { bare = ["sound", "backlight"] }, "date"]
+            "#,
+        );
+        assert!(complaints.is_empty(), "{complaints:?}");
+        assert_eq!(lanes.right.len(), 3);
+
+        let arranged = lanes.arrange(pool());
+        let plated: Vec<bool> = arranged.right.iter().map(|m| m.plated).collect();
+        assert_eq!(
+            ids(&arranged.right),
+            vec![
+                ModuleId::Wifi,
+                ModuleId::Bluetooth,
+                ModuleId::Sound,
+                ModuleId::Backlight,
+                ModuleId::Date
+            ],
+            "a group's own comma cut it in two"
+        );
+        assert_eq!(plated, vec![true, true, false, false, true]);
+    }
+
+    /// What this shell decides when the file says nothing about plates.
+    ///
+    /// A tray icon is an application's own mark and the power profile is one glyph entirely its
+    /// own state. Both went bare before any file could ask, and a flat lane leaves them that way.
+    #[test]
+    fn a_flat_lane_keeps_the_two_this_shell_never_plates() {
+        let (lanes, _) = parse("[bar]\nleft = [\"processor\", \"tray\"]\n");
+        let mut pool = pool();
+        pool.push(module(ModuleId::PowerProfile));
+        let arranged = lanes.arrange(pool);
+        let plated: Vec<bool> = arranged.left.iter().map(|m| m.plated).collect();
+        assert_eq!(
+            ids(&arranged.left).len(),
+            3,
+            "the processor and both tray items"
+        );
+        assert_eq!(
+            plated,
+            vec![true, false, false],
+            "only the reading is plated"
+        );
+    }
+
+    /// A group that says something else is refused, and says what it may say.
+    ///
+    /// One complaint, not one per comma. A malformed table split at its own commas reported an
+    /// unquoted name for each piece — `{ bare = ["sound"]` and `junk }` — which names the symptom
+    /// and hides the mistake. Kept whole, it can say what a group is allowed to say.
+    #[test]
+    fn a_malformed_group_says_what_a_group_may_say() {
+        let (_, complaints) = parse(
+            r#"[bar]
+            right = [{ bare = ["sound"], junk }, "date"]
+        "#,
+        );
+        assert_eq!(complaints.len(), 1, "one per comma: {complaints:?}");
+        assert!(complaints[0].contains("bare"), "{complaints:?}");
+    }
+
+    /// A group that says something else is refused, and says what it may say.
+    #[test]
+    fn a_group_may_only_ask_to_be_bare() {
+        let (lanes, complaints) = parse(
+            r#"
+            [bar]
+            right = [{ colour = ["sound"] }, "date"]
+            "#,
+        );
+        assert_eq!(complaints.len(), 1);
+        assert!(complaints[0].contains("bare"), "{complaints:?}");
+        // And the rest of the lane stands.
+        let arranged = lanes.arrange(pool());
+        assert_eq!(ids(&arranged.right), vec![ModuleId::Date]);
     }
 
     /// A module named twice is drawn once.

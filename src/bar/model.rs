@@ -169,6 +169,21 @@ pub(crate) const fn starts_island(id: ModuleId) -> bool {
     matches!(id, ModuleId::Date)
 }
 
+/// Whether a module draws no plate of its own.
+///
+/// This shell's own answer, used where a file did not give one.
+///
+/// A tray icon is an application's own mark, already carrying that application's colours and
+/// already a shape somebody else designed; a plate behind it frames their artwork in the shell's
+/// furniture. The power profile is one glyph that is entirely its own state — a plate would be
+/// saying "here is a control" around something already saying what it is.
+///
+/// They still take their place in the row and their gaps from it. The only thing they give up
+/// is the ground under them.
+pub(crate) const fn floats_free(id: ModuleId) -> bool {
+    matches!(id, ModuleId::Tray(_) | ModuleId::PowerProfile)
+}
+
 /// A module is always a glyph, optionally followed by formatted readings. It carries no unit, no
 /// threshold, and no policy: whoever builds it has already decided what the reading means, which
 /// is why the layout can place a battery and a CPU load with the same code.
@@ -196,6 +211,12 @@ pub(crate) struct ModuleContent {
     /// writing brackets is naming a group, and the layout has no file to read — it is handed a
     /// row and asked where the plates go, and this is that answer.
     pub opens_plate: bool,
+    /// Whether anything is drawn under it.
+    ///
+    /// A tray icon is an application's own mark and the power profile is one glyph entirely its
+    /// own state; a plate behind either frames somebody else's artwork in this shell's furniture.
+    /// A file may say so about anything else, which is what `bare` in a lane means.
+    pub plated: bool,
 }
 
 impl ModuleContent {
@@ -210,6 +231,7 @@ impl ModuleContent {
             badge: false,
             bitmap_slot: false,
             opens_plate: false,
+            plated: !floats_free(id),
         }
     }
 
@@ -229,6 +251,7 @@ impl ModuleContent {
             badge: false,
             bitmap_slot: false,
             opens_plate: false,
+            plated: !floats_free(id),
         }
     }
 

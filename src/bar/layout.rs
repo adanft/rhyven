@@ -785,32 +785,19 @@ fn runs(modules: &[ModuleContent]) -> Vec<&[ModuleContent]> {
     runs
 }
 
-/// Whether a module draws no plate of its own.
-///
-/// A tray icon is an application's own mark, already carrying that application's colours and
-/// already a shape somebody else designed; a plate behind it frames their artwork in the shell's
-/// furniture. The power profile is one glyph that is entirely its own state — a plate would be
-/// saying "here is a control" around something already saying what it is.
-///
-/// They still take their place in the row and their gaps from it. The only thing they give up
-/// is the ground under them.
-const fn floats_free(id: ModuleId) -> bool {
-    matches!(id, ModuleId::Tray(_) | ModuleId::PowerProfile)
-}
-
 /// Where one run of modules ends and the next begins.
 ///
 /// A run breaks when a module opens an island of its own, and wherever plated and unplated
 /// modules meet — a plate cannot stretch under something that is not meant to have one.
 fn breaks_run(previous: &ModuleContent, next: &ModuleContent) -> bool {
-    next.opens_plate || floats_free(previous.id) != floats_free(next.id)
+    next.opens_plate || previous.plated != next.plated
 }
 
 /// A lone module gets the narrower padding. A run's worth of room around one short reading
 /// leaves it swimming, and the clock and the date are exactly that case.
 fn run_padding(run: &[ModuleContent]) -> f32 {
     // Nothing to pad when there is no plate: the run's own gaps are the whole separation.
-    if run.first().is_some_and(|module| floats_free(module.id)) {
+    if run.first().is_some_and(|module| !module.plated) {
         return 0.0;
     }
     if run.len() == 1 {
@@ -838,7 +825,7 @@ fn module_islands(placed: &[ModuleGeometry<'_>]) -> Vec<Rect> {
         };
         // A run that floats free draws nothing. It is in the row and spaced by it; it simply has
         // no ground of its own.
-        if floats_free(first.module.id) {
+        if !first.module.plated {
             start = index;
             continue;
         }
