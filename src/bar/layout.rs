@@ -1028,7 +1028,14 @@ fn draw_module<'a>(
         return;
     }
     let bounds = placed.bounds;
-    let slot = glyph_slot_width(placed.module);
+    // A slot only for a mark that is actually drawn — the same rule the width was measured by,
+    // or the paint and the placement would disagree about where the readings start.
+    let drawn = placed.module.bitmap_slot || !placed.module.glyph.is_empty();
+    let slot = if drawn {
+        glyph_slot_width(placed.module)
+    } else {
+        0.0
+    };
     let ink = tint_color(placed.module.tint, colors);
     let baseline_y = centred_baseline(bounds.y, MODULE_HEIGHT, LABEL_SIZE);
     let glyph_slot = Rect::new(
@@ -1041,7 +1048,7 @@ fn draw_module<'a>(
         // Reported unscaled: the host scales it alongside every other icon it draws, using the
         // same factor, so a tray icon cannot end up sized differently from the rest.
         bitmap_slots.push((placed.module.id, glyph_slot));
-    } else {
+    } else if drawn {
         icon_glyphs.push(mark(
             placed.module.glyph,
             glyph_slot,
@@ -1056,8 +1063,9 @@ fn draw_module<'a>(
         // The gap belongs to the mark, not to the run of readings: it is what holds a mark and
         // the reading it belongs to apart. Two readings running on are two words, and what goes
         // between two words is a space — which the reading carries in its own text, where the
-        // font measures it along with everything else.
-        if index == 0 {
+        // font measures it along with everything else. No mark, no gap: the readings start at
+        // the module's own edge, exactly as the width was measured.
+        if index == 0 && drawn {
             x += spacing.reading;
         }
         let width = reading_width(reading);
@@ -1189,17 +1197,25 @@ impl Spacing {
     }
 
     fn intrinsic_width(self, module: &ModuleContent) -> f32 {
-        // One gap, for the one place a gap goes: between the mark and the run of readings after
-        // it. Whatever separates two of those readings rides in their own text, so it is already
-        // counted — and a module that is only a mark has nothing to hold apart, so no value of
-        // [`Self::reading`] can put air in it.
-        let gap = if module.readings.is_empty() {
-            0.0
+        // A slot only for a mark that is actually drawn: a glyph, or a bitmap the host fills. A
+        // module with neither starts at its readings, rather than holding an invisible box open.
+        let mark = if module.bitmap_slot || !module.glyph.is_empty() {
+            glyph_slot_width(module)
         } else {
-            self.reading
+            0.0
         };
         let readings: f32 = module.readings.iter().map(reading_width).sum();
-        MODULE_PADDING_X * 2.0 + glyph_slot_width(module) + gap + readings
+        // One gap, for the one place a gap goes: between the mark and the run of readings after
+        // it. Whatever separates two of those readings rides in their own text, so it is already
+        // counted — and the gap exists only when both of its sides do. A module that is only a
+        // mark, only readings, or whose readings measure nothing has nothing to hold apart, so
+        // no value of [`Self::reading`] can put air in it.
+        let gap = if mark > 0.0 && readings > 0.0 {
+            self.reading
+        } else {
+            0.0
+        };
+        MODULE_PADDING_X * 2.0 + mark + gap + readings
     }
 }
 
@@ -2860,6 +2876,75 @@ mod tests {
             }
             .pill_span(&one, f32::INFINITY),
             Spacing::STANDARD.pill_span(&one, f32::INFINITY)
+        );
+    }
+
+    /// The reading gap exists only when a drawn mark and a measurable reading both do.
+    ///
+    /// All four combinations, because "is there really a gap" is a question about the missing
+    /// halves: a mark alone, readings alone, and a reading that measures nothing all have one
+    /// side absent, and air beside an absent thing is a hole a person sees and cannot name. The
+    /// paint follows the same rule as the width, or the two would disagree about where the
+    /// readings start.
+    #[test]
+    fn the_reading_gap_needs_both_of_its_sides_visible() {
+        let spacing = Spacing {
+            reading: 40.0,
+            ..Spacing::STANDARD
+        };
+        let slot = MODULE_GLYPH_WIDTH;
+
+        // Mark and reading: the gap, once.
+        let both = crate::bar::modules::date("08-12");
+        let words: f32 = both.readings.iter().map(reading_width).sum();
+        assert_eq!(spacing.intrinsic_width(&both), slot + 40.0 + words);
+
+        // A mark alone: exactly its slot.
+        let mark_only = crate::bar::modules::notifications(IndicatorState::Empty);
+        assert_eq!(spacing.intrinsic_width(&mark_only), slot);
+
+        // Readings alone: exactly their words, from the module's own edge.
+        let mut wordy = crate::bar::modules::date("08-12");
+        wordy.glyph = "";
+        assert_eq!(spacing.intrinsic_width(&wordy), words);
+
+        // A reading that measures nothing is not a side either.
+        let mut hollow = crate::bar::modules::date("");
+        hollow.readings[0].width = Some(0.0);
+        assert_eq!(spacing.intrinsic_width(&hollow), slot);
+
+        // And the paint follows the width's rule, not one of its own: a glyphless module's
+        // reading starts at the module's own edge, and no empty mark reaches the renderer.
+        let centre = flat(vec![wordy.clone()]);
+        let modules = BarModules {
+            centre: &centre,
+            ..Default::default()
+        };
+        let layout = BarLayout::sized(
+            1920.0,
+            BarShape {
+                spacing,
+                ..BarShape::standard()
+            },
+        );
+        let mut labels = Vec::new();
+        let scene = layout.scene(modules, None, 1.0, &mut labels, COLORS);
+        let placed = layout.centre_row(modules)[0].bounds;
+        let reading = scene
+            .text
+            .iter()
+            .find(|text| text.content == "08-12")
+            .expect("the reading is drawn");
+        assert_eq!(
+            reading.baseline.0, placed.x,
+            "no slot and no gap before a reading with no mark beside it"
+        );
+        assert!(
+            !scene
+                .icon_glyphs
+                .iter()
+                .any(|glyph| glyph.content.is_empty()),
+            "an empty mark never reaches the renderer"
         );
     }
 
