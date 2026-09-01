@@ -191,6 +191,24 @@ impl BarConfig {
         }
     }
 
+    /// Whether any lane names this module — which is what makes its reading worth gathering.
+    ///
+    /// The samplers ask this before spending their tick. A module the pool holds and no lane
+    /// names is dropped by `arrange`, so everything gathered for it was a file read and a redraw
+    /// for a number on no screen: the throughput moves nearly every second, and a bar whose file
+    /// dropped it was repainting on every move of a reading nobody could see.
+    ///
+    /// Lanes only, deliberately: `bare` styles modules, it does not seat them, so a name that
+    /// appears there alone is still a module nothing draws.
+    pub(crate) fn shows(&self, id: ModuleId) -> bool {
+        self.left
+            .iter()
+            .chain(&self.centre)
+            .chain(&self.right)
+            .flat_map(|group| group.slots.iter())
+            .any(|slot| slot.holds(id))
+    }
+
     /// Sorts everything the runtime could build into the two clusters.
     ///
     /// The pool is what this machine *can* show and the lanes are what somebody *wants* shown, and
@@ -765,6 +783,43 @@ mod tests {
         );
         assert!(complaints.is_empty(), "{complaints:?}");
         assert_eq!(written, BarConfig::standard());
+    }
+
+    /// A reading is worth gathering exactly while some lane shows it.
+    ///
+    /// Both halves, and the two edges that make the rule precise: a name inside a nested group
+    /// still counts — it is on a lane — and a name in `bare` alone does not, because `bare`
+    /// styles modules without seating them.
+    #[test]
+    fn a_module_is_shown_exactly_while_some_lane_names_it() {
+        let (lanes, complaints) = parse(
+            r#"
+            [bar]
+            left   = ["processor", ["temperature", "ram"]]
+            center = []
+            right  = ["date"]
+            bare   = ["throughput"]
+            "#,
+        );
+        assert!(complaints.is_empty(), "{complaints:?}");
+
+        assert!(lanes.shows(ModuleId::Processor));
+        assert!(lanes.shows(ModuleId::Ram), "a nested group is still a lane");
+        assert!(lanes.shows(ModuleId::Temperature));
+        assert!(lanes.shows(ModuleId::Date));
+        assert!(
+            !lanes.shows(ModuleId::NetworkThroughput),
+            "bare styles a module; it does not seat one"
+        );
+        assert!(
+            !lanes.shows(ModuleId::Battery),
+            "named nowhere is shown nowhere"
+        );
+        assert!(!lanes.shows(ModuleId::WindowTitle));
+
+        // And the shell's own order shows what it has always shown.
+        assert!(BarConfig::standard().shows(ModuleId::Temperature));
+        assert!(!BarConfig::standard().shows(ModuleId::WindowTitle));
     }
 
     /// The three things this file is for.

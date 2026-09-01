@@ -7321,6 +7321,50 @@ mod tests {
         assert_notification_runtime_remains_alive(&mut runtime);
     }
 
+    /// A reading nobody displays is not gathered, and its events claim no redraw.
+    ///
+    /// The deterministic halves of the tick gate: title events arriving while no lane shows
+    /// `window-title` leave no state behind, and a stats tick under a bar showing none of the
+    /// sampled readings leaves the thermometer and the traffic untouched — on a machine with a
+    /// real sensor and a real default route, an ungated tick would have filled both.
+    #[test]
+    fn a_reading_nobody_displays_is_not_gathered() {
+        use crate::platform::hyprland_ipc::HyprEvent;
+
+        let mut runtime = runtime_with_notification();
+        runtime.bar_config = crate::features::bar::config::parse(
+            "[bar]\nleft = [\"clock\"]\ncenter = []\nright = []\n",
+        )
+        .0;
+
+        runtime.handle_compositor_events(&[
+            HyprEvent::ActiveWindow {
+                title: "Docs - Firefox".into(),
+            },
+            HyprEvent::ActiveClient {
+                address: "5c32".into(),
+            },
+        ]);
+        assert_eq!(
+            runtime.window_title, None,
+            "a title nobody shows is not stored"
+        );
+
+        runtime.advance_stats();
+        assert_eq!(
+            runtime.thermometer.celsius(),
+            None,
+            "a degree nobody shows is not read"
+        );
+        assert_eq!(
+            runtime.traffic.interface(),
+            None,
+            "a route nobody shows is not sampled"
+        );
+
+        assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
     /// The toast column lines up with its own bar's far edge, on its own screen.
     ///
     /// A toast is not opened by anybody, so it follows no module — but it still belongs to a bar,

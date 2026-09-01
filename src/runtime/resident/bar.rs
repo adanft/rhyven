@@ -524,6 +524,15 @@ impl ResidentRuntime {
     /// title changing in place carries an address, and only the one holding focus is worth
     /// repainting a bar for — every other window renames itself off-screen all day.
     fn adopt_window_titles(&mut self, events: &[HyprEvent]) -> bool {
+        // Hyprland announces every focus change and rename whether or not this bar shows them.
+        // Without the module on any lane, adopting one is storing a string so a redraw can draw
+        // nothing with it — so the events are dropped here, before they can claim a change.
+        if !self
+            .bar_config
+            .shows(crate::features::bar::model::ModuleId::WindowTitle)
+        {
+            return false;
+        }
         let mut changed = false;
         for event in events {
             match event {
@@ -671,17 +680,31 @@ impl ResidentRuntime {
     /// actually moved, then rearms. An idle machine wakes every second and repaints none of them.
     pub(super) fn advance_stats(&mut self) {
         self.request_backlight_snapshot();
-        let battery = battery::read();
+        // Each reading is gathered only while some lane shows it. These five feed the bar's own
+        // modules and nothing else in this process, so a file that dropped one made every read
+        // and every redraw it caused pure waste — the throughput moves nearly every second, and
+        // a bar without that module was repainting on every move of a number on no screen.
+        let battery = self
+            .bar_config
+            .shows(ModuleId::Battery)
+            .then(battery::read)
+            .flatten();
         let hardware_changed = battery != self.battery;
         self.battery = battery;
 
-        // Both samplers run unconditionally: each must fold in every interval to keep its delta
-        // meaningful, whether or not anything else moved.
-        let traffic_changed = self.traffic.sample(STATS_INTERVAL);
-        let heat_changed = self.thermometer.sample();
+        // A gated sampler is skipped whole, previous-sample state and all: its delta only has
+        // to stay meaningful while something displays it, and the file is read once at startup,
+        // so a sampler gated off today is not one that resumes mid-baseline tomorrow.
+        let traffic_changed = self.bar_config.shows(ModuleId::NetworkThroughput)
+            && self.traffic.sample(STATS_INTERVAL);
+        let heat_changed =
+            self.bar_config.shows(ModuleId::Temperature) && self.thermometer.sample();
+        let load_changed = (self.bar_config.shows(ModuleId::Processor)
+            || self.bar_config.shows(ModuleId::Ram))
+            && self.stats.sample();
         self.reconcile_tray();
 
-        if self.stats.sample() || hardware_changed || traffic_changed || heat_changed {
+        if load_changed || hardware_changed || traffic_changed || heat_changed {
             self.bars.mark_all_dirty();
             self.try_render();
         }
