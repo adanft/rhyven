@@ -13,7 +13,7 @@
 //! and fix, while a refused file loses every choice they made and looks exactly like the shell
 //! ignoring them.
 
-use super::model::{ModuleContent, ModuleId, floats_free, starts_island};
+use super::model::{ModuleContent, ModuleId, starts_island};
 
 /// Far past any bar anyone arranges. Read before parsing, so a replaced file is refused whole
 /// rather than half-read.
@@ -104,10 +104,6 @@ pub(crate) struct Group {
     pub(crate) slots: Vec<Slot>,
     /// Whether the file said so, as against a bare name that says nothing about plates.
     pub(crate) declared: bool,
-    /// Whether the group asked for no plate under it. `None` leaves it to this shell, which
-    /// draws none under a tray icon or the power profile — somebody else's artwork, and a plate
-    /// behind it frames that artwork in this shell's furniture.
-    pub(crate) bare: Option<bool>,
 }
 
 impl Group {
@@ -115,7 +111,6 @@ impl Group {
         Self {
             slots: vec![slot],
             declared: false,
-            bare: None,
         }
     }
 }
@@ -127,6 +122,13 @@ impl Group {
 /// readings would offer a placement the bar cannot honour.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Lanes {
+    /// The modules nothing is drawn under, wherever they sit.
+    ///
+    /// A list of its own rather than a property of a group, because that is what it is: a tray
+    /// icon carries an application's own mark and the power profile is one glyph entirely its own
+    /// state, and neither wants a plate in any lane. Naming it replaces this list rather than
+    /// adding to it, the way naming a lane replaces that lane — so `bare = []` plates everything.
+    pub(crate) bare: Vec<Slot>,
     pub(crate) left: Vec<Group>,
     /// What sits in the middle, the clock among it. Split at the clock when it is placed, so the
     /// entries before it and after it end up either side of its plate.
@@ -142,6 +144,7 @@ impl Lanes {
     pub(crate) fn standard() -> Self {
         let fixed = |id| Group::alone(Slot::Fixed(id));
         Self {
+            bare: vec![Slot::Tray, Slot::Fixed(ModuleId::PowerProfile)],
             left: vec![
                 fixed(ModuleId::Processor),
                 fixed(ModuleId::Ram),
@@ -176,6 +179,7 @@ impl Lanes {
     /// A module the pool holds and neither lane names is dropped. That is how a module is removed.
     pub(crate) fn arrange(&self, pool: Vec<ModuleContent>) -> Arranged {
         let mut pool: Vec<Option<ModuleContent>> = pool.into_iter().map(Some).collect();
+        let bare = &self.bare;
         let mut take = |groups: &[Group]| {
             let mut taken: Vec<ModuleContent> = Vec::new();
             for group in groups {
@@ -202,10 +206,7 @@ impl Lanes {
                     } else {
                         starts_island(module.id)
                     };
-                    module.plated = match group.bare {
-                        Some(bare) => !bare,
-                        None => !floats_free(module.id),
-                    };
+                    module.plated = !bare.iter().any(|slot| slot.holds(module.id));
                 }
             }
             taken
@@ -269,7 +270,7 @@ pub(crate) fn parse(text: &str) -> (Lanes, Vec<String>) {
     }
 
     let mut lanes = Lanes::standard();
-    let mut seen = (false, false, false);
+    let mut seen = (false, false, false, false);
     let mut table: Option<String> = None;
     let mut pending: Option<(String, String)> = None;
 
@@ -357,7 +358,7 @@ fn apply(
     value: &str,
     line: usize,
     lanes: &mut Lanes,
-    seen: &mut (bool, bool, bool),
+    seen: &mut (bool, bool, bool, bool),
     complaints: &mut Vec<String>,
 ) {
     let slots = match names(value, line, complaints) {
@@ -370,6 +371,12 @@ fn apply(
                 complaints.push(format!("line {line}: `{key}` was already given"));
             }
             lanes.centre = slots;
+        }
+        "bare" => {
+            if std::mem::replace(&mut seen.3, true) {
+                complaints.push(format!("line {line}: `bare` was already given"));
+            }
+            lanes.bare = slots.into_iter().flat_map(|group| group.slots).collect();
         }
         "left" => {
             if std::mem::replace(&mut seen.0, true) {
@@ -408,34 +415,6 @@ fn names(value: &str, line: usize, complaints: &mut Vec<String>) -> Option<Vec<G
         if entry.is_empty() {
             continue;
         }
-        // A table inside the list: the same group, with nothing drawn under it.
-        if let Some(table) = entry.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
-            let Some(members) = table
-                .trim()
-                .strip_prefix("bare")
-                .map(str::trim_start)
-                .and_then(|rest| rest.strip_prefix('='))
-                .map(str::trim)
-                .and_then(|list| list.strip_prefix('[').and_then(|r| r.strip_suffix(']')))
-            else {
-                complaints.push(format!(
-                    "line {line}: the only thing a group may say is `bare = [ ... ]`"
-                ));
-                continue;
-            };
-            let slots = members
-                .split(',')
-                .filter_map(|member| quoted(member.trim(), line, complaints))
-                .collect::<Vec<_>>();
-            if !slots.is_empty() {
-                groups.push(Group {
-                    slots,
-                    declared: true,
-                    bare: Some(true),
-                });
-            }
-            continue;
-        }
         // A list inside the list: one plate under everything it holds.
         if let Some(members) = entry.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
             let mut slots = Vec::new();
@@ -450,7 +429,6 @@ fn names(value: &str, line: usize, complaints: &mut Vec<String>) -> Option<Vec<G
                 groups.push(Group {
                     slots,
                     declared: true,
-                    bare: Some(false),
                 });
             }
             continue;
@@ -776,17 +754,17 @@ mod tests {
         );
     }
 
-    /// A group may ask for nothing under it.
+    /// A module named bare is drawn on nothing, wherever it sits.
     #[test]
-    fn a_bare_group_draws_no_plate_and_the_ones_beside_it_still_do() {
+    fn a_module_named_bare_carries_no_plate_and_its_neighbours_still_do() {
         let (lanes, complaints) = parse(
             r#"
             [bar]
-            right = [["wifi", "bluetooth"], { bare = ["sound", "backlight"] }, "date"]
+            right = [["wifi", "bluetooth"], "sound", "date"]
+            bare  = ["sound"]
             "#,
         );
         assert!(complaints.is_empty(), "{complaints:?}");
-        assert_eq!(lanes.right.len(), 3);
 
         let arranged = lanes.arrange(pool());
         let plated: Vec<bool> = arranged.right.iter().map(|m| m.plated).collect();
@@ -796,12 +774,36 @@ mod tests {
                 ModuleId::Wifi,
                 ModuleId::Bluetooth,
                 ModuleId::Sound,
-                ModuleId::Backlight,
                 ModuleId::Date
-            ],
-            "a group's own comma cut it in two"
+            ]
         );
-        assert_eq!(plated, vec![true, true, false, false, true]);
+        assert_eq!(plated, vec![true, true, false, true]);
+    }
+
+    /// Naming it replaces the list rather than adding to it.
+    ///
+    /// The way naming a lane replaces that lane. It is the only reading under which `bare = []`
+    /// means anything, and somebody who wants everything on a plate has no other way to ask.
+    #[test]
+    fn naming_bare_replaces_this_shells_own_list_rather_than_adding_to_it() {
+        let (lanes, _) = parse(
+            r#"
+            [bar]
+            left = ["processor", "tray"]
+            bare = []
+            "#,
+        );
+        let arranged = lanes.arrange(pool());
+        assert!(
+            arranged.left.iter().all(|module| module.plated),
+            "an empty list is a bar with a plate under everything"
+        );
+
+        // And a list that names something else lets the tray have one.
+        let (lanes, _) = parse("[bar]\nleft = [\"processor\", \"tray\"]\nbare = [\"processor\"]\n");
+        let arranged = lanes.arrange(pool());
+        let plated: Vec<bool> = arranged.left.iter().map(|m| m.plated).collect();
+        assert_eq!(plated, vec![false, true, true]);
     }
 
     /// What this shell decides when the file says nothing about plates.
@@ -825,38 +827,6 @@ mod tests {
             vec![true, false, false],
             "only the reading is plated"
         );
-    }
-
-    /// A group that says something else is refused, and says what it may say.
-    ///
-    /// One complaint, not one per comma. A malformed table split at its own commas reported an
-    /// unquoted name for each piece — `{ bare = ["sound"]` and `junk }` — which names the symptom
-    /// and hides the mistake. Kept whole, it can say what a group is allowed to say.
-    #[test]
-    fn a_malformed_group_says_what_a_group_may_say() {
-        let (_, complaints) = parse(
-            r#"[bar]
-            right = [{ bare = ["sound"], junk }, "date"]
-        "#,
-        );
-        assert_eq!(complaints.len(), 1, "one per comma: {complaints:?}");
-        assert!(complaints[0].contains("bare"), "{complaints:?}");
-    }
-
-    /// A group that says something else is refused, and says what it may say.
-    #[test]
-    fn a_group_may_only_ask_to_be_bare() {
-        let (lanes, complaints) = parse(
-            r#"
-            [bar]
-            right = [{ colour = ["sound"] }, "date"]
-            "#,
-        );
-        assert_eq!(complaints.len(), 1);
-        assert!(complaints[0].contains("bare"), "{complaints:?}");
-        // And the rest of the lane stands.
-        let arranged = lanes.arrange(pool());
-        assert_eq!(ids(&arranged.right), vec![ModuleId::Date]);
     }
 
     /// A module named twice is drawn once.
