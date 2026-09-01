@@ -10,6 +10,7 @@ pub(crate) mod pill;
 pub(crate) mod role;
 mod rounded_rect;
 mod scroll;
+pub(crate) mod seam;
 pub(crate) mod stance;
 mod text;
 mod toggle;

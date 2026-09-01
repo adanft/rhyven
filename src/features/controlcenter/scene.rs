@@ -25,10 +25,12 @@ const PANEL_RADIUS: f32 = 16.0;
 /// Under the bar, never centred: this panel belongs to the bar module that opened it, and a menu
 /// that appears in the middle of the screen has walked away from the thing that was pressed.
 ///
-/// The bar's own end comes from the bar. It used to be written here as forty-five — a bar of
-/// forty-two and three below it — which was a copy of a number that lives in another process, and
-/// it went wrong the first time a file could change the bar's margins.
-pub(crate) const PANEL_GAP: f32 = 3.0;
+/// The bar's own end comes from the bar, and the seam below it from [`seam`] — shared with the
+/// notification center, which is opened from the same bar and has to land at the same height. It
+/// used to be written here as forty-five, a bar of forty-two and three below it: a copy of a
+/// number that lives in another process, which went wrong the first time a file could change the
+/// bar's margins.
+pub(crate) use crate::shared::ui::seam::UNDER_THE_BAR as PANEL_GAP;
 
 /// Where the panel hangs when nothing told it where the bar ends.
 ///

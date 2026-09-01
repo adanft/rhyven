@@ -83,6 +83,7 @@ use crate::runtime::scroll::{AxisSource, AxisStepAccumulator};
 use crate::runtime::surface_scale::SurfaceScale;
 use crate::shared::ui::Motion;
 use crate::shared::ui::motion::{self, MotionSet};
+use crate::shared::ui::seam;
 use crate::shared::ui::{
     Clip, Color, ConstrainedTextGeometry, CornerRadii, EditAction, FontStack, FontWeight,
     IconGlyph, Rect, RoundedRect, Text, TextAlignment, TextConstraint, TextInput, TextOverflow,
@@ -171,6 +172,14 @@ const CENTER_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
 /// the corner the panel it belongs to lives in, and a column down the middle of the screen sits
 /// over whatever the user is actually looking at.
 const TOAST_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
+/// What the center keeps from the bar it was opened from, and from the screen when no bar
+/// placed it.
+///
+/// The compositor has already moved this surface past the bar's reserved strip — it claims no
+/// zone of its own and respects the ones that exist — so the margin left to set is the seam, and
+/// nothing more. It was twenty-four, which put the center twenty-one pixels below the control
+/// centre opened from the same bar: that one covers the whole output and adds the seam to the end
+/// the bar told it, while this one had already been moved to that end and added a gap on top.
 const CENTER_MARGIN: i32 = 24;
 
 /// Where the center's right edge sits, as a margin from the output's own.
@@ -3089,6 +3098,18 @@ impl ResidentRuntime {
     /// what a surface is configured with are one answer. The bar's width is read here rather than
     /// carried from the press: the anchor outlives the frame it was taken on, and an output that
     /// changed mode in between should place the panel by what is on the screen now.
+    /// What the center keeps between itself and the bar it was opened from.
+    ///
+    /// The seam and nothing else. The compositor has already moved this surface past the bar's
+    /// reserved strip, so anything added here is added twice — which is how it came to sit
+    /// twenty-one pixels below the control centre opened from the same bar.
+    ///
+    /// An owner beside [`Self::center_margin_from_the_far_edge`], for the same reason: the two
+    /// are the whole placement and the Wayland call that takes them cannot be reached by a test.
+    pub(super) fn center_margin_from_the_bar(&self) -> i32 {
+        seam::UNDER_THE_BAR as i32
+    }
+
     pub(super) fn center_margin_from_the_far_edge(&self) -> i32 {
         match self.bar_frame(self.center_origin) {
             Some(bar) => center_right_margin(self.center_anchor_x, bar),
@@ -4056,7 +4077,7 @@ impl ResidentRuntime {
             layer_set_anchor(self.center.layer, CENTER_ANCHOR);
             layer_set_margin(
                 self.center.layer,
-                CENTER_MARGIN,
+                self.center_margin_from_the_bar(),
                 self.center_margin_from_the_far_edge(),
                 0,
                 0,
@@ -7054,6 +7075,34 @@ mod tests {
         );
 
         assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    /// Two panels opened from the same bar land at the same height.
+    ///
+    /// They were twenty-one pixels apart, and the two halves of that are worth stating because
+    /// they are what makes it easy to get wrong again: an overlay covers the whole output and
+    /// ignores what the bar reserves, so it adds the seam to the end the bar told it; a layer
+    /// surface that respects that strip has already been moved to the bar's end, so its margin
+    /// is the seam and nothing more. Adding a gap to it adds one twice.
+    #[test]
+    fn the_center_and_the_control_centre_hang_at_the_same_height() {
+        let runtime = runtime_with_notification();
+        let bar_bottom = runtime.bar_reserved_height() as f32;
+
+        // What the control centre computes for itself, out of what this bar tells it.
+        let overlay = bar_bottom + crate::features::controlcenter::scene::PANEL_GAP;
+        // What the compositor gives this one, plus what it asks for on top.
+        let layered = bar_bottom + runtime.center_margin_from_the_bar() as f32;
+
+        assert_eq!(
+            layered, overlay,
+            "two panels from one bar cannot open at two heights"
+        );
+        assert_eq!(
+            runtime.center_margin_from_the_bar(),
+            crate::shared::ui::seam::UNDER_THE_BAR as i32,
+            "and the number they share is the seam, not a margin of its own"
+        );
     }
 
     /// The toast column lines up with its own bar's far edge, on its own screen.
