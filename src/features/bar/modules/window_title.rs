@@ -4,7 +4,7 @@ use super::super::model::{ModuleContent, ModuleId, ModuleTint};
 use crate::shared::ui::FontWeight;
 
 /// A window, as the row's own mark for "whatever holds focus".
-const GLYPH_WINDOW: &str = "\u{f0c03}";
+const GLYPH_WINDOW: &str = "\u{f0c24}";
 
 /// The longest title the row will carry, in characters.
 ///
