@@ -30,9 +30,18 @@ struct Tm {
     zone: *const c_char,
 }
 
+/// `LC_TIME` on glibc, the one locale category the date formatter reads.
+const LC_TIME: c_int = 2;
+/// Room for the longest weekday and month a locale ships, several times over. `strftime`
+/// answers zero when the result would not fit, so this is a cap and not a guess.
+const LONG_DATE_LIMIT: usize = 256;
+
 unsafe extern "C" {
     fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
     fn tzset();
+    fn setlocale(category: c_int, locale: *const c_char) -> *mut c_char;
+    fn strftime(buffer: *mut c_char, limit: usize, format: *const c_char, time: *const Tm)
+    -> usize;
 }
 
 /// The local wall-clock fields a bar actually displays.
@@ -69,8 +78,8 @@ impl LocalTime {
     }
 }
 
-/// Converts epoch seconds to local fields, or `None` when the system cannot.
-pub(crate) fn local_time(unix_seconds: u64) -> Option<LocalTime> {
+/// The platform's own `struct tm` for an instant, in the local zone.
+fn local_fields(unix_seconds: u64) -> Option<Tm> {
     // glibc's localtime_r, unlike localtime, does not read the timezone itself. Without this the
     // clock silently runs in UTC.
     static TZ: Once = Once::new();
@@ -82,9 +91,12 @@ pub(crate) fn local_time(unix_seconds: u64) -> Option<LocalTime> {
     // SAFETY: both pointers are to live locals that outlive the call, and `Tm` matches the
     // platform layout of `struct tm`.
     let resolved = unsafe { localtime_r(&time, &mut fields) };
-    if resolved.is_null() {
-        return None;
-    }
+    (!resolved.is_null()).then_some(fields)
+}
+
+/// Converts epoch seconds to local fields, or `None` when the system cannot.
+pub(crate) fn local_time(unix_seconds: u64) -> Option<LocalTime> {
+    let fields = local_fields(unix_seconds)?;
     Some(LocalTime {
         hour: u8::try_from(fields.hour).ok()?,
         minute: u8::try_from(fields.min).ok()?,
@@ -94,6 +106,42 @@ pub(crate) fn local_time(unix_seconds: u64) -> Option<LocalTime> {
         month: u8::try_from(fields.mon).ok()?.saturating_add(1),
         day: u8::try_from(fields.mday).ok()?,
     })
+}
+
+/// The date written out the way the user's language writes it: weekday, day, month and year,
+/// with the names the system locale carries — `miércoles, 2 septiembre 2026` under Spanish,
+/// `Wednesday, 2 September 2026` under English. `None` when the system cannot convert the
+/// instant or the locale produces nothing.
+///
+/// The bar keeps its numeric date because a module's width must not move with the month; a
+/// lock screen has the whole output and can afford the words. Only `LC_TIME` is switched to
+/// the environment's locale, and once: `LC_ALL` would drag `LC_NUMERIC` along and change how
+/// every float in the process parses.
+#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
+pub(crate) fn long_date(unix_seconds: u64) -> Option<String> {
+    static LOCALE: Once = Once::new();
+    // SAFETY: setlocale takes a category and a NUL-terminated literal; an empty string asks
+    // for the environment's own locale. Run once before any formatting, on the calling thread.
+    LOCALE.call_once(|| unsafe {
+        setlocale(LC_TIME, c"".as_ptr());
+    });
+    let fields = local_fields(unix_seconds)?;
+    let mut buffer = [0_u8; LONG_DATE_LIMIT];
+    // SAFETY: `buffer` is writable for its declared length, the format is a NUL-terminated
+    // literal, and `fields` is a live `struct tm` filled by localtime_r.
+    let written = unsafe {
+        strftime(
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            c"%A, %-d %B %Y".as_ptr(),
+            &fields,
+        )
+    };
+    if written == 0 || written >= buffer.len() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buffer[..written]).into_owned();
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// How long ago something happened, in the compact form a notification header shows.
@@ -236,6 +284,27 @@ mod tests {
                 assert_eq!(on(month, day).to_month_day().len(), 5);
             }
         }
+    }
+
+    /// The words are the locale's and cannot be asserted; the digits are the calendar's and
+    /// can. Whatever zone and language the test runs under, the day and the year are in there.
+    #[test]
+    fn the_long_date_carries_the_day_and_the_year_in_digits() {
+        let converted = local_time(1_700_000_000).expect("a valid epoch converts");
+        let text = long_date(1_700_000_000).expect("a long date formats");
+
+        assert!(text.contains("2023"), "{text}");
+        assert!(text.contains(&converted.day.to_string()), "{text}");
+        // Weekday, then the rest: a comma separates the two halves in every locale glibc ships.
+        assert!(text.contains(", "), "{text}");
+        assert!(!text.starts_with(' '));
+        // Never zero-padded: the day reads `2`, not `02`, the way a sentence would say it.
+        assert!(!text.contains(" 0"), "{text}");
+    }
+
+    #[test]
+    fn the_long_date_refuses_what_the_platform_cannot_convert() {
+        assert_eq!(long_date(u64::MAX), None);
     }
 
     #[test]

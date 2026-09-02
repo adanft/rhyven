@@ -105,6 +105,18 @@ pub struct zwlr_layer_shell_v1 {
 pub struct zwlr_layer_surface_v1 {
     _private: [u8; 0],
 }
+#[repr(C)]
+pub struct ext_session_lock_manager_v1 {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct ext_session_lock_v1 {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct ext_session_lock_surface_v1 {
+    _private: [u8; 0],
+}
 
 #[repr(C)]
 pub union wl_argument {
@@ -372,6 +384,221 @@ pub static WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE: wl_interface = wl_interface {
     event_count: 0,
     events: ptr::null(),
 };
+
+// ext-session-lock-v1, the one protocol under which a client may hold the whole session.
+//
+// The compositor blanks every output before it answers `locked`, keeps the session locked if
+// this client dies, and routes input to lock surfaces alone. That is what makes a locker safe to
+// write as an ordinary client: the protocol does the guarding, the client only has to keep its
+// side of the handshake. The opcodes below are positional in the upstream XML, a copy of which
+// is vendored under `protocols/` and read back by a test at the bottom of this file, so a
+// hand-copied number cannot drift from it and the check cannot be skipped by a missing file.
+// The wrappers send the named opcodes below, and the same test indexes the tables by them.
+const SESSION_LOCK_MANAGER_DESTROY_OPCODE: u32 = 0;
+const SESSION_LOCK_MANAGER_LOCK_OPCODE: u32 = 1;
+const SESSION_LOCK_DESTROY_OPCODE: u32 = 0;
+const SESSION_LOCK_GET_LOCK_SURFACE_OPCODE: u32 = 1;
+const SESSION_LOCK_UNLOCK_AND_DESTROY_OPCODE: u32 = 2;
+const SESSION_LOCK_SURFACE_DESTROY_OPCODE: u32 = 0;
+const SESSION_LOCK_SURFACE_ACK_CONFIGURE_OPCODE: u32 = 1;
+static EXT_SESSION_LOCK_MANAGER_V1_METHODS: [wl_message; 2] =
+    [message(b"destroy\0", b"\0"), message(b"lock\0", b"n\0")];
+static EXT_SESSION_LOCK_V1_METHODS: [wl_message; 3] = [
+    message(b"destroy\0", b"\0"),
+    message(b"get_lock_surface\0", b"noo\0"),
+    message(b"unlock_and_destroy\0", b"\0"),
+];
+static EXT_SESSION_LOCK_V1_EVENTS: [wl_message; 2] =
+    [message(b"locked\0", b"\0"), message(b"finished\0", b"\0")];
+static EXT_SESSION_LOCK_SURFACE_V1_METHODS: [wl_message; 2] = [
+    message(b"destroy\0", b"\0"),
+    message(b"ack_configure\0", b"u\0"),
+];
+static EXT_SESSION_LOCK_SURFACE_V1_EVENTS: [wl_message; 1] = [message(b"configure\0", b"uuu\0")];
+pub static EXT_SESSION_LOCK_MANAGER_V1_INTERFACE: wl_interface = wl_interface {
+    name: c"ext_session_lock_manager_v1".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: EXT_SESSION_LOCK_MANAGER_V1_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+pub static EXT_SESSION_LOCK_V1_INTERFACE: wl_interface = wl_interface {
+    name: c"ext_session_lock_v1".as_ptr(),
+    version: 1,
+    method_count: 3,
+    methods: EXT_SESSION_LOCK_V1_METHODS.as_ptr(),
+    event_count: 2,
+    events: EXT_SESSION_LOCK_V1_EVENTS.as_ptr(),
+};
+pub static EXT_SESSION_LOCK_SURFACE_V1_INTERFACE: wl_interface = wl_interface {
+    name: c"ext_session_lock_surface_v1".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: EXT_SESSION_LOCK_SURFACE_V1_METHODS.as_ptr(),
+    event_count: 1,
+    events: EXT_SESSION_LOCK_SURFACE_V1_EVENTS.as_ptr(),
+};
+
+/// Binds the session-lock manager at version 1, the only version the protocol has.
+///
+/// # Safety
+/// `registry` must be a live registry and `name` a global it announced with this interface.
+#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
+pub unsafe fn session_lock_manager_bind(
+    registry: *mut wl_registry,
+    name: u32,
+) -> *mut ext_session_lock_manager_v1 {
+    unsafe {
+        registry_bind(
+            registry,
+            name,
+            c"ext_session_lock_manager_v1".as_ptr(),
+            1,
+            &raw const EXT_SESSION_LOCK_MANAGER_V1_INTERFACE,
+        )
+        .cast()
+    }
+}
+/// Asks the compositor to lock the session. The answer is `locked` or `finished` on the
+/// returned object, and nothing may be assumed until one of them arrives.
+///
+/// # Safety
+/// `manager` must be a live session-lock manager owned by this client.
+#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
+pub unsafe fn session_lock_manager_lock(
+    manager: *mut ext_session_lock_manager_v1,
+) -> *mut ext_session_lock_v1 {
+    unsafe {
+        marshal(
+            manager.cast(),
+            SESSION_LOCK_MANAGER_LOCK_OPCODE,
+            &raw const EXT_SESSION_LOCK_V1_INTERFACE,
+            1,
+            &mut session_lock_manager_lock_args(),
+        )
+        .cast()
+    }
+}
+/// `lock` is `n`: the new lock alone.
+fn session_lock_manager_lock_args() -> [wl_argument; 1] {
+    [wl_argument { o: ptr::null_mut() }]
+}
+/// Destroys the manager proxy. The protocol says this has no effect on an existing lock.
+///
+/// # Safety
+/// `manager` must be null or a live session-lock manager owned by this client.
+#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
+pub unsafe fn session_lock_manager_destroy(manager: *mut ext_session_lock_manager_v1) {
+    if !manager.is_null() {
+        // SAFETY: the opcode names `destroy` in the manager interface.
+        unsafe { marshal_destroy(manager.cast(), SESSION_LOCK_MANAGER_DESTROY_OPCODE, 1) };
+    }
+}
+/// Gives `surface` the lock-surface role on `output`. Every output present or appearing while
+/// the lock is held must get exactly one; a second on the same output is a protocol error.
+///
+/// # Safety
+/// All three proxies must be live and owned by this client, and `surface` must have no role.
+#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
+pub unsafe fn session_lock_get_lock_surface(
+    lock: *mut ext_session_lock_v1,
+    surface: *mut wl_surface,
+    output: *mut wl_output,
+) -> *mut ext_session_lock_surface_v1 {
+    unsafe {
+        marshal(
+            lock.cast(),
+            SESSION_LOCK_GET_LOCK_SURFACE_OPCODE,
+            &raw const EXT_SESSION_LOCK_SURFACE_V1_INTERFACE,
+            1,
+            &mut session_lock_get_lock_surface_args(surface, output),
+        )
+        .cast()
+    }
+}
+/// `get_lock_surface` is `noo`: new_id, the surface, the output — both required.
+fn session_lock_get_lock_surface_args(
+    surface: *mut wl_surface,
+    output: *mut wl_output,
+) -> [wl_argument; 3] {
+    [
+        wl_argument { o: ptr::null_mut() },
+        wl_argument { o: surface.cast() },
+        wl_argument { o: output.cast() },
+    ]
+}
+/// Unlocks the session and destroys the lock. Only valid once `locked` has arrived; before that
+/// the protocol names it `invalid_unlock`, and [`session_lock_destroy`] is the request to send.
+///
+/// # Safety
+/// `lock` must be a live, locked session lock owned by this client.
+#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
+pub unsafe fn session_lock_unlock_and_destroy(lock: *mut ext_session_lock_v1) {
+    // SAFETY: the opcode names `unlock_and_destroy` in the lock interface.
+    unsafe { marshal_destroy(lock.cast(), SESSION_LOCK_UNLOCK_AND_DESTROY_OPCODE, 1) };
+}
+/// Destroys a lock that never became locked. After `locked` this is `invalid_destroy`, and
+/// [`session_lock_unlock_and_destroy`] is the request to send.
+///
+/// # Safety
+/// `lock` must be null or a live, not yet locked session lock owned by this client.
+#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
+pub unsafe fn session_lock_destroy(lock: *mut ext_session_lock_v1) {
+    if !lock.is_null() {
+        // SAFETY: the opcode names `destroy` in the lock interface.
+        unsafe { marshal_destroy(lock.cast(), SESSION_LOCK_DESTROY_OPCODE, 1) };
+    }
+}
+/// Acknowledges a configure. The next commit must carry a buffer of exactly the configured
+/// size; committing before the first acknowledgement is a protocol error.
+///
+/// # Safety
+/// `surface` must be a live lock surface owned by this client.
+#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
+pub unsafe fn session_lock_surface_ack_configure(
+    surface: *mut ext_session_lock_surface_v1,
+    serial: u32,
+) {
+    unsafe {
+        marshal(
+            surface.cast(),
+            SESSION_LOCK_SURFACE_ACK_CONFIGURE_OPCODE,
+            ptr::null(),
+            1,
+            &mut session_lock_surface_ack_configure_args(serial),
+        );
+    }
+}
+/// `ack_configure` is `u`: the serial of the configure being answered.
+fn session_lock_surface_ack_configure_args(serial: u32) -> [wl_argument; 1] {
+    [wl_argument { u: serial }]
+}
+/// Destroys a lock surface. On an output that is still there, the compositor paints a solid
+/// colour in its place, so this belongs after the output is gone or the lock is released.
+///
+/// # Safety
+/// `surface` must be null or a live lock surface owned by this client.
+#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
+pub unsafe fn session_lock_surface_destroy(surface: *mut ext_session_lock_surface_v1) {
+    if !surface.is_null() {
+        // SAFETY: the opcode names `destroy` in the lock-surface interface.
+        unsafe { marshal_destroy(surface.cast(), SESSION_LOCK_SURFACE_DESTROY_OPCODE, 1) };
+    }
+}
+
+#[repr(C)]
+#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
+pub struct SessionLockListener {
+    pub locked: unsafe extern "C" fn(*mut c_void, *mut ext_session_lock_v1),
+    pub finished: unsafe extern "C" fn(*mut c_void, *mut ext_session_lock_v1),
+}
+#[repr(C)]
+#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
+pub struct SessionLockSurfaceListener {
+    pub configure:
+        unsafe extern "C" fn(*mut c_void, *mut ext_session_lock_surface_v1, u32, u32, u32),
+}
 
 pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT: u32 = 1;
 /// Indicates a link or another interactive element, per the protocol's own wording.
@@ -1274,6 +1501,217 @@ mod tests {
     #[test]
     fn cursor_shape_text_matches_the_protocol_entry() {
         assert_eq!(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT, 9);
+    }
+
+    /// `(name, signature)` pairs, in declaration order, which is what an opcode is.
+    type Messages = Vec<(String, String)>;
+
+    /// Reads one interface's requests and events back out of the protocol XML text, in
+    /// declaration order, as `(name, signature)` pairs the way libwayland spells them.
+    ///
+    /// A bounded hand parser rather than an XML library: the file is a fixed upstream artefact
+    /// and this project ships no third-party crates. Anything it cannot read is a failure
+    /// naming the interface, never a skip: a check that passes on an unreadable file is no check.
+    fn protocol_messages(xml: &str, interface: &str) -> (Messages, Messages) {
+        parse_protocol_messages(xml, interface)
+            .unwrap_or_else(|| panic!("cannot read {interface} out of the vendored protocol XML"))
+    }
+
+    fn parse_protocol_messages(xml: &str, interface: &str) -> Option<(Messages, Messages)> {
+        let start = xml.find(&format!("<interface name=\"{interface}\""))?;
+        let body = &xml[start..];
+        let end = body.find("</interface>")?;
+        let body = &body[..end];
+        let mut requests = Vec::new();
+        let mut events = Vec::new();
+        let mut rest = body;
+        while let Some(open) = rest.find('<') {
+            let tag = &rest[open + 1..];
+            let is_request = tag.starts_with("request ");
+            let is_event = tag.starts_with("event ");
+            if !is_request && !is_event {
+                rest = &rest[open + 1..];
+                continue;
+            }
+            let close = tag.find(&format!(
+                "</{}>",
+                if is_request { "request" } else { "event" }
+            ));
+            let self_closing = tag.find("/>").filter(|at| tag[..*at].find('>').is_none());
+            let element_end = match (close, self_closing) {
+                (_, Some(at)) => at + 2,
+                (Some(at), None) => at,
+                (None, None) => return None,
+            };
+            let element = &tag[..element_end];
+            let name = attribute(element, "name")?;
+            let mut signature = String::new();
+            let mut args = element;
+            while let Some(at) = args.find("<arg ") {
+                let arg = &args[at..];
+                let arg_end = arg.find("/>")?;
+                let arg = &arg[..arg_end];
+                let kind = attribute(arg, "type")?;
+                if attribute(arg, "allow-null").as_deref() == Some("true") {
+                    signature.push('?');
+                }
+                signature.push(match kind.as_str() {
+                    "int" => 'i',
+                    "uint" => 'u',
+                    "fixed" => 'f',
+                    "string" => 's',
+                    "object" => 'o',
+                    "new_id" => 'n',
+                    "array" => 'a',
+                    "fd" => 'h',
+                    _ => return None,
+                });
+                args = &args[at + arg_end..];
+            }
+            if is_request {
+                requests.push((name, signature));
+            } else {
+                events.push((name, signature));
+            }
+            rest = &rest[open + 1 + element_end..];
+        }
+        Some((requests, events))
+    }
+
+    fn attribute(element: &str, key: &str) -> Option<String> {
+        let at = element.find(&format!("{key}=\""))?;
+        let value = &element[at + key.len() + 2..];
+        let end = value.find('"')?;
+        Some(value[..end].to_owned())
+    }
+
+    /// The metadata in `interface` as the same `(name, signature)` pairs.
+    fn metadata_messages(interface: &wl_interface) -> (Messages, Messages) {
+        let read = |messages: *const wl_message, count: i32| -> Messages {
+            if messages.is_null() {
+                return Vec::new();
+            }
+            // SAFETY: each interface owns exactly `count` static messages.
+            let messages = unsafe { std::slice::from_raw_parts(messages, count as usize) };
+            messages
+                .iter()
+                .map(|message| {
+                    // SAFETY: protocol method metadata uses static NUL-terminated strings.
+                    let name = unsafe { CStr::from_ptr(message.name) };
+                    // SAFETY: protocol method metadata uses static NUL-terminated strings.
+                    let signature = unsafe { CStr::from_ptr(message.signature) };
+                    (
+                        name.to_string_lossy().into_owned(),
+                        signature.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect()
+        };
+        (
+            read(interface.methods, interface.method_count),
+            read(interface.events, interface.event_count),
+        )
+    }
+
+    /// The three session-lock interfaces against the upstream XML vendored under `protocols/`.
+    /// Positional opcodes are the whole risk of hand-written metadata, so the comparison is the
+    /// ordered list, not a set; and the file travels with the repository so the comparison runs
+    /// on every machine rather than only where wayland-protocols happens to be installed.
+    #[test]
+    fn session_lock_protocol_metadata_matches_the_vendored_xml() {
+        const XML: &str = include_str!("../../protocols/ext-session-lock-v1.xml");
+        for (interface, metadata) in [
+            (
+                "ext_session_lock_manager_v1",
+                &EXT_SESSION_LOCK_MANAGER_V1_INTERFACE,
+            ),
+            ("ext_session_lock_v1", &EXT_SESSION_LOCK_V1_INTERFACE),
+            (
+                "ext_session_lock_surface_v1",
+                &EXT_SESSION_LOCK_SURFACE_V1_INTERFACE,
+            ),
+        ] {
+            // SAFETY: interface names are static NUL-terminated protocol strings.
+            let name = unsafe { CStr::from_ptr(metadata.name) };
+            assert_eq!(name.to_bytes(), interface.as_bytes());
+            assert_eq!(metadata.version, 1);
+            assert_eq!(
+                metadata_messages(metadata),
+                protocol_messages(XML, interface),
+                "{interface}"
+            );
+        }
+    }
+
+    /// The tables indexed by the very constants the wrappers send, so the number a wrapper
+    /// marshals is the entry the XML test just proved, not a literal that happens to agree.
+    #[test]
+    fn session_lock_wrappers_send_the_opcodes_the_tables_name() {
+        let (manager, _) = metadata_messages(&EXT_SESSION_LOCK_MANAGER_V1_INTERFACE);
+        let (lock, lock_events) = metadata_messages(&EXT_SESSION_LOCK_V1_INTERFACE);
+        let (surface, surface_events) = metadata_messages(&EXT_SESSION_LOCK_SURFACE_V1_INTERFACE);
+        let at = |messages: &Messages, opcode: u32| messages[opcode as usize].clone();
+        assert_eq!(
+            at(&manager, SESSION_LOCK_MANAGER_DESTROY_OPCODE).0,
+            "destroy"
+        );
+        assert_eq!(
+            at(&manager, SESSION_LOCK_MANAGER_LOCK_OPCODE),
+            ("lock".to_owned(), "n".to_owned())
+        );
+        assert_eq!(at(&lock, SESSION_LOCK_DESTROY_OPCODE).0, "destroy");
+        assert_eq!(
+            at(&lock, SESSION_LOCK_GET_LOCK_SURFACE_OPCODE),
+            ("get_lock_surface".to_owned(), "noo".to_owned())
+        );
+        assert_eq!(
+            at(&lock, SESSION_LOCK_UNLOCK_AND_DESTROY_OPCODE).0,
+            "unlock_and_destroy"
+        );
+        assert_eq!(lock_events[0].0, "locked");
+        assert_eq!(lock_events[1].0, "finished");
+        assert_eq!(
+            at(&surface, SESSION_LOCK_SURFACE_DESTROY_OPCODE).0,
+            "destroy"
+        );
+        assert_eq!(
+            at(&surface, SESSION_LOCK_SURFACE_ACK_CONFIGURE_OPCODE),
+            ("ack_configure".to_owned(), "u".to_owned())
+        );
+        assert_eq!(
+            surface_events[0],
+            ("configure".to_owned(), "uuu".to_owned())
+        );
+    }
+
+    /// A name the XML does not carry is a failure, not a quietly empty comparison.
+    #[test]
+    #[should_panic(expected = "cannot read ext_session_lock_nowhere_v1")]
+    fn an_interface_missing_from_the_vendored_xml_fails_the_check() {
+        protocol_messages(
+            include_str!("../../protocols/ext-session-lock-v1.xml"),
+            "ext_session_lock_nowhere_v1",
+        );
+    }
+
+    /// What the three argument-carrying wrappers put on the wire, slot by slot, the way the
+    /// layer-surface test below does: a wrong order or a filled new_id is a protocol error.
+    #[test]
+    fn session_lock_requests_marshal_their_arguments_in_signature_order() {
+        let surface = std::ptr::NonNull::<wl_surface>::dangling().as_ptr();
+        let output = std::ptr::NonNull::<wl_output>::dangling().as_ptr();
+        let lock_args = session_lock_manager_lock_args();
+        let surface_args = session_lock_get_lock_surface_args(surface, output);
+        let ack_args = session_lock_surface_ack_configure_args(7);
+
+        // SAFETY: every union field read was the one the helper initialised.
+        unsafe {
+            assert!(lock_args[0].o.is_null());
+            assert!(surface_args[0].o.is_null());
+            assert_eq!(surface_args[1].o, surface.cast());
+            assert_eq!(surface_args[2].o, output.cast());
+            assert_eq!(ack_args[0].u, 7);
+        }
     }
 
     #[test]

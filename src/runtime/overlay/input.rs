@@ -230,6 +230,20 @@ impl SessionInput {
         }
     }
 
+    /// The active layout's human name, once a keymap has arrived.
+    #[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
+    pub(crate) fn layout_name(&self) -> Option<String> {
+        self.keyboard.as_ref().and_then(Keyboard::layout_name)
+    }
+
+    /// Whether Caps Lock is engaged, so a password field can warn before a wrong attempt.
+    #[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
+    pub(crate) fn caps_lock_active(&self) -> bool {
+        self.keyboard
+            .as_ref()
+            .is_some_and(Keyboard::caps_lock_active)
+    }
+
     pub(crate) fn keyboard_repeat_info(&mut self, rate: i32, delay: i32) {
         self.repeat = KeyRepeat::from_wayland(rate, delay);
         if self.repeat.is_none() {

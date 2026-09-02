@@ -14,6 +14,11 @@ const MAP_PRIVATE: i32 = 0x02;
 const MAP_FAILED: *mut c_void = (-1_isize) as *mut c_void;
 const XKB_EVDEV_OFFSET: u32 = 8;
 const XKB_STATE_MODS_EFFECTIVE: u32 = 1;
+/// `XKB_STATE_MODS_LOCKED`: a modifier held by its lock rather than by a finger, which is the
+/// state Caps Lock is in when an indicator should say so.
+const XKB_STATE_MODS_LOCKED: u32 = 4;
+/// `XKB_STATE_LAYOUT_EFFECTIVE`: the layout keys currently translate through.
+const XKB_STATE_LAYOUT_EFFECTIVE: u32 = 128;
 const XKB_COMPOSE_COMPILE_NO_FLAGS: u32 = 0;
 const XKB_COMPOSE_STATE_NO_FLAGS: u32 = 0;
 #[cfg(test)]
@@ -100,6 +105,8 @@ unsafe extern "C" {
     ) -> i32;
     fn xkb_state_key_get_one_sym(state: *mut XkbState, key: u32) -> u32;
     fn xkb_state_mod_name_is_active(state: *mut XkbState, name: *const c_char, ty: u32) -> i32;
+    fn xkb_state_serialize_layout(state: *mut XkbState, components: u32) -> u32;
+    fn xkb_keymap_layout_get_name(keymap: *mut XkbKeymap, index: u32) -> *const c_char;
     fn xkb_compose_table_new_from_locale(
         context: *mut XkbContext,
         locale: *const c_char,
@@ -543,6 +550,39 @@ impl Keyboard {
         self.modifier_active(c"Shift")
     }
 
+    /// Whether Caps Lock is engaged: the `Lock` modifier held by its own lock, not by a finger.
+    pub fn caps_lock_active(&self) -> bool {
+        if self.state.is_null() {
+            return false;
+        }
+        // SAFETY: `state` is a live xkb state owned by this Keyboard and the name is a literal.
+        let active = unsafe {
+            xkb_state_mod_name_is_active(self.state, c"Lock".as_ptr(), XKB_STATE_MODS_LOCKED)
+        };
+        active > 0
+    }
+
+    /// The human name of the layout keys currently translate through, as the keymap spells it
+    /// (`English (US)`, `Spanish`). `None` before a keymap arrives or when the keymap names
+    /// nothing, which xkbcommon allows.
+    pub fn layout_name(&self) -> Option<String> {
+        if self.state.is_null() || self.keymap.is_null() {
+            return None;
+        }
+        // SAFETY: `state` is a live xkb state owned by this Keyboard.
+        let index = unsafe { xkb_state_serialize_layout(self.state, XKB_STATE_LAYOUT_EFFECTIVE) };
+        // SAFETY: `keymap` is live and owned by this Keyboard; an out-of-range index answers null.
+        let name = unsafe { xkb_keymap_layout_get_name(self.keymap, index) };
+        if name.is_null() {
+            return None;
+        }
+        // SAFETY: xkbcommon returns a NUL-terminated string owned by the keymap, which outlives
+        // this call because the keymap is only released by `Drop` or `install_keymap`.
+        let name = unsafe { std::ffi::CStr::from_ptr(name) };
+        let name = name.to_string_lossy().trim().to_owned();
+        (!name.is_empty()).then_some(name)
+    }
+
     fn modifier_active(&self, name: &std::ffi::CStr) -> bool {
         // SAFETY: The state is live and `name` is a static NUL-terminated xkb modifier name.
         (unsafe {
@@ -642,6 +682,68 @@ mod tests {
             ComposeAvailability::StateUnavailable.diagnostic(),
             Some("XKB Compose state is unavailable; dead-key and Compose sequences are disabled")
         );
+    }
+
+    /// A keymap that names its one layout, handed over the way `wl_keyboard.keymap` does: as a
+    /// descriptor of that many bytes, whose ownership passes to the keyboard.
+    fn keyboard_with_named_layout(name: &str) -> Keyboard {
+        use std::io::Write;
+        use std::os::fd::IntoRawFd;
+        let text = format!(
+            "xkb_keymap {{\n\
+             xkb_keycodes {{ minimum = 8; maximum = 255; <AD01> = 24; }};\n\
+             xkb_types {{ type \"ONE_LEVEL\" {{ modifiers = none; map[none] = Level1; \
+             level_name[Level1] = \"Any\"; }}; }};\n\
+             xkb_compat {{ }};\n\
+             xkb_symbols {{ name[Group1] = \"{name}\"; key <AD01> {{ [ q ] }}; }};\n\
+             }};\n"
+        );
+        let path = std::env::temp_dir().join(format!(
+            "wayface-keymap-{}-{}",
+            std::process::id(),
+            name.len()
+        ));
+        let mut file = std::fs::File::create(&path).expect("a keymap fixture is written");
+        file.write_all(text.as_bytes())
+            .expect("the fixture is written");
+        file.flush().expect("the fixture is flushed");
+        let file = std::fs::File::open(&path).expect("the fixture reopens");
+        let _ = std::fs::remove_file(&path);
+        let mut keyboard = Keyboard::new().expect("xkbcommon starts");
+        let size = u32::try_from(text.len()).expect("a short keymap");
+        keyboard
+            .install_keymap(WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, file.into_raw_fd(), size)
+            .expect("the fixture keymap compiles");
+        keyboard
+    }
+
+    #[test]
+    fn before_a_keymap_there_is_no_layout_and_no_caps_lock() {
+        let keyboard = Keyboard::new().expect("xkbcommon starts");
+        assert_eq!(keyboard.layout_name(), None);
+        assert!(!keyboard.caps_lock_active());
+    }
+
+    #[test]
+    fn the_layout_name_is_the_keymaps_own() {
+        let keyboard = keyboard_with_named_layout("English (US)");
+        assert_eq!(keyboard.layout_name().as_deref(), Some("English (US)"));
+    }
+
+    /// Caps Lock is the `Lock` modifier held by its lock, not by a finger: the depressed mask
+    /// does not light the indicator, the locked mask does.
+    #[test]
+    fn caps_lock_is_the_lock_modifier_locked_and_not_merely_pressed() {
+        let mut keyboard = keyboard_with_named_layout("Spanish");
+        // `Lock` is the second real modifier in every keymap xkbcommon compiles: bit 1.
+        const LOCK_MASK: u32 = 1 << 1;
+        assert!(!keyboard.caps_lock_active());
+        keyboard.update_modifiers(LOCK_MASK, 0, 0, 0);
+        assert!(!keyboard.caps_lock_active());
+        keyboard.update_modifiers(0, 0, LOCK_MASK, 0);
+        assert!(keyboard.caps_lock_active());
+        keyboard.update_modifiers(0, 0, 0, 0);
+        assert!(!keyboard.caps_lock_active());
     }
 
     #[test]
