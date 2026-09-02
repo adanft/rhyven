@@ -18,14 +18,14 @@ use std::ffi::c_void;
 ///
 /// The invariant is that the two agree: a proxy is present exactly when a name is. Nothing here
 /// can be set independently, which is what the ten hand-written pairs could not promise.
-pub(super) struct Bound<T> {
+pub(crate) struct Bound<T> {
     proxy: *mut T,
     name: Option<u32>,
 }
 
 impl<T> Bound<T> {
     /// Nothing bound yet.
-    pub(super) const fn absent() -> Self {
+    pub(crate) const fn absent() -> Self {
         Self {
             proxy: std::ptr::null_mut(),
             name: None,
@@ -37,7 +37,7 @@ impl<T> Bound<T> {
     /// The null check is the point. A bind can fail — a compositor may advertise a global it
     /// cannot serve — and a name kept for a proxy that never arrived is a name that will match a
     /// later removal and run a teardown for something that was never set up.
-    pub(super) fn bind(&mut self, proxy: *mut T, name: u32) {
+    pub(crate) fn bind(&mut self, proxy: *mut T, name: u32) {
         if proxy.is_null() {
             return;
         }
@@ -52,7 +52,7 @@ impl<T> Bound<T> {
     /// path, so it says so here rather than by assigning to a field the way it used to — which is
     /// what let the same state happen in production by accident.
     #[cfg(test)]
-    pub(super) fn claimed(name: u32) -> Self {
+    pub(crate) fn claimed(name: u32) -> Self {
         Self {
             proxy: std::ptr::null_mut(),
             name: Some(name),
@@ -60,18 +60,18 @@ impl<T> Bound<T> {
     }
 
     /// Whether this is the global the registry has just removed.
-    pub(super) fn is(&self, name: u32) -> bool {
+    pub(crate) fn is(&self, name: u32) -> bool {
         self.name == Some(name)
     }
 
     /// Whether anything is bound.
-    pub(super) fn is_bound(&self) -> bool {
+    pub(crate) fn is_bound(&self) -> bool {
         !self.proxy.is_null()
     }
 
     /// The proxy, for a protocol call. Null when nothing is bound, which every caller already
     /// checks for because a global this session can run without may simply not be there.
-    pub(super) fn proxy(&self) -> *mut T {
+    pub(crate) fn proxy(&self) -> *mut T {
         self.proxy
     }
 
@@ -80,13 +80,13 @@ impl<T> Bound<T> {
     ///
     /// Both or neither: leaving the name behind is what let a reused registry name match a global
     /// this session had already released.
-    pub(super) fn release(&mut self) -> *mut T {
+    pub(crate) fn release(&mut self) -> *mut T {
         self.name = None;
         std::mem::replace(&mut self.proxy, std::ptr::null_mut())
     }
 
     /// The proxy as an untyped pointer, for the destroy calls that take one.
-    pub(super) fn release_raw(&mut self) -> *mut c_void {
+    pub(crate) fn release_raw(&mut self) -> *mut c_void {
         self.release().cast()
     }
 }

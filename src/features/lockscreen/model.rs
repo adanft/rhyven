@@ -37,10 +37,6 @@ pub(crate) enum Phase {
 /// Everything that can reach the model, from the compositor, the keyboard, the clock and the
 /// checker alike.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "constructed by the lock session, the next work unit"
-)]
 pub(crate) enum Event {
     /// The compositor covered every output.
     Locked,
@@ -98,7 +94,6 @@ impl Lockscreen {
     /// A lock screen for `user`, before the compositor has covered anything. `None` when the
     /// process cannot map the page the password lives in — a lock that would keep the password
     /// in ordinary memory is not one this shell shows.
-    #[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
     pub(crate) fn new(
         user: impl Into<String>,
         avatar: Option<PathBuf>,
@@ -121,7 +116,6 @@ impl Lockscreen {
     }
 
     /// Applies one event and says what to do about it.
-    #[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
     pub(crate) fn handle(&mut self, event: Event) -> Effect {
         match event {
             Event::Locked => {
@@ -184,7 +178,6 @@ impl Lockscreen {
     }
 
     /// The session asked the checker; the answer will carry `generation`.
-    #[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
     pub(crate) fn submitted(&mut self, generation: Generation) {
         if self.phase == Phase::Locked {
             self.phase = Phase::Checking(generation);
@@ -256,8 +249,29 @@ impl Lockscreen {
         self.phase
     }
 
+    /// Replaces the name and portrait with better ones once they are known.
+    ///
+    /// The lock screen is built from what costs nothing to read, so that covering the screen
+    /// never waits on a service, and the account's own name and picture arrive afterwards. An
+    /// absent or empty answer changes nothing: the local name is already a real one, and taking
+    /// a worse answer over it would be a step backwards.
+    pub(crate) fn decorate(&mut self, name: Option<String>, avatar: Option<PathBuf>) -> bool {
+        let mut changed = false;
+        if let Some(name) = name
+            && !name.is_empty()
+            && name != self.user
+        {
+            self.user = name;
+            changed = true;
+        }
+        if avatar.is_some() && avatar != self.avatar {
+            self.avatar = avatar;
+            changed = true;
+        }
+        changed
+    }
+
     /// The bytes to ask about. Only the session reads this, and only to hand it to the checker.
-    #[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
     pub(crate) fn password(&self) -> &Secret {
         &self.password
     }
@@ -299,7 +313,6 @@ impl Lockscreen {
         self.wallpaper.as_deref()
     }
 
-    #[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
     pub(crate) fn checker_lost(&self) -> bool {
         self.checker_lost
     }
@@ -360,6 +373,27 @@ mod tests {
         model.submitted(generation);
         assert_eq!(model.phase(), Phase::Checking(generation));
         generation
+    }
+
+    #[test]
+    fn a_later_reading_replaces_the_local_name_and_adds_the_portrait_but_never_undoes_them() {
+        let mut model = locked();
+        assert_eq!(model.user(), "cachy");
+        assert!(model.avatar().is_none());
+
+        // What the account service knows, once the screen is already covered.
+        let face = std::path::PathBuf::from("/home/cachy/.face");
+        assert!(model.decorate(Some("Cachy Dev".into()), Some(face.clone())));
+        assert_eq!(model.user(), "Cachy Dev");
+        assert_eq!(model.avatar(), Some(face.as_path()));
+
+        // A service that answered with nothing, or with the same thing, changes nothing — and
+        // must not take the name already on screen away to say so.
+        assert!(!model.decorate(None, None));
+        assert!(!model.decorate(Some(String::new()), None));
+        assert!(!model.decorate(Some("Cachy Dev".into()), Some(face.clone())));
+        assert_eq!(model.user(), "Cachy Dev");
+        assert_eq!(model.avatar(), Some(face.as_path()));
     }
 
     #[test]

@@ -28,8 +28,6 @@
 //! the header the library ships, because a wrong `PAM_PROMPT_ECHO_OFF` is a conversation that
 //! hands the password to a prompt asking for something else.
 
-#![allow(dead_code, reason = "consumed by the lock session, a later work unit")]
-
 use super::descriptor::{CLOEXEC, set_nonblocking};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
@@ -77,6 +75,13 @@ const PAM_USER_UNKNOWN: c_int = 10;
 const PAM_MAXTRIES: c_int = 11;
 const PAM_CONV_ERR: c_int = 19;
 const PAM_PROMPT_ECHO_OFF: c_int = 1;
+/// The prompt that shows what is typed, which is why the conversation refuses to answer it with
+/// the password. Named here because the refusal has to recognise it, and because the test below
+/// pins every number in this block against the header libpam installs.
+#[allow(
+    dead_code,
+    reason = "the value the conversation refuses, pinned by the ABI test"
+)]
 const PAM_PROMPT_ECHO_ON: c_int = 2;
 const PAM_ERROR_MSG: c_int = 3;
 const PAM_TEXT_INFO: c_int = 4;
@@ -325,6 +330,10 @@ impl Secret {
         self.len
     }
 
+    #[allow(
+        dead_code,
+        reason = "the companion `len` requires; read by the model's own tests"
+    )]
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
     }

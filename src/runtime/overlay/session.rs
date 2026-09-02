@@ -1685,7 +1685,7 @@ fn icon_bitmap_key(desktop_entry: &str, icon_name: &str, width: f32, height: f32
     }
 }
 
-fn physical_text(entries: &[OverlayText], scale: f32) -> Vec<Text<'_>> {
+pub(crate) fn physical_text(entries: &[OverlayText], scale: f32) -> Vec<Text<'_>> {
     entries
         .iter()
         .map(|entry| {
@@ -1776,7 +1776,7 @@ fn physical_clipped_icon_glyphs(
         .collect()
 }
 
-fn physical_images(entries: &[OverlayImage], scale: f32) -> Vec<RenderImage<'_>> {
+pub(crate) fn physical_images(entries: &[OverlayImage], scale: f32) -> Vec<RenderImage<'_>> {
     entries
         .iter()
         .map(|image| RenderImage {

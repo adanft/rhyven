@@ -2,6 +2,7 @@ pub(crate) mod bar;
 pub(crate) mod icon_cache;
 pub(crate) mod input_timing;
 pub(crate) mod layer_surface;
+pub(crate) mod lock;
 pub(crate) mod overlay;
 pub(crate) mod paced_timer;
 pub(crate) mod resident;

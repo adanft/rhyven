@@ -69,7 +69,6 @@ impl Colors {
 }
 
 /// Draws the lock screen for one output.
-#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
 pub(crate) fn scene(model: &Lockscreen, layout: &Layout, theme: &Theme) -> OverlayScene {
     let colors = Colors::resolve(&theme.palette);
     let mut scene = OverlayScene::default();

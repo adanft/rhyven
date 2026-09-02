@@ -444,7 +444,6 @@ pub static EXT_SESSION_LOCK_SURFACE_V1_INTERFACE: wl_interface = wl_interface {
 ///
 /// # Safety
 /// `registry` must be a live registry and `name` a global it announced with this interface.
-#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
 pub unsafe fn session_lock_manager_bind(
     registry: *mut wl_registry,
     name: u32,
@@ -465,7 +464,6 @@ pub unsafe fn session_lock_manager_bind(
 ///
 /// # Safety
 /// `manager` must be a live session-lock manager owned by this client.
-#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
 pub unsafe fn session_lock_manager_lock(
     manager: *mut ext_session_lock_manager_v1,
 ) -> *mut ext_session_lock_v1 {
@@ -488,7 +486,6 @@ fn session_lock_manager_lock_args() -> [wl_argument; 1] {
 ///
 /// # Safety
 /// `manager` must be null or a live session-lock manager owned by this client.
-#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
 pub unsafe fn session_lock_manager_destroy(manager: *mut ext_session_lock_manager_v1) {
     if !manager.is_null() {
         // SAFETY: the opcode names `destroy` in the manager interface.
@@ -500,7 +497,6 @@ pub unsafe fn session_lock_manager_destroy(manager: *mut ext_session_lock_manage
 ///
 /// # Safety
 /// All three proxies must be live and owned by this client, and `surface` must have no role.
-#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
 pub unsafe fn session_lock_get_lock_surface(
     lock: *mut ext_session_lock_v1,
     surface: *mut wl_surface,
@@ -533,7 +529,6 @@ fn session_lock_get_lock_surface_args(
 ///
 /// # Safety
 /// `lock` must be a live, locked session lock owned by this client.
-#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
 pub unsafe fn session_lock_unlock_and_destroy(lock: *mut ext_session_lock_v1) {
     // SAFETY: the opcode names `unlock_and_destroy` in the lock interface.
     unsafe { marshal_destroy(lock.cast(), SESSION_LOCK_UNLOCK_AND_DESTROY_OPCODE, 1) };
@@ -543,7 +538,6 @@ pub unsafe fn session_lock_unlock_and_destroy(lock: *mut ext_session_lock_v1) {
 ///
 /// # Safety
 /// `lock` must be null or a live, not yet locked session lock owned by this client.
-#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
 pub unsafe fn session_lock_destroy(lock: *mut ext_session_lock_v1) {
     if !lock.is_null() {
         // SAFETY: the opcode names `destroy` in the lock interface.
@@ -555,7 +549,6 @@ pub unsafe fn session_lock_destroy(lock: *mut ext_session_lock_v1) {
 ///
 /// # Safety
 /// `surface` must be a live lock surface owned by this client.
-#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
 pub unsafe fn session_lock_surface_ack_configure(
     surface: *mut ext_session_lock_surface_v1,
     serial: u32,
@@ -579,7 +572,6 @@ fn session_lock_surface_ack_configure_args(serial: u32) -> [wl_argument; 1] {
 ///
 /// # Safety
 /// `surface` must be null or a live lock surface owned by this client.
-#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
 pub unsafe fn session_lock_surface_destroy(surface: *mut ext_session_lock_surface_v1) {
     if !surface.is_null() {
         // SAFETY: the opcode names `destroy` in the lock-surface interface.
@@ -588,13 +580,11 @@ pub unsafe fn session_lock_surface_destroy(surface: *mut ext_session_lock_surfac
 }
 
 #[repr(C)]
-#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
 pub struct SessionLockListener {
     pub locked: unsafe extern "C" fn(*mut c_void, *mut ext_session_lock_v1),
     pub finished: unsafe extern "C" fn(*mut c_void, *mut ext_session_lock_v1),
 }
 #[repr(C)]
-#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
 pub struct SessionLockSurfaceListener {
     pub configure:
         unsafe extern "C" fn(*mut c_void, *mut ext_session_lock_surface_v1, u32, u32, u32),

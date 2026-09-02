@@ -69,6 +69,14 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        cli::Command::Lock => {
+            // Not through `run_overlay`: a lock is not an overlay and must not be dismissible by
+            // a second invocation, so it guards itself and never gives its slot away.
+            if let Err(error) = runtime::lock::run() {
+                eprintln!("wayface: {error}");
+                std::process::exit(1);
+            }
+        }
         cli::Command::TrayMenu {
             service,
             path,

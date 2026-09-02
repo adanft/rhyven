@@ -101,7 +101,6 @@ pub(crate) struct Layout {
 
 impl Layout {
     /// Places everything for an output `width` by `height` logical pixels.
-    #[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
     pub(crate) fn for_surface(width: i32, height: i32) -> Self {
         let width = width.max(0) as f32;
         let height = height.max(0) as f32;

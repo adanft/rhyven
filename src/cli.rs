@@ -1,7 +1,7 @@
 use crate::features::controlcenter::model::Quick;
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage: wayface [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  controlcenter [X] [CARD]  Show quick controls, centred on screen x X. CARD opens\n                        compact on one of sound, microphone, wifi, ethernet,\n                        bluetooth, brightness\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
+pub(crate) const USAGE: &str = "Usage: wayface [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  lock                  Cover the session until the password opens it\n  controlcenter [X] [CARD]  Show quick controls, centred on screen x X. CARD opens\n                        compact on one of sound, microphone, wifi, ethernet,\n                        bluetooth, brightness\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -11,6 +11,9 @@ pub(crate) enum Command {
     Screenshot,
     Wallpaper,
     PowerMenu,
+    /// Cover every output until the account's password is typed. One process per lock, living
+    /// for as long as the screen is covered.
+    Lock,
     /// A tray item's menu, addressed by the bus name and object path the bar already resolved.
     TrayMenu {
         service: String,
@@ -108,6 +111,7 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         [command] if command == "screenshot" => Ok(Command::Screenshot),
         [command] if command == "wallpaper" => Ok(Command::Wallpaper),
         [command] if command == "powermenu" => Ok(Command::PowerMenu),
+        [command] if command == "lock" => Ok(Command::Lock),
         // Two arguments, and both required: a menu addressed to half an item would ask a bus name
         // about an object it never exported.
         [command, service, path] if command == "traymenu" => Ok(Command::TrayMenu {
@@ -185,7 +189,7 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         [command, ..]
             if matches!(
                 command.as_str(),
-                "notifications" | "launcher" | "screenshot" | "wallpaper"
+                "notifications" | "launcher" | "screenshot" | "wallpaper" | "lock"
             ) =>
         {
             Err(ParseError::UnexpectedArguments(command.clone()))
@@ -290,6 +294,7 @@ mod tests {
     #[test]
     fn launcher_command_selects_the_launcher() {
         assert_eq!(parse(["launcher".into()]), Ok(Command::Launcher));
+        assert_eq!(parse(["lock".into()]), Ok(Command::Lock));
     }
 
     #[test]

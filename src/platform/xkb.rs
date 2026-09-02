@@ -41,6 +41,10 @@ const XKB_KEY_TAB: u32 = 0xff09;
 /// What Shift+Tab arrives as under XKB: its own keysym, not Tab with a modifier.
 const XKB_KEY_ISO_LEFT_TAB: u32 = 0xfe20;
 const XKB_KEY_RETURN: u32 = 0xff0d;
+/// The keypad's own Return. A separate keysym from the main one, and every key that means
+/// "go" has to name both or the numeric keypad quietly stops working — which is what a
+/// password field typed one-handed would run into first.
+const XKB_KEY_KP_ENTER: u32 = 0xff8d;
 const XKB_KEY_A: u32 = 0x0061;
 const XKB_KEY_A_UPPER: u32 = 0x0041;
 const XKB_KEY_C: u32 = 0x0063;
@@ -465,7 +469,7 @@ impl Keyboard {
             XKB_KEY_DOWN => Some(KeyAction::Down),
             XKB_KEY_HOME => Some(KeyAction::Home { extend: shift }),
             XKB_KEY_END => Some(KeyAction::End { extend: shift }),
-            XKB_KEY_RETURN => Some(KeyAction::Activate),
+            XKB_KEY_RETURN | XKB_KEY_KP_ENTER => Some(KeyAction::Activate),
             XKB_KEY_A | XKB_KEY_A_UPPER if control => Some(KeyAction::SelectAll),
             XKB_KEY_C | XKB_KEY_C_UPPER if control => Some(KeyAction::Copy),
             XKB_KEY_X | XKB_KEY_X_UPPER if control => Some(KeyAction::Cut),
@@ -691,11 +695,13 @@ mod tests {
         use std::os::fd::IntoRawFd;
         let text = format!(
             "xkb_keymap {{\n\
-             xkb_keycodes {{ minimum = 8; maximum = 255; <AD01> = 24; }};\n\
+             xkb_keycodes {{ minimum = 8; maximum = 255; <AD01> = 24; <RTRN> = 36; \
+             <KPEN> = 104; }};\n\
              xkb_types {{ type \"ONE_LEVEL\" {{ modifiers = none; map[none] = Level1; \
              level_name[Level1] = \"Any\"; }}; }};\n\
              xkb_compat {{ }};\n\
-             xkb_symbols {{ name[Group1] = \"{name}\"; key <AD01> {{ [ q ] }}; }};\n\
+             xkb_symbols {{ name[Group1] = \"{name}\"; key <AD01> {{ [ q ] }}; \
+             key <RTRN> {{ [ Return ] }}; key <KPEN> {{ [ KP_Enter ] }}; }};\n\
              }};\n"
         );
         let path = std::env::temp_dir().join(format!(
@@ -744,6 +750,25 @@ mod tests {
         assert!(keyboard.caps_lock_active());
         keyboard.update_modifiers(0, 0, 0, 0);
         assert!(!keyboard.caps_lock_active());
+    }
+
+    /// Both Returns act. They are separate keysyms, so a mapping that names only the main one
+    /// leaves the keypad's Enter doing nothing at all — no action and no text.
+    #[test]
+    fn both_the_main_and_the_keypad_return_activate() {
+        let mut keyboard = keyboard_with_named_layout("English (US)");
+        // The evdev codes behind the fixture's two keycodes, which carry xkbcommon's offset.
+        const RETURN: u32 = 36 - XKB_EVDEV_OFFSET;
+        const KEYPAD_ENTER: u32 = 104 - XKB_EVDEV_OFFSET;
+
+        assert_eq!(
+            keyboard.input_for_key(RETURN),
+            Some(KeyInput::Action(KeyAction::Activate))
+        );
+        assert_eq!(
+            keyboard.input_for_key(KEYPAD_ENTER),
+            Some(KeyInput::Action(KeyAction::Activate))
+        );
     }
 
     #[test]

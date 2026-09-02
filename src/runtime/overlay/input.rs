@@ -231,13 +231,11 @@ impl SessionInput {
     }
 
     /// The active layout's human name, once a keymap has arrived.
-    #[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
     pub(crate) fn layout_name(&self) -> Option<String> {
         self.keyboard.as_ref().and_then(Keyboard::layout_name)
     }
 
     /// Whether Caps Lock is engaged, so a password field can warn before a wrong attempt.
-    #[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
     pub(crate) fn caps_lock_active(&self) -> bool {
         self.keyboard
             .as_ref()

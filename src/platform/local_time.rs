@@ -117,7 +117,6 @@ pub(crate) fn local_time(unix_seconds: u64) -> Option<LocalTime> {
 /// lock screen has the whole output and can afford the words. Only `LC_TIME` is switched to
 /// the environment's locale, and once: `LC_ALL` would drag `LC_NUMERIC` along and change how
 /// every float in the process parses.
-#[allow(dead_code, reason = "consumed by the lock session, the next work unit")]
 pub(crate) fn long_date(unix_seconds: u64) -> Option<String> {
     static LOCALE: Once = Once::new();
     // SAFETY: setlocale takes a category and a NUL-terminated literal; an empty string asks
