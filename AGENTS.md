@@ -5,7 +5,7 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
 ## Project constraints
 
 - Write Rust 2024 without third-party Rust crates.
-- System libraries are allowed through explicit FFI: `wayland-client`, `wayland-egl`, `EGL`, `GLESv2`, `Fontconfig`, `FreeType`, `Pango`, `PangoCairo`, `xkbcommon`, `glib-2.0`, `gio-2.0`, `gobject-2.0`, `librsvg-2.0`, `cairo`, `libpng`, `libjpeg`, and `libwebp`. GLib/GIO provide schema-safe icon-theme policy access; `src/platform/font.rs` owns Fontconfig/FreeType/Pango/PangoCairo and text-specific Cairo FFI; `src/platform/cairo.rs` owns shared Cairo image-surface and context ABI details; librsvg/Cairo, libpng, libjpeg, and libwebp only perform bounded local image decoding.
+- System libraries are allowed through explicit FFI: `wayland-client`, `wayland-egl`, `EGL`, `GLESv2`, `Fontconfig`, `FreeType`, `Pango`, `PangoCairo`, `xkbcommon`, `glib-2.0`, `gio-2.0`, `gobject-2.0`, `librsvg-2.0`, `cairo`, `libpng`, `libjpeg`, `libwebp`, and `libpam` (`pam`). GLib/GIO provide schema-safe icon-theme policy access; `src/platform/font.rs` owns Fontconfig/FreeType/Pango/PangoCairo and text-specific Cairo FFI; `src/platform/cairo.rs` owns shared Cairo image-surface and context ABI details; librsvg/Cairo, libpng, libjpeg, and libwebp only perform bounded local image decoding; `src/platform/pam.rs` owns the libpam ABI, and authentication runs in a child forked before the Wayland connection exists, so the rendering process never runs a PAM module. `pam/wayface` is the stack that child asks, installed to `/etc/pam.d/wayface`; where it is absent the child asks `login` and the shell logs the fallback.
 - `zwlr_layer_shell_v1` is required for the launcher. Report a clear unsupported error when it is absent; do not pretend that `xdg_toplevel` is equivalent.
 - Keep the initial architecture proportional. Do not add a toolkit, ECS, Tokio, plugins, or a scene graph until a concrete feature needs one.
 
@@ -30,6 +30,10 @@ Wayface is a session-scoped Wayland shell client for an existing compositor. It 
   pixel bytes arrive bounded to the rows Cairo allocated; no consumer destroys a Cairo object by
   hand or rebuilds a slice from a pointer and a stride.
 - `src/platform/xkb.rs`: the only module that knows the xkbcommon C ABI details.
+- `src/platform/pam.rs`: the only module that knows the libpam C ABI, and the only one that
+  forks. The checker child is spawned before this process connects to Wayland, fed one password
+  at a time through a pipe, and answers accepted, rejected or failed; the password on this side
+  lives in a `Secret`, one locked page zeroed by hand, and never in a `String`.
 - `src/platform/descriptor.rs`: the only module that spells `open(2)`'s flags, and the only one
   that makes a descriptor it was handed non-blocking. `eventfd`, `timerfd_create`, `inotify_init1`
   and `socket` each document the two creation flags under their own prefix, and `openat2` takes the
