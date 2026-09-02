@@ -14,6 +14,7 @@ use crate::render::Renderer;
 use crate::runtime::overlay::pacing::RenderPacing;
 use crate::runtime::surface_scale::SurfaceScale;
 use std::ptr;
+use std::time::Duration;
 
 /// Whether a lock surface has been told its size yet.
 ///
@@ -62,6 +63,14 @@ pub(super) struct LockOutput {
     pub(super) pacing: RenderPacing,
     pub(super) renderer: Option<Renderer>,
     pub(super) frame_callback: *mut wl_callback,
+    /// When the outstanding frame callback was asked for, on the session's own clock. Kept so a
+    /// callback that is never answered can be given up on: the compositor drops one when it
+    /// blanks an output, and nothing else would ever hand this screen back its eligibility.
+    pub(super) frame_since: Option<Duration>,
+    /// Whether a frame callback has already been given up on with nothing new to show since.
+    /// A blanked output is not paced at all, so the frame asked for by the recovery goes
+    /// unanswered too; without this the recovery would fire every deadline until the screen woke.
+    pub(super) stalled: bool,
     /// Whether frames are still attempted for this output. Cleared when one fails, so a screen
     /// this shell cannot draw on costs that screen and not the lock; set again by the next
     /// configure, which is the compositor saying this output is worth another try.
@@ -89,6 +98,8 @@ impl LockOutput {
             pacing: RenderPacing::default(),
             renderer: None,
             frame_callback: ptr::null_mut(),
+            frame_since: None,
+            stalled: false,
             drawable: true,
         }
     }
@@ -103,6 +114,42 @@ impl LockOutput {
         self.described && !self.has_surface()
     }
 
+    /// Records the frame callback this output has just asked for, and the moment it asked.
+    pub(super) fn frame_submitted(&mut self, callback: *mut wl_callback, now: Duration) {
+        self.frame_callback = callback;
+        self.frame_since = Some(now);
+        self.pacing.mark_frame_submitted();
+    }
+
+    /// Records that the callback was answered, which is what earns the next frame.
+    pub(super) fn frame_answered(&mut self) {
+        self.frame_callback = ptr::null_mut();
+        self.frame_since = None;
+        // Pacing resumed, so the next silence is a new one.
+        self.stalled = false;
+        self.pacing.accept_frame_completion();
+    }
+
+    /// Stops believing in a frame callback that was never answered, handing it back to destroy.
+    ///
+    /// The work is kept, unlike [`Self::stop_drawing`]: nothing failed here and the screen still
+    /// wants the frame it was denied, so the pacing is released and the surface marked dirty
+    /// again in one move rather than left clean for a redraw that has no reason to come.
+    pub(super) fn give_up_on_frame(&mut self) -> *mut wl_callback {
+        self.frame_since = None;
+        self.stalled = true;
+        self.pacing.reset();
+        self.pacing.mark_dirty();
+        std::mem::replace(&mut self.frame_callback, ptr::null_mut())
+    }
+
+    /// Marks this output as having something new to show, which is what earns a stalled screen
+    /// another attempt. Dirt from a recovery is not new content and deliberately does not.
+    pub(super) fn content_changed(&mut self) {
+        self.stalled = false;
+        self.pacing.mark_dirty();
+    }
+
     /// Takes this output out of the drawing set, handing back the frame callback to destroy.
     ///
     /// The pacing is released with it. A render that failed committed no buffer, so the callback
@@ -111,13 +158,19 @@ impl LockOutput {
     pub(super) fn stop_drawing(&mut self) -> *mut wl_callback {
         self.drawable = false;
         self.renderer = None;
+        self.frame_since = None;
         self.pacing.reset();
         std::mem::replace(&mut self.frame_callback, ptr::null_mut())
     }
 
     /// Whether a frame may be drawn for this output now.
+    ///
+    /// The surface is asked about first because an output can outlive it: a removed output has
+    /// its surface destroyed before the output itself, and the roundtrip in that teardown can
+    /// dispatch a scale event that asks this same question on the way past.
     pub(super) fn can_render(&self) -> bool {
-        self.drawable
+        !self.surface.is_null()
+            && self.drawable
             && self.attach.can_attach_buffer()
             && self.pacing.can_render(self.width, self.height)
     }
@@ -127,9 +180,14 @@ impl LockOutput {
 mod tests {
     use super::{Attach, LockOutput};
     use std::ptr;
+    use std::time::Duration;
 
+    /// An output as it stands once it has been given a surface, which is the only state any of
+    /// the drawing questions are asked in.
     fn output(name: u32) -> LockOutput {
-        LockOutput::new(name, ptr::dangling_mut())
+        let mut output = LockOutput::new(name, ptr::dangling_mut());
+        output.surface = ptr::dangling_mut();
+        output
     }
 
     #[test]
@@ -178,6 +236,98 @@ mod tests {
     }
 
     #[test]
+    fn an_output_whose_surface_has_gone_is_not_drawn_on() {
+        let mut output = output(9);
+        output.width = 1920;
+        output.height = 1080;
+        output.attach.acknowledge_configure();
+        output.pacing.mark_dirty();
+        assert!(output.can_render());
+
+        // Everything else still says yes — the size, the configure, the pacing — which is why
+        // the surface has to be asked at all.
+        output.surface = ptr::null_mut();
+        assert!(!output.can_render());
+    }
+
+    /// A callback the compositor never answers is given up on, and the frame it was denied is
+    /// still owed: the pacing opens and the surface is dirty again in the same move.
+    #[test]
+    fn a_frame_callback_that_is_given_up_on_leaves_the_screen_wanting_its_frame() {
+        let mut output = output(4);
+        output.width = 1920;
+        output.height = 1080;
+        output.attach.acknowledge_configure();
+        output.pacing.mark_dirty();
+        output.frame_submitted(ptr::dangling_mut(), Duration::from_secs(3));
+        assert!(!output.can_render());
+        assert_eq!(output.frame_since, Some(Duration::from_secs(3)));
+
+        assert!(!output.give_up_on_frame().is_null());
+
+        assert_eq!(output.frame_since, None);
+        assert!(output.frame_callback.is_null());
+        assert!(output.can_render(), "the denied frame is still owed");
+        // Unlike a failed render, nothing here doubts the screen.
+        assert!(output.drawable);
+        // But the silence is remembered, so the attempt is not repeated for it.
+        assert!(output.stalled);
+    }
+
+    /// What lifts a stall: something new to show, or the compositor pacing the screen again.
+    /// The recovery's own dirt is neither, which is what keeps a blanked output from being
+    /// redrawn once a second for as long as it stays dark.
+    #[test]
+    fn only_new_content_or_a_paced_frame_earns_a_stalled_screen_another_attempt() {
+        let mut output = output(6);
+        output.width = 1920;
+        output.height = 1080;
+        output.attach.acknowledge_configure();
+        output.pacing.mark_dirty();
+
+        output.frame_submitted(ptr::dangling_mut(), Duration::from_secs(1));
+        output.give_up_on_frame();
+        assert!(output.stalled);
+
+        // The frame that recovery asked for goes unanswered too, and marks nothing new.
+        output.frame_submitted(ptr::dangling_mut(), Duration::from_secs(2));
+        output.give_up_on_frame();
+        assert!(output.stalled, "still the same silence");
+
+        // A key, a configure or the turn of the minute does mark something new.
+        output.content_changed();
+        assert!(!output.stalled);
+        assert!(output.can_render());
+
+        // As does the compositor answering again, which is pacing resumed.
+        output.frame_submitted(ptr::dangling_mut(), Duration::from_secs(3));
+        output.give_up_on_frame();
+        assert!(output.stalled);
+        output.frame_submitted(ptr::dangling_mut(), Duration::from_secs(4));
+        output.frame_answered();
+        assert!(!output.stalled);
+    }
+
+    #[test]
+    fn an_answered_frame_callback_earns_the_next_one() {
+        let mut output = output(5);
+        output.width = 1920;
+        output.height = 1080;
+        output.attach.acknowledge_configure();
+        output.pacing.mark_dirty();
+        output.frame_submitted(ptr::dangling_mut(), Duration::from_secs(1));
+
+        output.frame_answered();
+
+        assert_eq!(
+            output.frame_since, None,
+            "nothing is outstanding to give up"
+        );
+        assert!(output.frame_callback.is_null());
+        assert!(output.can_render());
+    }
+
+    #[test]
     fn an_output_that_failed_a_frame_draws_again_after_the_next_configure() {
         let mut output = output(3);
         output.width = 1920;
@@ -186,8 +336,7 @@ mod tests {
         output.pacing.mark_dirty();
         // The render path asks for its callback before it draws, so a frame that fails leaves
         // one outstanding that no commit will ever answer.
-        output.frame_callback = ptr::dangling_mut();
-        output.pacing.mark_frame_submitted();
+        output.frame_submitted(ptr::dangling_mut(), Duration::from_secs(2));
 
         assert!(!output.stop_drawing().is_null());
         assert!(!output.can_render());

@@ -106,6 +106,33 @@ fn hold_for_existing(covered: bool, can_still_answer: bool) -> Option<WaitEnd> {
     }
 }
 
+/// What the session's locked hint should say once a lock screen has ended.
+///
+/// Under `ext-session-lock-v1` a compositor keeps the session locked when the lock client
+/// disappears without unlocking, so the screen a failed lock leaves behind is still covered —
+/// just with nothing on it to type into. Telling logind the session is open then is a lie the
+/// rest of the system acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AfterLock {
+    /// The session is open: either the password was accepted, or nothing was ever covered.
+    Opened,
+    /// The screen is still covered and there is no prompt on it. Only a TTY gets back in.
+    Stranded,
+}
+
+/// Which of the two a lock screen's ending was.
+///
+/// Deliberately not a respawn: a lock screen that failed once is likely to fail again, and a
+/// crash loop in front of a covered screen is worse than a covered screen, because each attempt
+/// takes the compositor's fallback away and gives it back.
+pub(super) fn after_lock(unlocked: bool, covered: bool) -> AfterLock {
+    match (unlocked, covered) {
+        (true, _) => AfterLock::Opened,
+        (false, true) => AfterLock::Stranded,
+        (false, false) => AfterLock::Opened,
+    }
+}
+
 /// A lock screen this process started.
 pub(super) struct LockChild {
     process: RunningProcess,
@@ -173,6 +200,11 @@ impl LockChild {
     /// Whether something is still waiting to hear that the screen is covered.
     pub(super) fn waiting(&self) -> bool {
         self.waiting_since.is_some()
+    }
+
+    /// Whether this lock screen ever reported the screen covered.
+    pub(super) fn covered(&self) -> bool {
+        self.covered
     }
 
     /// How long the current wait has left, for the poll timeout to sleep no further than.
@@ -253,6 +285,18 @@ impl LockChild {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hint may only be cleared for a session that is actually open. A lock screen that
+    /// died with the screen covered leaves it covered, and saying otherwise sends the rest of
+    /// the session off on a desktop nobody can reach.
+    #[test]
+    fn only_a_session_that_is_really_open_is_reported_open() {
+        assert_eq!(after_lock(true, true), AfterLock::Opened);
+        // Never covered anything, so there is nothing to strand: this is a lock that failed on
+        // its way up, and the desktop was in view the whole time.
+        assert_eq!(after_lock(false, false), AfterLock::Opened);
+        assert_eq!(after_lock(false, true), AfterLock::Stranded);
+    }
 
     #[test]
     fn a_second_request_while_a_lock_is_up_starts_nothing() {

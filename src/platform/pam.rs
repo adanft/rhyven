@@ -987,22 +987,10 @@ mod tests {
 
     const HEADER: &str = "/usr/include/security/_pam_types.h";
 
-    /// The header's own numbers, copied for a host that has no header to read. Held so that
-    /// a host with the header proves the copy, and a host without still proves the code.
-    const VENDORED: [(&str, c_int); 12] = [
-        ("PAM_SUCCESS", 0),
-        ("PAM_PERM_DENIED", 6),
-        ("PAM_AUTH_ERR", 7),
-        ("PAM_CRED_INSUFFICIENT", 8),
-        ("PAM_AUTHINFO_UNAVAIL", 9),
-        ("PAM_USER_UNKNOWN", 10),
-        ("PAM_MAXTRIES", 11),
-        ("PAM_CONV_ERR", 19),
-        ("PAM_PROMPT_ECHO_OFF", 1),
-        ("PAM_PROMPT_ECHO_ON", 2),
-        ("PAM_ERROR_MSG", 3),
-        ("PAM_TEXT_INFO", 4),
-    ];
+    /// The header itself, vendored, so that the check runs everywhere rather than only where
+    /// the PAM development files happen to be installed. The same answer as the protocol XML
+    /// under `protocols/`: a copy hand-typed into this file would only ever agree with itself.
+    const VENDORED: &str = include_str!("../../vendor/_pam_types.h");
 
     fn declared() -> [(&'static str, c_int); 12] {
         [
@@ -1035,13 +1023,22 @@ mod tests {
             .collect()
     }
 
-    /// Every number the module hard-codes against the header libpam ships, when it is there,
-    /// and against the copy above always. A disagreement fails; it never skips.
+    /// Every number the module hard-codes, against the header that defines it.
+    ///
+    /// The vendored copy is parsed on every machine and a disagreement fails there — including
+    /// a name the excerpt does not carry, which is what a constant added here without being
+    /// checked would look like. The installed header is compared too wherever it exists, so a
+    /// distribution that shipped different numbers is caught on the machine it would break.
     #[test]
     fn the_pam_numbers_are_the_headers() {
+        let vendored = defines(VENDORED);
         for (name, value) in declared() {
-            let vendored = VENDORED.iter().find(|(known, _)| *known == name);
-            assert_eq!(vendored.map(|(_, value)| *value), Some(value), "{name}");
+            let excerpt = vendored.iter().find(|(known, _)| known == name);
+            assert_eq!(
+                excerpt.map(|(_, value)| *value),
+                Some(value),
+                "{name} disagrees with the vendored header excerpt"
+            );
         }
         if let Ok(header) = std::fs::read_to_string(HEADER) {
             let defines = defines(&header);

@@ -104,6 +104,28 @@ fn after_failure(drawable_left: usize) -> AfterFailure {
     }
 }
 
+/// How long a frame callback may go unanswered before this session stops believing in it.
+///
+/// A compositor answers `wl_surface.frame` on its next repaint, so a second is not a slow frame —
+/// it is a frame that is never coming. Long enough that no real display can be mistaken for one,
+/// short enough that nobody typing has time to notice the field went quiet.
+const FRAME_DEADLINE: Duration = Duration::from_secs(1);
+
+/// Whether a screen whose frame callback went unanswered has earned another attempt.
+///
+/// This is the lock's recovery from a suspend. An output that is blanked while a callback is
+/// outstanding never gets its `done`: the compositor drops it, and `frame_done` is the only
+/// thing that hands render eligibility back. Without this the screen the machine woke up on
+/// would take no more characters, show no more failure messages and never repaint its clock —
+/// for the rest of the lock, with the session still covered and the password still required.
+///
+/// Once for each silence, though, not once a second. A blanked screen is not being paced at
+/// all, so the frame the recovery asks for goes unanswered too; a screen already given up on
+/// waits for a key, a configure or the turn of the minute to say there is something new on it.
+fn frame_recovery_due(submitted: Option<Duration>, stalled: bool, now: Duration) -> bool {
+    !stalled && submitted.is_some_and(|since| now.saturating_sub(since) >= FRAME_DEADLINE)
+}
+
 /// Whether the account's name and portrait may be read now.
 ///
 /// Only once the compositor says the session is locked *and* a frame has actually reached a
@@ -336,8 +358,9 @@ impl LockSession {
         log::line(log::Level::State, "lock", reason);
     }
 
-    /// Ends the session. Only for what genuinely cannot go on: no timer, no compositor, no lock
-    /// manager, a poll that failed — the things that leave nothing to degrade to.
+    /// Ends the session. Only for what genuinely cannot go on: no timer, a poll that failed, a
+    /// connection that dropped — the things that leave nothing to degrade to. Losing a global is
+    /// never one of them once the screen is covered.
     fn fail(&mut self, message: impl Into<String>) {
         if self.failure.is_none() {
             self.failure = Some(message.into());
@@ -355,7 +378,9 @@ impl LockSession {
     /// Driven by each output's `done` rather than by its bind, because a surface configured
     /// against half-arrived properties would be sized from them.
     unsafe fn create_missing_surfaces(&mut self, data: *mut c_void) {
-        if self.lock.is_null() {
+        // Without either of these there is nothing to make a surface out of. The lock already
+        // made is unaffected, so this is a screen that goes undressed rather than a lock ending.
+        if self.lock.is_null() || !self.compositor.is_bound() {
             return;
         }
         for index in 0..self.outputs.len() {
@@ -471,7 +496,7 @@ impl LockSession {
             }
         }
         if changed {
-            self.outputs[index].pacing.mark_dirty();
+            self.outputs[index].content_changed();
             // SAFETY: the surface is live and this only requests a frame and draws.
             unsafe { self.try_render(index) };
         }
@@ -510,7 +535,7 @@ impl LockSession {
     /// One model behind every screen, so anything that changes it changes all of them.
     fn redraw_everything(&mut self) {
         for index in 0..self.outputs.len() {
-            self.outputs[index].pacing.mark_dirty();
+            self.outputs[index].content_changed();
             // SAFETY: each surface is live for as long as its output is in this list.
             unsafe { self.try_render(index) };
         }
@@ -543,6 +568,43 @@ impl LockSession {
             self.apply(Event::Clock { clock: time, date });
         }
         self.next_minute = self.input.now() + clock::until_next_minute(now);
+    }
+
+    /// When the earliest outstanding frame callback stops being believed, if any is.
+    ///
+    /// A screen already given up on arms nothing: waking for it would spend the turn deciding
+    /// to do nothing, which on a blanked output is every turn until the machine comes back.
+    fn next_frame_deadline(&self) -> Option<Duration> {
+        self.outputs
+            .iter()
+            .filter(|output| !output.stalled)
+            .filter_map(|output| output.frame_since)
+            .map(|since| since + FRAME_DEADLINE)
+            .min()
+    }
+
+    /// Draws again on every screen whose frame callback was never answered.
+    ///
+    /// The callback is destroyed rather than left outstanding, because the compositor that
+    /// dropped it will not answer it and a second one asked for beside it would break the
+    /// protocol's one-at-a-time rule.
+    unsafe fn recover_lost_frames(&mut self) {
+        let now = self.input.now();
+        for index in 0..self.outputs.len() {
+            if !frame_recovery_due(
+                self.outputs[index].frame_since,
+                self.outputs[index].stalled,
+                now,
+            ) {
+                continue;
+            }
+            let frame = self.outputs[index].give_up_on_frame();
+            // SAFETY: the callback was this output's own and nothing else refers to it now.
+            unsafe { proxy_destroy(frame.cast()) };
+            self.degrade("this screen's frame went unanswered; drawing it again");
+            // SAFETY: the surface is live for as long as its output is in this list.
+            unsafe { self.try_render(index) };
+        }
     }
 
     /// Takes every answer the checker has ready.
@@ -673,8 +735,8 @@ impl LockSession {
             self.stop_drawing(index, "unable to register the Wayland frame listener");
             return;
         }
-        self.outputs[index].frame_callback = callback;
-        self.outputs[index].pacing.mark_frame_submitted();
+        let now = self.input.now();
+        self.outputs[index].frame_submitted(callback, now);
 
         let mut composed = scene(
             &self.model,
@@ -784,10 +846,17 @@ impl LockSession {
     /// The display must be live for the whole loop.
     unsafe fn event_loop(&mut self) {
         while self.running {
-            let deadline = self
-                .input
-                .next_deadline()
-                .map_or(self.next_minute, |input| input.min(self.next_minute));
+            // Three clocks, and the loop sleeps no further than the nearest: key repeat, the
+            // turn of the minute, and a frame callback running out of credit.
+            let deadline = [
+                self.input.next_deadline(),
+                Some(self.next_minute),
+                self.next_frame_deadline(),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(self.next_minute);
             let Some(pump) = &self.pump else {
                 self.fail("the session timer is unavailable");
                 break;
@@ -842,6 +911,8 @@ impl LockSession {
                 if self.input.now() >= self.next_minute {
                     self.tick_clock();
                 }
+                // SAFETY: every surface reached here is live for as long as its output is.
+                unsafe { self.recover_lost_frames() };
             }
             self.decorate_once();
         }
@@ -920,6 +991,8 @@ impl LockSession {
         );
         // The renderer's EGL surface refers to the Wayland surface, so it goes first.
         output.renderer = None;
+        // Nothing is outstanding once the callback is destroyed, so nothing is owed a recovery.
+        output.frame_since = None;
         // SAFETY: each proxy was this output's own and is now unreachable from it.
         unsafe {
             proxy_destroy(frame.cast());
@@ -1101,17 +1174,21 @@ unsafe extern "C" fn registry_remove(data: *mut c_void, _: *mut wl_registry, nam
         unsafe { proxy_destroy(output.proxy.cast()) };
         return;
     }
-    // Everything else this session bound. Losing any of the first three ends the lock, and
-    // ending while locked deliberately sends no request: the compositor keeps a session locked
-    // when its lock client goes away, so the screen stays covered.
+    // Everything else this session bound. None of it ends the lock, because none of it is what
+    // holds the screen: these are factories, and Wayland does not take a factory's products away
+    // with it. `ext_session_lock_manager_v1.destroy` says so outright — "Existing objects created
+    // through this interface remain valid" — and the same is true of the surfaces `wl_compositor`
+    // made. What is lost is the ability to make more, which costs an output arriving later and
+    // nothing that is already on screen. Ending here would cost every screen its prompt while
+    // the compositor kept the session covered.
     // SAFETY: each proxy was bound by this session, and `release` hands it over exactly once.
     unsafe {
         if session.compositor.is(name) {
             proxy_destroy(session.compositor.release_raw());
-            session.fail("wl_compositor was removed");
+            session.degrade("wl_compositor was removed; no further output can be dressed");
         } else if session.lock_manager.is(name) {
             proxy_destroy(session.lock_manager.release_raw());
-            session.fail("the session-lock manager was removed");
+            session.degrade("the session-lock manager was removed; the lock it made stands");
         } else if session.seat.is(name) {
             session.input.release_keyboard();
             proxy_destroy(session.keyboard.cast());
@@ -1377,7 +1454,7 @@ unsafe extern "C" fn lock_surface_configure(
     // SAFETY: the lock surface is live and owned by this session.
     unsafe { session_lock_surface_ack_configure(surface, serial) };
     session.outputs[index].attach.acknowledge_configure();
-    session.outputs[index].pacing.mark_dirty();
+    session.outputs[index].content_changed();
     // SAFETY: the surface is live and this only sets the scale and draws.
     unsafe {
         session.apply_buffer_scale(index);
@@ -1399,8 +1476,7 @@ unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _
     let Some(index) = index else {
         return;
     };
-    session.outputs[index].frame_callback = ptr::null_mut();
-    session.outputs[index].pacing.accept_frame_completion();
+    session.outputs[index].frame_answered();
     // SAFETY: the surface is live.
     unsafe { session.try_render(index) };
 }
@@ -1447,13 +1523,59 @@ pub(super) fn fallback_user_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AfterFailure, Ending, LetGo, after_failure, decode_size, fallback_user_name, let_go,
-        may_decorate,
+        AfterFailure, Ending, FRAME_DEADLINE, LetGo, after_failure, decode_size,
+        fallback_user_name, frame_recovery_due, let_go, may_decorate,
     };
+    use std::time::Duration;
 
     #[test]
     fn a_session_without_a_name_still_has_something_to_greet() {
         assert!(!fallback_user_name().is_empty());
+    }
+
+    /// The suspend recovery, as a decision: a callback answered inside the deadline is never
+    /// disturbed, and one that outlives it is given up on so the screen can be drawn again.
+    #[test]
+    fn a_frame_callback_is_given_up_on_only_once_it_has_outlived_its_deadline() {
+        let submitted = Duration::from_secs(10);
+
+        // Nothing outstanding is nothing to give up on, however long the session has run.
+        assert!(!frame_recovery_due(
+            None,
+            false,
+            submitted + FRAME_DEADLINE * 100
+        ));
+        // A frame being drawn right now, and one answered just inside the deadline.
+        assert!(!frame_recovery_due(Some(submitted), false, submitted));
+        assert!(!frame_recovery_due(
+            Some(submitted),
+            false,
+            submitted + FRAME_DEADLINE - Duration::from_millis(1)
+        ));
+        // And the one the machine slept through.
+        assert!(frame_recovery_due(
+            Some(submitted),
+            false,
+            submitted + FRAME_DEADLINE
+        ));
+        assert!(frame_recovery_due(
+            Some(submitted),
+            false,
+            submitted + FRAME_DEADLINE * 60
+        ));
+    }
+
+    /// A screen that is not being paced at all answers no frame the recovery asks for either, so
+    /// the second silence and every one after it costs nothing: no render, no line in the log,
+    /// and — through the same flag, which `next_frame_deadline` filters on — no wake to decide it.
+    #[test]
+    fn a_screen_already_given_up_on_is_not_given_up_on_again() {
+        let submitted = Duration::from_secs(10);
+        let long_past = submitted + FRAME_DEADLINE * 3600;
+
+        // The same silence that earned the first attempt earns nothing after it.
+        assert!(frame_recovery_due(Some(submitted), false, long_past));
+        assert!(!frame_recovery_due(Some(submitted), true, long_past));
     }
 
     /// Before `locked`, `unlock_and_destroy` is `invalid_unlock` and nothing was covered anyway.

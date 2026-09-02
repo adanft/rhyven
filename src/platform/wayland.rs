@@ -176,6 +176,8 @@ unsafe extern "C" {
     /// Frees a local proxy without sending a request. This is the only safe
     /// operation left for a proxy whose registry global was removed.
     pub fn wl_proxy_destroy(proxy: *mut wl_proxy);
+    /// The version a proxy was bound at, which is the version its children inherit.
+    pub fn wl_proxy_get_version(proxy: *mut wl_proxy) -> u32;
     pub fn wl_proxy_marshal_array_flags(
         proxy: *mut wl_proxy,
         opcode: u32,
@@ -665,6 +667,10 @@ pub unsafe fn idle_notifier_bind(
 ///
 /// The clock starts when the notification is created, and restarts after every `resumed`.
 ///
+/// The notification is made at whatever version the notifier was bound at, which is the rule for
+/// every object a bound global creates: a child pinned to one while its parent is at two would
+/// answer the older interface on a compositor offering the newer.
+///
 /// # Safety
 /// `notifier` and `seat` must be live proxies owned by this client.
 pub unsafe fn idle_notifier_get_idle_notification(
@@ -677,7 +683,7 @@ pub unsafe fn idle_notifier_get_idle_notification(
             notifier.cast(),
             IDLE_NOTIFIER_GET_IDLE_NOTIFICATION_OPCODE,
             &raw const EXT_IDLE_NOTIFICATION_V1_INTERFACE,
-            1,
+            wl_proxy_get_version(notifier.cast()),
             &mut idle_notifier_get_idle_notification_args(timeout, seat),
         )
         .cast()

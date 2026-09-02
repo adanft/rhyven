@@ -94,7 +94,7 @@ use crate::shared::ui::{
 use crate::theme::{CatalogueTheme, Theme};
 #[cfg(test)]
 use bar::TRAY_RECONCILE_TICKS;
-use lock::{LockChild, LockDecision, LockReason, WaitEnd};
+use lock::{AfterLock, LockChild, LockDecision, LockReason, WaitEnd};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
@@ -2454,18 +2454,32 @@ impl ResidentRuntime {
             return;
         };
         let waiting = child.waiting();
+        let after = lock::after_lock(succeeded, child.covered());
         self.lock = None;
         if waiting {
             // It ended before it ever said it was up. Nothing is going to cover the screen now,
             // and holding sleep off for it would be waiting on a process that has exited.
             self.release_sleep();
         }
-        self.set_locked_hint(false);
-        if succeeded {
-            self.log.state("session.lock", "the screen was opened");
-        } else {
-            self.log
-                .error("session.lock", "the lock screen ended without unlocking");
+        match after {
+            AfterLock::Opened => {
+                self.set_locked_hint(false);
+                if succeeded {
+                    self.log.state("session.lock", "the screen was opened");
+                } else {
+                    self.log.error(
+                        "session.lock",
+                        "the lock screen ended before it covered anything",
+                    );
+                }
+            }
+            // The hint is left alone: it says locked, and the screen is. Saying otherwise would
+            // have the rest of the session act on a desktop nobody can reach.
+            AfterLock::Stranded => self.log.error(
+                "session.lock",
+                "the lock screen ended while the screen was covered; \
+                 the compositor keeps this session locked and there is no prompt on it",
+            ),
         }
     }
 
