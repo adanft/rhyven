@@ -14,6 +14,7 @@
 //! them to change anything, so there is no method call here that could alter system state.
 
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 
 /// `G_BUS_TYPE_SESSION` and `G_BUS_TYPE_SYSTEM`.
@@ -88,6 +89,23 @@ unsafe extern "C" {
         user_data: *mut c_void,
         user_data_free: Option<unsafe extern "C" fn(*mut c_void)>,
     ) -> c_uint;
+    fn g_dbus_connection_call_with_unix_fd_list_sync(
+        connection: *mut c_void,
+        bus_name: *const c_char,
+        object_path: *const c_char,
+        interface_name: *const c_char,
+        method_name: *const c_char,
+        parameters: *mut c_void,
+        reply_type: *const c_void,
+        flags: c_int,
+        timeout_msec: c_int,
+        fd_list: *mut c_void,
+        out_fd_list: *mut *mut c_void,
+        cancellable: *mut c_void,
+        error: *mut *mut GError,
+    ) -> *mut c_void;
+    fn g_unix_fd_list_get_length(list: *mut c_void) -> c_int;
+    fn g_unix_fd_list_get(list: *mut c_void, index: c_int, error: *mut *mut GError) -> c_int;
     fn g_dbus_connection_signal_unsubscribe(connection: *mut c_void, id: c_uint);
     fn g_variant_new(format: *const c_char, ...) -> *mut c_void;
     fn g_variant_new_boolean(value: c_int) -> *mut c_void;
@@ -525,6 +543,70 @@ impl SystemBus {
         unsafe { Variant::own(reply) }
     }
 
+    /// Calls a method whose reply carries one file descriptor, and takes ownership of it.
+    ///
+    /// The only shape here that needs it, and the reason it is worth an FFI entry of its own:
+    /// logind hands out an inhibitor as a descriptor rather than as a token, and **the lock is
+    /// held for exactly as long as that descriptor stays open**. Nothing is written to it and
+    /// nothing is read from it; closing it — deliberately, or by this process ending however it
+    /// ends — is what releases the inhibitor. So the descriptor is returned as an [`OwnedFd`],
+    /// which makes the holder of the lock the holder of a value rather than a promise to call
+    /// something later.
+    ///
+    /// Exactly one descriptor. A reply carrying none, or more than one, is refused rather than
+    /// partly taken: every method this is used for answers `(h)`, and a reply of another shape is
+    /// a daemon this shell does not understand rather than one to guess at.
+    pub(crate) fn call_reply_with_fd(
+        &self,
+        target: Call<'_>,
+        parameters: *mut c_void,
+    ) -> Option<OwnedFd> {
+        let (Ok(service), Ok(path), Ok(interface), Ok(method)) = (
+            CString::new(target.service),
+            CString::new(target.path),
+            CString::new(target.interface),
+            CString::new(target.method),
+        ) else {
+            return None;
+        };
+        let mut error: *mut GError = ptr::null_mut();
+        let mut fd_list: *mut c_void = ptr::null_mut();
+        // SAFETY: `parameters` is floating and consumed by the call; a null incoming fd list
+        // sends none; the reply and the out fd list are owned and released below.
+        let reply = unsafe {
+            g_dbus_connection_call_with_unix_fd_list_sync(
+                self.connection,
+                service.as_ptr(),
+                path.as_ptr(),
+                interface.as_ptr(),
+                method.as_ptr(),
+                parameters,
+                ptr::null(),
+                CALL_FLAGS_NONE,
+                CALL_TIMEOUT_MS,
+                ptr::null_mut(),
+                &mut fd_list,
+                ptr::null_mut(),
+                &mut error,
+            )
+        };
+        if !error.is_null() {
+            // SAFETY: GLib set this error and transferred ownership of it.
+            unsafe { g_error_free(error) };
+            return None;
+        }
+        // SAFETY: the call above returned without setting an error, so `reply` is the owned
+        // variant GLib transferred for a successful call.
+        drop(unsafe { Variant::own(reply) });
+        let taken = take_only_fd(fd_list);
+        if !fd_list.is_null() {
+            // SAFETY: the call transferred one reference to this list, whether or not a
+            // descriptor was taken from it.
+            unsafe { g_object_unref(fd_list) };
+        }
+        taken
+    }
+
     /// One string out of a method's reply, dug out by walking a path of dictionary keys.
     ///
     /// NetworkManager keeps a saved profile's name inside a settings map of settings maps, which
@@ -723,6 +805,54 @@ impl SystemBus {
         unsafe { g_variant_new(format.as_ptr(), value.as_ptr()) }
     }
 
+    /// Builds a four-string argument tuple, which is what asking logind for an inhibitor takes:
+    /// what to hold off, who is asking, why, and how firmly.
+    pub(crate) fn four_string_argument(
+        first: &str,
+        second: &str,
+        third: &str,
+        fourth: &str,
+    ) -> *mut c_void {
+        let (Ok(first), Ok(second), Ok(third), Ok(fourth), Ok(format)) = (
+            CString::new(first),
+            CString::new(second),
+            CString::new(third),
+            CString::new(fourth),
+            CString::new("(ssss)"),
+        ) else {
+            return ptr::null_mut();
+        };
+        // SAFETY: the format names exactly the four strings that follow it.
+        unsafe {
+            g_variant_new(
+                format.as_ptr(),
+                first.as_ptr(),
+                second.as_ptr(),
+                third.as_ptr(),
+                fourth.as_ptr(),
+            )
+        }
+    }
+
+    /// Builds a single boolean argument tuple.
+    pub(crate) fn bool_argument(value: bool) -> *mut c_void {
+        let Ok(format) = CString::new("(b)") else {
+            return ptr::null_mut();
+        };
+        // SAFETY: the format names exactly the one boolean that follows it, widened to the `int`
+        // a variadic call passes it as.
+        unsafe { g_variant_new(format.as_ptr(), c_int::from(value)) }
+    }
+
+    /// Builds a single unsigned-integer argument tuple, which is how a process asks about itself.
+    pub(crate) fn unsigned_argument(value: u32) -> *mut c_void {
+        let Ok(format) = CString::new("(u)") else {
+            return ptr::null_mut();
+        };
+        // SAFETY: the format names exactly the one unsigned value that follows it.
+        unsafe { g_variant_new(format.as_ptr(), value) }
+    }
+
     /// Builds a two-integer argument tuple, which is how the tray reports where a press landed.
     pub(crate) fn int_pair_argument(first: i32, second: i32) -> *mut c_void {
         let Ok(format) = CString::new("(ii)") else {
@@ -730,6 +860,25 @@ impl SystemBus {
         };
         // SAFETY: the format names exactly the two integers that follow it.
         unsafe { g_variant_new(format.as_ptr(), first, second) }
+    }
+
+    /// How many subscriptions this connection holds, for a caller about to make several.
+    ///
+    /// Taken before the first and handed back to [`Self::unsubscribe_since`] if any of them
+    /// fails, so a half-registered caller can undo exactly its own and nobody else's.
+    pub(crate) fn subscription_mark(&self) -> usize {
+        self.subscriptions.len()
+    }
+
+    /// Drops every subscription made since `mark`.
+    ///
+    /// A subscription outliving the value whose address it writes to is a use-after-free on the
+    /// next signal, so a caller that cannot finish registering must not leave the earlier ones.
+    pub(crate) fn unsubscribe_since(&mut self, mark: usize) {
+        for id in subscriptions_since(&mut self.subscriptions, mark) {
+            // SAFETY: each id was returned by a subscribe on this same connection.
+            unsafe { g_dbus_connection_signal_unsubscribe(self.connection, id) };
+        }
     }
 
     /// Calls `notify` whenever the named service announces a property change.
@@ -847,15 +996,55 @@ impl SystemBus {
     }
 }
 
+/// The subscriptions made after `mark`, taken out of the list.
+///
+/// Pure so the arithmetic that decides what a failed caller undoes can be tested without a bus.
+/// A mark past the end takes nothing: it can only mean the list shrank under the caller, and
+/// unsubscribing somebody else's watches would be the worse of the two mistakes.
+fn subscriptions_since(subscriptions: &mut Vec<c_uint>, mark: usize) -> Vec<c_uint> {
+    if mark >= subscriptions.len() {
+        return Vec::new();
+    }
+    subscriptions.split_off(mark)
+}
+
 impl Drop for SystemBus {
     fn drop(&mut self) {
-        for id in self.subscriptions.drain(..) {
+        for id in subscriptions_since(&mut self.subscriptions, 0) {
             // SAFETY: each id was returned by a subscribe on this same connection.
             unsafe { g_dbus_connection_signal_unsubscribe(self.connection, id) };
         }
         // SAFETY: this type owns exactly one reference to the connection.
         unsafe { g_object_unref(self.connection) };
     }
+}
+
+/// Takes the one descriptor a reply carried, or nothing when it carried any other number.
+///
+/// `g_unix_fd_list_get` duplicates rather than steals, so the list may still be released
+/// afterwards and the returned descriptor is this process's own.
+fn take_only_fd(list: *mut c_void) -> Option<OwnedFd> {
+    if list.is_null() {
+        return None;
+    }
+    // SAFETY: the list is a live `GUnixFDList` transferred by the call above.
+    if unsafe { g_unix_fd_list_get_length(list) } != 1 {
+        return None;
+    }
+    let mut error: *mut GError = ptr::null_mut();
+    // SAFETY: index zero exists because the length is one; the error out-parameter is freed
+    // below and the returned descriptor is a duplicate this process owns.
+    let fd: RawFd = unsafe { g_unix_fd_list_get(list, 0, &mut error) };
+    if !error.is_null() {
+        // SAFETY: GLib set this error and transferred ownership of it.
+        unsafe { g_error_free(error) };
+        return None;
+    }
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: the descriptor is a fresh duplicate owned by this process and by nothing else.
+    Some(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// Marks the caller's flag so the next loop turn re-reads.
@@ -885,6 +1074,27 @@ mod tests {
     use super::*;
 
     const UNAVAILABLE_BUS_CHILD: &str = "WAYFACE_TEST_UNAVAILABLE_SYSTEM_BUS_CHILD";
+
+    /// A caller that fails partway undoes its own watches and leaves every earlier one alone.
+    ///
+    /// The bus itself cannot be stood up without a live daemon, so what is proved here is the
+    /// arithmetic that decides which ids are unsubscribed — which is the whole of the decision.
+    #[test]
+    fn a_failed_caller_takes_back_its_own_subscriptions_and_no_others() {
+        let mut held = vec![1, 2, 3, 4];
+        // Two watches registered after the mark, then a third that failed: only those two go.
+        assert_eq!(subscriptions_since(&mut held, 2), vec![3, 4]);
+        assert_eq!(held, vec![1, 2]);
+        // Nothing registered since the mark is nothing to take back.
+        assert_eq!(subscriptions_since(&mut held, 2), Vec::new());
+        assert_eq!(held, vec![1, 2]);
+        // A mark past the end never reaches for somebody else's.
+        assert_eq!(subscriptions_since(&mut held, 9), Vec::new());
+        assert_eq!(held, vec![1, 2]);
+        // Zero is the whole list, which is what dropping the connection asks for.
+        assert_eq!(subscriptions_since(&mut held, 0), vec![1, 2]);
+        assert!(held.is_empty());
+    }
 
     #[test]
     fn an_unavailable_system_bus_never_drops_a_null_connection() {

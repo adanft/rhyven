@@ -24,6 +24,7 @@ pub mod icon;
 pub mod icon_worker;
 pub mod local_time;
 pub mod log;
+pub mod logind;
 #[cfg(test)]
 pub mod machine_writes;
 pub mod network;

@@ -69,10 +69,10 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        cli::Command::Lock => {
+        cli::Command::Lock { ready_fd } => {
             // Not through `run_overlay`: a lock is not an overlay and must not be dismissible by
             // a second invocation, so it guards itself and never gives its slot away.
-            if let Err(error) = runtime::lock::run() {
+            if let Err(error) = runtime::lock::run(ready_fd) {
                 eprintln!("wayface: {error}");
                 std::process::exit(1);
             }

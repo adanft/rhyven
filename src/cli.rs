@@ -13,7 +13,13 @@ pub(crate) enum Command {
     PowerMenu,
     /// Cover every output until the account's password is typed. One process per lock, living
     /// for as long as the screen is covered.
-    Lock,
+    Lock {
+        /// A descriptor to write one newline to once the compositor has confirmed the screen is
+        /// covered. Passed by whoever needs to know *when*, which today is the resident service
+        /// holding sleep off until the lock is genuinely up. Absent when a person typed the
+        /// command, because nobody is waiting on a pipe.
+        ready_fd: Option<i32>,
+    },
     /// A tray item's menu, addressed by the bus name and object path the bar already resolved.
     TrayMenu {
         service: String,
@@ -111,7 +117,17 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         [command] if command == "screenshot" => Ok(Command::Screenshot),
         [command] if command == "wallpaper" => Ok(Command::Wallpaper),
         [command] if command == "powermenu" => Ok(Command::PowerMenu),
-        [command] if command == "lock" => Ok(Command::Lock),
+        [command] if command == "lock" => Ok(Command::Lock { ready_fd: None }),
+        // Internal, and not in the usage text: no person composes a descriptor number, the
+        // service that opened the pipe does. A number that is not one is refused rather than
+        // ignored, because silently locking without ever answering would leave whoever asked
+        // waiting out their whole deadline.
+        [command, flag, number] if command == "lock" && flag == "--ready-fd" => number
+            .parse::<i32>()
+            .ok()
+            .filter(|fd| *fd >= 0)
+            .map(|fd| Command::Lock { ready_fd: Some(fd) })
+            .ok_or_else(|| ParseError::UnexpectedArguments("lock".into())),
         // Two arguments, and both required: a menu addressed to half an item would ask a bus name
         // about an object it never exported.
         [command, service, path] if command == "traymenu" => Ok(Command::TrayMenu {
@@ -294,7 +310,24 @@ mod tests {
     #[test]
     fn launcher_command_selects_the_launcher() {
         assert_eq!(parse(["launcher".into()]), Ok(Command::Launcher));
-        assert_eq!(parse(["lock".into()]), Ok(Command::Lock));
+        assert_eq!(parse(["lock".into()]), Ok(Command::Lock { ready_fd: None }));
+    }
+
+    #[test]
+    fn a_lock_told_where_to_report_carries_that_descriptor() {
+        assert_eq!(
+            parse(["lock".into(), "--ready-fd".into(), "3".into()]),
+            Ok(Command::Lock { ready_fd: Some(3) })
+        );
+    }
+
+    #[test]
+    fn a_ready_descriptor_that_is_not_a_descriptor_is_refused() {
+        // Refused rather than ignored: a lock that came up without answering would leave the
+        // service that opened the pipe holding sleep off until its deadline ran out.
+        for argument in ["-1", "three", ""] {
+            assert!(parse(["lock".into(), "--ready-fd".into(), argument.into()]).is_err());
+        }
     }
 
     #[test]

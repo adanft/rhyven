@@ -4,6 +4,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -30,8 +31,17 @@ const TERMINAL_CANDIDATES: [&str; 11] = [
 const CHILD_WAIT_STEP: Duration = Duration::from_millis(5);
 const SIGKILL: i32 = 9;
 
+/// Where a child spawned by [`spawn_tracked_reporting_ready`] finds its reporting pipe.
+///
+/// Standard input, output and error are settled before it, so three is the first free number.
+/// Named here rather than chosen at the call site because two places have to agree on it: the
+/// parent placing the descriptor, and the argument telling the child where to look.
+pub(crate) const READY_FD: RawFd = 3;
+
 unsafe extern "C" {
     fn kill(process_id: i32, signal: i32) -> i32;
+    fn pipe2(fds: *mut RawFd, flags: std::ffi::c_int) -> std::ffi::c_int;
+    fn dup2(old: RawFd, new: RawFd) -> std::ffi::c_int;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +94,22 @@ impl std::error::Error for ProcessError {
         match self {
             Self::Command(_) => None,
             Self::Spawn(error) => Some(error),
+        }
+    }
+}
+
+impl DirectCommand {
+    /// Names an executable by its own path, with literal arguments.
+    ///
+    /// The other way into this type parses a desktop entry's `Exec`, which is a string somebody
+    /// else wrote. This one is for the case where the program is known absolutely — this
+    /// executable relaunching itself — and there is nothing to parse or resolve: resolving it
+    /// through `PATH` would let the environment decide what covers the screen.
+    pub(crate) fn direct(program: PathBuf, arguments: Vec<OsString>) -> Self {
+        Self {
+            program: program.into_os_string(),
+            arguments,
+            working_dir: None,
         }
     }
 }
@@ -197,6 +223,81 @@ pub(crate) fn spawn_tracked(command: DirectCommand) -> Result<RunningProcess, Pr
             source,
         })),
     }
+}
+
+/// Spawns a tracked child holding one end of a pipe back to this process.
+///
+/// For the one case where launching is not enough and the parent has to know *when*: a lock
+/// screen started because the machine is going to sleep, with logind holding the suspend off on
+/// this shell's word. The child reports through [`READY_FD`], which it is told about by an
+/// argument the caller has already put on the command.
+///
+/// The read end returned is non-blocking, so a runtime loop can drain it without stalling, and
+/// the write end exists only inside the child — this process drops its own copy before returning,
+/// because a writer that never writes would keep the reader from ever seeing end-of-file, and a
+/// child that died without speaking would then cost the caller its whole deadline instead of
+/// ending the wait at once.
+pub(crate) fn spawn_tracked_reporting_ready(
+    command: DirectCommand,
+) -> Result<(RunningProcess, OwnedFd), ProcessError> {
+    let (read, write) = ready_pipe().map_err(ProcessError::Command)?;
+    let mut child = Command::new(&command.program);
+    child
+        .args(&command.arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    if let Some(working_dir) = command.working_dir {
+        child.current_dir(working_dir);
+    }
+    let raw = write.as_raw_fd();
+    // SAFETY: `dup2` is async-signal-safe, which is the entire requirement for what runs between
+    // the fork and the exec. It is also what carries the descriptor across that exec: the pipe
+    // was created close-on-exec, and a duplicate does not inherit that flag — so this one number
+    // survives and every other descriptor this process holds does not.
+    unsafe {
+        child.pre_exec(move || {
+            if dup2(raw, READY_FD) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    match child.spawn() {
+        Ok(child) => {
+            // Here, before the caller waits on anything: see the note above.
+            drop(write);
+            Ok((
+                RunningProcess {
+                    program: command.program,
+                    child,
+                },
+                read,
+            ))
+        }
+        Err(source) => Err(ProcessError::Spawn(SpawnError {
+            program: command.program,
+            source,
+        })),
+    }
+}
+
+/// A close-on-exec pipe whose read end does not block: read end first.
+fn ready_pipe() -> Result<(OwnedFd, OwnedFd), String> {
+    let mut fds = [-1_i32; 2];
+    // SAFETY: the array is the two descriptors `pipe2` writes into.
+    if unsafe { pipe2(fds.as_mut_ptr(), super::descriptor::CLOEXEC) } != 0 {
+        return Err(format!(
+            "unable to open a readiness pipe: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: both were just created by `pipe2` and are owned by nothing else.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    if !super::descriptor::set_nonblocking(read.as_raw_fd()) {
+        return Err("unable to make the readiness pipe non-blocking".into());
+    }
+    Ok((read, write))
 }
 
 /// Captures bounded stdout until the child exits or its absolute deadline passes.

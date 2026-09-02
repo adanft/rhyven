@@ -52,6 +52,7 @@ use crate::platform::hyprland_snapshot_worker::{
 use crate::platform::icon_worker::{Admission, IconBitmapKey, IconRequest, IconWorker};
 use crate::platform::local_time::relative_age;
 use crate::platform::log::{self, Level, Log};
+use crate::platform::logind::Logind;
 use crate::platform::network::NetworkTraffic;
 use crate::platform::notification_ipc::{
     Action as NotificationIpcAction, Server as NotificationIpc,
@@ -92,6 +93,7 @@ use crate::shared::ui::{
 use crate::theme::{CatalogueTheme, Theme};
 #[cfg(test)]
 use bar::TRAY_RECONCILE_TICKS;
+use lock::{LockChild, LockDecision, LockReason, WaitEnd};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
@@ -100,6 +102,9 @@ use std::time::{Duration, Instant};
 
 /// The status bar's hosting half: everything that exists only to put modules on a bar.
 mod bar;
+
+/// Starting `wayface lock` for whoever asked, and holding sleep off until it is up.
+mod lock;
 
 /// The background every other surface is drawn in front of.
 mod wallpaper;
@@ -637,6 +642,12 @@ struct ResidentRuntime {
     /// The system bus, for the three readings only a daemon can answer. Absent when there is no
     /// system bus to reach, which leaves those three modules out and nothing else affected.
     system_bus: Option<SystemBus>,
+    /// The seat manager, when there is one. Absent leaves the lock screen reachable only by
+    /// running `wayface lock`, and everything else in this runtime unaffected — which is the
+    /// same feature-local bargain every other daemon here is held to.
+    logind: Option<Logind>,
+    /// The lock screen this runtime started, while it is up.
+    lock: Option<LockChild>,
     services: SystemServices,
     services_worker: Option<SystemServicesWorker>,
     services_generation: u64,
@@ -1136,6 +1147,8 @@ impl ResidentRuntime {
             traffic: NetworkTraffic::default(),
             thermometer: crate::platform::cpu_temperature::CpuThermometer::default(),
             system_bus: None,
+            logind: None,
+            lock: None,
             session_bus: None,
             tray_worker: TrayWorker::new().ok(),
             wallpaper_worker: WallpaperWorker::new().ok(),
@@ -1475,6 +1488,15 @@ impl ResidentRuntime {
                 });
                 index
             });
+            // Added without an index: `follow_lock` below drains it every turn either way, and
+            // a lock that is not being waited on has no descriptor to add.
+            if let Some(fd) = self.lock.as_ref().and_then(LockChild::ready_fd) {
+                fds.push(PollFd {
+                    fd,
+                    events: POLLIN,
+                    revents: 0,
+                });
+            }
             let theme_index = self.theme_watch.as_ref().map(|watch| {
                 let index = fds.len();
                 fds.push(PollFd {
@@ -1532,6 +1554,8 @@ impl ResidentRuntime {
             {
                 self.toggle_center(None, None);
             }
+            self.drain_logind();
+            self.follow_lock();
             self.note_phase(
                 "dbus",
                 &mut phases,
@@ -1819,6 +1843,24 @@ impl ResidentRuntime {
 
     /// Caps the poll so a pending reconnection actually gets a turn. With no deadline the loop
     /// would sleep until unrelated traffic woke it.
+    /// How long the cycle may sleep before a lock screen that has not reported itself up is owed
+    /// a look.
+    ///
+    /// Nothing else wakes the loop for this: the child speaks through a descriptor that is
+    /// polled, but the *deadline* behind it is this runtime's own, and a lock that never says
+    /// anything would otherwise hold the machine awake until some unrelated event came along.
+    fn lock_wakeup(&self, timeout: i32) -> i32 {
+        let Some(left) = self
+            .lock
+            .as_ref()
+            .and_then(|child| child.wait_remaining(self.now()))
+        else {
+            return timeout;
+        };
+        let due = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+        if timeout < 0 { due } else { timeout.min(due) }
+    }
+
     fn bounded_timeout(&self, timeout: i32) -> i32 {
         // Anything part-way through moving is a frame owed. Without this the movement finishes
         // on whatever unrelated event happens next, which is a jump with a delay in front of it
@@ -1865,6 +1907,7 @@ impl ResidentRuntime {
                 }
             });
         let timeout = self.link_wakeup(timeout);
+        let timeout = self.lock_wakeup(timeout);
         let timeout = self
             .theme_settle
             .timeout(self.now())
@@ -2235,7 +2278,172 @@ impl ResidentRuntime {
             Some((_, true)) => {}
         }
         self.bluetooth_agent = registered.map(|(agent, _)| agent);
+        // Subscribed under this loop's own context for the same reason as everything above it:
+        // a subscription made outside the push delivers into a context nothing here iterates.
+        self.logind = self.glib.with_thread_default(|| Logind::attach(&mut bus));
+        match self.logind.as_ref() {
+            Some(logind) => {
+                self.log
+                    .state("session.logind", &format!("watching {}", logind.session()));
+            }
+            // Said out loud because of what it costs: the power menu's lock button runs
+            // `loginctl lock-session`, which asks logind, which tells nobody if this failed.
+            // Without this line the button looks broken for a reason nothing reports.
+            None => self.log.state(
+                "session.logind",
+                "no seat manager; the screen can be locked only by running `wayface lock`",
+            ),
+        }
         self.system_bus = Some(bus);
+        self.hold_sleep();
+    }
+
+    /// Asks logind to delay sleep until this shell has a lock screen up.
+    ///
+    /// Taken at startup and again after every resume, because an inhibitor is consumed by the
+    /// suspend it delayed. A refusal is logged once and left alone: the machine still sleeps, and
+    /// what is lost is the guarantee about *when* relative to the screen being covered.
+    fn hold_sleep(&mut self) {
+        // Three fields, borrowed side by side rather than through a method call each: the bus is
+        // read, the seat manager is written, and the log is written, and no two of them are the
+        // same field.
+        let (Some(bus), Some(logind)) = (self.system_bus.as_ref(), self.logind.as_mut()) else {
+            return;
+        };
+        if !logind.take_sleep_inhibitor(bus) {
+            self.log.state(
+                "session.logind",
+                "sleep will not wait for the lock screen; the inhibitor was refused",
+            );
+        }
+    }
+
+    /// Takes whatever the seat manager said, and acts on it.
+    ///
+    /// Four things can have happened and they are not symmetric. A lock request starts a lock. A
+    /// suspend starts one *and* begins waiting for it. A resume takes the hold back. An unlock
+    /// request is deliberately ignored — see below.
+    fn drain_logind(&mut self) {
+        let (Some(logind), Some(bus)) = (self.logind.as_mut(), self.system_bus.as_ref()) else {
+            return;
+        };
+        let events = logind.drain(bus);
+        // Not honoured, and not an oversight. `Unlock` is a request from elsewhere in the session
+        // to open the screen, and a lock screen that opens because something asked it to is not
+        // one. The only thing that opens this shell's lock screen is the password.
+        let _ = events.unlock_asked;
+        if events.preparing_for_sleep {
+            self.start_lock(LockReason::BeforeSleep);
+        } else if events.lock_asked {
+            self.start_lock(LockReason::Asked);
+        }
+        if events.resumed {
+            // The inhibitor that delayed the suspend is spent — logind releases every delay lock
+            // once it has waited on them — so another is taken for the next one.
+            self.release_sleep();
+            self.hold_sleep();
+        }
+    }
+
+    /// Starts a lock screen, unless one is already up.
+    fn start_lock(&mut self, reason: LockReason) {
+        if lock::decide(self.lock.is_some()) == LockDecision::AlreadyRunning {
+            // A suspend arriving while a lock is already up waits on *that* one rather than
+            // letting the machine go at once: a screen asked for a second ago is still on its
+            // way, and sleeping through its startup is the race the inhibitor exists to close.
+            // A lock that already reported covered answers immediately.
+            if reason == LockReason::BeforeSleep {
+                let now = self.now();
+                if let Some(end) = self.lock.as_mut().and_then(|child| child.begin_wait(now)) {
+                    self.finish_wait(end);
+                }
+            }
+            return;
+        }
+        match LockChild::spawn(reason, self.now()) {
+            Ok(child) => {
+                self.lock = Some(child);
+                self.set_locked_hint(true);
+                self.log
+                    .state("session.lock", "the screen is being covered");
+            }
+            Err(error) => {
+                self.log.error("session.lock", &error);
+                // Nothing is coming, so nothing should be waited for.
+                if reason == LockReason::BeforeSleep {
+                    self.release_sleep();
+                }
+            }
+        }
+    }
+
+    /// Ends a wait on the lock screen, whichever way it ended, and lets the machine sleep.
+    ///
+    /// Every ending releases the hold; only one of them means a screen is covered. Saying which
+    /// is the difference between a log that explains a suspend the lock screen lost and one that
+    /// reassures about it.
+    fn finish_wait(&mut self, end: WaitEnd) {
+        let said = match end {
+            WaitEnd::Covered => "the screen is covered; sleep may proceed",
+            WaitEnd::Gone => "the lock screen ended before it covered anything; sleep proceeds",
+            WaitEnd::Expired => "the lock screen did not report in time; sleep proceeds",
+        };
+        match end {
+            WaitEnd::Covered => self.log.state("session.lock", said),
+            WaitEnd::Gone | WaitEnd::Expired => self.log.error("session.lock", said),
+        }
+        self.release_sleep();
+    }
+
+    /// Lets the machine sleep.
+    fn release_sleep(&mut self) {
+        if let Some(logind) = self.logind.as_mut() {
+            logind.release_sleep_inhibitor();
+        }
+    }
+
+    /// Tells the session whether its screen is covered.
+    fn set_locked_hint(&mut self, locked: bool) {
+        if let (Some(logind), Some(bus)) = (self.logind.as_ref(), self.system_bus.as_ref()) {
+            logind.set_locked_hint(bus, locked);
+        }
+    }
+
+    /// Looks after the lock screen this runtime started: whether it is up yet, and whether it is
+    /// still there.
+    ///
+    /// Both halves have to happen every turn, and in this order. A lock that reports itself up
+    /// releases the hold on sleep; a lock that has ended clears the hint and the handle, and
+    /// releases the hold too — because a lock that failed after being started for a suspend would
+    /// otherwise hold the machine awake until its deadline for a screen that is not there.
+    fn follow_lock(&mut self) {
+        let now = self.now();
+        let Some(child) = self.lock.as_mut() else {
+            return;
+        };
+        if let Some(end) = child.settle_wait(now) {
+            self.finish_wait(end);
+        }
+        let Some(child) = self.lock.as_mut() else {
+            return;
+        };
+        let Some(succeeded) = child.finished() else {
+            return;
+        };
+        let waiting = child.waiting();
+        self.lock = None;
+        if waiting {
+            // It ended before it ever said it was up. Nothing is going to cover the screen now,
+            // and holding sleep off for it would be waiting on a process that has exited.
+            self.release_sleep();
+        }
+        self.set_locked_hint(false);
+        if succeeded {
+            self.log.state("session.lock", "the screen was opened");
+        } else {
+            self.log
+                .error("session.lock", "the lock screen ended without unlocking");
+        }
     }
 
     /// Retires a finished frame callback from whichever surface was waiting on it.

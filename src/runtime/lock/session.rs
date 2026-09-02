@@ -176,6 +176,9 @@ pub(super) struct LockSession {
     decorated: bool,
     /// Whether a frame has reached a screen yet.
     painted: bool,
+    /// Whoever is waiting to hear that the screen is covered. Absent when nobody asked, which is
+    /// every lock a person started by hand.
+    ready: Option<super::Ready>,
     running: bool,
     ending: Ending,
     failure: Option<String>,
@@ -200,6 +203,7 @@ impl LockSession {
         authenticator: Authenticator,
         theme: Theme,
         decorate: fn() -> super::Identity,
+        ready: Option<super::Ready>,
     ) -> Self {
         Self {
             model,
@@ -226,6 +230,7 @@ impl LockSession {
             decorate,
             decorated: false,
             painted: false,
+            ready,
             running: true,
             ending: Ending::Failed,
             failure: None,
@@ -1319,6 +1324,12 @@ unsafe extern "C" fn lock_locked(data: *mut c_void, _: *mut ext_session_lock_v1)
         return;
     };
     session.locked = true;
+    // Here and nowhere else. `locked` is the compositor's promise that a locked frame has been
+    // presented on every output, which is exactly the fact whoever is holding sleep off is
+    // waiting for — anything earlier would be this shell's own optimism.
+    if let Some(ready) = session.ready.as_mut() {
+        ready.announce();
+    }
     session.apply(Event::Locked);
 }
 

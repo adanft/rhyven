@@ -12,6 +12,7 @@
 mod clock;
 mod guard;
 mod keys;
+mod ready;
 mod session;
 mod surfaces;
 
@@ -21,6 +22,7 @@ use crate::platform::pam::{Authenticator, ServiceName};
 use crate::platform::system_bus::SystemBus;
 use crate::platform::{log, preferences, system_services};
 use guard::{Claim, Guard};
+use ready::Ready;
 use session::{Ending, LockSession};
 use std::path::PathBuf;
 
@@ -41,7 +43,7 @@ use std::path::PathBuf;
 /// A checker that could not be forked ends this before step three: a lock screen that can never
 /// accept a password is a screen with no way out, and refusing to cover anything is the only
 /// honest answer to that.
-pub(crate) fn run() -> Result<(), String> {
+pub(crate) fn run(ready_fd: Option<i32>) -> Result<(), String> {
     // FIRST, before anything else in this function and before this process opens or connects to
     // anything at all. The checker is a fork of this process, and a fork carries across one
     // thread and every open descriptor: a display connection, a GPU context or a worker thread
@@ -84,9 +86,19 @@ pub(crate) fn run() -> Result<(), String> {
             "the password page could not be locked into memory; it may reach swap",
         );
     }
+    // SAFETY: `--ready-fd` is internal. The only thing that spells it is the resident service,
+    // which opened the pipe and placed this descriptor in this process for it; nothing else here
+    // holds or closes it.
+    let ready = ready_fd.map(|fd| unsafe { Ready::adopt(fd) });
     // Handed in rather than called here: this is the reading that talks to another service, and
     // the session is the only thing that knows when the screen is covered enough to afford it.
-    let session = LockSession::new(model, authenticator, preferences::current_theme(), identity);
+    let session = LockSession::new(
+        model,
+        authenticator,
+        preferences::current_theme(),
+        identity,
+        ready,
+    );
     match session.run()? {
         Ending::Unlocked => Ok(()),
         Ending::Failed => Err("the session lock ended without being unlocked".into()),
