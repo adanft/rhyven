@@ -403,6 +403,11 @@ pub(crate) struct BarShape {
     pub padding: Edges,
     pub rounding: Rounding,
     /// Whether the bar paints a plate of its own under the islands.
+    ///
+    /// Off is what this shell has always drawn: islands floating on whatever is behind them. On
+    /// is one strip, and the plates move a rung up so the groups a file spells out stay legible —
+    /// a plate is one rung above whatever it sits on, and with a ground beneath it that is no
+    /// longer the wallpaper. This is the one answer: `background` in the file writes here.
     pub ground: bool,
 }
 

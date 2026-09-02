@@ -126,13 +126,6 @@ pub(crate) struct BarConfig {
     /// How the bar is held in from the screen, how far its corners are turned, and whether it
     /// paints a plate of its own. One value, because the geometry reads them together.
     pub(crate) shape: BarShape,
-    /// Whether the bar paints a ground of its own rather than letting the wallpaper through.
-    ///
-    /// Off is what this shell has always drawn: islands floating on whatever is behind them. On
-    /// is one strip, and the plates move a rung up so the groups a file spells out stay legible —
-    /// a plate is one rung above whatever it sits on, and with a ground beneath it that is no
-    /// longer the wallpaper.
-    pub(crate) background: bool,
     /// The modules the file said nothing is drawn under, and nothing when it did not say.
     ///
     /// A list of its own rather than a property of a group, because that is what it is: neither a
@@ -161,8 +154,6 @@ impl BarConfig {
     pub(crate) fn standard() -> Self {
         let fixed = |id| Group::alone(Slot::Fixed(id));
         Self {
-            // Islands on the wallpaper: what this shell has always drawn.
-            background: false,
             shape: BarShape::standard(),
             bare: None,
             left: vec![

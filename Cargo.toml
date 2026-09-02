@@ -2,6 +2,6 @@
 name = "wayface"
 version = "0.1.0"
 edition = "2024"
-description = "A minimal GPU-rendered Wayland launcher"
+description = "A session-scoped Wayland shell client for Hyprland: bar, notifications, lock screen, and overlays"
 
 [dependencies]
