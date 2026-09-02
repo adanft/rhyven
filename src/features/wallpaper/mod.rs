@@ -935,6 +935,7 @@ impl OverlayFeature for WallpaperFeature {
                             pixels: Some(Arc::clone(pixels)),
                             bounds,
                             corner_radius: CARD_RADIUS,
+                            opacity: 1.0,
                         });
                     }
                     // The filename, under its picture. Elided in the middle rather than at the

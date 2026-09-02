@@ -1664,6 +1664,7 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
             // A full corner radius on a square is a circle, which is how every other shell draws
             // a person rather than a picture.
             corner_radius: AVATAR_SIZE * 0.5,
+            opacity: 1.0,
         });
     } else {
         // No picture is still a person. A filled circle keeps the card's shape rather than

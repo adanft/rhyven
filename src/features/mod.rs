@@ -17,6 +17,7 @@ pub(crate) mod pairing;
 
 pub(crate) mod controlcenter;
 pub(crate) mod launcher;
+pub(crate) mod lockscreen;
 pub(crate) mod powermenu;
 pub(crate) mod screenshot;
 pub(crate) mod themeselector;

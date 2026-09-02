@@ -117,10 +117,16 @@ pub(crate) struct OverlayImage {
     pub(crate) pixels: Option<Arc<IconPixels>>,
     pub(crate) bounds: Rect,
     pub(crate) corner_radius: f32,
+    /// How much of the picture reaches the surface, from nothing to all of it.
+    ///
+    /// One for nearly every image. Less is a picture drawn through a veil: the lock screen dims
+    /// its wallpaper this way rather than with a wash over it, because a wash is drawn over every
+    /// image on the surface and the portrait standing on that wallpaper must not be dimmed with it.
+    pub(crate) opacity: f32,
 }
 
 impl OverlayImage {
-    /// Creates a square-cornered image request.
+    /// Creates a square-cornered, fully opaque image request.
     #[cfg(test)]
     pub(crate) fn new(source: impl Into<PathBuf>, bounds: Rect) -> Self {
         Self {
@@ -128,6 +134,7 @@ impl OverlayImage {
             pixels: None,
             bounds,
             corner_radius: 0.0,
+            opacity: 1.0,
         }
     }
 

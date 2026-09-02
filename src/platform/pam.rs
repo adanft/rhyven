@@ -404,6 +404,14 @@ impl Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Generation(u32);
 
+impl Generation {
+    /// A number for a question no checker asked, so a model can be told an answer in a test.
+    #[cfg(test)]
+    pub(crate) const fn nth(value: u32) -> Self {
+        Self(value)
+    }
+}
+
 /// The header announcing a password of `len` bytes, or `None` when that is over the limit. The
 /// bytes themselves are never framed into a buffer: they are written from the locked page.
 fn request_header(len: usize) -> Option<[u8; REQUEST_HEADER]> {
