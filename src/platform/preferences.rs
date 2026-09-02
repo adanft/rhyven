@@ -18,6 +18,7 @@ use super::secure_dir::{
     open_owned_file, open_private_file, open_root_path, validate_directory_fd,
 };
 use crate::features::bar::config::{self as bar_config, BarConfig};
+use crate::features::lockscreen::config::{self as session_config_file, SessionConfig};
 use crate::theme::catalogue_file;
 use crate::theme::{Catalogue, CatalogueTheme, Theme};
 use std::env;
@@ -30,6 +31,8 @@ const CONFIG_HOME_FALLBACK: &str = ".config";
 const WAYFACE_DIRECTORY: &str = "wayface";
 const THEME_FILE: &str = "theme";
 const BAR_FILE: &str = "bar.toml";
+/// Session policy: when the screen locks itself, and whether sleep waits for it.
+const SESSION_FILE: &str = "wayface.toml";
 /// The catalogue of selectable themes, in the reference rice's own format. Absent on most
 /// machines: the shell ships its own and nobody has to write one.
 const THEMES_FILE: &str = "themes.json";
@@ -168,6 +171,36 @@ pub(crate) fn bar_config() -> BarConfig {
         log::line(Level::State, "bar.toml", complaint);
     }
     lanes
+}
+
+/// How the session behaves around the lock screen, as the person running this shell wrote it.
+///
+/// The same shape as [`bar_config`], and for the same reason: an absent file is this shell's own
+/// answer and worth nobody's attention, while a file that exists and says something unusable is
+/// worth every line it costs, because the person is looking at a session that does not lock when
+/// they asked it to and has nothing else to go on.
+pub(crate) fn session_config() -> SessionConfig {
+    let Some(directory) = open_existing_directory() else {
+        return SessionConfig::standard();
+    };
+    let Ok(file) = open_owned_file(directory.as_raw(), SESSION_FILE) else {
+        return SessionConfig::standard();
+    };
+    let mut text = String::new();
+    let mut reader = std::fs::File::from(file);
+    if Read::by_ref(&mut reader)
+        .take(session_config_file::MAX_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .is_err()
+    {
+        log::line(Level::State, SESSION_FILE, "it could not be read");
+        return SessionConfig::standard();
+    }
+    let (config, complaints) = session_config_file::parse(&text);
+    for complaint in &complaints {
+        log::line(Level::State, SESSION_FILE, complaint);
+    }
+    config
 }
 
 /// The theme in force: what is stored, resolved against the catalogue.

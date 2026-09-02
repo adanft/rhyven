@@ -9,6 +9,7 @@
 //! the checker the password goes to, the clock that ticks — is the lock session's, under
 //! `runtime`, and reaches this feature only as events.
 
+pub(crate) mod config;
 pub(crate) mod layout;
 pub(crate) mod model;
 pub(crate) mod scene;

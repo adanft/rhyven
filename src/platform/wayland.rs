@@ -117,6 +117,14 @@ pub struct ext_session_lock_v1 {
 pub struct ext_session_lock_surface_v1 {
     _private: [u8; 0],
 }
+#[repr(C)]
+pub struct ext_idle_notifier_v1 {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct ext_idle_notification_v1 {
+    _private: [u8; 0],
+}
 
 #[repr(C)]
 pub union wl_argument {
@@ -588,6 +596,116 @@ pub struct SessionLockListener {
 pub struct SessionLockSurfaceListener {
     pub configure:
         unsafe extern "C" fn(*mut c_void, *mut ext_session_lock_surface_v1, u32, u32, u32),
+}
+
+// ext-idle-notify-v1, which is how a client learns that nobody has touched the seat for a while.
+//
+// The compositor owns what counts as activity — input devices, presence sensors, whatever it
+// knows about — and the client only says how long a quiet stretch has to be. The opcodes below
+// are positional in the upstream XML, vendored under `protocols/` and read back by a test at the
+// bottom of this file, the same way the session-lock tables are.
+//
+// The tables carry both of the notifier's requests because they are what the XML declares and
+// the test compares the ordered list; only `get_idle_notification` has a wrapper. That is the
+// deliberate one of the two: it is the request that respects idle inhibitors, so a client
+// holding one — a video player, a presentation — keeps the screen from locking under it, which
+// is the behaviour anybody expects from an inhibitor. `get_input_idle_notification` ignores
+// them, and a lock screen that appears over a film is a bug report.
+const IDLE_NOTIFIER_GET_IDLE_NOTIFICATION_OPCODE: u32 = 1;
+const IDLE_NOTIFICATION_DESTROY_OPCODE: u32 = 0;
+/// The version this client understands. `get_idle_notification` exists at every version, so a
+/// compositor advertising only version 1 is bound at 1 and loses nothing this shell asks for.
+pub const EXT_IDLE_NOTIFIER_V1_VERSION: u32 = 2;
+static EXT_IDLE_NOTIFIER_V1_METHODS: [wl_message; 3] = [
+    message(b"destroy\0", b"\0"),
+    message(b"get_idle_notification\0", b"nuo\0"),
+    message(b"get_input_idle_notification\0", b"nuo\0"),
+];
+static EXT_IDLE_NOTIFICATION_V1_METHODS: [wl_message; 1] = [message(b"destroy\0", b"\0")];
+static EXT_IDLE_NOTIFICATION_V1_EVENTS: [wl_message; 2] =
+    [message(b"idled\0", b"\0"), message(b"resumed\0", b"\0")];
+pub static EXT_IDLE_NOTIFIER_V1_INTERFACE: wl_interface = wl_interface {
+    name: c"ext_idle_notifier_v1".as_ptr(),
+    version: 2,
+    method_count: 3,
+    methods: EXT_IDLE_NOTIFIER_V1_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+pub static EXT_IDLE_NOTIFICATION_V1_INTERFACE: wl_interface = wl_interface {
+    name: c"ext_idle_notification_v1".as_ptr(),
+    version: 2,
+    method_count: 1,
+    methods: EXT_IDLE_NOTIFICATION_V1_METHODS.as_ptr(),
+    event_count: 2,
+    events: EXT_IDLE_NOTIFICATION_V1_EVENTS.as_ptr(),
+};
+
+/// Binds the idle notifier at the lower of what the compositor offers and what this client knows.
+///
+/// # Safety
+/// `registry` must be a live registry and `name` a global it announced with this interface.
+pub unsafe fn idle_notifier_bind(
+    registry: *mut wl_registry,
+    name: u32,
+    version: u32,
+) -> *mut ext_idle_notifier_v1 {
+    unsafe {
+        registry_bind(
+            registry,
+            name,
+            c"ext_idle_notifier_v1".as_ptr(),
+            version.min(EXT_IDLE_NOTIFIER_V1_VERSION),
+            &raw const EXT_IDLE_NOTIFIER_V1_INTERFACE,
+        )
+        .cast()
+    }
+}
+/// Asks to be told when `seat` has been quiet for `timeout` milliseconds.
+///
+/// The clock starts when the notification is created, and restarts after every `resumed`.
+///
+/// # Safety
+/// `notifier` and `seat` must be live proxies owned by this client.
+pub unsafe fn idle_notifier_get_idle_notification(
+    notifier: *mut ext_idle_notifier_v1,
+    timeout: u32,
+    seat: *mut wl_seat,
+) -> *mut ext_idle_notification_v1 {
+    unsafe {
+        marshal(
+            notifier.cast(),
+            IDLE_NOTIFIER_GET_IDLE_NOTIFICATION_OPCODE,
+            &raw const EXT_IDLE_NOTIFICATION_V1_INTERFACE,
+            1,
+            &mut idle_notifier_get_idle_notification_args(timeout, seat),
+        )
+        .cast()
+    }
+}
+/// `get_idle_notification` is `nuo`: the new notification, the timeout, the seat.
+fn idle_notifier_get_idle_notification_args(timeout: u32, seat: *mut wl_seat) -> [wl_argument; 3] {
+    [
+        wl_argument { o: ptr::null_mut() },
+        wl_argument { u: timeout },
+        wl_argument { o: seat.cast() },
+    ]
+}
+/// Destroys one notification, which is how a client stops being told about a timeout.
+///
+/// # Safety
+/// `notification` must be null or a live idle notification owned by this client.
+pub unsafe fn idle_notification_destroy(notification: *mut ext_idle_notification_v1) {
+    if !notification.is_null() {
+        // SAFETY: the opcode names `destroy` in the notification interface.
+        unsafe { marshal_destroy(notification.cast(), IDLE_NOTIFICATION_DESTROY_OPCODE, 1) };
+    }
+}
+
+#[repr(C)]
+pub struct IdleNotificationListener {
+    pub idled: unsafe extern "C" fn(*mut c_void, *mut ext_idle_notification_v1),
+    pub resumed: unsafe extern "C" fn(*mut c_void, *mut ext_idle_notification_v1),
 }
 
 pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT: u32 = 1;
@@ -1672,6 +1790,69 @@ mod tests {
             surface_events[0],
             ("configure".to_owned(), "uuu".to_owned())
         );
+    }
+
+    /// The two idle-notify interfaces against the upstream XML vendored under `protocols/`.
+    ///
+    /// Both tables carry every request the XML declares, including the one this shell never
+    /// sends: an opcode is a position, so a table that left out a request it does not use would
+    /// misnumber every request after it.
+    #[test]
+    fn idle_notify_protocol_metadata_matches_the_vendored_xml() {
+        const XML: &str = include_str!("../../protocols/ext-idle-notify-v1.xml");
+        for (interface, metadata) in [
+            ("ext_idle_notifier_v1", &EXT_IDLE_NOTIFIER_V1_INTERFACE),
+            (
+                "ext_idle_notification_v1",
+                &EXT_IDLE_NOTIFICATION_V1_INTERFACE,
+            ),
+        ] {
+            // SAFETY: interface names are static NUL-terminated protocol strings.
+            let name = unsafe { CStr::from_ptr(metadata.name) };
+            assert_eq!(name.to_bytes(), interface.as_bytes());
+            assert_eq!(metadata.version, 2);
+            assert_eq!(
+                metadata_messages(metadata),
+                protocol_messages(XML, interface),
+                "{interface}"
+            );
+        }
+    }
+
+    /// The tables indexed by the constants the wrappers send, as the session-lock test does.
+    #[test]
+    fn idle_notify_wrappers_send_the_opcodes_the_tables_name() {
+        let (notifier, _) = metadata_messages(&EXT_IDLE_NOTIFIER_V1_INTERFACE);
+        let (notification, events) = metadata_messages(&EXT_IDLE_NOTIFICATION_V1_INTERFACE);
+        let at = |messages: &Messages, opcode: u32| messages[opcode as usize].clone();
+        // Position 0 has no wrapper: the only way this shell loses the notifier is the
+        // compositor removing the global, and a removed global is destroyed locally rather than
+        // sent a request. It is asserted anyway, because everything after it is numbered by it.
+        assert_eq!(notifier[0].0, "destroy");
+        assert_eq!(
+            at(&notifier, IDLE_NOTIFIER_GET_IDLE_NOTIFICATION_OPCODE),
+            ("get_idle_notification".to_owned(), "nuo".to_owned())
+        );
+        assert_eq!(
+            at(&notification, IDLE_NOTIFICATION_DESTROY_OPCODE).0,
+            "destroy"
+        );
+        assert_eq!(events[0].0, "idled");
+        assert_eq!(events[1].0, "resumed");
+    }
+
+    /// What the one argument-carrying idle wrapper puts on the wire, slot by slot.
+    #[test]
+    fn the_idle_notification_request_marshals_its_arguments_in_signature_order() {
+        let seat = std::ptr::NonNull::<wl_seat>::dangling().as_ptr();
+        let args = idle_notifier_get_idle_notification_args(600_000, seat);
+
+        // SAFETY: every union field read was the one the helper initialised.
+        unsafe {
+            assert!(args[0].o.is_null(), "the new id is filled in by libwayland");
+            assert_eq!(args[1].u, 600_000);
+            assert_eq!(args[2].o, seat.cast());
+        }
     }
 
     /// A name the XML does not carry is a failure, not a quietly empty comparison.

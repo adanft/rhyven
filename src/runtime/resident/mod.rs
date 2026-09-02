@@ -2,6 +2,7 @@
 //! GLib/Wayland/timerfd poll loop. The bar's hosting lives in [`bar`]; what remains here is
 //! the loop itself and the notification surfaces it owns.
 
+use crate::features::lockscreen::config::SessionConfig;
 use crate::features::notifications::card::{
     BODY_LINES, BODY_SIZE, BodyActivation, CARD_WIDTH, CardColors, CardIntent, CardRecord,
     CardZone, DEFAULT_ACTION, EXPANDED_BODY_LINES, HEADER_SIZE, UNDERLINE_HEIGHT, UNDERLINE_OFFSET,
@@ -648,6 +649,14 @@ struct ResidentRuntime {
     logind: Option<Logind>,
     /// The lock screen this runtime started, while it is up.
     lock: Option<LockChild>,
+    /// When the screen locks itself, and whether sleep waits for it.
+    session_config: SessionConfig,
+    /// The idle notifier, when the compositor has one. Absent costs idle locking alone.
+    idle_notifier: *mut ext_idle_notifier_v1,
+    idle_notifier_global: Option<u32>,
+    /// The one notification this runtime asks for, once a notifier and a seat both exist.
+    idle_notification: *mut ext_idle_notification_v1,
+    idle_notification_listener: IdleNotificationListener,
     services: SystemServices,
     services_worker: Option<SystemServicesWorker>,
     services_generation: u64,
@@ -1149,6 +1158,14 @@ impl ResidentRuntime {
             system_bus: None,
             logind: None,
             lock: None,
+            session_config: preferences::session_config(),
+            idle_notifier: ptr::null_mut(),
+            idle_notifier_global: None,
+            idle_notification: ptr::null_mut(),
+            idle_notification_listener: IdleNotificationListener {
+                idled: idle_notification_idled,
+                resumed: idle_notification_resumed,
+            },
             session_bus: None,
             tray_worker: TrayWorker::new().ok(),
             wallpaper_worker: WallpaperWorker::new().ok(),
@@ -2304,6 +2321,12 @@ impl ResidentRuntime {
     /// suspend it delayed. A refusal is logged once and left alone: the machine still sleeps, and
     /// what is lost is the guarantee about *when* relative to the screen being covered.
     fn hold_sleep(&mut self) {
+        // Turned off means the hold is never taken, which is what the setting says: the machine
+        // sleeps when it is told to, and whether the screen is covered by then is nobody's
+        // guarantee. Asked-for locks and idle locks are unaffected.
+        if !self.session_config.lock_before_suspend() {
+            return;
+        }
         // Three fields, borrowed side by side rather than through a method call each: the bus is
         // read, the seat manager is written, and the log is written, and no two of them are the
         // same field.
@@ -5568,6 +5591,9 @@ impl ResidentRuntime {
     fn release_seat(&mut self) {
         self.release_pointer();
         self.release_keyboard();
+        // Before the seat proxy goes: the notification was made against it, and the protocol
+        // gives no meaning to one whose seat has been destroyed under it.
+        self.release_idle_notification();
         self.seat_global = None;
         let seat = std::mem::replace(&mut self.seat, ptr::null_mut());
         if self.uses_synthetic_proxies() {
@@ -5575,6 +5601,61 @@ impl ResidentRuntime {
         }
         // SAFETY: the runtime owns this seat proxy.
         unsafe { proxy_destroy(seat.cast()) };
+    }
+
+    /// Lazily asks for the idle notification once a notifier, a seat and a timeout all exist.
+    ///
+    /// Called from both globals because either can arrive first, and idempotent because both do
+    /// call it. A no-op in tests, which hold synthetic proxies and never reach real Wayland.
+    fn sync_idle_notification(&mut self) {
+        if self.uses_synthetic_proxies()
+            || !self.idle_notification.is_null()
+            || self.idle_notifier.is_null()
+            || self.seat.is_null()
+        {
+            return;
+        }
+        let Some(timeout) = self.session_config.idle_timeout_ms() else {
+            // Idle locking turned off. Not asking is the whole implementation of that: a
+            // notification with a zero timeout would fire the moment the seat went quiet.
+            return;
+        };
+        // SAFETY: the notifier and the seat are live proxies owned by this runtime, and the
+        // notification the listener is attached to was just created by it.
+        let listened = unsafe {
+            let notification =
+                idle_notifier_get_idle_notification(self.idle_notifier, timeout, self.seat);
+            if notification.is_null() {
+                None
+            } else {
+                let data = (self as *mut Self).cast();
+                let listener = &self.idle_notification_listener;
+                if add_listener(notification.cast(), listener, data).is_err() {
+                    idle_notification_destroy(notification);
+                    None
+                } else {
+                    Some(notification)
+                }
+            }
+        };
+        let Some(notification) = listened else {
+            self.log.state(
+                "session.idle",
+                "the idle notification was refused; the screen will not lock itself",
+            );
+            return;
+        };
+        self.idle_notification = notification;
+    }
+
+    /// Drops the idle notification, which is how this runtime stops being told about quiet time.
+    fn release_idle_notification(&mut self) {
+        let notification = std::mem::replace(&mut self.idle_notification, ptr::null_mut());
+        if notification.is_null() || self.uses_synthetic_proxies() {
+            return;
+        }
+        // SAFETY: this runtime owns the notification proxy.
+        unsafe { idle_notification_destroy(notification) };
     }
 
     /// Lazily creates the cursor-shape device once both the manager global and a live pointer
@@ -6707,6 +6788,18 @@ unsafe extern "C" fn registry_global(
                     app.sync_cursor_shape_device();
                 }
             }
+            "ext_idle_notifier_v1" if app.idle_notifier.is_null() => {
+                app.idle_notifier = idle_notifier_bind(registry, global, version);
+                if app.idle_notifier.is_null() {
+                    app.log.state(
+                        "session.idle",
+                        "the idle notifier could not be bound; the screen will not lock itself",
+                    );
+                } else {
+                    app.idle_notifier_global = Some(global);
+                    app.sync_idle_notification();
+                }
+            }
             "wl_seat" if app.seat.is_null() => {
                 let bound = version.min(5);
                 app.seat = registry_bind(
@@ -6722,6 +6815,9 @@ unsafe extern "C" fn registry_global(
                     app.release_seat();
                 } else {
                     app.seat_global = Some(global);
+                    // The notification is tied to a seat, so it can only be asked for once there
+                    // is one. A seat arriving after the notifier is the ordinary order.
+                    app.sync_idle_notification();
                 }
             }
             "wl_output" if version >= 4 => {
@@ -6746,6 +6842,16 @@ unsafe extern "C" fn registry_remove(data: *mut c_void, _: *mut wl_registry, glo
     if let Some(app) = unsafe { app(data) } {
         if app.seat_global == Some(global) {
             app.release_seat();
+            return;
+        }
+        // Feature-local like the cursor shape beside it: losing the notifier costs the screen its
+        // habit of covering itself, and nothing else this runtime draws or answers.
+        if app.idle_notifier_global == Some(global) {
+            app.release_idle_notification();
+            // SAFETY: this global's proxy is being destroyed because the compositor removed it.
+            unsafe { proxy_destroy(app.idle_notifier.cast()) };
+            app.idle_notifier = ptr::null_mut();
+            app.idle_notifier_global = None;
             return;
         }
         // Independent of presentation: losing the hint-only cursor-shape protocol degrades one
@@ -6979,6 +7085,22 @@ unsafe extern "C" fn seat_capabilities(data: *mut c_void, seat: *mut wl_seat, ca
     }
 }
 unsafe extern "C" fn seat_name(_: *mut c_void, _: *mut wl_seat, _: *const c_char) {}
+/// The seat has been quiet for the configured stretch, so the screen covers itself.
+///
+/// A lock that is already up is not disturbed: `start_lock` answers `AlreadyRunning` and returns,
+/// which is also why nothing here has to destroy the notification while the screen is covered.
+/// The compositor will not send this twice without a `resumed` in between, so an idle stretch
+/// that outlasts an unlock cannot arrive as a second request either.
+unsafe extern "C" fn idle_notification_idled(data: *mut c_void, _: *mut ext_idle_notification_v1) {
+    if let Some(app) = unsafe { app(data) } {
+        app.log
+            .state("session.idle", "the seat went quiet; covering the screen");
+        app.start_lock(LockReason::Asked);
+    }
+}
+/// Somebody touched the seat again. Nothing to do: the timeout restarts on its own, and the lock
+/// screen — if this woke one — is opened by the password rather than by activity.
+unsafe extern "C" fn idle_notification_resumed(_: *mut c_void, _: *mut ext_idle_notification_v1) {}
 unsafe extern "C" fn pointer_enter(
     data: *mut c_void,
     _: *mut wl_pointer,
