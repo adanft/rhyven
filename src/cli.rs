@@ -118,14 +118,16 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         [command] if command == "wallpaper" => Ok(Command::Wallpaper),
         [command] if command == "powermenu" => Ok(Command::PowerMenu),
         [command] if command == "lock" => Ok(Command::Lock { ready_fd: None }),
-        // Internal, and not in the usage text: no person composes a descriptor number, the
-        // service that opened the pipe does. A number that is not one is refused rather than
-        // ignored, because silently locking without ever answering would leave whoever asked
+        // Internal, and not in the usage text. Only the one descriptor the resident actually
+        // places is accepted: any other number is refused rather than adopted, because adopting
+        // an arbitrary one would hand a descriptor this process already owns — the checker's
+        // pipe among them — to something that closes it. A number that will not parse is refused
+        // the same way, since silently locking without ever answering would leave whoever asked
         // waiting out their whole deadline.
         [command, flag, number] if command == "lock" && flag == "--ready-fd" => number
             .parse::<i32>()
             .ok()
-            .filter(|fd| *fd >= 0)
+            .filter(|fd| *fd == crate::platform::process::READY_FD)
             .map(|fd| Command::Lock { ready_fd: Some(fd) })
             .ok_or_else(|| ParseError::UnexpectedArguments("lock".into())),
         // Two arguments, and both required: a menu addressed to half an item would ask a bus name
@@ -328,6 +330,30 @@ mod tests {
         for argument in ["-1", "three", ""] {
             assert!(parse(["lock".into(), "--ready-fd".into(), argument.into()]).is_err());
         }
+    }
+
+    #[test]
+    fn only_the_descriptor_the_service_places_is_accepted() {
+        // Any other number names a descriptor this process opened for itself, and the checker's
+        // own pipes are among them — adopting one would hand it to something that closes it, and
+        // close it a second time on the way out. The number the service uses is the only one
+        // that can be the pipe it opened.
+        for number in ["0", "1", "2", "4", "5", "10", "1024"] {
+            assert!(
+                parse(["lock".into(), "--ready-fd".into(), number.into()]).is_err(),
+                "descriptor {number} must be refused"
+            );
+        }
+        assert_eq!(
+            parse([
+                "lock".into(),
+                "--ready-fd".into(),
+                crate::platform::process::READY_FD.to_string()
+            ]),
+            Ok(Command::Lock {
+                ready_fd: Some(crate::platform::process::READY_FD)
+            })
+        );
     }
 
     #[test]

@@ -2386,7 +2386,10 @@ impl ResidentRuntime {
         match LockChild::spawn(reason, self.now()) {
             Ok(child) => {
                 self.lock = Some(child);
-                self.set_locked_hint(true);
+                // The hint is not set here. A process that has started is not a screen that is
+                // covered — it may be refused by the compositor, or die on its way up — and the
+                // rest of the session acts on that hint. It is set when the child says the
+                // compositor confirmed the lock, in `follow_lock`.
                 self.log
                     .state("session.lock", "the screen is being covered");
             }
@@ -2444,7 +2447,15 @@ impl ResidentRuntime {
         let Some(child) = self.lock.as_mut() else {
             return;
         };
-        if let Some(end) = child.settle_wait(now) {
+        let end = child.settle_wait(now);
+        // Before the wait is settled, because both read the same answer and only this one is
+        // about the session rather than about the machine's sleep: the hint follows the
+        // compositor's `locked`, which is the only thing that means a screen is covered.
+        let covered = child.newly_covered();
+        if covered {
+            self.set_locked_hint(true);
+        }
+        if let Some(end) = end {
             self.finish_wait(end);
         }
         let Some(child) = self.lock.as_mut() else {

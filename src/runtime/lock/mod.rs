@@ -62,12 +62,22 @@ pub(crate) fn run(ready_fd: Option<i32>) -> Result<(), String> {
         );
     }
 
-    // A second `wayface lock` on a session that already has one has nothing to add, and must not
-    // take the first one down to prove it. Claimed after the fork so that the claim ends when
-    // this process does, rather than living on inside the checker.
+    // Claimed after the fork so that the claim ends when this process does, rather than living
+    // on inside the checker. Held for the rest of `run` through `_guard`.
+    //
+    // The answer is not obeyed, and that is the point. The file lives where any process running
+    // as this user can open it, so treating "somebody holds it" as a reason not to cover the
+    // screen would let any such process keep the screen from ever being covered — including on
+    // the way into a suspend, where the resident releases its inhibitor the moment this process
+    // exits. The compositor is asked instead: it answers a second lock with `finished`, which
+    // costs one connection and a quiet exit, and it cannot be squatted.
     let (claim, _guard) = Guard::claim();
-    if claim == Claim::AlreadyLocked {
-        return Ok(());
+    if claim == Claim::HeldByAnother {
+        log::line(
+            log::Level::State,
+            "lock",
+            "another process holds the lock guard; asking the compositor anyway",
+        );
     }
 
     // The name is the one the system can answer without asking anybody: the account's own
@@ -86,10 +96,11 @@ pub(crate) fn run(ready_fd: Option<i32>) -> Result<(), String> {
             "the password page could not be locked into memory; it may reach swap",
         );
     }
-    // SAFETY: `--ready-fd` is internal. The only thing that spells it is the resident service,
-    // which opened the pipe and placed this descriptor in this process for it; nothing else here
-    // holds or closes it.
-    let ready = ready_fd.map(|fd| unsafe { Ready::adopt(fd) });
+    // SAFETY: nothing in this process owns this descriptor. The parser accepts only the one
+    // number the resident places, and the checker's own pipes were made before this point and
+    // landed above it — so the only descriptor this process holds at that number is the one it
+    // was given. `adopt` refuses anything there that is not a pipe.
+    let ready = ready_fd.and_then(|fd| unsafe { Ready::adopt(fd) });
     // Handed in rather than called here: this is the reading that talks to another service, and
     // the session is the only thing that knows when the screen is covered enough to afford it.
     let session = LockSession::new(
@@ -98,9 +109,15 @@ pub(crate) fn run(ready_fd: Option<i32>) -> Result<(), String> {
         preferences::current_theme(),
         identity,
         ready,
+        claim == Claim::HeldByAnother,
     );
     match session.run()? {
         Ending::Unlocked => Ok(()),
+        // The guard said another process held it and the compositor agreed. Nothing was covered
+        // and nothing was disturbed: this is what a second `wayface lock` is supposed to do. A
+        // refusal nobody predicted is not this — it lands in `Failed` and is reported, because a
+        // screen that was never covered must never be reported as an ordinary end.
+        Ending::Declined => Ok(()),
         Ending::Failed => Err("the session lock ended without being unlocked".into()),
     }
 }

@@ -257,6 +257,15 @@ pub(crate) fn spawn_tracked_reporting_ready(
     // survives and every other descriptor this process holds does not.
     unsafe {
         child.pre_exec(move || {
+            if raw == READY_FD {
+                // Already at the number, so there is no duplicate to make — and `dup2` onto the
+                // same number does nothing at all, close-on-exec included. Left alone this would
+                // be the one case where the flag survives and the child finds it closed.
+                if !super::descriptor::clear_close_on_exec(READY_FD) {
+                    return Err(io::Error::last_os_error());
+                }
+                return Ok(());
+            }
             if dup2(raw, READY_FD) < 0 {
                 return Err(io::Error::last_os_error());
             }

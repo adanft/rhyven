@@ -48,9 +48,13 @@ pub(super) const APPEND: c_int = 0o2000;
 pub(super) const NOFOLLOW: c_int = 0o400000;
 pub(super) const DIRECTORY: c_int = 0o200000;
 
-/// `F_GETFL` and `F_SETFL` from `fcntl(2)`, the only two commands this shell issues.
+/// `F_GETFL` and `F_SETFL` from `fcntl(2)`: the descriptor's *status* flags, the ones a caller
+/// changes about how reads and writes behave.
 const GET_FLAGS: c_int = 3;
 const SET_FLAGS: c_int = 4;
+/// `F_SETFD`, which is a different set: the flags belonging to the descriptor rather than to the
+/// open file, of which `FD_CLOEXEC` is the only one there has ever been.
+const SET_DESCRIPTOR_FLAGS: c_int = 2;
 
 unsafe extern "C" {
     fn fcntl(fd: RawFd, command: c_int, ...) -> c_int;
@@ -72,6 +76,21 @@ pub(super) fn set_nonblocking(fd: RawFd) -> bool {
         let flags = fcntl(fd, GET_FLAGS);
         flags >= 0 && fcntl(fd, SET_FLAGS, flags | NONBLOCK) >= 0
     }
+}
+
+/// Clears close-on-exec, so this descriptor is one of the few that survives an `exec`.
+///
+/// The counterpart to every other flag here, and the only one a child is meant to keep. `dup2`
+/// normally does this as a side effect — a duplicate does not inherit the flag — but `dup2` of a
+/// descriptor onto its own number is documented to do nothing at all, so the one case where the
+/// number is already right is also the one case where the flag would survive and the child would
+/// find the descriptor closed.
+///
+/// Async-signal-safe, which it has to be: its caller runs between a fork and an exec.
+pub(super) fn clear_close_on_exec(fd: RawFd) -> bool {
+    // SAFETY: `fd` is the caller's and outlives this call. `F_SETFD` takes an int, which is what
+    // it is given; zero is the absence of every descriptor flag.
+    unsafe { fcntl(fd, SET_DESCRIPTOR_FLAGS, 0) >= 0 }
 }
 
 #[cfg(test)]

@@ -168,6 +168,7 @@ unsafe extern "C" {
     fn waitpid(process: c_int, status: *mut c_int, options: c_int) -> c_int;
     fn kill(process: c_int, signal: c_int) -> c_int;
     fn _exit(status: c_int) -> !;
+    fn close(fd: c_int) -> c_int;
     fn prctl(option: c_int, argument: c_int) -> c_int;
     fn setrlimit(resource: c_int, limit: *const Rlimit) -> c_int;
     fn geteuid() -> u32;
@@ -765,9 +766,34 @@ struct Conversation {
     error_len: usize,
 }
 
+/// Closes everything this child inherited except the two pipes it answers on.
+///
+/// A fork copies every open descriptor, and a checker has no business holding any of them: not
+/// the display it must never touch, not the log it must never write, and not the guard file whose
+/// whole meaning is that it is released when the lock ends. `run()` forks before it opens any of
+/// those, so in this shell the set is nearly empty — but "nearly" is a property of a call order
+/// somebody could change, and an inherited claim outliving its holder is the exact failure the
+/// guard's ordering rule exists to prevent.
+///
+/// PAM modules run in this process afterwards, which is the other half of the reason: whatever
+/// they do, they do it holding nothing of the shell's.
+fn shed_inherited(request: RawFd, reply: RawFd) {
+    for fd in 3..MAX_INHERITED_FD {
+        if fd != request && fd != reply {
+            // SAFETY: closing a descriptor that was never open answers EBADF and changes nothing.
+            unsafe { close(fd) };
+        }
+    }
+}
+
+/// How far up to sweep. Higher than any descriptor a shell that has just started holds, and cheap
+/// to walk: a thousand refused closes cost less than one page fault.
+const MAX_INHERITED_FD: RawFd = 1024;
+
 /// The child's whole life: answer requests until the request pipe closes, then leave without
 /// running anything the parent set up.
 fn child_main(service: &CStr, user: &CStr, request: &OwnedFd, reply: &OwnedFd) -> ! {
+    shed_inherited(request.as_raw_fd(), reply.as_raw_fd());
     // A panic must not unwind into the parent's frames in a process that is not the parent.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut password = [0_u8; PASSWORD_LIMIT];

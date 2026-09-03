@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const AT_FDCWD: c_int = -100;
 
-use super::descriptor::{CLOEXEC, CREAT, DIRECTORY, EXCL, RDONLY, WRONLY};
+use super::descriptor::{CLOEXEC, CREAT, DIRECTORY, EXCL, RDONLY, RDWR, WRONLY};
 
 const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
 const RESOLVE_NO_SYMLINKS: u64 = 0x04;
@@ -220,6 +220,24 @@ pub(crate) fn open_private_file(dirfd: RawFd, name: &str) -> Result<OwnedFd, io:
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "stored file must be an effective-UID-owned regular file with mode 0600",
+        ));
+    }
+    Ok(fd)
+}
+
+/// Opens a private file for writing, creating it when it is not there yet.
+///
+/// Unlike [`create_private_file`] an existing file is not an error, because what this opens is a
+/// marker whose contents carry nothing: the whole meaning is in the descriptor and what is done
+/// with it. The ownership and mode are still checked on the opened fd rather than on the name, so
+/// a file somebody else planted at that name is refused instead of being adopted.
+pub(crate) fn open_or_create_private_file(dirfd: RawFd, name: &str) -> Result<OwnedFd, io::Error> {
+    let fd = open_child(dirfd, name, RDWR | CREAT, 0o600)?;
+    let metadata = metadata_for(&fd)?;
+    if !is_safe_regular_metadata(&metadata, effective_uid()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "a claimed file must be an effective-UID-owned regular file with mode 0600",
         ));
     }
     Ok(fd)

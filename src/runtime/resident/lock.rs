@@ -147,6 +147,8 @@ pub(super) struct LockChild {
     /// minutes ago must let the machine go at once — the pipe it would otherwise wait on said
     /// everything it had to say back then.
     covered: bool,
+    /// Whether the session has been told about it yet, so the telling happens once.
+    announced: bool,
 }
 
 impl LockChild {
@@ -177,6 +179,7 @@ impl LockChild {
             ready: Some(pipe),
             waiting_since: ready_start(reason, now),
             covered: false,
+            announced: false,
         })
     }
 
@@ -205,6 +208,18 @@ impl LockChild {
     /// Whether this lock screen ever reported the screen covered.
     pub(super) fn covered(&self) -> bool {
         self.covered
+    }
+
+    /// True once, the first turn on which this child has said the screen is covered.
+    ///
+    /// What the session's locked hint is driven by. Spawning a process is not a covered screen —
+    /// it may be refused, or die on the way up — and telling logind otherwise makes every other
+    /// part of the session act on a lock that is not there. The compositor's `locked` is the only
+    /// thing that means it, and the pipe is how that arrives here.
+    pub(super) fn newly_covered(&mut self) -> bool {
+        let announce = self.covered && !self.announced;
+        self.announced = self.announced || self.covered;
+        announce
     }
 
     /// How long the current wait has left, for the poll timeout to sleep no further than.
@@ -305,6 +320,52 @@ mod tests {
     }
 
     #[test]
+    fn the_session_is_told_the_screen_is_covered_once_and_only_when_it_is() {
+        // What the locked hint is driven by. A spawned process is not a covered screen, and the
+        // hint is the thing the rest of the session acts on — so nothing is announced until the
+        // compositor's own word has come back through the pipe, and then exactly once.
+        let Ok(shell) = which_sh() else {
+            panic!("a POSIX shell is needed to stand in for the lock screen");
+        };
+        let command = DirectCommand::direct(
+            shell,
+            vec![
+                OsString::from("-c"),
+                OsString::from("printf '\\n' >&3"),
+                OsString::from("wayface-hint-test"),
+            ],
+        );
+        let (process, pipe) = crate::platform::process::spawn_tracked_reporting_ready(command)
+            .expect("the stand-in child should start");
+        // No wait: this is the `Asked` shape, the one whose hint used to be set at spawn.
+        let mut child = LockChild {
+            process,
+            ready: Some(pipe),
+            waiting_since: None,
+            covered: false,
+            announced: false,
+        };
+
+        assert!(
+            !child.newly_covered(),
+            "a child that has said nothing is not a covered screen"
+        );
+
+        // Read the pipe the way the runtime does, which is what sets `covered`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !child.covered() && std::time::Instant::now() < deadline {
+            let _ = child.settle_wait(Duration::ZERO);
+        }
+        assert!(child.covered(), "the word arrived");
+
+        assert!(child.newly_covered(), "the first turn after it announces");
+        assert!(
+            !child.newly_covered(),
+            "and no turn after that says it again"
+        );
+    }
+
+    #[test]
     fn only_a_lock_the_machine_is_waiting_on_is_waited_for() {
         assert_eq!(ready_start(LockReason::Asked, Duration::from_secs(9)), None);
         assert_eq!(
@@ -364,6 +425,7 @@ mod tests {
             ready: Some(pipe),
             waiting_since: Some(Duration::ZERO),
             covered: false,
+            announced: false,
         };
         assert!(child.waiting());
         // Well inside the deadline, so anything this observes is the pipe rather than the clock.
@@ -410,6 +472,7 @@ mod tests {
             ready: Some(pipe),
             waiting_since: Some(Duration::ZERO),
             covered: false,
+            announced: false,
         };
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let end = loop {

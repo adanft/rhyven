@@ -36,12 +36,34 @@ use std::ptr;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// What a `finished` means, given whether this lock ever covered anything and whether the guard
+/// had led this process to expect another lock.
+///
+/// The protocol does not say *why* it refused, so the only honest way to read a refusal is what
+/// this process already knew. A guard held by somebody else is the one case where a refusal was
+/// predicted, and predicting it is the whole reason the guard is consulted at all. Every other
+/// refusal — no permission to be a lock client, a protocol error, a connection that died before
+/// `locked` — leaves the screen uncovered while looking exactly the same from here, and reporting
+/// that as an ordinary end is how a machine suspends with a desktop on show.
+fn finished_means(covered: bool, expected_another: bool) -> Ending {
+    match (covered, expected_another) {
+        // A live lock taken away is a failure however it is dressed.
+        (true, _) => Ending::Failed,
+        (false, true) => Ending::Declined,
+        (false, false) => Ending::Failed,
+    }
+}
+
 /// How the session ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Ending {
     /// The password was accepted and the session was unlocked.
     Unlocked,
-    /// The compositor refused or revoked the lock, or the connection failed.
+    /// The compositor answered `finished` before it ever said `locked`, and the guard had already
+    /// said another process holds it. Nothing was covered and nothing was taken away: this is the
+    /// answer a second `wayface lock` expects, and the only shape of refusal that is ordinary.
+    Declined,
+    /// The compositor revoked a live lock, or the connection failed.
     Failed,
 }
 
@@ -229,6 +251,8 @@ pub(super) struct LockSession {
     ready: Option<super::Ready>,
     running: bool,
     ending: Ending,
+    /// What the guard said before this process connected: whether a refusal was predicted.
+    expected_another: bool,
     failure: Option<String>,
     registry_listener: RegistryListener,
     seat_listener: SeatListener,
@@ -252,6 +276,7 @@ impl LockSession {
         theme: Theme,
         decorate: fn() -> super::Identity,
         ready: Option<super::Ready>,
+        expected_another: bool,
     ) -> Self {
         Self {
             model,
@@ -281,6 +306,7 @@ impl LockSession {
             ready,
             running: true,
             ending: Ending::Failed,
+            expected_another,
             failure: None,
             registry_listener: RegistryListener {
                 global: registry_global,
@@ -1471,9 +1497,18 @@ unsafe extern "C" fn lock_finished(data: *mut c_void, _: *mut ext_session_lock_v
     // The compositor refused the lock or took it away. Either way this process is done, and it
     // must not pretend it unlocked anything.
     session.finished = true;
+    let covered = session.locked;
     session.apply(Event::Finished);
+    session.ending = finished_means(covered, session.expected_another);
+    if session.ending == Ending::Declined {
+        return;
+    }
     if session.failure.is_none() {
-        session.failure = Some("the compositor ended the session lock".into());
+        session.failure = Some(if covered {
+            "the compositor ended the session lock".into()
+        } else {
+            "the compositor refused the session lock".to_owned()
+        });
     }
 }
 
@@ -1577,7 +1612,7 @@ pub(super) fn fallback_user_name() -> String {
 mod tests {
     use super::{
         AfterFailure, Ending, FRAME_DEADLINE, LetGo, MAX_STALL_SHIFT, after_failure, decode_size,
-        fallback_user_name, frame_recovery_due, let_go, may_decorate, stall_wait,
+        fallback_user_name, finished_means, frame_recovery_due, let_go, may_decorate, stall_wait,
     };
     use std::time::Duration;
 
@@ -1704,6 +1739,20 @@ mod tests {
     /// The case the whole shape exists for: a lock that is up, and a shell giving up for its own
     /// reasons. Sending nothing leaves the compositor holding a locked session, which is what
     /// the protocol promises for a lock client that goes away.
+    #[test]
+    fn only_a_refusal_the_guard_predicted_is_an_ordinary_end() {
+        // The protocol does not say why it refused, so what this process knew beforehand is the
+        // only honest reading. A guard held by somebody else predicts the one refusal that means
+        // "there is already a lock here"; every other refusal leaves the screen uncovered, and
+        // reporting one of those as success is how a suspend proceeds over a desktop on show.
+        assert_eq!(finished_means(false, true), Ending::Declined);
+        assert_eq!(finished_means(false, false), Ending::Failed);
+        // A live lock taken away is a failure whatever the guard said, because something was
+        // covered and now is not.
+        assert_eq!(finished_means(true, true), Ending::Failed);
+        assert_eq!(finished_means(true, false), Ending::Failed);
+    }
+
     #[test]
     fn a_failure_under_a_live_lock_sends_nothing_and_leaves_the_screen_covered() {
         assert_eq!(let_go(true, Ending::Failed, false), LetGo::Nothing);
