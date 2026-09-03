@@ -14,14 +14,6 @@ use crate::shared::ui::Color;
 /// different dims for the same job.
 const SCRIM_ALPHA: f32 = 0.5;
 
-/// What a light theme dims with instead of its own floor.
-///
-/// A light palette's floor is near-white, and half of that laid over the screen would lighten what
-/// the scrim exists to push back — leaving a light dialog with nothing behind it to stand against.
-/// Shallower than a dark theme's on purpose: dimming a pale desktop as hard as a dark one turns it
-/// grey rather than recessed.
-const LIGHT_SCRIM: Color = Color::rgba(0.0, 0.0, 0.0, 0.35);
-
 /// One resolved color per role.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Palette {
@@ -48,19 +40,18 @@ impl Palette {
     /// The wash a theme whose floor is `background` dims the screen behind a full-screen panel
     /// with.
     ///
-    /// The shell's one derivation of that role, and the only place either alpha is spent. A dark
-    /// theme dims with its own floor, so the wash over the screen is made of the same tone as the
-    /// panel standing on it; a light theme keeps a dark wash for the reason [`LIGHT_SCRIM`] gives.
+    /// The shell's one derivation of that role, and the only place the alpha is spent. Every
+    /// theme dims with its own floor, so the wash over the screen is always made of the same tone
+    /// as the panel standing on it — one rule, no measurement, nothing to get the wrong way round.
     ///
-    /// Not `const`, because darkness is measured rather than declared. The palettes below name
-    /// their floor once and derive their scrim from that name instead of from a second copy of the
-    /// hex, and a test holds every one of them to this function.
-    pub(crate) fn scrim_over(background: Color) -> Color {
-        if super::relative_luminance(background) < 0.5 {
-            background.multiplied_alpha(SCRIM_ALPHA)
-        } else {
-            LIGHT_SCRIM
-        }
+    /// A pale floor therefore washes towards white rather than away from it, and a dialog on a
+    /// light theme stands against the screen by its edge and its own fill rather than by contrast
+    /// with what it covers. That is the trade this one rule makes.
+    ///
+    /// The palettes below name their floor once and derive their scrim from that name instead of
+    /// from a second copy of the hex, and a test holds every one of them to this function.
+    pub(crate) const fn scrim_over(background: Color) -> Color {
+        background.multiplied_alpha(SCRIM_ALPHA)
     }
 
     const CATPPUCCIN_MOCHA_FLOOR: Color = Color::srgb8(0x11, 0x11, 0x1b);
@@ -99,6 +90,8 @@ impl Palette {
         danger: Color::srgb8(0xf3, 0x8b, 0xa8),
     };
 
+    const CATPPUCCIN_LATTE_FLOOR: Color = Color::srgb8(0xdc, 0xe0, 0xe8);
+
     /// The light counterpart.
     ///
     /// It began as a test fixture, kept because it was the only thing that could prove a role is
@@ -107,11 +100,11 @@ impl Palette {
     /// years of it being asserted against are why inverting the shell does not break a single
     /// surface.
     pub(crate) const CATPPUCCIN_LATTE: Self = Self {
-        background: Color::srgb8(0xdc, 0xe0, 0xe8),
+        background: Self::CATPPUCCIN_LATTE_FLOOR,
         surface: Color::srgb8(0xe6, 0xe9, 0xef),
         surface_raised: Color::srgb8(0xef, 0xf1, 0xf5),
         surface_hover: Color::srgb8(0xbc, 0xc0, 0xcc),
-        scrim: LIGHT_SCRIM,
+        scrim: Self::CATPPUCCIN_LATTE_FLOOR.multiplied_alpha(SCRIM_ALPHA),
         border: Color::srgb8(0xbc, 0xc0, 0xcc),
         border_strong: Color::srgb8(0x8c, 0x8f, 0xa1),
         text: Color::srgb8(0x4c, 0x4f, 0x69),
@@ -340,13 +333,15 @@ impl Palette {
         danger: Color::srgb8(0xc4, 0x74, 0x6e),
     };
 
+    const ATOM_ONE_LIGHT_FLOOR: Color = Color::srgb8(0xdb, 0xdb, 0xdc);
+
     /// Atom One Light, imported from the reference rice's own role table.
     pub(crate) const ATOM_ONE_LIGHT: Self = Self {
-        background: Color::srgb8(0xdb, 0xdb, 0xdc),
+        background: Self::ATOM_ONE_LIGHT_FLOOR,
         surface: Color::srgb8(0xea, 0xea, 0xeb),
         surface_raised: Color::srgb8(0xfa, 0xfa, 0xfa),
         surface_hover: Color::srgb8(0x9d, 0x9d, 0x9f),
-        scrim: LIGHT_SCRIM,
+        scrim: Self::ATOM_ONE_LIGHT_FLOOR.multiplied_alpha(SCRIM_ALPHA),
         border: Color::srgb8(0x9d, 0x9d, 0x9f),
         border_strong: Color::srgb8(0x83, 0x84, 0x8b),
         text: Color::srgb8(0x38, 0x3a, 0x42),
@@ -367,13 +362,15 @@ impl Palette {
         danger: Color::srgb8(0xe4, 0x56, 0x49),
     };
 
+    const KANAGAWA_LOTUS_FLOOR: Color = Color::srgb8(0xd5, 0xce, 0xa3);
+
     /// Kanagawa Lotus, imported from the reference rice's own role table.
     pub(crate) const KANAGAWA_LOTUS: Self = Self {
-        background: Color::srgb8(0xd5, 0xce, 0xa3),
+        background: Self::KANAGAWA_LOTUS_FLOOR,
         surface: Color::srgb8(0xe5, 0xdd, 0xb0),
         surface_raised: Color::srgb8(0xf2, 0xec, 0xbc),
         surface_hover: Color::srgb8(0xa0, 0x9c, 0xac),
-        scrim: LIGHT_SCRIM,
+        scrim: Self::KANAGAWA_LOTUS_FLOOR.multiplied_alpha(SCRIM_ALPHA),
         border: Color::srgb8(0xa0, 0x9c, 0xac),
         border_strong: Color::srgb8(0x88, 0x85, 0x86),
         text: Color::srgb8(0x54, 0x54, 0x64),
@@ -433,20 +430,11 @@ mod tests {
                 "{key}"
             );
 
-            if theme.is_dark() {
-                // The same tone the panel in front of it is made of, at half strength.
-                assert_eq!(palette.scrim.with_alpha(1.0), palette.background, "{key}");
-                assert_eq!(palette.scrim.alpha, SCRIM_ALPHA, "{key}");
-            } else {
-                // Its own floor is near-white, and half of that laid over the screen would
-                // lighten what the scrim is there to push back.
-                assert_eq!(palette.scrim, LIGHT_SCRIM, "{key}");
-                assert!(
-                    crate::theme::relative_luminance(palette.scrim.with_alpha(1.0))
-                        < crate::theme::relative_luminance(palette.background),
-                    "{key}"
-                );
-            }
+            // The same tone the panel in front of it is made of, at half strength — for every
+            // theme alike, light or dark. One rule, so a palette cannot be given a wash that
+            // belongs to some other palette's floor.
+            assert_eq!(palette.scrim.with_alpha(1.0), palette.background, "{key}");
+            assert_eq!(palette.scrim.alpha, SCRIM_ALPHA, "{key}");
         }
     }
 }
