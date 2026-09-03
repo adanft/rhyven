@@ -105,6 +105,26 @@ fn guard_path() -> Option<PathBuf> {
 mod tests {
     use super::{Claim, claim_at};
 
+    /// Held for the length of every test in this module, so that no two of them are inside this
+    /// process at once.
+    ///
+    /// A descriptor belongs to the process rather than to the thread that opened it, and one of
+    /// these tests forks. A fork copies every descriptor open at that instant, so a stand-in
+    /// checker started while another test held its own claim would inherit that claim too and go
+    /// on holding it after the test let go — which is exactly the failure the forking test exists
+    /// to describe, arriving in the wrong test. The child closes what it inherited, but it can
+    /// only do so once it is already running, and the window between the two is enough: it showed
+    /// up as one red run in twenty-five.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Takes the lock above, surviving a poisoning: a test that panicked while holding it has
+    /// already failed, and turning its neighbours red as well would only hide which one it was.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn scratch(name: &str) -> std::path::PathBuf {
         let directory = std::env::temp_dir().join(format!("wayface-guard-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&directory);
@@ -113,6 +133,7 @@ mod tests {
 
     #[test]
     fn the_first_claim_is_held_and_the_next_process_is_told_to_stand_down() {
+        let _alone = alone();
         let path = scratch("first.guard");
         let _ = std::fs::remove_file(&path);
 
@@ -133,6 +154,7 @@ mod tests {
 
     #[test]
     fn an_unopenable_guard_still_lets_the_session_lock() {
+        let _alone = alone();
         // A directory where a file belongs: opening it for writing fails, and the answer is
         // still to lock, because an unlocked session is the worse outcome.
         let path = scratch("directory.guard");
@@ -147,6 +169,7 @@ mod tests {
 
     #[test]
     fn a_claim_taken_before_a_fork_outlives_this_process_and_one_taken_after_does_not() {
+        let _alone = alone();
         // The ordering rule `run` is built on. flock is held per open file description, and a
         // fork copies the description rather than the claim, so a child forked while a claim is
         // open holds that claim for as long as it lives — including after the process that made
