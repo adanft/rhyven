@@ -39,6 +39,25 @@ const DBUS_SERVICE: &CStr = c"org.freedesktop.DBus";
 const DBUS_PATH: &CStr = c"/org/freedesktop/DBus";
 const NAME_OWNER_CHANGED: &CStr = c"NameOwnerChanged";
 
+/// How many items the watcher will hold, all applications together.
+///
+/// A tray with more than a handful of icons in it is already unreadable, and every entry beyond
+/// the visible ones is not free: a host reads seven properties off each one, over the bus, on
+/// every refresh. Sixty-four is far past any real desktop and still bounded, which is what the
+/// number is for — the list is filled by whoever is on the session bus, and before this it had
+/// no ceiling at all.
+const MAX_ITEMS: usize = 64;
+
+/// How many an application gets of that, so one cannot crowd out everyone else.
+///
+/// The dedup is on the whole `{sender}{path}` string, so one process publishing a fresh object
+/// path per event — `/item/1`, `/item/2` — used to add a new entry every time and only lose them
+/// when it exited. A total cap alone would let such a process fill the table and leave no room
+/// for the applications the user actually wants a tray icon from; this is what keeps the failure
+/// with the process causing it. Four, because an application publishing more than one item is
+/// already unusual and one publishing five is telling us something.
+const MAX_ITEMS_PER_SENDER: usize = 4;
+
 const SIGNAL_FLAGS_NONE: c_int = 0;
 const OWNER_FLAGS_NONE: c_uint = 0;
 
@@ -144,6 +163,25 @@ struct WatcherState {
     /// Entries exactly as a remote read of `RegisteredStatusNotifierItems` would return them:
     /// a bare bus name, or a bus name with the item's object path appended.
     items: Vec<String>,
+    /// When each kind of refusal was last reported, so an application registering in a loop is
+    /// noted rather than narrated. One clock per kind: a full table must not silence the line
+    /// naming the process that filled it.
+    refused_at: [Option<std::time::Instant>; 2],
+}
+
+impl WatcherState {
+    /// Whether a refusal of this kind may be reported now, at the rate every recurring
+    /// diagnostic in this shell speaks at.
+    fn admit_refusal(&mut self, slot: usize, now: std::time::Instant) -> bool {
+        let quiet = self.refused_at[slot].is_some_and(|last| {
+            now.saturating_duration_since(last) < crate::platform::log::Log::INTERVAL
+        });
+        if quiet {
+            return false;
+        }
+        self.refused_at[slot] = Some(now);
+        true
+    }
 }
 
 type Shared = Rc<RefCell<WatcherState>>;
@@ -211,6 +249,7 @@ impl TrayWatcher {
         let state: Shared = Rc::new(RefCell::new(WatcherState {
             active: false,
             items: Vec::new(),
+            refused_at: [None; 2],
         }));
         let vtable = GDbusInterfaceVTable {
             method_call: Some(on_method_call),
@@ -405,6 +444,48 @@ unsafe fn emit(connection: *mut c_void, name: &CStr, parameters: *mut c_void) {
     let _ = error;
 }
 
+/// Whether one more item may be registered, and why not when it may not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    /// Room for it, and nobody has published it yet.
+    Accept,
+    /// Already in the list. Not a refusal — an application re-registering after the watcher name
+    /// changed hands is doing exactly what the protocol asks of it.
+    Known,
+    /// The table is full.
+    Full,
+    /// This sender already has as many as it gets.
+    SenderFull,
+}
+
+/// The part of an entry that names who published it.
+///
+/// An entry is either a bare bus name or a bus name with the item's object path appended, so the
+/// sender is everything before the first `/` — the same split the departure sweep makes when it
+/// decides which entries a vanished name took with it.
+fn sender_of(entry: &str) -> &str {
+    entry.split('/').next().unwrap_or(entry)
+}
+
+/// The admission policy, over the list as it stands.
+fn admits(items: &[String], entry: &str) -> Admission {
+    if items.iter().any(|held| held == entry) {
+        return Admission::Known;
+    }
+    if items.len() >= MAX_ITEMS {
+        return Admission::Full;
+    }
+    let sender = sender_of(entry);
+    let held = items
+        .iter()
+        .filter(|entry| sender_of(entry) == sender)
+        .count();
+    if held >= MAX_ITEMS_PER_SENDER {
+        return Admission::SenderFull;
+    }
+    Admission::Accept
+}
+
 unsafe extern "C" fn on_method_call(
     connection: *mut c_void,
     sender: *const c_char,
@@ -442,15 +523,45 @@ unsafe extern "C" fn on_method_call(
         } else {
             argument
         };
-        if !entry.is_empty() && !state.borrow().items.contains(&entry) {
-            state.borrow_mut().items.push(entry.clone());
-            if let Ok(format) = CString::new("(s)")
-                && let Ok(text) = CString::new(entry)
-            {
-                // SAFETY: the format names exactly the one string that follows it.
-                let parameters = unsafe { g_variant_new(format.as_ptr(), text.as_ptr()) };
-                // SAFETY: `emit` consumes the floating tuple.
-                unsafe { emit(connection, c"StatusNotifierItemRegistered", parameters) };
+        let admission = if entry.is_empty() {
+            Admission::Known
+        } else {
+            admits(&state.borrow().items, &entry)
+        };
+        match admission {
+            Admission::Accept => {
+                state.borrow_mut().items.push(entry.clone());
+                if let Ok(format) = CString::new("(s)")
+                    && let Ok(text) = CString::new(entry)
+                {
+                    // SAFETY: the format names exactly the one string that follows it.
+                    let parameters = unsafe { g_variant_new(format.as_ptr(), text.as_ptr()) };
+                    // SAFETY: `emit` consumes the floating tuple.
+                    unsafe { emit(connection, c"StatusNotifierItemRegistered", parameters) };
+                }
+            }
+            // Already there, or nothing to add. The list is left exactly as it was: an
+            // application re-registering after the name changed hands is doing what it should.
+            Admission::Known => {}
+            Admission::Full | Admission::SenderFull => {
+                let (slot, said) = if admission == Admission::SenderFull {
+                    (
+                        1,
+                        "one application has registered as many tray items as it may; refusing more",
+                    )
+                } else {
+                    (0, "the tray is full; refusing further items")
+                };
+                if state
+                    .borrow_mut()
+                    .admit_refusal(slot, std::time::Instant::now())
+                {
+                    crate::platform::log::line(
+                        crate::platform::log::Level::Error,
+                        "tray.watcher",
+                        said,
+                    );
+                }
             }
         }
     } else if method == "RegisterStatusNotifierHost" {
@@ -559,6 +670,80 @@ mod tests {
     unsafe extern "C" {
         fn g_object_add_weak_pointer(object: *mut c_void, location: *mut *mut c_void);
         fn g_object_remove_weak_pointer(object: *mut c_void, location: *mut *mut c_void);
+    }
+
+    /// The list is filled by whoever is on the session bus, so it needs a ceiling like every
+    /// other ingress in this shell has one.
+    #[test]
+    fn the_table_stops_accepting_once_it_is_full() {
+        let full: Vec<String> = (0..MAX_ITEMS)
+            .map(|index| format!(":1.{index}/Item"))
+            .collect();
+        assert_eq!(admits(&full, ":1.999/Item"), Admission::Full);
+
+        let nearly = &full[..MAX_ITEMS - 1];
+        assert_eq!(admits(nearly, ":1.999/Item"), Admission::Accept);
+    }
+
+    /// A total cap alone would let one process fill the table, so the failure is kept with the
+    /// process causing it: a greedy application runs out of room while everyone else still fits.
+    #[test]
+    fn one_application_cannot_crowd_out_the_others() {
+        let greedy: Vec<String> = (0..MAX_ITEMS_PER_SENDER)
+            .map(|index| format!(":1.7/item/{index}"))
+            .collect();
+        assert_eq!(admits(&greedy, ":1.7/item/spare"), Admission::SenderFull);
+        assert_eq!(
+            admits(&greedy, ":1.8/Item"),
+            Admission::Accept,
+            "another application is not the greedy one and still has room"
+        );
+    }
+
+    /// Registering the same item twice is what the protocol asks for when the watcher name
+    /// changes hands, so it must not read as an overload.
+    #[test]
+    fn an_item_registering_again_is_known_rather_than_refused() {
+        let held = vec![":1.7/Item".to_owned()];
+        assert_eq!(admits(&held, ":1.7/Item"), Admission::Known);
+
+        // Even with no room left, since nothing is being added.
+        let full: Vec<String> = (0..MAX_ITEMS)
+            .map(|index| format!(":1.{index}/Item"))
+            .collect();
+        assert_eq!(admits(&full, ":1.0/Item"), Admission::Known);
+    }
+
+    /// The sender is read the same way the departure sweep reads it, since the two must agree
+    /// about which entries belong to a name that has gone.
+    #[test]
+    fn the_sender_is_everything_before_the_path() {
+        assert_eq!(sender_of(":1.42/StatusNotifierItem"), ":1.42");
+        assert_eq!(
+            sender_of(":1.42"),
+            ":1.42",
+            "a bare bus name is its own sender"
+        );
+        assert_eq!(sender_of(":1.42/item/3"), ":1.42");
+    }
+
+    /// A refusal is reported once per interval, not once per attempt: an application retrying in
+    /// a loop is what fills a table, and it must not also fill the log.
+    #[test]
+    fn a_refusal_is_reported_at_most_once_an_interval() {
+        let mut state = WatcherState {
+            active: true,
+            items: Vec::new(),
+            refused_at: [None; 2],
+        };
+        let start = std::time::Instant::now();
+        assert!(state.admit_refusal(0, start));
+        assert!(!state.admit_refusal(0, start), "the same instant is quiet");
+        assert!(
+            state.admit_refusal(1, start),
+            "the other kind has its own clock, so a full table does not silence a greedy app"
+        );
+        assert!(state.admit_refusal(0, start + crate::platform::log::Log::INTERVAL));
     }
 
     const ORDERING_CHILD: &str = "WAYFACE_TEST_TRAY_WATCHER_ORDERING_CHILD";

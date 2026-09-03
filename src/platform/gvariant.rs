@@ -32,6 +32,11 @@ unsafe extern "C" {
     fn g_variant_get_int32(value: *mut c_void) -> i32;
     fn g_variant_get_int64(value: *mut c_void) -> i64;
     fn g_variant_n_children(value: *mut c_void) -> usize;
+    fn g_variant_get_fixed_array(
+        value: *mut c_void,
+        n_elements: *mut usize,
+        element_size: usize,
+    ) -> *const c_void;
     fn g_variant_is_container(value: *mut c_void) -> c_int;
     fn g_variant_is_of_type(value: *mut c_void, kind: *const c_void) -> c_int;
     fn g_variant_type_checked_(kind: *const c_char) -> *const c_void;
@@ -202,12 +207,33 @@ impl Variant {
     }
 
     /// A byte array's contents, without trying to read them as text.
+    ///
+    /// Read whole rather than element by element, which is not a micro-optimisation. Walking the
+    /// array with [`Self::child`] costs an allocation, a length query and a release *per byte*,
+    /// and the two callers here are fed by processes that choose the length: a notification's
+    /// image hint, capped at four megabytes, measured at a quarter of a second on the thread that
+    /// also renders — and it is spent before the mailbox has decided whether to keep the message,
+    /// so refusing a flood costs the same as accepting it. A tray icon's pixmap has no cap below
+    /// GLib's own. Both are one copy now.
     pub(crate) fn as_bytes(&self) -> Option<Vec<u8>> {
-        self.is("ay").then(|| {
-            (0..self.count())
-                .filter_map(|index| self.child(index)?.as_u8())
-                .collect()
-        })
+        if !self.is("ay") {
+            return None;
+        }
+        let mut count: usize = 0;
+        // SAFETY: the variant is an array of bytes, checked above, so the element size of one
+        // matches what GLib will find and the call cannot fail its own type assertion. The
+        // pointer it answers with is borrowed from this variant and read before the borrow ends.
+        let raw = unsafe { g_variant_get_fixed_array(self.0, &mut count, 1) };
+        if raw.is_null() {
+            // Null carries two meanings and only one of them is a refusal. An array with nothing
+            // in it has no pointer to give — that is an empty answer, not a missing one — while a
+            // corrupted serialisation answers null with a count. Telling them apart here is what
+            // keeps an empty hint from reading as an absent one.
+            return (count == 0).then(Vec::new);
+        }
+        // SAFETY: GLib promises `count` readable bytes at `raw`, owned by this variant and valid
+        // for as long as it lives, which is past the copy on this line.
+        Some(unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), count) }.to_vec())
     }
 
     /// The value a dictionary holds under `key`, unboxed from its variant.
@@ -487,6 +513,47 @@ mod tests {
             Some(vec![0xff, 0xfe])
         );
         assert_eq!(parsed("'not an array'").as_bytes(), None);
+    }
+
+    /// The bulk read against the one it replaced, on a run long enough to have an order to get
+    /// wrong.
+    ///
+    /// Whole-array and element-by-element are two different GLib calls over the same bytes, and
+    /// the only thing that makes swapping them safe is that they agree — on the values, on their
+    /// order, and on the length. Walking the array here is the old implementation, kept as the
+    /// thing the new one is measured against rather than as a second way to read a variant.
+    #[test]
+    fn reading_the_array_whole_says_what_reading_it_a_byte_at_a_time_said() {
+        let literal = (0..=255u16)
+            .map(|byte| format!("@y {}", byte & 0xff))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let array = parsed(&format!("[{literal}]"));
+
+        let one_at_a_time: Vec<u8> = (0..array.count())
+            .filter_map(|index| array.child(index)?.as_u8())
+            .collect();
+
+        assert_eq!(array.as_bytes(), Some(one_at_a_time));
+    }
+
+    /// An array with nothing in it is an answer, not a missing one.
+    ///
+    /// GLib has no pointer to hand back for an empty array, so it answers null — the same null it
+    /// uses for a serialisation it could not read. A reader that took either for a refusal would
+    /// turn a notification carrying an empty image hint into one carrying no hint at all.
+    #[test]
+    fn an_empty_byte_array_reads_as_no_bytes_rather_than_as_nothing() {
+        assert_eq!(parsed("@ay []").as_bytes(), Some(Vec::new()));
+    }
+
+    /// Neighbouring array types must still be refused, since the bulk read is told an element
+    /// size and would happily believe a wrong one.
+    #[test]
+    fn an_array_of_something_else_is_not_a_byte_array() {
+        assert_eq!(parsed("@au [1, 2, 3]").as_bytes(), None);
+        assert_eq!(parsed("['a', 'b']").as_bytes(), None);
+        assert_eq!(parsed("@y 7").as_bytes(), None, "one byte is not an array");
     }
 
     /// A borrowed variant must survive its wrapper, since the borrow is what the caller still
