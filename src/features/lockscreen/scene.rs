@@ -113,7 +113,7 @@ fn draw_readings(scene: &mut OverlayScene, model: &Lockscreen, layout: &Layout, 
         scene.clipped_text.push(anchored(
             &format!("Layout: {name}"),
             layout.layout_label,
-            colors.muted,
+            colors.text,
         ));
     }
     if !model.clock().is_empty() {
@@ -704,7 +704,11 @@ mod tests {
         assert_eq!(date.constraint.unwrap().alignment, TextAlignment::End);
         let label = text(&scene, "Layout: English (US)");
         assert_eq!(label.baseline.0, layout.layout_label.bounds.x);
-        assert_eq!(label.style.color, Theme::DEFAULT.palette.text_muted);
+        // The three corner readings share one tone. Nothing up here is subordinate to anything
+        // else: the layout's name is as much a statement of fact as the hour is.
+        assert_eq!(label.style.color, Theme::DEFAULT.palette.text);
+        assert_eq!(clock.style.color, Theme::DEFAULT.palette.text);
+        assert_eq!(date.style.color, Theme::DEFAULT.palette.text);
         // Every run on this screen is set in the shell's own face, the padlock's included: that
         // stack lists the symbol face second, so the one glyph no text face carries resolves
         // through the fallback that exists for it rather than through a run of its own.
