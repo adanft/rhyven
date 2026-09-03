@@ -1028,6 +1028,9 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     ),
                     style,
                     constraint: None,
+                    // No tints on a measurement: they carry no metrics, so a caret lands in the
+                    // same place whatever the words are coloured, and asking for them here would
+                    // shape a second texture to learn nothing new.
                     tints: &[],
                 },
                 request.revision,
@@ -1701,7 +1704,9 @@ pub(crate) fn physical_text(entries: &[OverlayText], scale: f32) -> Vec<Text<'_>
                 baseline: (entry.baseline.0 * scale, entry.baseline.1 * scale),
                 style,
                 constraint,
-                tints: &[],
+                // Byte ranges into the content, so they carry over to the physical run unscaled:
+                // scaling moves where a run is drawn and how large, never where its bytes are.
+                tints: &entry.tints,
             }
         })
         .collect()
@@ -2690,9 +2695,9 @@ mod tests {
     use super::super::registry::Bound;
     use super::{
         ClipboardOffer, ClipboardSerialTransition, ClipboardSource, OverlayEffect, OverlayFeature,
-        OverlayIconGlyph, OverlayRotatedIconGlyph, OverlayScene, OverlaySession, SurfaceMapping,
-        bounded_deadline, icon_dimension, physical_images, physical_rotated_icon_glyphs,
-        registry_remove, wl_callback,
+        OverlayIconGlyph, OverlayRotatedIconGlyph, OverlayScene, OverlaySession, OverlayText,
+        SurfaceMapping, bounded_deadline, icon_dimension, physical_images,
+        physical_rotated_icon_glyphs, physical_text, registry_remove, wl_callback,
     };
     use crate::{
         runtime::overlay::{OverlayImage, PointerButton, SessionInputEvent},
@@ -2979,6 +2984,33 @@ mod tests {
 
         assert_eq!(images[0].bounds, Rect::new(2.0, 4.0, 60.0, 80.0));
         assert_eq!(images[0].corner_radius, 12.0);
+    }
+
+    #[test]
+    fn physical_text_scales_the_run_and_leaves_its_tinted_ranges_where_they_are() {
+        let tint = crate::shared::ui::Tint {
+            start: 2,
+            end: 5,
+            color: crate::shared::ui::Color::srgb8(0xcb, 0xa6, 0xf7),
+        };
+        let mut source = OverlayText::new(
+            "a tinted run",
+            (10.0, 20.0),
+            TextStyle::new(
+                crate::shared::ui::FontStack::UI,
+                16.0,
+                Color::srgb8(0xff, 0xff, 0xff),
+            ),
+        );
+        source.tints = vec![tint];
+
+        let runs = physical_text(std::slice::from_ref(&source), 2.0);
+
+        // The run doubles; the ranges do not. They are offsets into bytes, and no amount of
+        // scaling moves a byte — a tint that scaled with the size would colour the wrong word.
+        assert_eq!(runs[0].baseline, (20.0, 40.0));
+        assert_eq!(runs[0].style.size, 32.0);
+        assert_eq!(runs[0].tints, [tint]);
     }
 
     #[test]

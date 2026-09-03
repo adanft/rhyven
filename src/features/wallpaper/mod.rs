@@ -952,6 +952,7 @@ impl OverlayFeature for WallpaperFeature {
                             alignment: TextAlignment::Center,
                             overflow: TextOverflow::MiddleEllipsis,
                         }),
+                        tints: Vec::new(),
                     });
                 }
             }
@@ -999,6 +1000,7 @@ impl OverlayFeature for WallpaperFeature {
                     alignment: TextAlignment::Center,
                     overflow: TextOverflow::Clip,
                 }),
+                tints: Vec::new(),
             });
         }
         scene
@@ -1152,6 +1154,7 @@ fn message(content: &str, panel: Rect, colors: Colors) -> OverlayText {
             alignment: TextAlignment::Center,
             overflow: TextOverflow::EndEllipsis,
         }),
+        tints: Vec::new(),
     }
 }
 

@@ -70,6 +70,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
                 alignment: TextAlignment::Center,
                 overflow: TextOverflow::EndEllipsis,
             }),
+            tints: Vec::new(),
         });
         let fallback = OverlayIconGlyph {
             content: "\u{f1b2}".into(),
@@ -102,6 +103,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
                 alignment: TextAlignment::Center,
                 overflow: TextOverflow::Clip,
             }),
+            tints: Vec::new(),
         });
     }
     let mut icon_requests = Vec::new();

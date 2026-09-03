@@ -230,6 +230,7 @@ fn centered(
             alignment: TextAlignment::Center,
             overflow: TextOverflow::EndEllipsis,
         }),
+        tints: Vec::new(),
     }
 }
 

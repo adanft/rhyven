@@ -98,6 +98,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, editor: Editor<'_>) {
             alignment: TextAlignment::Start,
             overflow: TextOverflow::EndEllipsis,
         }),
+        tints: Vec::new(),
     };
     if !empty {
         // Only what was typed is measured. Asking for a map of the placeholder would return

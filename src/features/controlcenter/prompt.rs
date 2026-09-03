@@ -625,6 +625,7 @@ fn text(
             alignment,
             overflow: TextOverflow::EndEllipsis,
         }),
+        tints: Vec::new(),
     }
 }
 

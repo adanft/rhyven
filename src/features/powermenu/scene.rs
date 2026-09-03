@@ -299,6 +299,7 @@ fn centered(content: &str, within: Rect, baseline: f32, size: f32, color: Color)
             alignment: TextAlignment::Center,
             overflow: TextOverflow::EndEllipsis,
         }),
+        tints: Vec::new(),
     }
 }
 
