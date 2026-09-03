@@ -1140,7 +1140,9 @@ impl ResidentRuntime {
             hypr_retry_at: Instant::now(),
             // Both opened by the first loop turn through the same recovery that replaces them
             // later. A descriptor this shell cannot open yet is not a reason to refuse to start.
-            clock: PacedTimer::default(),
+            // The one cadence here derived from the wall clock: it waits until the minute
+            // turns, so it must count a suspend the way the wall did.
+            clock: PacedTimer::across_suspend(),
             stats_timer: PacedTimer::default(),
             stats: SystemStats::default(),
             backlight_worker: None,

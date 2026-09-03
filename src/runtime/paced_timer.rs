@@ -20,6 +20,14 @@ use std::time::Duration;
 pub(crate) struct PacedTimer {
     timer: Option<TimerFd>,
     retry: ServiceRetry,
+    /// Whether this cadence counts the time the machine spends asleep.
+    ///
+    /// A period measured from now — sample the counters again in a second — wants the clock that
+    /// stops with the machine: a second of sleep is not a second of anything worth sampling. A
+    /// deadline derived from the wall clock — redraw when the minute turns — wants the other one,
+    /// or seven hours of suspend leave it with a minute still to wait and the bar showing the
+    /// hour it went to sleep on.
+    across_suspend: bool,
     /// When the work is next owed, on the loop's own monotonic clock.
     ///
     /// Kept whether or not a descriptor exists, because it is the cadence and not the file: it is
@@ -32,6 +40,7 @@ impl Default for PacedTimer {
         Self {
             timer: None,
             retry: ServiceRetry::default(),
+            across_suspend: false,
             // Owed immediately, so the first turn does the work and sets the real cadence.
             due: Duration::ZERO,
         }
@@ -39,6 +48,15 @@ impl Default for PacedTimer {
 }
 
 impl PacedTimer {
+    /// A cadence whose waits are measured against a wall-clock instant, so it must count the time
+    /// the machine spends asleep. [`Default`] gives the other kind.
+    pub(crate) fn across_suspend() -> Self {
+        Self {
+            across_suspend: true,
+            ..Self::default()
+        }
+    }
+
     /// The descriptor to poll, when there is one.
     pub(crate) fn fd(&self) -> Option<RawFd> {
         self.timer.as_ref().map(TimerFd::fd)
@@ -56,7 +74,12 @@ impl PacedTimer {
         // Before the attempt, so a failure arms a fresh deadline rather than finding the expired
         // one already set and leaving this to be retried every turn.
         self.retry.cancel();
-        let timer = match TimerFd::new() {
+        let opened = if self.across_suspend {
+            TimerFd::across_suspend()
+        } else {
+            TimerFd::new()
+        };
+        let timer = match opened {
             Ok(timer) => timer,
             Err(error) => {
                 self.retry.failed(now);
@@ -146,6 +169,15 @@ impl PacedTimer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_cadence_measured_against_the_wall_counts_a_suspend() {
+        // Which clock a timer asks for is not observable once it is open — nothing short of
+        // suspending the machine tells them apart — so what is pinned here is the choice itself,
+        // which is the thing a later refactor would quietly drop.
+        assert!(!PacedTimer::default().across_suspend);
+        assert!(PacedTimer::across_suspend().across_suspend);
+    }
 
     /// The whole point: the cadence outlives the descriptor.
     #[test]
