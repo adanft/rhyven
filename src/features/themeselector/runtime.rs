@@ -10,7 +10,7 @@ use crate::runtime::overlay::{
     TextCursorMapFeedback, TextLineMetricsFeedback,
 };
 use crate::shared::ui::{LineMetrics, Rect, TextCursorMap, TextInput};
-use crate::theme::{CatalogueTheme, Theme};
+use crate::theme::{Catalogue, CatalogueTheme, Theme};
 
 pub(crate) struct ThemeSelectorFeature {
     /// Every theme, in declaration order. The filter narrows what is shown without losing what
@@ -58,9 +58,22 @@ enum FocusArea {
 
 impl Default for ThemeSelectorFeature {
     fn default() -> Self {
-        let catalogue = preferences::catalogue();
-        let stored = preferences::theme_key();
-        let applied = catalogue.resolve(stored.as_deref()).clone();
+        Self::showing(
+            &preferences::catalogue(),
+            preferences::theme_key().as_deref(),
+        )
+    }
+}
+
+impl ThemeSelectorFeature {
+    /// The chooser opened on one named theme of one catalogue.
+    ///
+    /// Reading the choice and building the panel are separate because what this panel opens on
+    /// *is* the choice: `selected` is the applied theme's place in the list, so a test that says
+    /// nothing about which theme is in force is really asserting the developer's own. Naming it
+    /// here is what keeps the answer the same on every machine.
+    fn showing(catalogue: &Catalogue, stored: Option<&str>) -> Self {
+        let applied = catalogue.resolve(stored).clone();
         let themes = catalogue.themes().to_vec();
         Self {
             // Opens on whatever is in force, so the first arrow key moves from where you are
@@ -88,9 +101,7 @@ impl Default for ThemeSelectorFeature {
             focus: FocusArea::Field,
         }
     }
-}
 
-impl ThemeSelectorFeature {
     fn layout(&self) -> Layout {
         if self.width > 0 && self.height > 0 {
             Layout::centered(self.width, self.height)
@@ -493,8 +504,17 @@ pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), Strin
 mod tests {
     use super::*;
 
+    /// The chooser opened on the built-in catalogue's first theme.
+    ///
+    /// Every assertion below about `selected` counts from where the grid opens, and where it
+    /// opens is the theme in force — so the theme is named here rather than read from the
+    /// machine, which would otherwise decide whether `selected` starts at 0 or at 12.
+    fn chooser() -> ThemeSelectorFeature {
+        ThemeSelectorFeature::showing(&Catalogue::built_in(), None)
+    }
+
     fn sized() -> ThemeSelectorFeature {
-        let mut feature = ThemeSelectorFeature::default();
+        let mut feature = chooser();
         feature.resized(1920, 1080);
         feature
     }
@@ -650,7 +670,7 @@ mod tests {
 
     #[test]
     fn vertical_arrow_from_the_field_uses_the_responsive_column_stride() {
-        let mut feature = ThemeSelectorFeature::default();
+        let mut feature = chooser();
         feature.resized(320, 240);
         let columns = feature.layout().window.columns;
         assert_eq!(feature.focus, FocusArea::Field);
@@ -816,12 +836,12 @@ mod tests {
         );
         assert!(feature.query.text().is_empty());
         assert!(feature.query.selection().is_none());
-        assert!(ThemeSelectorFeature::default().query.text().is_empty());
+        assert!(chooser().query.text().is_empty());
     }
 
     #[test]
     fn the_chooser_offers_every_selectable_theme() {
-        assert_eq!(sized().themes, preferences::catalogue().themes().to_vec());
+        assert_eq!(sized().themes, Catalogue::built_in().themes().to_vec());
     }
 
     #[test]

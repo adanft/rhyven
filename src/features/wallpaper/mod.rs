@@ -191,11 +191,21 @@ enum FocusArea {
 }
 
 impl WallpaperFeature {
+    /// The gallery dressed in whatever theme is in force.
     fn new(wallpaper_directory: WallpaperDirectory) -> Result<Self, String> {
+        Self::wearing(wallpaper_directory, preferences::current_theme())
+    }
+
+    /// The gallery dressed in a named theme.
+    ///
+    /// Reading the choice and building the panel are separate so that what a test asserts about
+    /// colour is decided by the test rather than by whichever theme the machine running it
+    /// happens to have selected.
+    fn wearing(wallpaper_directory: WallpaperDirectory, theme: Theme) -> Result<Self, String> {
         let directory_watcher = DirectoryWatcher::open(wallpaper_directory.as_path())?;
         let gallery_worker = GalleryWorker::start(wallpaper_directory.clone())?;
         Ok(Self {
-            theme: preferences::current_theme(),
+            theme,
             wallpaper_directory,
             entries: None,
             visible: Vec::new(),
@@ -1368,10 +1378,14 @@ mod tests {
     use crate::platform::wallpaper::ImageFormat;
     use crate::shared::ui::CursorStop;
 
+    /// The gallery in the default theme, which is the palette `COLORS` above resolves and every
+    /// colour assertion below names. Built through `wearing` rather than `new` so the answer does
+    /// not change with whatever theme the machine running this has chosen.
     fn feature() -> WallpaperFeature {
-        WallpaperFeature::new(
+        WallpaperFeature::wearing(
             WallpaperDirectory::new(std::path::PathBuf::from("/tmp/wayface-wallpapers"))
                 .expect("absolute test directory"),
+            Theme::DEFAULT,
         )
         .expect("gallery worker starts")
     }
