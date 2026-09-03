@@ -1442,6 +1442,26 @@ impl<F: OverlayFeature> OverlaySession<F> {
             .max(1)
     }
 
+    /// Gives up fractional scaling, whichever of its two protocols went away.
+    ///
+    /// It takes both to do it — a scale to be told, and a viewport to answer it with — so losing
+    /// either manager ends the arrangement and both children go. Each belongs to a different
+    /// manager, which is why the branch that removes one still destroys the other: the survivor's
+    /// child is useless without its partner, and leaving it behind would leak it. Releasing the
+    /// manager that was actually removed is the caller's half.
+    ///
+    /// # Safety
+    /// Both children must be live and unreferenced elsewhere.
+    unsafe fn release_fractional_scaling(&mut self) {
+        let scale = std::mem::replace(&mut self.fractional_scale, ptr::null_mut());
+        let viewport = std::mem::replace(&mut self.viewport, ptr::null_mut());
+        // SAFETY: each belonged to this surface and nothing else refers to it now.
+        unsafe {
+            proxy_destroy(scale.cast());
+            proxy_destroy(viewport.cast());
+        }
+    }
+
     unsafe fn apply_buffer_scale(&mut self) {
         let scale = select_surface_scale(
             self.preferred_scale(),
@@ -2063,15 +2083,11 @@ unsafe extern "C" fn registry_remove<F: OverlayFeature>(
             app.focus_grab = ptr::null_mut();
             proxy_destroy(app.focus_grab_manager.release_raw());
         } else if app.viewporter.is(name) {
-            proxy_destroy(app.fractional_scale.cast());
-            app.fractional_scale = ptr::null_mut();
-            app.viewport = ptr::null_mut();
+            app.release_fractional_scaling();
             proxy_destroy(app.viewporter.release_raw());
             app.apply_buffer_scale();
         } else if app.fractional_scale_manager.is(name) {
-            proxy_destroy(app.viewport.cast());
-            app.viewport = ptr::null_mut();
-            app.fractional_scale = ptr::null_mut();
+            app.release_fractional_scaling();
             proxy_destroy(app.fractional_scale_manager.release_raw());
             app.apply_buffer_scale();
         } else if let Some(index) = app.outputs.iter().position(|output| output.name == name) {
@@ -3096,6 +3112,52 @@ mod tests {
         );
         assert!(session.clipboard_source.is_none());
         assert_eq!(session.clipboard.selection_serial(), None);
+    }
+
+    #[test]
+    fn losing_either_half_of_fractional_scaling_releases_both_of_its_children() {
+        // It takes two protocols to scale fractionally, and each contributes one child: the
+        // viewporter a viewport, the scale manager a fractional scale. Losing either ends the
+        // arrangement, so both children go and the manager still standing is left alone — its
+        // child would be useless without the partner that just left.
+        for removed in [41_u32, 42] {
+            let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+            session.viewporter = Bound::claimed(41);
+            session.fractional_scale_manager = Bound::claimed(42);
+
+            // SAFETY: this invokes the callback with a valid session pointer; both children are
+            // null, which `proxy_destroy` ignores.
+            unsafe {
+                registry_remove::<Feature>(
+                    (&mut session as *mut OverlaySession<Feature>).cast(),
+                    ptr::null_mut(),
+                    removed,
+                )
+            };
+
+            assert!(session.viewport.is_null(), "removed {removed}");
+            assert!(session.fractional_scale.is_null(), "removed {removed}");
+            // Only the manager that was actually removed is released. The branches used to reach
+            // across and take down the other one's child instead of their own.
+            // The name goes with the proxy, so a reused one cannot match this global again.
+            let (viewporter, manager) = (
+                session.viewporter.is(41),
+                session.fractional_scale_manager.is(42),
+            );
+            let (gone, standing) = if removed == 41 {
+                (viewporter, manager)
+            } else {
+                (manager, viewporter)
+            };
+            assert!(
+                !gone,
+                "the removed manager still answers to its name: {removed}"
+            );
+            assert!(
+                standing,
+                "the surviving manager was released too: {removed}"
+            );
+        }
     }
 
     #[test]

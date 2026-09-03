@@ -799,6 +799,12 @@ struct ResidentRuntime {
     /// Present only on compositors that implement it. Without it the indicator keeps toggling,
     /// which is usable but not the intended gesture.
     focus_grab_manager: *mut hyprland_focus_grab_manager_v1,
+    /// The registry name the manager was bound under, so its removal can be recognised.
+    ///
+    /// Every other global here keeps one. Without it the removal fell through to the output
+    /// lookup, which does not know this name and quietly did nothing, leaving a destroyed proxy
+    /// to be used again the next time a panel asked for a grab.
+    focus_grab_manager_global: Option<u32>,
     focus_grab: *mut hyprland_focus_grab_v1,
     /// Which surface the live grab names, so a change of owner is noticed rather than a grab
     /// being retaken every time anything is redrawn.
@@ -1226,6 +1232,7 @@ impl ResidentRuntime {
             layer_shell_version: 0,
             layer_shell_global: None,
             focus_grab_manager: ptr::null_mut(),
+            focus_grab_manager_global: None,
             focus_grab: ptr::null_mut(),
             focus_grabbed: ptr::null_mut(),
             focus_grab_listener: FocusGrabListener {
@@ -4411,6 +4418,25 @@ impl ResidentRuntime {
         self.focus_grabbed = wanted;
     }
 
+    /// Lets go of the focus-grab protocol when the compositor withdraws it.
+    ///
+    /// Feature-local: a panel loses the click outside it that closes it, and nothing this runtime
+    /// draws. The grab goes first — a grab outlives the manager that made it, and one left behind
+    /// would keep swallowing clicks with nothing able to release it.
+    ///
+    /// The registry name is forgotten with the proxy. It is what the removal branch matches on,
+    /// so a stale one would answer for whatever global the compositor hands that number to next.
+    fn release_focus_grab_manager(&mut self) {
+        self.release_focus_grab();
+        let manager = std::mem::replace(&mut self.focus_grab_manager, ptr::null_mut());
+        self.focus_grab_manager_global = None;
+        if self.uses_synthetic_proxies() {
+            return;
+        }
+        // SAFETY: this global's proxy is being destroyed because the compositor removed it.
+        unsafe { proxy_destroy(manager.cast()) };
+    }
+
     fn release_focus_grab(&mut self) {
         self.focus_grabbed = ptr::null_mut();
         let grab = std::mem::replace(&mut self.focus_grab, ptr::null_mut());
@@ -6798,6 +6824,7 @@ unsafe extern "C" fn registry_global(
                     &raw const HYPRLAND_FOCUS_GRAB_MANAGER_V1_INTERFACE,
                 )
                 .cast();
+                app.focus_grab_manager_global = Some(global);
             }
             "wp_cursor_shape_manager_v1" if app.cursor_shape_manager.is_null() => {
                 app.cursor_shape_manager = registry_bind(
@@ -6889,14 +6916,25 @@ unsafe extern "C" fn registry_remove(data: *mut c_void, _: *mut wl_registry, glo
             app.cursor_shape_manager_global = None;
             return;
         }
+        // Feature-local like the two above: losing the grab protocol costs a panel the click
+        // outside it that closes it, and nothing this runtime draws.
+        if app.focus_grab_manager_global == Some(global) {
+            app.release_focus_grab_manager();
+            return;
+        }
         if app.compositor_global == Some(global) || app.layer_shell_global == Some(global) {
             if app.compositor_global == Some(global) {
                 unsafe { proxy_destroy(app.compositor.cast()) };
                 app.compositor = ptr::null_mut();
+                // The name is forgotten with the proxy, as every other global here does: a
+                // registry name can be handed out again, and a stale one would answer for
+                // whatever takes it next.
+                app.compositor_global = None;
             }
             if app.layer_shell_global == Some(global) {
                 unsafe { proxy_destroy(app.layer_shell.cast()) };
                 app.layer_shell = ptr::null_mut();
+                app.layer_shell_global = None;
             }
             app.presentation_disabled = true;
             app.disable_presentation();
@@ -12495,6 +12533,26 @@ mod tests {
         assert!(!runtime.keyboard_on_center);
         assert_eq!(runtime.pointer_axis.frame(Duration::ZERO), 0);
         assert_center_torn_down(&runtime);
+    }
+
+    #[test]
+    fn losing_the_grab_protocol_forgets_its_manager_and_the_name_it_was_bound_under() {
+        let mut runtime = ResidentRuntime::new().expect("test runtime should initialize");
+        runtime.synthetic_proxies = true;
+        runtime.focus_grab_manager =
+            std::ptr::NonNull::<hyprland_focus_grab_manager_v1>::dangling().as_ptr();
+        runtime.focus_grab_manager_global = Some(TOAST_OUTPUT_GLOBAL + 1);
+        runtime.focus_grab = std::ptr::NonNull::<hyprland_focus_grab_v1>::dangling().as_ptr();
+
+        runtime.release_focus_grab_manager();
+
+        // The manager is gone, so nothing may ask it for another grab. The grab it already made
+        // goes with it rather than outliving it and swallowing clicks nothing can release.
+        assert!(runtime.focus_grab_manager.is_null());
+        assert!(runtime.focus_grab.is_null());
+        // And the name it answered to is forgotten. Keeping it would make this branch fire for
+        // whatever global the compositor hands that number to next.
+        assert_eq!(runtime.focus_grab_manager_global, None);
     }
 
     #[test]

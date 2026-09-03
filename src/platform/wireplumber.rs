@@ -27,9 +27,23 @@ use std::ptr;
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-/// `WP_INIT_PIPEWIRE` — this shell wants the sound server initialised and nothing else. The other
-/// flags redirect logging, which is a decision belonging to whoever is reading the log.
-const INIT_PIPEWIRE: c_int = 0xf;
+/// `WP_INIT_PIPEWIRE` — start the sound server library.
+const WP_INIT_PIPEWIRE: c_int = 1 << 0;
+/// `WP_INIT_SPA_TYPES` — the dynamic type registry the loaded components expect to find already
+/// standing. Nothing in this file builds a SPA pod itself, because `mixer-api` answers in
+/// `GVariant` instead; this is here for the plugin rather than for us.
+const WP_INIT_SPA_TYPES: c_int = 1 << 1;
+
+/// What this shell asks `wp_init` for: the library and its type registry, and neither of the two
+/// flags that move logs.
+///
+/// The two left out are `WP_INIT_SET_PW_LOG` and `WP_INIT_SET_GLIB_LOG`. The second is the one
+/// that mattered: it installs `wp_log_writer_default` as **GLib's process-wide** writer, so every
+/// GLib message this shell produces — from GIO, from the notification server, from anything —
+/// would leave through the sound server's logger. Where the log goes belongs to whoever reads it,
+/// and this constant used to be `WP_INIT_ALL`, which is every flag there is, under a comment
+/// saying it was only the first.
+const INIT_FLAGS: c_int = WP_INIT_PIPEWIRE | WP_INIT_SPA_TYPES;
 
 /// `WP_PROXY_FEATURE_BOUND | WP_PIPEWIRE_OBJECT_FEATURE_INFO` — an id and a property list, which
 /// is what a row is drawn from. The parameter features beyond these carry formats, profiles and
@@ -230,7 +244,7 @@ impl Session {
 
     fn build(context: &GlibContext) -> Option<Self> {
         static INIT: Once = Once::new();
-        INIT.call_once(|| unsafe { wp_init(INIT_PIPEWIRE) });
+        INIT.call_once(|| unsafe { wp_init(INIT_FLAGS) });
 
         // Everything below captures whichever context is thread-default when it is created, which
         // is what binds the callbacks to this session's own turning rather than to a context
@@ -875,4 +889,85 @@ unsafe extern "C" fn on_mixer_changed(_mixer: *mut c_void, _id: c_uint, data: *m
 unsafe extern "C" fn on_installed(_manager: *mut c_void, data: *mut c_void) {
     let ready = unsafe { &*data.cast::<Ready>() };
     ready.installed.set(ready.installed.get().saturating_add(1));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{INIT_FLAGS, WP_INIT_PIPEWIRE, WP_INIT_SPA_TYPES};
+    use std::ffi::c_int;
+
+    /// The upstream enum, kept in the tree so this check cannot depend on what a machine happens
+    /// to have installed. The installed header is compared too where it exists.
+    const VENDORED: &str = include_str!("../../vendor/wp-init-flags.h");
+    const HEADER: &str = "/usr/include/wireplumber-0.5/wp/wp.h";
+
+    /// Every `NAME = (1<<N),` the text declares, and `WP_INIT_ALL`'s literal beside them.
+    ///
+    /// Deliberately narrow: this file's whole interest in that header is a set of single-bit
+    /// flags and the all-ones value that hides among them, and a parser that read more shapes
+    /// than the enum uses would be a parser nothing proves.
+    fn flags(text: &str) -> Vec<(String, c_int)> {
+        text.lines()
+            .filter_map(|line| {
+                let line = line.trim().trim_end_matches(',');
+                let (name, value) = line.split_once(" = ")?;
+                if !name.starts_with("WP_INIT_") {
+                    return None;
+                }
+                let value = match value.strip_prefix("(1<<").and_then(|v| v.strip_suffix(')')) {
+                    Some(shift) => 1 << shift.parse::<u32>().ok()?,
+                    None => c_int::from_str_radix(value.strip_prefix("0x")?, 16).ok()?,
+                };
+                Some((name.to_owned(), value))
+            })
+            .collect()
+    }
+
+    fn value_of(text: &str, name: &str) -> Option<c_int> {
+        flags(text)
+            .into_iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, value)| value)
+    }
+
+    #[test]
+    fn the_two_flags_this_shell_asks_for_are_the_ones_upstream_names() {
+        assert_eq!(
+            value_of(VENDORED, "WP_INIT_PIPEWIRE"),
+            Some(WP_INIT_PIPEWIRE)
+        );
+        assert_eq!(
+            value_of(VENDORED, "WP_INIT_SPA_TYPES"),
+            Some(WP_INIT_SPA_TYPES)
+        );
+        if let Ok(header) = std::fs::read_to_string(HEADER) {
+            assert_eq!(
+                value_of(&header, "WP_INIT_PIPEWIRE"),
+                Some(WP_INIT_PIPEWIRE),
+                "WP_INIT_PIPEWIRE disagrees with {HEADER}"
+            );
+            assert_eq!(
+                value_of(&header, "WP_INIT_SPA_TYPES"),
+                Some(WP_INIT_SPA_TYPES),
+                "WP_INIT_SPA_TYPES disagrees with {HEADER}"
+            );
+        }
+    }
+
+    /// The check that would have caught the defect this test was written for.
+    ///
+    /// The constant said `WP_INIT_PIPEWIRE` in its comment and held `0xf`, which is every flag
+    /// there is — including the one that hands GLib's process-wide log writer to the sound
+    /// server. Naming the two we refuse is what keeps the comment and the number together.
+    #[test]
+    fn neither_flag_that_moves_a_log_is_asked_for() {
+        for name in ["WP_INIT_SET_PW_LOG", "WP_INIT_SET_GLIB_LOG"] {
+            let flag = value_of(VENDORED, name).expect("the excerpt declares it");
+            assert_eq!(INIT_FLAGS & flag, 0, "{name} must not be set");
+        }
+        // And the value is not quietly the all-ones one under another name.
+        let all = value_of(VENDORED, "WP_INIT_ALL").expect("the excerpt declares it");
+        assert_ne!(INIT_FLAGS, all);
+        assert_eq!(INIT_FLAGS, WP_INIT_PIPEWIRE | WP_INIT_SPA_TYPES);
+    }
 }
