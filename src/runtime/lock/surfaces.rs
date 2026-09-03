@@ -67,10 +67,13 @@ pub(super) struct LockOutput {
     /// callback that is never answered can be given up on: the compositor drops one when it
     /// blanks an output, and nothing else would ever hand this screen back its eligibility.
     pub(super) frame_since: Option<Duration>,
-    /// Whether a frame callback has already been given up on with nothing new to show since.
-    /// A blanked output is not paced at all, so the frame asked for by the recovery goes
-    /// unanswered too; without this the recovery would fire every deadline until the screen woke.
-    pub(super) stalled: bool,
+    /// How many frame callbacks have been given up on in a row with nothing new to show between.
+    ///
+    /// A blanked output is not paced at all, so the frame the recovery asks for goes unanswered
+    /// too. Counting the attempts is what lets each one wait longer than the last: the first few
+    /// land inside the seconds a machine takes to bring its GPU back, and a screen that stays
+    /// dark all night is drawn a dozen times rather than thousands.
+    pub(super) stall_attempts: u32,
     /// Whether frames are still attempted for this output. Cleared when one fails, so a screen
     /// this shell cannot draw on costs that screen and not the lock; set again by the next
     /// configure, which is the compositor saying this output is worth another try.
@@ -99,7 +102,7 @@ impl LockOutput {
             renderer: None,
             frame_callback: ptr::null_mut(),
             frame_since: None,
-            stalled: false,
+            stall_attempts: 0,
             drawable: true,
         }
     }
@@ -125,8 +128,8 @@ impl LockOutput {
     pub(super) fn frame_answered(&mut self) {
         self.frame_callback = ptr::null_mut();
         self.frame_since = None;
-        // Pacing resumed, so the next silence is a new one.
-        self.stalled = false;
+        // Pacing resumed, so the next silence is a new one and waits from the start again.
+        self.stall_attempts = 0;
         self.pacing.accept_frame_completion();
     }
 
@@ -137,17 +140,29 @@ impl LockOutput {
     /// again in one move rather than left clean for a redraw that has no reason to come.
     pub(super) fn give_up_on_frame(&mut self) -> *mut wl_callback {
         self.frame_since = None;
-        self.stalled = true;
+        self.stall_attempts = self.stall_attempts.saturating_add(1);
         self.pacing.reset();
         self.pacing.mark_dirty();
         std::mem::replace(&mut self.frame_callback, ptr::null_mut())
     }
 
-    /// Marks this output as having something new to show, which is what earns a stalled screen
-    /// another attempt. Dirt from a recovery is not new content and deliberately does not.
+    /// Marks this output as having something new to show.
+    ///
+    /// Deliberately does not shorten the wait a stalled screen is serving. New content is this
+    /// process deciding its own picture changed — the clock turning, a photograph finishing its
+    /// decode — and says nothing about whether the compositor is answering again. Treating it as
+    /// though it did would restart the doubling every minute and undo the whole schedule.
     pub(super) fn content_changed(&mut self) {
-        self.stalled = false;
         self.pacing.mark_dirty();
+    }
+
+    /// Marks this output as having been spoken to from outside: a configure, a scale, a key.
+    ///
+    /// That is evidence the compositor is dealing with this output again, so a screen part-way
+    /// through a lengthening silence starts over and is drawn at once rather than in an hour.
+    pub(super) fn compositor_spoke(&mut self) {
+        self.stall_attempts = 0;
+        self.content_changed();
     }
 
     /// Takes this output out of the drawing set, handing back the frame callback to destroy.
@@ -270,15 +285,18 @@ mod tests {
         assert!(output.can_render(), "the denied frame is still owed");
         // Unlike a failed render, nothing here doubts the screen.
         assert!(output.drawable);
-        // But the silence is remembered, so the attempt is not repeated for it.
-        assert!(output.stalled);
+        // But the silence is counted, so the next attempt for it waits longer.
+        assert_eq!(output.stall_attempts, 1);
     }
 
-    /// What lifts a stall: something new to show, or the compositor pacing the screen again.
-    /// The recovery's own dirt is neither, which is what keeps a blanked output from being
-    /// redrawn once a second for as long as it stays dark.
+    /// What a run of silences counts up to, and the two things that start the count over.
+    ///
+    /// The count is what makes each attempt wait longer than the last: the recovery's own frame
+    /// goes unanswered on a screen nothing is pacing, and without counting them the attempts
+    /// would stay a second apart all night. Something new to show, or the compositor pacing the
+    /// screen again, means the next silence is a new one and waits from the start.
     #[test]
-    fn only_new_content_or_a_paced_frame_earns_a_stalled_screen_another_attempt() {
+    fn a_run_of_silences_counts_up_and_new_content_starts_it_over() {
         let mut output = output(6);
         output.width = 1920;
         output.height = 1080;
@@ -287,25 +305,65 @@ mod tests {
 
         output.frame_submitted(ptr::dangling_mut(), Duration::from_secs(1));
         output.give_up_on_frame();
-        assert!(output.stalled);
+        assert_eq!(output.stall_attempts, 1);
 
-        // The frame that recovery asked for goes unanswered too, and marks nothing new.
+        // The frame the recovery asked for goes unanswered too, and marks nothing new.
         output.frame_submitted(ptr::dangling_mut(), Duration::from_secs(2));
         output.give_up_on_frame();
-        assert!(output.stalled, "still the same silence");
+        assert_eq!(output.stall_attempts, 2, "still the same silence");
 
-        // A key, a configure or the turn of the minute does mark something new.
+        // The turn of the minute repaints without shortening the silence: this process deciding
+        // its own picture changed is not the compositor answering.
         output.content_changed();
-        assert!(!output.stalled);
+        assert_eq!(output.stall_attempts, 2, "still the same silence");
         assert!(output.can_render());
+
+        // A key or a configure is somebody outside acting, and does start the waiting over.
+        output.compositor_spoke();
+        assert_eq!(output.stall_attempts, 0);
 
         // As does the compositor answering again, which is pacing resumed.
         output.frame_submitted(ptr::dangling_mut(), Duration::from_secs(3));
         output.give_up_on_frame();
-        assert!(output.stalled);
+        assert_eq!(output.stall_attempts, 1);
         output.frame_submitted(ptr::dangling_mut(), Duration::from_secs(4));
         output.frame_answered();
-        assert!(!output.stalled);
+        assert_eq!(output.stall_attempts, 0);
+    }
+
+    /// A blanked screen through a night the clock keeps ticking through.
+    ///
+    /// The loop wakes at every minute boundary whatever else is happening, and repaints. Counting
+    /// the give-ups against a real output rather than against the schedule alone is what proves
+    /// the repaint does not put the waiting back to a second: if it did, this would run into the
+    /// thousands and cost the battery the lock is guarding.
+    #[test]
+    fn the_turn_of_the_minute_does_not_restart_a_night_long_silence() {
+        const NIGHT: u64 = 8 * 60 * 60;
+
+        let mut output = output(7);
+        output.width = 1920;
+        output.height = 1080;
+        output.attach.acknowledge_configure();
+
+        let mut given_up = 0;
+        let mut waiting_since = 0;
+        output.frame_submitted(ptr::dangling_mut(), Duration::from_secs(0));
+        for second in 1..=NIGHT {
+            if second % 60 == 0 {
+                // What `tick_clock` does every minute: a new reading, painted.
+                output.content_changed();
+            }
+            // What the recovery does once the silence it is serving has run out.
+            if second - waiting_since >= 1 << output.stall_attempts.min(14) {
+                output.give_up_on_frame();
+                given_up += 1;
+                waiting_since = second;
+                output.frame_submitted(ptr::dangling_mut(), Duration::from_secs(second));
+            }
+        }
+
+        assert_eq!(given_up, 14, "draws in a night of minutes turning");
     }
 
     #[test]

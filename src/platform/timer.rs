@@ -6,7 +6,17 @@ use std::time::Duration;
 
 use super::descriptor::{CLOEXEC, NONBLOCK};
 
+/// `CLOCK_MONOTONIC`: time since boot, not counting what the machine spent suspended.
+///
+/// The right clock for anything measuring how long a person has been doing something. A key held
+/// down while the lid closes has not been held down all night.
 const CLOCK_MONOTONIC: i32 = 1;
+/// `CLOCK_BOOTTIME`: the same count, plus the time spent suspended.
+///
+/// The right clock for a deadline that belongs to the wall rather than to the machine. A timer
+/// armed for the turn of the minute and then suspended for seven hours is due the instant the
+/// machine comes back, and only this clock knows that.
+const CLOCK_BOOTTIME: i32 = 7;
 pub const POLLIN: i16 = 0x0001;
 pub const POLLOUT: i16 = 0x0004;
 pub const POLLERR: i16 = 0x0008;
@@ -52,9 +62,24 @@ pub struct TimerFd {
 }
 
 impl TimerFd {
+    /// A timer that stops while the machine is suspended, which is what most waiting wants.
     pub fn new() -> Result<Self, String> {
+        Self::on(CLOCK_MONOTONIC)
+    }
+
+    /// A timer that keeps counting while the machine is suspended.
+    ///
+    /// For a deadline set against the wall rather than against this process's own idea of
+    /// elapsed time: armed for the turn of the minute and then suspended past it, this one is
+    /// already due when the machine comes back, where [`Self::new`] would still be waiting out
+    /// the interval it never got to spend.
+    pub fn across_suspend() -> Result<Self, String> {
+        Self::on(CLOCK_BOOTTIME)
+    }
+
+    fn on(clock: i32) -> Result<Self, String> {
         // SAFETY: timerfd_create has no pointer arguments and returns an owned descriptor.
-        let fd = unsafe { timerfd_create(CLOCK_MONOTONIC, CLOEXEC | NONBLOCK) };
+        let fd = unsafe { timerfd_create(clock, CLOEXEC | NONBLOCK) };
         if fd < 0 {
             return Err(format!(
                 "unable to create timerfd: {}",

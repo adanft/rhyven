@@ -111,6 +111,27 @@ fn after_failure(drawable_left: usize) -> AfterFailure {
 /// short enough that nobody typing has time to notice the field went quiet.
 const FRAME_DEADLINE: Duration = Duration::from_secs(1);
 
+/// How far the wait between attempts is allowed to double.
+///
+/// Only a guard on the arithmetic. Sixteen thousand seconds is four and a half hours, and
+/// nothing that has waited that long is going to be rescued by waiting a little less.
+const MAX_STALL_SHIFT: u32 = 14;
+
+/// How long a screen already given up on waits before it is drawn again.
+///
+/// Doubling from the deadline itself, so the silences land at one, three, seven, fifteen and
+/// thirty-one seconds and onwards. That shape is chosen by the two things that actually happen.
+///
+/// A machine coming back from a suspend needs several seconds before its GPU answers anything —
+/// the first five attempts all fall inside the first half-minute, which is why one attempt was
+/// not enough and why the screen stayed the compositor's own blank until a key or a configure
+/// arrived. A screen blanked for the night needs the opposite: fourteen attempts fit in eight
+/// hours, the last of them four and a half hours in, where a fixed second would have spent
+/// thousands of renders on a picture nobody was looking at.
+fn stall_wait(attempts: u32) -> Duration {
+    FRAME_DEADLINE * (1_u32 << attempts.min(MAX_STALL_SHIFT))
+}
+
 /// Whether a screen whose frame callback went unanswered has earned another attempt.
 ///
 /// This is the lock's recovery from a suspend. An output that is blanked while a callback is
@@ -119,11 +140,11 @@ const FRAME_DEADLINE: Duration = Duration::from_secs(1);
 /// would take no more characters, show no more failure messages and never repaint its clock —
 /// for the rest of the lock, with the session still covered and the password still required.
 ///
-/// Once for each silence, though, not once a second. A blanked screen is not being paced at
-/// all, so the frame the recovery asks for goes unanswered too; a screen already given up on
-/// waits for a key, a configure or the turn of the minute to say there is something new on it.
-fn frame_recovery_due(submitted: Option<Duration>, stalled: bool, now: Duration) -> bool {
-    !stalled && submitted.is_some_and(|since| now.saturating_sub(since) >= FRAME_DEADLINE)
+/// Each attempt waits longer than the last, so the retries are dense where a resume needs them
+/// and rare where nothing is watching. A key, a configure or the turn of the minute says there
+/// is something new on the screen and starts the waiting over.
+fn frame_recovery_due(submitted: Option<Duration>, attempts: u32, now: Duration) -> bool {
+    submitted.is_some_and(|since| now.saturating_sub(since) >= stall_wait(attempts))
 }
 
 /// Whether the account's name and portrait may be read now.
@@ -189,8 +210,13 @@ pub(super) struct LockSession {
     decoded: Vec<Decoded>,
     /// Sources already asked for, so a decode is not requested again on every frame.
     requested: Vec<PathBuf>,
-    /// When the clock next changes, on the session's own monotonic clock.
-    next_minute: Duration,
+    /// The wall-clock second the shown reading stops being right.
+    ///
+    /// A wall-clock instant rather than one on the session's own elapsed-time clock, and that is
+    /// the whole of the suspend fix. The turn of the minute belongs to the wall; a target set
+    /// against elapsed time is a target the machine stops approaching the moment it is suspended,
+    /// and a lock screen left overnight would wake showing the hour it went to sleep at.
+    next_minute: u64,
     /// Reads the account's name and portrait. Held rather than called, so the round trip it makes
     /// cannot happen before the screen is covered.
     decorate: fn() -> super::Identity,
@@ -248,7 +274,7 @@ impl LockSession {
             images: WallpaperWorker::new().ok(),
             decoded: Vec::new(),
             requested: Vec::new(),
-            next_minute: Duration::ZERO,
+            next_minute: 0,
             decorate,
             decorated: false,
             painted: false,
@@ -303,7 +329,10 @@ impl LockSession {
             if self.display.is_null() {
                 return Err("unable to connect to the Wayland compositor".into());
             }
-            self.pump = Some(SessionPump::new()?);
+            // The clock that counts a suspend. The turn of the minute is a wall-clock deadline,
+            // and a timer that stops with the machine would come back still owing the whole
+            // interval it slept through — the lock would wake showing the hour it went down at.
+            self.pump = Some(SessionPump::across_suspend()?);
             self.registry = display_get_registry(self.display);
             if self.registry.is_null() {
                 return Err("unable to create the Wayland registry".into());
@@ -496,7 +525,7 @@ impl LockSession {
             }
         }
         if changed {
-            self.outputs[index].content_changed();
+            self.outputs[index].compositor_spoke();
             // SAFETY: the surface is live and this only requests a frame and draws.
             unsafe { self.try_render(index) };
         }
@@ -545,6 +574,12 @@ impl LockSession {
         let SessionInputEvent::Key { input, .. } = event else {
             return;
         };
+        // A key reached this process, so the seat is delivering and the screen it came from is
+        // one somebody is looking at. Every screen starts its waiting over before the press is
+        // read, so the answer to it is drawn now rather than at the end of a silence.
+        for output in &mut self.outputs {
+            output.compositor_spoke();
+        }
         for event in keys::events_for(&input) {
             self.apply(event);
         }
@@ -567,19 +602,22 @@ impl LockSession {
         if let Some((time, date)) = clock::reading(now) {
             self.apply(Event::Clock { clock: time, date });
         }
-        self.next_minute = self.input.now() + clock::until_next_minute(now);
+        self.next_minute = clock::next_minute_after(now);
     }
 
     /// When the earliest outstanding frame callback stops being believed, if any is.
     ///
-    /// A screen already given up on arms nothing: waking for it would spend the turn deciding
-    /// to do nothing, which on a blanked output is every turn until the machine comes back.
+    /// A screen already given up on arms its own next attempt rather than nothing, because the
+    /// waits double: the loop wakes for a blanked output fourteen times in a night, not once a
+    /// second, and the alternative was a screen that never drew again on its own.
     fn next_frame_deadline(&self) -> Option<Duration> {
         self.outputs
             .iter()
-            .filter(|output| !output.stalled)
-            .filter_map(|output| output.frame_since)
-            .map(|since| since + FRAME_DEADLINE)
+            .filter_map(|output| {
+                output
+                    .frame_since
+                    .map(|since| since + stall_wait(output.stall_attempts))
+            })
             .min()
     }
 
@@ -593,15 +631,20 @@ impl LockSession {
         for index in 0..self.outputs.len() {
             if !frame_recovery_due(
                 self.outputs[index].frame_since,
-                self.outputs[index].stalled,
+                self.outputs[index].stall_attempts,
                 now,
             ) {
                 continue;
             }
+            // Only the first attempt of a silence is worth a line. The rest are the same screen
+            // still not answering, and a night of them would be a log nobody can read.
+            let first = self.outputs[index].stall_attempts == 0;
             let frame = self.outputs[index].give_up_on_frame();
             // SAFETY: the callback was this output's own and nothing else refers to it now.
             unsafe { proxy_destroy(frame.cast()) };
-            self.degrade("this screen's frame went unanswered; drawing it again");
+            if first {
+                self.degrade("this screen's frame went unanswered; drawing it again");
+            }
             // SAFETY: the surface is live for as long as its output is in this list.
             unsafe { self.try_render(index) };
         }
@@ -848,20 +891,30 @@ impl LockSession {
         while self.running {
             // Three clocks, and the loop sleeps no further than the nearest: key repeat, the
             // turn of the minute, and a frame callback running out of credit.
-            let deadline = [
-                self.input.next_deadline(),
-                Some(self.next_minute),
-                self.next_frame_deadline(),
+            //
+            // What is compared here is how long each has left, never when each falls due. Two of
+            // the three are instants on this session's elapsed-time clock and the third is a
+            // second on the wall, and those are not the same quantity: taking the smallest of
+            // them directly would be reading a wall-clock second as an elapsed one. Subtracting
+            // first leaves three plain durations, each worked out against the clock it belongs
+            // to — and the minute's is derived from the wall every turn, so a suspend or a
+            // corrected system clock cannot leave it holding a stale one.
+            let now = self.input.now();
+            let minute = clock::until_next_minute(clock::now());
+            let wait = [
+                self.input.next_deadline().map(|at| at.saturating_sub(now)),
+                self.next_frame_deadline().map(|at| at.saturating_sub(now)),
+                Some(minute),
             ]
             .into_iter()
             .flatten()
             .min()
-            .unwrap_or(self.next_minute);
+            .unwrap_or(minute);
             let Some(pump) = &self.pump else {
                 self.fail("the session timer is unavailable");
                 break;
             };
-            if let Err(error) = pump.arm_after(deadline.saturating_sub(self.input.now())) {
+            if let Err(error) = pump.arm_after(wait) {
                 self.fail(error);
                 continue;
             }
@@ -908,7 +961,7 @@ impl LockSession {
                 for event in self.input.on_timer() {
                     self.handle_input(event);
                 }
-                if self.input.now() >= self.next_minute {
+                if clock::minute_due(clock::now(), self.next_minute) {
                     self.tick_clock();
                 }
                 // SAFETY: every surface reached here is live for as long as its output is.
@@ -1454,7 +1507,7 @@ unsafe extern "C" fn lock_surface_configure(
     // SAFETY: the lock surface is live and owned by this session.
     unsafe { session_lock_surface_ack_configure(surface, serial) };
     session.outputs[index].attach.acknowledge_configure();
-    session.outputs[index].content_changed();
+    session.outputs[index].compositor_spoke();
     // SAFETY: the surface is live and this only sets the scale and draws.
     unsafe {
         session.apply_buffer_scale(index);
@@ -1523,8 +1576,8 @@ pub(super) fn fallback_user_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AfterFailure, Ending, FRAME_DEADLINE, LetGo, after_failure, decode_size,
-        fallback_user_name, frame_recovery_due, let_go, may_decorate,
+        AfterFailure, Ending, FRAME_DEADLINE, LetGo, MAX_STALL_SHIFT, after_failure, decode_size,
+        fallback_user_name, frame_recovery_due, let_go, may_decorate, stall_wait,
     };
     use std::time::Duration;
 
@@ -1542,40 +1595,88 @@ mod tests {
         // Nothing outstanding is nothing to give up on, however long the session has run.
         assert!(!frame_recovery_due(
             None,
-            false,
+            0,
             submitted + FRAME_DEADLINE * 100
         ));
         // A frame being drawn right now, and one answered just inside the deadline.
-        assert!(!frame_recovery_due(Some(submitted), false, submitted));
+        assert!(!frame_recovery_due(Some(submitted), 0, submitted));
         assert!(!frame_recovery_due(
             Some(submitted),
-            false,
+            0,
             submitted + FRAME_DEADLINE - Duration::from_millis(1)
         ));
-        // And the one the machine slept through.
+        // And the one the machine slept through. This is also the case seen a second into a
+        // fresh lock, where the very first frame of all went unanswered.
         assert!(frame_recovery_due(
             Some(submitted),
-            false,
+            0,
             submitted + FRAME_DEADLINE
         ));
         assert!(frame_recovery_due(
             Some(submitted),
-            false,
+            0,
             submitted + FRAME_DEADLINE * 60
         ));
     }
 
-    /// A screen that is not being paced at all answers no frame the recovery asks for either, so
-    /// the second silence and every one after it costs nothing: no render, no line in the log,
-    /// and — through the same flag, which `next_frame_deadline` filters on — no wake to decide it.
+    /// Each silence waits longer than the one before it.
+    ///
+    /// A screen coming back from a suspend answers nothing for several seconds, so the attempt
+    /// that follows the first has to be soon; a screen blanked for the night answers nothing at
+    /// all, so they cannot stay soon.
     #[test]
-    fn a_screen_already_given_up_on_is_not_given_up_on_again() {
+    fn each_silence_waits_longer_than_the_one_before_it() {
         let submitted = Duration::from_secs(10);
-        let long_past = submitted + FRAME_DEADLINE * 3600;
 
-        // The same silence that earned the first attempt earns nothing after it.
-        assert!(frame_recovery_due(Some(submitted), false, long_past));
-        assert!(!frame_recovery_due(Some(submitted), true, long_past));
+        for attempts in 0..MAX_STALL_SHIFT {
+            let wait = stall_wait(attempts);
+            assert_eq!(wait, stall_wait(attempts + 1) / 2, "{attempts}");
+            // The moment before its own wait is up, and the moment it is.
+            assert!(!frame_recovery_due(
+                Some(submitted),
+                attempts,
+                submitted + wait - Duration::from_millis(1)
+            ));
+            assert!(frame_recovery_due(
+                Some(submitted),
+                attempts,
+                submitted + wait
+            ));
+        }
+        // And the doubling stops rather than running off the end of a `Duration`.
+        assert_eq!(
+            stall_wait(MAX_STALL_SHIFT),
+            stall_wait(MAX_STALL_SHIFT + 1_000)
+        );
+    }
+
+    /// The property the doubling exists to protect: a screen nothing is pacing costs a dozen
+    /// draws in a night, not one a second.
+    ///
+    /// Counted the way the loop actually runs it — give up, ask for another frame at that same
+    /// moment, wait the next silence out — rather than asserted as a formula, so the arithmetic
+    /// being described is the arithmetic being run.
+    #[test]
+    fn a_screen_dark_all_night_is_drawn_a_dozen_times() {
+        const NIGHT: Duration = Duration::from_secs(8 * 60 * 60);
+
+        let mut now = Duration::ZERO;
+        let mut submitted = Duration::ZERO;
+        let mut attempts = 0;
+        while now < NIGHT {
+            now = submitted + stall_wait(attempts);
+            if now >= NIGHT {
+                break;
+            }
+            assert!(frame_recovery_due(Some(submitted), attempts, now));
+            // What the recovery does: gives up, and the render that follows asks for a new frame.
+            attempts += 1;
+            submitted = now;
+        }
+
+        assert_eq!(attempts, 14, "draws in eight hours of silence");
+        // For scale: a fixed one-second retry would have drawn this many.
+        assert_eq!(NIGHT.as_secs() / FRAME_DEADLINE.as_secs(), 28_800);
     }
 
     /// Before `locked`, `unlock_and_destroy` is `invalid_unlock` and nothing was covered anyway.

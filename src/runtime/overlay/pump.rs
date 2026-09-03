@@ -33,6 +33,17 @@ impl SessionPump {
         })
     }
 
+    /// A pump whose timer counts the time the machine spends suspended.
+    ///
+    /// For a session that outlives a suspend and has a deadline belonging to the wall — the lock
+    /// screen's clock. An overlay is dismissed long before anybody closes a lid, so it keeps the
+    /// plain one.
+    pub(crate) fn across_suspend() -> Result<Self, String> {
+        Ok(Self {
+            timer: TimerFd::across_suspend()?,
+        })
+    }
+
     pub(crate) fn arm_after(&self, delay: Duration) -> Result<(), String> {
         self.timer.arm_after(delay.max(Duration::from_nanos(1)))
     }

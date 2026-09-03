@@ -24,8 +24,30 @@ pub(super) fn reading(unix_seconds: u64) -> Option<(String, String)> {
 ///
 /// Never zero: a wait of nothing would fire immediately, recompute the same instant and spin.
 /// Exactly on the boundary the answer is a whole minute, which is the next boundary.
+///
+/// Derived from the wall clock every time it is asked rather than counted down, so neither a
+/// suspend nor a correction to the system clock can leave it holding a stale answer.
 pub(super) fn until_next_minute(unix_seconds: u64) -> Duration {
     Duration::from_secs(MINUTE - unix_seconds % MINUTE)
+}
+
+/// Whether the reading is due to change, given the wall-clock second the last one was taken for.
+///
+/// Both halves are about the wall clock moving underneath a running lock, and each covers a
+/// direction the other cannot. Arriving at the target is the ordinary case, and it is also what
+/// makes a suspend harmless: seven hours of it leave the target long past, so the reading is due
+/// the moment the machine is awake enough to ask.
+///
+/// A target further off than a whole minute cannot happen while time runs forwards — it means
+/// the clock was stepped back, by a correction or by a hand, and waiting for a boundary that
+/// moved into the future would freeze the reading for the length of the step.
+pub(super) fn minute_due(unix_seconds: u64, target: u64) -> bool {
+    unix_seconds >= target || target.saturating_sub(unix_seconds) > MINUTE
+}
+
+/// The wall-clock second the reading taken at `unix_seconds` stops being right.
+pub(super) fn next_minute_after(unix_seconds: u64) -> u64 {
+    unix_seconds.saturating_add(until_next_minute(unix_seconds).as_secs())
 }
 
 /// The wall clock in seconds since the epoch, or zero if the system clock predates it.
@@ -37,7 +59,7 @@ pub(super) fn now() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{MINUTE, reading, until_next_minute};
+    use super::{MINUTE, minute_due, next_minute_after, reading, until_next_minute};
     use std::time::Duration;
 
     #[test]
@@ -56,6 +78,41 @@ mod tests {
             assert!(until_next_minute(second) > Duration::ZERO, "{second}");
             assert!(until_next_minute(second) <= Duration::from_secs(MINUTE));
         }
+    }
+
+    #[test]
+    fn the_target_is_the_boundary_the_reading_stops_being_right_at() {
+        assert_eq!(next_minute_after(0), MINUTE);
+        assert_eq!(next_minute_after(1), MINUTE);
+        assert_eq!(next_minute_after(59), MINUTE);
+        assert_eq!(next_minute_after(60), MINUTE * 2);
+    }
+
+    /// The suspend, as a decision. The target is a second on the wall, so the seven hours the
+    /// machine spent not counting are seven hours the wall counted for it: the reading is due
+    /// the moment anything asks again, rather than owing an interval it never got to spend.
+    #[test]
+    fn a_reading_the_machine_slept_through_is_due_the_moment_it_wakes() {
+        let target = next_minute_after(1_756_800_000);
+
+        // Awake, and not there yet.
+        assert!(!minute_due(target - 1, target));
+        // Arriving, and long past it.
+        assert!(minute_due(target, target));
+        assert!(minute_due(target + 7 * 60 * 60, target));
+    }
+
+    /// A clock stepped backwards — corrected by hand or by the network — leaves the target in a
+    /// future that the ordinary comparison would wait out in full. A target more than a minute
+    /// off cannot happen while time runs forwards, so it is taken as the step it is.
+    #[test]
+    fn a_clock_stepped_backwards_does_not_freeze_the_reading() {
+        let target = next_minute_after(1_756_800_000);
+
+        // Inside a minute is the ordinary wait, whichever side of the boundary it falls.
+        assert!(!minute_due(target - MINUTE, target));
+        // An hour short of it is not a wait, it is a clock that moved.
+        assert!(minute_due(target - 60 * 60, target));
     }
 
     #[test]
