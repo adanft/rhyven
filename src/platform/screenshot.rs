@@ -137,7 +137,7 @@ enum CaptureStep {
 /// panel, which is everything a selection someone is still dragging needs.
 pub(crate) fn spawn_detached(request: &Request) -> Result<(), String> {
     let exe = env::current_exe()
-        .map_err(|error| format!("unable to locate the wayface binary: {error}"))?;
+        .map_err(|error| format!("unable to locate the rhyven binary: {error}"))?;
     let mut command = Command::new(exe);
     command
         .arg("screenshot-capture")
@@ -177,7 +177,7 @@ fn capture(request: Request, cancelled: &AtomicBool) -> Completion {
     // measured it — reported gone ~30ms in, actually gone ~240ms — so no signal that reports
     // the close is the thing to wait for. What has a duration is the animation, so the wait is
     // a duration: the shell's own motion token, not a number invented here. The deterministic
-    // fix is a Hyprland layerrule turning the animation off for the `wayface` namespace, which
+    // fix is a Hyprland layerrule turning the animation off for the `rhyven` namespace, which
     // is the user's config to change, never this shell's.
     if wait(OVERLAY_SETTLE, cancelled) {
         return Completion::Cancelled;
@@ -1001,7 +1001,7 @@ mod tests {
         // After a compositor restart the environment still names the dead instance; hyprctl
         // must be aimed at whichever instance actually has a socket, or window capture fails
         // in every process started before the restart.
-        let root = std::env::temp_dir().join(format!("wayface-hypr-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rhyven-hypr-{}", std::process::id()));
         fs::create_dir_all(root.join("dead")).unwrap();
         fs::create_dir_all(root.join("live")).unwrap();
         fs::write(root.join("live").join(".socket.sock"), b"").unwrap();
@@ -1233,7 +1233,7 @@ mod tests {
 
     fn test_output_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
-            "wayface-screenshot-{name}-{}-{}.png",
+            "rhyven-screenshot-{name}-{}-{}.png",
             std::process::id(),
             Instant::now().elapsed().as_nanos()
         ))
@@ -1241,7 +1241,7 @@ mod tests {
 
     fn temporary_directory(name: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "wayface-screenshot-{name}-{}-{}",
+            "rhyven-screenshot-{name}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)

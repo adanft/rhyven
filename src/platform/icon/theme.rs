@@ -526,7 +526,7 @@ mod tests {
 
     fn temporary_directory(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "wayface-icon-{name}-{}",
+            "rhyven-icon-{name}-{}",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()

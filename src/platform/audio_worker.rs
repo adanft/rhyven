@@ -87,7 +87,7 @@ impl AudioSnapshotWorker {
         let result = Arc::new(Mutex::new(None));
         let stopped = Arc::new(AtomicBool::new(false));
         let thread = thread::Builder::new()
-            .name("wayface-audio".into())
+            .name("rhyven-audio".into())
             .spawn({
                 let demand = Arc::clone(&demand);
                 let result = Arc::clone(&result);

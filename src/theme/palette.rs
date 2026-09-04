@@ -1,6 +1,6 @@
 //! Named colors, addressed by the job they do rather than the shade they are.
 //!
-//! Every color in Wayface goes through a role. A widget asks for `text` or `danger`, never for a
+//! Every color in Rhyven goes through a role. A widget asks for `text` or `danger`, never for a
 //! specific hex, so swapping the palette recolors the whole shell without touching a single
 //! feature. That indirection is also what makes a user-supplied theme possible later: a
 //! configuration file names roles, and roles are a closed set this module owns.
@@ -56,7 +56,7 @@ impl Palette {
 
     const CATPPUCCIN_MOCHA_FLOOR: Color = Color::srgb8(0x11, 0x11, 0x1b);
 
-    /// The dark default, and the palette every existing Wayface surface was drawn against.
+    /// The dark default, and the palette every existing Rhyven surface was drawn against.
     ///
     /// Matches qsrice's own `catppuccin` theme role-for-role rather than only sharing its hues.
     ///

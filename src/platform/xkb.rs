@@ -714,7 +714,7 @@ mod tests {
              }};\n"
         );
         let path = std::env::temp_dir().join(format!(
-            "wayface-keymap-{}-{}",
+            "rhyven-keymap-{}-{}",
             std::process::id(),
             name.len()
         ));

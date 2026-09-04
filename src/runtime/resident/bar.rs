@@ -354,7 +354,7 @@ impl ResidentRuntime {
     }
 
     /// Retries a dropped stream on a bounded interval, so a compositor restart brings the
-    /// workspaces back without restarting Wayface.
+    /// workspaces back without restarting Rhyven.
     pub(super) fn retry_compositor(&mut self) {
         if self.hypr_events.is_some() || self.hypr_sockets.is_none() {
             return;
@@ -1052,7 +1052,7 @@ impl ResidentRuntime {
     ///
     /// A burst of twenty events costs one query, and a stream that ended drops the subscription
     /// so the next loop turn restarts it — a PulseAudio restart must not require restarting
-    /// Wayface, the same way a compositor restart does not.
+    /// Rhyven, the same way a compositor restart does not.
     pub(super) fn drain_audio_events(&mut self) {
         let Some(events) = self.audio_events.as_mut() else {
             return;

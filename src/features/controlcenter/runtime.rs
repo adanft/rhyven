@@ -1350,7 +1350,7 @@ impl ControlCenterFeature {
     /// daemon associating it is seconds, and for that long the panel answers nothing at all.
     ///
     /// Nothing at all includes the control socket another invocation uses to reach it, whose
-    /// handshake gives up after two. That is what turned a slow reading into "wayface stopped":
+    /// handshake gives up after two. That is what turned a slow reading into "rhyven stopped":
     /// pressing the control again found an overlay that could not answer, and the new process
     /// exited rather than reaching the one already up.
     fn refresh(&mut self) -> OverlayEffect {
@@ -3223,7 +3223,7 @@ mod tests {
     /// Re-reading here meant eleven bus reads on the panel's own loop, half a second each at
     /// worst — and this runs right after a wireless password is answered, when NetworkManager is
     /// busiest. The control socket another invocation reaches it through gives up after two
-    /// seconds, so a slow reading read as "wayface stopped".
+    /// seconds, so a slow reading read as "rhyven stopped".
     #[test]
     fn a_reading_owed_after_an_answer_is_asked_for_rather_than_taken() {
         let mut feature = fixture();

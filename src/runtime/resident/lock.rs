@@ -1,6 +1,6 @@
 //! Starting the lock screen, and knowing when it is up.
 //!
-//! The resident service cannot *be* the lock screen. `wayface lock` forks its password checker
+//! The resident service cannot *be* the lock screen. `rhyven lock` forks its password checker
 //! before it connects to anything, because a fork of a process that already holds a display, a
 //! GPU context and several worker threads inherits half of each — and this runtime holds all of
 //! them by the time anybody asks for a lock. So what happens here is narrow: start that process,
@@ -152,7 +152,7 @@ pub(super) struct LockChild {
 }
 
 impl LockChild {
-    /// Starts `wayface lock`, always giving it a way to report that the screen is covered.
+    /// Starts `rhyven lock`, always giving it a way to report that the screen is covered.
     ///
     /// Every child gets the pipe, whatever it was started for. A lock the user asked for is
     /// exactly the lock a suspend arriving a second later has to wait on, and a child spawned
@@ -332,7 +332,7 @@ mod tests {
             vec![
                 OsString::from("-c"),
                 OsString::from("printf '\\n' >&3"),
-                OsString::from("wayface-hint-test"),
+                OsString::from("rhyven-hint-test"),
             ],
         );
         let (process, pipe) = crate::platform::process::spawn_tracked_reporting_ready(command)
@@ -415,7 +415,7 @@ mod tests {
             vec![
                 OsString::from("-c"),
                 OsString::from("printf '\\n' >&3"),
-                OsString::from("wayface-ready-test"),
+                OsString::from("rhyven-ready-test"),
             ],
         );
         let (process, pipe) = crate::platform::process::spawn_tracked_reporting_ready(command)
@@ -462,7 +462,7 @@ mod tests {
             vec![
                 OsString::from("-c"),
                 OsString::from("exit 1"),
-                OsString::from("wayface-ready-test"),
+                OsString::from("rhyven-ready-test"),
             ],
         );
         let (process, pipe) = crate::platform::process::spawn_tracked_reporting_ready(command)

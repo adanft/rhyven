@@ -1,4 +1,4 @@
-# Wayface
+# Rhyven
 
 A session-scoped Wayland shell client for Hyprland, written in Rust 2024 with no
 third-party Rust crates. It is not a compositor, a display manager, or a
@@ -14,7 +14,7 @@ covered.
 
 ## What it does
 
-**The resident service** (`wayface`, started once, no autostart shipped):
+**The resident service** (`rhyven`, started once, no autostart shipped):
 
 - A status bar on every output, arranged from a file: three lanes, plates or
   floating islands, and 18 named modules — `processor`, `ram`, `temperature`,
@@ -24,7 +24,7 @@ covered.
 - A freedesktop notification server: toasts with expansion and departure
   animation, a notification centre, do-not-disturb, body markup with link
   extraction, actions, and bounded persistent history under
-  `$XDG_STATE_HOME/wayface/notifications`.
+  `$XDG_STATE_HOME/rhyven/notifications`.
 - The desktop wallpaper, painted on a `background`-layer surface.
 - A StatusNotifier watcher and host, so tray items have somewhere to register.
 - A BlueZ pairing agent, for a device that asks to be trusted.
@@ -44,7 +44,7 @@ outside click:
 - A wallpaper gallery over `~/Wallpapers`.
 - A power menu, a theme selector, and tray item menus.
 
-**The lock screen** (`wayface lock`), built on `ext-session-lock-v1`: one
+**The lock screen** (`rhyven lock`), built on `ext-session-lock-v1`: one
 surface per output, the selected wallpaper under a scrim, the clock and a
 localized date, the keyboard layout's name, and a password field. Authentication
 runs in a child forked before this process connects to Wayland, so the process
@@ -59,21 +59,21 @@ reachable the first time you run it.
 ## Commands
 
 ```text
-wayface                       The resident service: bar, notifications, wallpaper
-wayface launcher              Application launcher
-wayface controlcenter [X] [CARD]  Quick controls, optionally opened on one card
-wayface screenshot            Screenshot options
-wayface wallpaper             Wallpaper gallery
-wayface powermenu             Session and power actions
-wayface lock                  Cover the session until the password opens it
-wayface notifications         Open the resident notification centre
-wayface theme [list|NAME]     Theme chooser, listing, or selection
-wayface traymenu SVC PATH [X Y]   A tray item's own menu
+rhyven                       The resident service: bar, notifications, wallpaper
+rhyven launcher              Application launcher
+rhyven controlcenter [X] [CARD]  Quick controls, optionally opened on one card
+rhyven screenshot            Screenshot options
+rhyven wallpaper             Wallpaper gallery
+rhyven powermenu             Session and power actions
+rhyven lock                  Cover the session until the password opens it
+rhyven notifications         Open the resident notification centre
+rhyven theme [list|NAME]     Theme chooser, listing, or selection
+rhyven traymenu SVC PATH [X Y]   A tray item's own menu
 ```
 
 ## Configuration
 
-Both files live in `$XDG_CONFIG_HOME/wayface/`, are parsed by a bounded subset
+Both files live in `$XDG_CONFIG_HOME/rhyven/`, are parsed by a bounded subset
 of TOML written by hand, and are optional: an absent file is this shell's own
 answer, and a name the parser does not know costs that name and a log line
 rather than the whole file.
@@ -101,7 +101,7 @@ module = 12
 A nested list is one plate under everything it holds. `bare` names the modules
 nothing is drawn under. Every measure is bounded and independent.
 
-`wayface.toml` — when the screen locks:
+`rhyven.toml` — when the screen locks:
 
 ```toml
 [session]
@@ -109,7 +109,7 @@ idle_lock_minutes = 10     # 0 never locks on idle; the default is 10
 lock_before_suspend = true # holds a logind delay inhibitor until the screen is covered
 ```
 
-Themes are selected with `wayface theme` and persist in the same directory; a
+Themes are selected with `rhyven theme` and persist in the same directory; a
 user catalogue in `themes.json` is read alongside the built-in palettes.
 
 ## Requirements
@@ -143,7 +143,7 @@ cargo build --release
 ./install.sh          # builds, then installs to /usr/local/bin
 ```
 
-Install `pam/wayface` to `/etc/pam.d/wayface` so the lock screen asks a stack of
+Install `pam/rhyven` to `/etc/pam.d/rhyven` so the lock screen asks a stack of
 its own; where that file is absent it asks `login` instead and says so in the
 log.
 
@@ -183,11 +183,11 @@ before changing anything.
 
 ## Probes
 
-`WAYFACE_TIMING_IMAGE=<path>` makes the icon decoder emit bounded timing records
+`RHYVEN_TIMING_IMAGE=<path>` makes the icon decoder emit bounded timing records
 for that image to stderr. Records carry event names, counts and microsecond
-durations, never image content. `WAYFACE_LOG_LEVEL=debug` raises the log level.
+durations, never image content. `RHYVEN_LOG_LEVEL=debug` raises the log level.
 
 Wallpaper previews persist only bounded RGBA thumbnails in
-`$XDG_CACHE_HOME/wayface/wallpaper-thumbnails` (or a validated `$HOME/.cache`
+`$XDG_CACHE_HOME/rhyven/wallpaper-thumbnails` (or a validated `$HOME/.cache`
 fallback). Source images are never cached; stale or invalid entries are
 discarded and the cache is capped at 16 MiB.

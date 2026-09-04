@@ -34,7 +34,7 @@ const PEER_TIMEOUT: Duration = Duration::from_secs(2);
 const CLIENT_TIMEOUT_MS: c_int = 1_000;
 const SOCKET_NAME: &str = "notifications.sock";
 const LOCK_NAME: &str = "notifications.lock";
-const APPLICATION_DIRECTORY: &str = "wayface";
+const APPLICATION_DIRECTORY: &str = "rhyven";
 const OPEN_CENTER_V1: &[u8] = b"OPEN_CENTER_V1";
 const OK: &[u8] = b"OK";
 const UNAVAILABLE: &[u8] = b"UNAVAILABLE";
@@ -595,7 +595,7 @@ mod tests {
 
     #[test]
     fn socket_type_and_mode_helpers_reject_unsafe_objects() {
-        let root = std::env::temp_dir().join(format!("wayface-ipc-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rhyven-ipc-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir(&root).expect("test directory should be created");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))

@@ -1,7 +1,7 @@
 //! The choices a user makes, remembered across restarts.
 //!
 //! This is configuration, not state: these are things the user chose, so they live under
-//! `$XDG_CONFIG_HOME/wayface` rather than beside the notification history in the state directory.
+//! `$XDG_CONFIG_HOME/rhyven` rather than beside the notification history in the state directory.
 //! The distinction matters when someone backs up their dotfiles — a chosen theme belongs in that
 //! backup and a list of dismissed notifications does not.
 //!
@@ -28,11 +28,11 @@ use std::path::{Path, PathBuf};
 
 /// XDG's documented default when `$XDG_CONFIG_HOME` is unset or empty.
 const CONFIG_HOME_FALLBACK: &str = ".config";
-const WAYFACE_DIRECTORY: &str = "wayface";
+const RHYVEN_DIRECTORY: &str = "rhyven";
 const THEME_FILE: &str = "theme";
 const BAR_FILE: &str = "bar.toml";
 /// Session policy: when the screen locks itself, and whether sleep waits for it.
-const SESSION_FILE: &str = "wayface.toml";
+const SESSION_FILE: &str = "rhyven.toml";
 /// The catalogue of selectable themes, in the reference rice's own format. Absent on most
 /// machines: the shell ships its own and nobody has to write one.
 const THEMES_FILE: &str = "themes.json";
@@ -224,7 +224,7 @@ pub(crate) fn set_theme(theme: &CatalogueTheme) -> Option<()> {
 
 /// Remembers a theme choice and publishes it to the compositor.
 ///
-/// Both, because a theme that changed Wayface's panels and left the window borders behind would
+/// Both, because a theme that changed Rhyven's panels and left the window borders behind would
 /// look like a bug rather than a choice. Publishing is best-effort and does not decide the
 /// answer: the preference is what persists, and a machine without Hyprland still gets its shell
 /// recoloured.
@@ -305,7 +305,7 @@ fn write(directory: &Directory, name: &str, value: &str) -> Option<()> {
     atomic_replace_private(directory.as_raw(), name, &contents).ok()
 }
 
-/// A validated handle to `$XDG_CONFIG_HOME/wayface`.
+/// A validated handle to `$XDG_CONFIG_HOME/rhyven`.
 struct Directory(OwnedFd);
 
 impl Directory {
@@ -348,7 +348,7 @@ pub(crate) fn directory_path() -> Option<PathBuf> {
         ConfigRoot::Explicit(path) => PathBuf::from(path),
         ConfigRoot::HomeRelative(home) => PathBuf::from(home).join(CONFIG_HOME_FALLBACK),
     };
-    Some(config.join(WAYFACE_DIRECTORY))
+    Some(config.join(RHYVEN_DIRECTORY))
 }
 
 fn config_root() -> Option<ConfigRoot> {
@@ -372,8 +372,8 @@ fn open_existing_directory_from(root: ConfigRoot) -> Option<Directory> {
             open_existing_child(&home, CONFIG_HOME_FALLBACK, DirectoryAccess::Owned)?
         }
     };
-    let wayface = open_existing_child(&config, WAYFACE_DIRECTORY, DirectoryAccess::Private)?;
-    Some(Directory(wayface))
+    let rhyven = open_existing_child(&config, RHYVEN_DIRECTORY, DirectoryAccess::Private)?;
+    Some(Directory(rhyven))
 }
 
 fn open_existing_child(parent: &OwnedFd, name: &str, access: DirectoryAccess) -> Option<OwnedFd> {
@@ -388,7 +388,7 @@ fn open_writable_directory() -> Option<Directory> {
 
 fn open_writable_directory_from(root: ConfigRoot) -> Option<Directory> {
     // The user's own home and config directories are ordinarily group- and world-readable, so
-    // they are opened as `Owned`. Only Wayface's own directory below them is required to be
+    // they are opened as `Owned`. Only Rhyven's own directory below them is required to be
     // `Private` — demanding it of `~/.config` would fail on essentially every machine.
     let config = match root {
         ConfigRoot::Explicit(path) => {
@@ -404,13 +404,13 @@ fn open_writable_directory_from(root: ConfigRoot) -> Option<Directory> {
             .ok()?
         }
     };
-    let wayface = open_or_create_directory(
+    let rhyven = open_or_create_directory(
         config.as_raw_fd(),
-        WAYFACE_DIRECTORY,
+        RHYVEN_DIRECTORY,
         DirectoryAccess::Private,
     )
     .ok()?;
-    Some(Directory(wayface))
+    Some(Directory(rhyven))
 }
 
 #[cfg(test)]
@@ -436,7 +436,7 @@ mod tests {
     /// writable, which is the same environment the store itself already degrades in.
     pub(super) fn scratch_directory(label: &str) -> Option<Directory> {
         let root = open_root_path("TMPDIR", "/tmp", DirectoryAccess::Owned).ok()?;
-        let name = format!("wayface-preferences-{}-{label}", std::process::id());
+        let name = format!("rhyven-preferences-{}-{label}", std::process::id());
         let directory =
             open_or_create_directory(root.as_raw_fd(), &name, DirectoryAccess::Private).ok()?;
         Some(Directory(directory))
@@ -494,7 +494,7 @@ mod tests {
             .ok()
             .filter(|path| !path.is_empty())
             .unwrap_or_else(|| format!("{}/.config", env::var("HOME").unwrap_or_default()));
-        std::path::PathBuf::from(home).join("hypr/wayface-theme.conf")
+        std::path::PathBuf::from(home).join("hypr/rhyven-theme.conf")
     }
 
     #[test]
@@ -549,7 +549,7 @@ mod tests {
     #[test]
     fn reads_do_not_create_the_preference_directory_but_writes_do() {
         let root = std::env::temp_dir().join(format!(
-            "wayface-preferences-read-write-{}-{}",
+            "rhyven-preferences-read-write-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -557,7 +557,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir(&root).unwrap();
-        let target = root.join(WAYFACE_DIRECTORY);
+        let target = root.join(RHYVEN_DIRECTORY);
 
         let (catalogue, key) = read_theme_at(&root);
         assert!(matches!(catalogue, CatalogueRead::Missing));

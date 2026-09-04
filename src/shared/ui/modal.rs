@@ -293,7 +293,7 @@ mod tests {
 
     #[test]
     fn a_dialog_is_centred_and_never_leaves_the_screen_at_any_size() {
-        // Every size a Wayface surface is ever given, from a phone-sized panel to a desk of them.
+        // Every size a Rhyven surface is ever given, from a phone-sized panel to a desk of them.
         for (width, height) in [
             (240, 180),
             (320, 240),

@@ -146,7 +146,7 @@ impl HyprlandSnapshotWorker {
         let result = Arc::new(Mutex::new(VecDeque::with_capacity(2)));
         let (parker_sender, parker_receiver) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
-            .name("wayface-hyprland".into())
+            .name("rhyven-hyprland".into())
             .spawn({
                 let state = Arc::clone(&state);
                 let wake = Arc::clone(&wake);
@@ -256,7 +256,7 @@ fn run(
             let command = format!("dispatch hl.dsp.focus({{ workspace = {} }})", dispatch.id);
             if request(&dispatch.paths, &command).is_none() {
                 eprintln!(
-                    "wayface: compositor rejected workspace dispatch {}",
+                    "rhyven: compositor rejected workspace dispatch {}",
                     dispatch.id
                 );
             }

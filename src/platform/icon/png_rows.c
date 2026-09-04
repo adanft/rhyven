@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef int (*wayface_png_row_callback)(void *context, uint32_t width,
+typedef int (*rhyven_png_row_callback)(void *context, uint32_t width,
     uint32_t height, uint32_t row, const uint8_t *pixels);
 
 struct memory_reader {
@@ -23,9 +23,9 @@ static void read_from_memory(png_structp png, png_bytep destination,
     reader->offset += length;
 }
 
-int wayface_png_read_rows(const uint8_t *bytes, size_t length,
+int rhyven_png_read_rows(const uint8_t *bytes, size_t length,
     size_t max_row_bytes, uint64_t max_pixels,
-    wayface_png_row_callback callback, void *context) {
+    rhyven_png_row_callback callback, void *context) {
     png_structp png = NULL;
     png_infop info = NULL;
     uint8_t *volatile row = NULL;

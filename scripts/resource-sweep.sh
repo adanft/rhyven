@@ -7,7 +7,7 @@
 #
 #   Starts a second Hyprland nested inside the one you are already running,
 #   runs the shell inside it, opens one surface at a time, and samples the
-#   kernel's own accounting for every wayface process five times a second.
+#   kernel's own accounting for every rhyven process five times a second.
 #   Then it says what each surface costs against a baseline of the shell
 #   sitting there doing nothing.
 #
@@ -91,8 +91,8 @@
 set -u
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-SECONDS_PER_SCENARIO=${WAYFACE_SWEEP_SECONDS:-8}
-SETTLE=${WAYFACE_SWEEP_SETTLE:-2}
+SECONDS_PER_SCENARIO=${RHYVEN_SWEEP_SECONDS:-8}
+SETTLE=${RHYVEN_SWEEP_SETTLE:-2}
 
 # ---------------------------------------------------------------------------
 # Preflight
@@ -118,7 +118,7 @@ need_command python3 "it reads /proc and does the arithmetic."
 [ -n "${WAYLAND_DISPLAY:-}" ] || fail "WAYLAND_DISPLAY is not set."
 [ -n "${XDG_RUNTIME_DIR:-}" ] || fail "XDG_RUNTIME_DIR is not set."
 
-printf '\nwayface resource sweep\n\n'
+printf '\nrhyven resource sweep\n\n'
 
 # A 1920x1080 output to put the nested window on, and where it sits.
 read -r TARGET_OUTPUT TARGET_X TARGET_Y <<EOF
@@ -136,12 +136,12 @@ EOF
 printf '  target output        %s at %s,%s\n' "$TARGET_OUTPUT" "$TARGET_X" "$TARGET_Y"
 
 printf '  building             '
-if ! (cd "$REPO" && cargo build --bin wayface >/dev/null 2>&1); then
+if ! (cd "$REPO" && cargo build --bin rhyven >/dev/null 2>&1); then
     printf 'failed\n'
-    fail "the shell did not build." "run cargo build --bin wayface and read the errors."
+    fail "the shell did not build." "run cargo build --bin rhyven and read the errors."
 fi
-WAYFACE_BIN="$REPO/target/debug/wayface"
-printf 'wayface\n'
+RHYVEN_BIN="$REPO/target/debug/rhyven"
+printf 'rhyven\n'
 
 # ---------------------------------------------------------------------------
 # Somewhere to work, short enough for a Unix socket address
@@ -163,8 +163,8 @@ rules_withdraw() {
     [ "$RULES_INSTALLED" = 1 ] || return 0
     if [ "$PARENT_MODE" = lua ]; then
         hyprctl repl '
-for _, rule in ipairs(_G.WAYFACE_RESOURCE_RULES or {}) do pcall(function() rule:remove() end) end
-_G.WAYFACE_RESOURCE_RULES = nil
+for _, rule in ipairs(_G.RHYVEN_RESOURCE_RULES or {}) do pcall(function() rule:remove() end) end
+_G.RHYVEN_RESOURCE_RULES = nil
 return "withdrawn"' >/dev/null 2>&1
     else
         printf '  note: this Hyprland takes runtime window rules through the older\n' >&2
@@ -193,10 +193,10 @@ trap 'printf "\ninterrupted\n" >&2; exit 130' INT TERM
 rules_install() {
     local answer
     answer=$(hyprctl repl "
-_G.WAYFACE_RESOURCE_RULES = _G.WAYFACE_RESOURCE_RULES or {}
+_G.RHYVEN_RESOURCE_RULES = _G.RHYVEN_RESOURCE_RULES or {}
 local function add(spec)
   local ok, rule = pcall(function() return hl.window_rule(spec) end)
-  if ok then _G.WAYFACE_RESOURCE_RULES[#_G.WAYFACE_RESOURCE_RULES + 1] = rule end
+  if ok then _G.RHYVEN_RESOURCE_RULES[#_G.RHYVEN_RESOURCE_RULES + 1] = rule end
 end
 local match = { class = '$NESTED_WINDOW_CLASS' }
 add({ match = match, float = true })
@@ -204,7 +204,7 @@ add({ match = match, monitor = '$TARGET_OUTPUT' })
 add({ match = match, size = { 1920, 1080 } })
 add({ match = match, move = { $TARGET_X, $TARGET_Y } })
 add({ match = match, no_initial_focus = true })
-return #_G.WAYFACE_RESOURCE_RULES
+return #_G.RHYVEN_RESOURCE_RULES
 " 2>&1 | head -1)
     case "$answer" in
         [1-9] | [1-9][0-9])
@@ -450,7 +450,7 @@ for name, summary in scenarios:
         )
     )
 print()
-print("pss     peak proportional set size across every wayface process at once")
+print("pss     peak proportional set size across every rhyven process at once")
 print("vs idle the same, against the shell sitting there with nothing open")
 print("cpu     percentage of one core, over the window")
 print("ctx/s   context switches per second: what a shell pays in battery")
@@ -476,7 +476,7 @@ measure() {
         SURFACE_PID=$!
         sleep "$SETTLE"
     fi
-    python3 "$REPO/scripts/sample-proc.py" "$WAYFACE_BIN" "$ROOT/run" "$OUT/$name.csv" \
+    python3 "$REPO/scripts/sample-proc.py" "$RHYVEN_BIN" "$ROOT/run" "$OUT/$name.csv" \
         "$SECONDS_PER_SCENARIO"
     if [ -n "$SURFACE_PID" ]; then
         kill "$SURFACE_PID" 2>/dev/null
@@ -508,7 +508,7 @@ measure() {
 # behind is torn down the same way a scenario's is, and nothing about it is read.
 warm_up() {
     printf '  %-26s' "warm-up"
-    nested "$WAYFACE_BIN" launcher >"$OUT/warm-up.log" 2>&1 &
+    nested "$RHYVEN_BIN" launcher >"$OUT/warm-up.log" 2>&1 &
     local pid=$!
     sleep "$SETTLE"
     kill "$pid" 2>/dev/null
@@ -557,7 +557,7 @@ EOF
 # had been left behind. Killing what a scenario started means knowing which of
 # these was not there before it.
 nested_pids() {
-    python3 - "$WAYFACE_BIN" "$ROOT/run" <<'PIDS'
+    python3 - "$RHYVEN_BIN" "$ROOT/run" <<'PIDS'
 import os, sys
 binary, runtime = sys.argv[1], sys.argv[2]
 marker = f"XDG_RUNTIME_DIR={runtime}".encode()
@@ -604,7 +604,7 @@ nested_owns_notifications() {
 # The shell under test
 # ---------------------------------------------------------------------------
 
-nested "$WAYFACE_BIN" >"$OUT/shell.log" 2>&1 &
+nested "$RHYVEN_BIN" >"$OUT/shell.log" 2>&1 &
 SHELL_PID=$!
 sleep 3
 kill -0 "$SHELL_PID" 2>/dev/null || {
@@ -625,13 +625,13 @@ warm_up
 # service and every worker they own, with nothing open on top.
 measure idle
 
-measure notification-centre "$WAYFACE_BIN" notifications
-measure launcher "$WAYFACE_BIN" launcher
-measure control-centre "$WAYFACE_BIN" controlcenter
-measure screenshot "$WAYFACE_BIN" screenshot
-measure wallpaper "$WAYFACE_BIN" wallpaper
-measure power-menu "$WAYFACE_BIN" powermenu
-measure theme-selector "$WAYFACE_BIN" theme
+measure notification-centre "$RHYVEN_BIN" notifications
+measure launcher "$RHYVEN_BIN" launcher
+measure control-centre "$RHYVEN_BIN" controlcenter
+measure screenshot "$RHYVEN_BIN" screenshot
+measure wallpaper "$RHYVEN_BIN" wallpaper
+measure power-menu "$RHYVEN_BIN" powermenu
+measure theme-selector "$RHYVEN_BIN" theme
 
 # What arriving notifications cost, when this shell is the one they arrive at.
 #
@@ -645,7 +645,7 @@ if command -v notify-send >/dev/null 2>&1 && nested_owns_notifications; then
         nested notify-send "Toast $index" "what a notification costs to arrive" \
             >/dev/null 2>&1 || true
     done
-    python3 "$REPO/scripts/sample-proc.py" "$WAYFACE_BIN" "$ROOT/run" "$OUT/toast-burst.csv" \
+    python3 "$REPO/scripts/sample-proc.py" "$RHYVEN_BIN" "$ROOT/run" "$OUT/toast-burst.csv" \
         "$SECONDS_PER_SCENARIO"
     SCENARIOS="$SCENARIOS toast-burst"
     printf 'done\n'

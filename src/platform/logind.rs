@@ -1,6 +1,6 @@
 //! The seat manager's half of locking: who asks for it, and what must wait for it.
 //!
-//! Nothing here locks anything. `wayface lock` is a process of its own — it forks its password
+//! Nothing here locks anything. `rhyven lock` is a process of its own — it forks its password
 //! checker before it connects to Wayland, which a runtime that already has a display and a
 //! thread can no longer do — so what this module provides is the two ends around that process:
 //! the news that somebody asked for a lock, and the promise to the rest of the system that a
@@ -52,7 +52,7 @@ const PREPARE_FOR_SLEEP_SIGNAL: &str = "PrepareForSleep";
 /// logind itself caps, and a block inhibitor would refuse it outright. A shell may ask the
 /// machine to wait while it covers the screen; it may not refuse to let the machine sleep.
 const INHIBIT_WHAT: &str = "sleep";
-const INHIBIT_WHO: &str = "wayface";
+const INHIBIT_WHO: &str = "rhyven";
 const INHIBIT_WHY: &str = "Locking the screen before sleep";
 const INHIBIT_MODE: &str = "delay";
 

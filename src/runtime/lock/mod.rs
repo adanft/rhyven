@@ -1,4 +1,4 @@
-//! The session lock: `wayface lock`.
+//! The session lock: `rhyven lock`.
 //!
 //! One process per lock, living for as long as the screen is covered. It is not an overlay, and
 //! the difference is not a detail of implementation: an overlay exists to be dismissed, and a
@@ -36,7 +36,7 @@ use std::path::PathBuf;
 /// 2. The guard is claimed. After the fork, because a descriptor opened before it is inherited
 ///    by the checker, and an inherited copy holds the claim open for as long as the checker
 ///    lives — which would leave a session that lost its lock screen looking locked to the next
-///    `wayface lock` while nothing covered it.
+///    `rhyven lock` while nothing covered it.
 /// 3. Only then is the compositor connected to and the session locked.
 /// 4. Who this is is read over the bus once the screen is already covered, never before.
 ///
@@ -58,7 +58,7 @@ pub(crate) fn run(ready_fd: Option<i32>) -> Result<(), String> {
         log::line(
             log::Level::State,
             "lock",
-            "/etc/pam.d/wayface is not installed; authenticating against the login stack instead",
+            "/etc/pam.d/rhyven is not installed; authenticating against the login stack instead",
         );
     }
 
@@ -114,7 +114,7 @@ pub(crate) fn run(ready_fd: Option<i32>) -> Result<(), String> {
     match session.run()? {
         Ending::Unlocked => Ok(()),
         // The guard said another process held it and the compositor agreed. Nothing was covered
-        // and nothing was disturbed: this is what a second `wayface lock` is supposed to do. A
+        // and nothing was disturbed: this is what a second `rhyven lock` is supposed to do. A
         // refusal nobody predicted is not this — it lands in `Failed` and is reported, because a
         // screen that was never covered must never be reported as an ordinary end.
         Ending::Declined => Ok(()),

@@ -145,7 +145,7 @@ impl RunningProcess {
         let _ = self.child.kill();
         handoff_to_reaper(self, |mut process| {
             thread::Builder::new()
-                .name("wayface-process-reaper".into())
+                .name("rhyven-process-reaper".into())
                 .spawn(move || {
                     let _ = process.child.wait();
                 })
@@ -376,7 +376,7 @@ fn output_until_with_reader(
         return Err(io::Error::other("child stdout was not captured"));
     };
     let reader = match thread::Builder::new()
-        .name("wayface-process-output".into())
+        .name("rhyven-process-output".into())
         .spawn(move || read_stdout(stdout))
     {
         Ok(reader) => reader,

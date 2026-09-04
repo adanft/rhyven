@@ -53,7 +53,7 @@ pub(crate) fn effective_uid() -> u32 {
 ///
 /// Shared XDG roots such as `~/.local/state` are conventionally group- and world-readable, so
 /// demanding `0700` of them would disable storage on ordinary systems. Only the directories
-/// Wayface itself creates are required to be private.
+/// Rhyven itself creates are required to be private.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirectoryAccess {
     /// Owned by the effective UID. Group and other access is tolerated.
@@ -282,7 +282,7 @@ pub(crate) fn is_safe_regular_metadata(metadata: &Metadata, uid: u32) -> bool {
 /// Opens a file this process reads but never wrote, inside a directory it already trusts.
 ///
 /// Ownership is still required — nobody else's file gets to decide what this shell does — but the
-/// mode is not. [`open_private_file`] demands 0600 because what it opens is something Wayface
+/// mode is not. [`open_private_file`] demands 0600 because what it opens is something Rhyven
 /// wrote and nothing else has any business reading. A file a person hand-edits or a tool installs
 /// arrives with whatever umask made it, and refusing the world-readable 0644 that every editor
 /// produces would reject essentially every real one. The directory above it is already private,
@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn every_access_level_requires_ownership_and_a_real_directory() {
-        let root = std::env::temp_dir().join(format!("wayface-secure-dir-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rhyven-secure-dir-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir(&root).expect("test directory should be created");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn a_group_readable_directory_is_owned_but_never_private() {
         let root =
-            std::env::temp_dir().join(format!("wayface-secure-dir-shared-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rhyven-secure-dir-shared-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir(&root).expect("test directory should be created");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755))
@@ -437,7 +437,7 @@ mod tests {
     #[test]
     fn atomic_replacement_uses_unique_temporaries_and_cleans_them() {
         let root = std::env::temp_dir().join(format!(
-            "wayface-atomic-write-{}-{}",
+            "rhyven-atomic-write-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -464,8 +464,8 @@ mod tests {
 
     #[test]
     fn a_missing_variable_reports_its_own_name() {
-        let error = open_root("WAYFACE_TEST_ABSENT_ROOT", DirectoryAccess::Owned)
+        let error = open_root("RHYVEN_TEST_ABSENT_ROOT", DirectoryAccess::Owned)
             .expect_err("variable is unset");
-        assert!(error.contains("WAYFACE_TEST_ABSENT_ROOT"));
+        assert!(error.contains("RHYVEN_TEST_ABSENT_ROOT"));
     }
 }

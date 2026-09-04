@@ -4,7 +4,7 @@
 //! quiet stretch the screen covers itself, and whether the machine waits for it before sleeping.
 //! Both are policy belonging to the lock, which is why they live beside the model and the layout
 //! rather than in the runtime that happens to enforce them — the resident service reads this and
-//! acts on it, and `wayface lock` never sees it at all.
+//! acts on it, and `rhyven lock` never sees it at all.
 //!
 //! An absent file is [`SessionConfig::standard`], which is what this shell did before there was a
 //! file: lock after ten quiet minutes, and hold sleep off until the screen is covered. A key this
@@ -67,7 +67,7 @@ impl SessionConfig {
 pub(crate) fn parse(text: &str) -> (SessionConfig, Vec<String>) {
     let mut complaints = Vec::new();
     if text.len() > MAX_BYTES {
-        complaints.push(format!("wayface.toml is larger than {MAX_BYTES} bytes"));
+        complaints.push(format!("rhyven.toml is larger than {MAX_BYTES} bytes"));
         return (SessionConfig::standard(), complaints);
     }
 

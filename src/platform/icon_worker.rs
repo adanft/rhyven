@@ -68,7 +68,7 @@ impl IconWorker {
         let worker_wake = Arc::clone(&wake);
         let worker_cancelled = Arc::clone(&cancelled);
         let thread = thread::Builder::new()
-            .name("wayface-icon".into())
+            .name("rhyven-icon".into())
             .spawn(move || run_worker(job_receiver, result_sender, worker_wake, worker_cancelled))
             .map_err(|error| format!("unable to start icon worker: {error}"))?;
         Ok(Self {

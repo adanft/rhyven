@@ -204,8 +204,8 @@ impl FileAction {
     /// doing something nobody asked for.
     pub(crate) const fn key(self) -> &'static str {
         match self {
-            Self::Open => "wayface.file.open",
-            Self::ShowInFolder => "wayface.file.folder",
+            Self::Open => "rhyven.file.open",
+            Self::ShowInFolder => "rhyven.file.folder",
         }
     }
 
@@ -258,7 +258,7 @@ mod tests {
         // file this shell chose would be doing something nobody asked for.
         for action in FileAction::ALL {
             assert_eq!(FileAction::parse(action.key()), Some(action));
-            assert!(action.key().starts_with("wayface."));
+            assert!(action.key().starts_with("rhyven."));
             assert!(!action.label().is_empty());
         }
         assert_eq!(FileAction::parse("open"), None);

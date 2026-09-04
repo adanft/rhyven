@@ -39,7 +39,7 @@ impl SystemServicesWorker {
         let (tx, rx) = mpsc::sync_channel(1);
         let results = Arc::new(Mutex::new(None));
         let thread = thread::Builder::new()
-            .name("wayface-system-services".into())
+            .name("rhyven-system-services".into())
             .spawn({
                 let r = Arc::clone(&results);
                 let w = Arc::clone(&wake);

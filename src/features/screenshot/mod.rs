@@ -22,7 +22,7 @@ pub(crate) fn run_capture(
     output_name: Option<String>,
 ) {
     let Some(target) = model::Target::parse(target) else {
-        eprintln!("wayface: unknown capture target `{target}`");
+        eprintln!("rhyven: unknown capture target `{target}`");
         std::process::exit(1);
     };
     let completion = screenshot::capture_blocking(Request {

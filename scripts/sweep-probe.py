@@ -274,12 +274,12 @@ def resolve_palette(repo: str, config_home: str) -> tuple[str, str, dict]:
     """
     stored = ""
     try:
-        with open(os.path.join(config_home, "wayface", "theme"), encoding="utf-8") as handle:
+        with open(os.path.join(config_home, "rhyven", "theme"), encoding="utf-8") as handle:
             stored = handle.read().strip()
     except OSError:
         pass
 
-    user = parse_user_catalogue(os.path.join(config_home, "wayface", "themes.json"))
+    user = parse_user_catalogue(os.path.join(config_home, "rhyven", "themes.json"))
     if user:
         for key, roles in user:
             if key == stored:

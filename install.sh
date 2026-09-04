@@ -7,6 +7,6 @@ cd "$repo_dir"
 cargo build --release
 
 install_dir="/usr/local/bin"
-sudo install -m 755 target/release/wayface "$install_dir/wayface"
+sudo install -m 755 target/release/rhyven "$install_dir/rhyven"
 
-printf '%s\n' "Installed the current release build at $install_dir/wayface"
+printf '%s\n' "Installed the current release build at $install_dir/rhyven"

@@ -534,7 +534,7 @@ mod tests {
     #[test]
     fn a_request_that_is_never_answered_gives_up_instead_of_blocking() {
         let path = std::env::temp_dir().join(format!(
-            "wayface-hypr-silent-{}-{:?}.sock",
+            "rhyven-hypr-silent-{}-{:?}.sock",
             std::process::id(),
             std::thread::current().id()
         ));

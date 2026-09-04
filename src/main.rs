@@ -15,7 +15,7 @@ fn main() {
     let command = match cli::parse(std::env::args().skip(1)) {
         Ok(command) => command,
         Err(error) => {
-            eprintln!("wayface: {error}\n\n{}", cli::USAGE);
+            eprintln!("rhyven: {error}\n\n{}", cli::USAGE);
             std::process::exit(2);
         }
     };
@@ -23,13 +23,13 @@ fn main() {
     match command {
         cli::Command::Service => {
             if let Err(error) = features::notifications::service::run() {
-                eprintln!("wayface: {error}");
+                eprintln!("rhyven: {error}");
                 std::process::exit(1);
             }
         }
         cli::Command::Notifications => {
             if let Err(error) = platform::notification_ipc::request_open_center() {
-                eprintln!("wayface: {error}");
+                eprintln!("rhyven: {error}");
                 std::process::exit(1);
             }
         }
@@ -38,7 +38,7 @@ fn main() {
                 platform::control::Command::Launcher,
                 features::launcher::run,
             ) {
-                eprintln!("wayface: {error}");
+                eprintln!("rhyven: {error}");
                 std::process::exit(1);
             }
         }
@@ -47,7 +47,7 @@ fn main() {
                 platform::control::Command::Screenshot,
                 features::screenshot::run,
             ) {
-                eprintln!("wayface: {error}");
+                eprintln!("rhyven: {error}");
                 std::process::exit(1);
             }
         }
@@ -56,7 +56,7 @@ fn main() {
                 platform::control::Command::Wallpaper,
                 features::wallpaper::run,
             ) {
-                eprintln!("wayface: {error}");
+                eprintln!("rhyven: {error}");
                 std::process::exit(1);
             }
         }
@@ -65,7 +65,7 @@ fn main() {
                 platform::control::Command::PowerMenu,
                 features::powermenu::run,
             ) {
-                eprintln!("wayface: {error}");
+                eprintln!("rhyven: {error}");
                 std::process::exit(1);
             }
         }
@@ -73,7 +73,7 @@ fn main() {
             // Not through `run_overlay`: a lock is not an overlay and must not be dismissible by
             // a second invocation, so it guards itself and never gives its slot away.
             if let Err(error) = runtime::lock::run(ready_fd) {
-                eprintln!("wayface: {error}");
+                eprintln!("rhyven: {error}");
                 std::process::exit(1);
             }
         }
@@ -97,7 +97,7 @@ fn main() {
                 move |control| features::traymenu::run(target, control),
             );
             if let Err(error) = started {
-                eprintln!("wayface: {error}");
+                eprintln!("rhyven: {error}");
                 std::process::exit(1);
             }
         }
@@ -115,7 +115,7 @@ fn main() {
                 quick.map(|quick| quick.token().to_owned()),
                 move |control| features::controlcenter::run(anchor_x, bar_bottom, quick, control),
             ) {
-                eprintln!("wayface: {error}");
+                eprintln!("rhyven: {error}");
                 std::process::exit(1);
             }
         }
@@ -132,7 +132,7 @@ fn main() {
                 platform::control::Command::ThemeSelector,
                 features::themeselector::run,
             ) {
-                eprintln!("wayface: {error}");
+                eprintln!("rhyven: {error}");
                 std::process::exit(1);
             }
         }
@@ -156,13 +156,13 @@ fn main() {
                     Ok(()) => println!("{}", theme.key()),
                     Err(error) => {
                         platform::error_notification::notify("Theme selector", &error);
-                        eprintln!("wayface: {error}");
+                        eprintln!("rhyven: {error}");
                         std::process::exit(1);
                     }
                 },
                 None => {
                     eprintln!(
-                        "wayface: unknown theme `{name}`; run `wayface theme list` to list them"
+                        "rhyven: unknown theme `{name}`; run `rhyven theme list` to list them"
                     );
                     std::process::exit(1);
                 }
@@ -172,14 +172,14 @@ fn main() {
             Ok(Some(path)) => println!("{}", path.display()),
             Ok(None) => std::process::exit(2),
             Err(error) => {
-                eprintln!("wayface: {error}");
+                eprintln!("rhyven: {error}");
                 std::process::exit(1);
             }
         },
         cli::Command::DecodeIcon(icon_path) => match platform::icon::decode(&icon_path, 40, 40) {
             Ok(_) => (),
             Err(error) => {
-                eprintln!("wayface: {error}");
+                eprintln!("rhyven: {error}");
                 std::process::exit(1);
             }
         },

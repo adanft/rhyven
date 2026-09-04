@@ -1,4 +1,4 @@
-//! Private-local notification storage rooted at `$XDG_STATE_HOME/wayface/notifications`.
+//! Private-local notification storage rooted at `$XDG_STATE_HOME/rhyven/notifications`.
 //!
 //! Storage is feature-local: an unsafe, unreachable, or unusable root disables persistence and
 //! leaves notification delivery untouched. There is deliberately no `/tmp` fallback, because a
@@ -43,12 +43,12 @@ const IMAGE_HEADER_BYTES: usize = 8;
 const MAXIMUM_IMAGE_BYTES: usize = 64 * 64 * 4 + IMAGE_HEADER_BYTES;
 /// v5 makes sidecar replacement crash-safe. V4 records can be restored because their text columns
 /// are identical, but their unproven sidecars are invalidated during a bounded one-time migration.
-const LEGACY_V4_FORMAT_HEADER: &str = "wayface-notifications v4";
-const LEGACY_V5_FORMAT_HEADER: &str = "wayface-notifications v5";
+const LEGACY_V4_FORMAT_HEADER: &str = "rhyven-notifications v4";
+const LEGACY_V5_FORMAT_HEADER: &str = "rhyven-notifications v5";
 /// Bumped whenever a field is added, which is what makes an older store fail its header check
 /// and be discarded whole rather than parsed with its columns one position out. History is the
 /// one thing here that is cheap to lose and expensive to misread.
-const FORMAT_HEADER: &str = "wayface-notifications v6";
+const FORMAT_HEADER: &str = "rhyven-notifications v6";
 /// The plan's retention budget: at most 500 records OR 64 MiB of stored bytes, whichever binds
 /// first. Image sidecars will draw from this same budget when they land. It doubles as the read
 /// bound, because a file larger than anything we would ever write is corrupt by definition.
@@ -1335,7 +1335,7 @@ mod tests {
 
     fn temporary_root(label: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "wayface-store-{label}-{}-{:?}",
+            "rhyven-store-{label}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
@@ -1506,10 +1506,10 @@ mod tests {
 
         assert!(decode("").is_err());
         // Neither an older nor a newer format is half-trusted: only this exact one is read.
-        assert!(decode("wayface-notifications v3\ndnd 0\n").is_err());
-        assert!(decode("wayface-notifications v7\ndnd 0\n").is_err());
-        assert!(decode("wayface-notifications v5\n").is_err());
-        assert!(decode("wayface-notifications v5\ndnd maybe\n").is_err());
+        assert!(decode("rhyven-notifications v3\ndnd 0\n").is_err());
+        assert!(decode("rhyven-notifications v7\ndnd 0\n").is_err());
+        assert!(decode("rhyven-notifications v5\n").is_err());
+        assert!(decode("rhyven-notifications v5\ndnd maybe\n").is_err());
         // One bad entry invalidates the file: a partial restore would silently lose records
         // with no way to tell which ones.
         assert!(
@@ -1826,7 +1826,7 @@ mod tests {
     }
 
     #[test]
-    fn a_world_accessible_wayface_directory_disables_storage() {
+    fn a_world_accessible_rhyven_directory_disables_storage() {
         let root = temporary_root("relaxed");
         let application = root.join(APPLICATION_DIRECTORY);
         fs::create_dir(&application).expect("the application directory should be created");
@@ -1935,7 +1935,7 @@ mod tests {
         store
             .save(&previous_snapshot)
             .expect("the previous snapshot saves");
-        let history = root.join("wayface/notifications/history");
+        let history = root.join("rhyven/notifications/history");
         let previous = encode_legacy(&previous_snapshot, LEGACY_V4_FORMAT_HEADER);
         fs::write(&history, &previous).expect("the legacy history is installed");
         store.images = File::open(&history)
@@ -1980,7 +1980,7 @@ mod tests {
                 records: vec![record(1, "previous", "body")],
             })
             .expect("the previous snapshot saves");
-        let history = root.join("wayface/notifications/history");
+        let history = root.join("rhyven/notifications/history");
         let previous = fs::read_to_string(&history).expect("the previous history is readable");
         store.images = File::open("/dev/null")
             .expect("the test failure descriptor opens")
@@ -2010,7 +2010,7 @@ mod tests {
             records: vec![with_image(record(7, "legacy", "body"), 2)],
         };
         store.save(&snapshot).expect("the current snapshot saves");
-        let history = root.join("wayface/notifications/history");
+        let history = root.join("rhyven/notifications/history");
         let legacy = encode_legacy(&snapshot, LEGACY_V4_FORMAT_HEADER);
         fs::write(&history, legacy).expect("the legacy header is installed");
 
@@ -2018,7 +2018,7 @@ mod tests {
 
         assert_eq!(restored.records[0].summary, "legacy");
         assert!(restored.records[0].image.is_none());
-        assert!(!root.join("wayface/notifications/images/7").exists());
+        assert!(!root.join("rhyven/notifications/images/7").exists());
         assert_eq!(
             fs::read_to_string(&history)
                 .expect("the migrated history is readable")
@@ -2044,7 +2044,7 @@ mod tests {
             records: vec![legacy_record],
         };
         store.save(&snapshot).expect("the current snapshot saves");
-        let history = root.join("wayface/notifications/history");
+        let history = root.join("rhyven/notifications/history");
         fs::write(&history, encode_legacy(&snapshot, LEGACY_V5_FORMAT_HEADER))
             .expect("the v5 history is installed");
 
@@ -2052,7 +2052,7 @@ mod tests {
 
         assert_eq!(restored, snapshot);
         assert!(restored.records[0].body_links.is_empty());
-        assert!(root.join("wayface/notifications/images/9").exists());
+        assert!(root.join("rhyven/notifications/images/9").exists());
         assert_eq!(
             fs::read_to_string(&history)
                 .expect("the migrated history is readable")
@@ -2094,7 +2094,7 @@ mod tests {
         let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
         let snapshot = three_pictures();
         store.save(&snapshot).expect("the first snapshot saves");
-        let images = root.join("wayface/notifications/images");
+        let images = root.join("rhyven/notifications/images");
         let before: Vec<_> = ["1", "2", "3"]
             .into_iter()
             .map(|name| identity(&images.join(name)))
@@ -2122,7 +2122,7 @@ mod tests {
         let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
         let snapshot = three_pictures();
         store.save(&snapshot).expect("the first snapshot saves");
-        let images = root.join("wayface/notifications/images");
+        let images = root.join("rhyven/notifications/images");
         // What a crash leaves behind: a picture under an ID the history no longer names, and a
         // temporary from a write that never reached its rename.
         fs::write(images.join("9001"), b"orphaned").expect("the leaked sidecar is written");
@@ -2155,7 +2155,7 @@ mod tests {
         let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
         let snapshot = three_pictures();
         store.save(&snapshot).expect("the first snapshot saves");
-        let images = root.join("wayface/notifications/images");
+        let images = root.join("rhyven/notifications/images");
         let before: Vec<_> = ["1", "2", "3"]
             .into_iter()
             .map(|name| identity(&images.join(name)))
@@ -2199,7 +2199,7 @@ mod tests {
         assert!(plans.iter().all(|plan| plan.write.is_none()));
         store.save(&snapshot).expect("the identical snapshot saves");
         assert_eq!(
-            fs::read_dir(root.join("wayface/notifications/images"))
+            fs::read_dir(root.join("rhyven/notifications/images"))
                 .expect("the directory exists")
                 .count(),
             3
@@ -2220,7 +2220,7 @@ mod tests {
                 records: vec![with_image(record(1, "first", "body"), 2)],
             })
             .expect("the first snapshot saves");
-        let directory = root.join("wayface/notifications");
+        let directory = root.join("rhyven/notifications");
         let sidecar = directory.join("images/1");
         let replacement = Snapshot {
             dnd_enabled: false,
@@ -2252,7 +2252,7 @@ mod tests {
                 records: vec![with_image(record(1, "first", "body"), 2)],
             })
             .expect("the first snapshot saves");
-        let directory = root.join("wayface/notifications");
+        let directory = root.join("rhyven/notifications");
         let sidecar = directory.join("images/1");
         set_mode(&directory, 0o500);
 
@@ -2278,7 +2278,7 @@ mod tests {
         let first = StoreRoot::open_at(explicit(&root)).expect("the store opens");
         first.save(&three_pictures()).expect("the snapshot saves");
         drop(first);
-        let images = root.join("wayface/notifications/images");
+        let images = root.join("rhyven/notifications/images");
         let before: Vec<_> = ["1", "2", "3"]
             .into_iter()
             .map(|name| identity(&images.join(name)))
@@ -2309,7 +2309,7 @@ mod tests {
             dnd_enabled: false,
             records: vec![with_image(record(1, "one", "body"), 2)],
         };
-        let images = root.join("wayface/notifications/images");
+        let images = root.join("rhyven/notifications/images");
         set_mode(&images, 0o500);
 
         store
@@ -2341,7 +2341,7 @@ mod tests {
                 ],
             })
             .expect("the snapshot saves");
-        let images = root.join("wayface/notifications/images");
+        let images = root.join("rhyven/notifications/images");
         assert_eq!(
             fs::read_dir(&images).expect("the directory exists").count(),
             2
@@ -2373,7 +2373,7 @@ mod tests {
                 records: vec![record(1, "summary", "body")],
             })
             .expect("the snapshot saves");
-        let sidecar = root.join("wayface/notifications/images/1");
+        let sidecar = root.join("rhyven/notifications/images/1");
         // Claims 64 by 64 and carries four bytes.
         let mut bytes = 64u32.to_le_bytes().to_vec();
         bytes.extend_from_slice(&64u32.to_le_bytes());

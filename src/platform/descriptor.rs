@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn it_adds_the_flag_rather_than_replacing_what_was_there() {
         let path = std::env::temp_dir().join(format!(
-            "wayface-descriptor-{}-{:?}.tmp",
+            "rhyven-descriptor-{}-{:?}.tmp",
             std::process::id(),
             std::thread::current().id()
         ));

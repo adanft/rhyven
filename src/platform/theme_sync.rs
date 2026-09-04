@@ -1,10 +1,10 @@
 //! Publishing the chosen theme to the compositor.
 //!
-//! Wayface draws its own surfaces, but a desktop is more than one program: window borders and the
-//! lock screen belong to Hyprland, and a theme that stopped at Wayface's own panels would leave
+//! Rhyven draws its own surfaces, but a desktop is more than one program: window borders and the
+//! lock screen belong to Hyprland, and a theme that stopped at Rhyven's own panels would leave
 //! half the screen on yesterday's colours.
 //!
-//! The file written here is Wayface's alone. It carries a header saying so, it lives at a path
+//! The file written here is Rhyven's alone. It carries a header saying so, it lives at a path
 //! nothing else owns by convention, and it is rewritten whole on every change rather than edited
 //! — a managed file with no user content in it has nothing to preserve, and merging into one
 //! would be inventing a problem. Anything the user wants to keep goes in their own config, which
@@ -12,7 +12,7 @@
 //!
 //! Failure is silent and feature-local. A machine without Hyprland, a read-only config directory,
 //! a compositor that is not listening — none of those are reasons to refuse to change the theme
-//! Wayface itself draws with.
+//! Rhyven itself draws with.
 
 use super::secure_dir::{
     DirectoryAccess, atomic_replace_private, open_or_create_directory, open_root_path,
@@ -25,7 +25,7 @@ use std::process::{Command, Stdio};
 
 const CONFIG_HOME_FALLBACK: &str = ".config";
 const HYPR_DIRECTORY: &str = "hypr";
-const THEME_FILE: &str = "wayface-theme.conf";
+const THEME_FILE: &str = "rhyven-theme.conf";
 
 /// Renders the compositor's variable file for one palette.
 ///
@@ -35,7 +35,7 @@ const THEME_FILE: &str = "wayface-theme.conf";
 pub(crate) fn hyprland_variables(theme: &CatalogueTheme) -> String {
     let palette = theme.palette();
     let mut out = String::new();
-    out.push_str("# Written by wayface. Edits are lost on the next theme change.\n");
+    out.push_str("# Written by rhyven. Edits are lost on the next theme change.\n");
     out.push_str("# Source this from hyprland.conf; hyprlock can source it too.\n");
     out.push_str(&format!("# theme = {}\n\n", theme.key()));
 
@@ -166,7 +166,7 @@ mod tests {
 
         // A managed file that did not announce itself would look hand-written to whoever opens
         // it next, and their edits would vanish without explanation.
-        assert!(rendered.starts_with("# Written by wayface."));
+        assert!(rendered.starts_with("# Written by rhyven."));
         assert!(rendered.contains("# theme = kanagawa-wave"));
     }
 

@@ -9,7 +9,7 @@
 //! interval, so a condition that recurs every turn cannot flood the output. And the table of
 //! keys is capped, so a failure that invents new keys cannot grow memory with itself.
 //!
-//! Beneath those sits [`Level::Debug`], which is off unless `WAYFACE_LOG_LEVEL=debug` asks for
+//! Beneath those sits [`Level::Debug`], which is off unless `RHYVEN_LOG_LEVEL=debug` asks for
 //! it. That is not a retreat from the paragraph above: what is said unconditionally is still
 //! only what a person can act on. Debug is the other thing a log is for — the surrounding
 //! account that makes a failure legible when it does arrive, and the reason a level is worth
@@ -36,8 +36,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The file lines are appended to, and the name it is rotated to once it is full.
-const LOG_NAME: &str = "wayface.log";
-const ROTATED_NAME: &str = "wayface.log.1";
+const LOG_NAME: &str = "rhyven.log";
+const ROTATED_NAME: &str = "rhyven.log.1";
 /// How large the live file may grow before it becomes the rotated one. Two files of this size is
 /// the whole cost of the feature on disk, which is the point: a log that can grow without bound
 /// is a log that eventually fills somebody's home directory to report that something is wrong.
@@ -118,7 +118,7 @@ fn elapsed_millis() -> u64 {
 }
 
 /// What asks for the level below the unconditional two.
-const LEVEL_ENV: &str = "WAYFACE_LOG_LEVEL";
+const LEVEL_ENV: &str = "RHYVEN_LOG_LEVEL";
 
 /// Whether debug lines are printed. Read once, because a level that could change mid-run would
 /// make two halves of one investigation disagree about what was worth recording.
@@ -143,7 +143,7 @@ fn debug_requested(value: Option<&OsStr>) -> bool {
     }
     if !value.is_empty() {
         eprintln!(
-            "wayface {} error log.level: {LEVEL_ENV}={value} is not a level this shell has; \
+            "rhyven {} error log.level: {LEVEL_ENV}={value} is not a level this shell has; \
              only `debug` turns anything on",
             stamp()
         );
@@ -169,7 +169,7 @@ pub(crate) fn open_file() {
     FILE.get_or_init(|| match open_log_file() {
         Ok(file) => Some(file),
         Err(error) => {
-            eprintln!("wayface {} error log.file: {error}", stamp());
+            eprintln!("rhyven {} error log.file: {error}", stamp());
             None
         }
     });
@@ -281,7 +281,7 @@ pub(crate) fn line(level: Level, key: &'static str, message: &str) {
     if level == Level::Debug && !debug_enabled() {
         return;
     }
-    let line = format!("wayface {} {} {key}: {message}\n", stamp(), level.label());
+    let line = format!("rhyven {} {} {key}: {message}\n", stamp(), level.label());
     eprint!("{line}");
     // Built whole and written once, so an appending write from another thread lands beside this
     // line rather than inside it. A write that fails is dropped: there is nowhere left to report
@@ -310,7 +310,7 @@ mod tests {
 
     fn temporary_directory(label: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "wayface-log-{label}-{}-{:?}",
+            "rhyven-log-{label}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));

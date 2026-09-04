@@ -251,8 +251,8 @@ mod tests {
 
     impl FakeSysfs {
         fn new(test: &str) -> Self {
-            let root = std::env::temp_dir()
-                .join(format!("wayface-cpu-temp-{}-{test}", std::process::id()));
+            let root =
+                std::env::temp_dir().join(format!("rhyven-cpu-temp-{}-{test}", std::process::id()));
             let _ = fs::remove_dir_all(&root);
             fs::create_dir_all(root.join("hwmon")).expect("a scratch hwmon tree");
             fs::create_dir_all(root.join("thermal")).expect("a scratch thermal tree");

@@ -30,7 +30,7 @@ const MAX_SCANNED_DIRECTORY_ENTRIES: usize = 1024;
 /// Forty-two full pages plus one partial page of accepted supported wallpapers: large enough for a
 /// local collection, bounded so gallery state and filtering cannot grow without limit.
 const MAX_DISCOVERED_WALLPAPERS: usize = 512;
-const THUMBNAIL_CACHE_DIRECTORY: &str = "wayface/wallpaper-thumbnails";
+const THUMBNAIL_CACHE_DIRECTORY: &str = "rhyven/wallpaper-thumbnails";
 const THUMBNAIL_CACHE_BUDGET: u64 = 16 * 1024 * 1024;
 const THUMBNAIL_CACHE_MAX_DIMENSION: u32 = 512;
 const THUMBNAIL_CACHE_MAX_PIXELS: u32 = 262_144;
@@ -138,7 +138,7 @@ impl WallpaperDirectory {
 /// Renamed with the daemon it was named after. Nothing carries the old name forward: it pointed
 /// at a directory rather than at that daemon, and a variable named after something this shell no
 /// longer speaks to would outlive its own meaning.
-const WALLPAPERS_DIR_ENV: &str = "WAYFACE_WALLPAPERS_DIR";
+const WALLPAPERS_DIR_ENV: &str = "RHYVEN_WALLPAPERS_DIR";
 
 /// Resolves the wallpaper root once at overlay startup.
 pub(crate) fn wallpaper_directory() -> Result<WallpaperDirectory, String> {
@@ -274,9 +274,9 @@ impl ThumbnailCache {
     }
 
     fn open_in(base: &Path) -> Option<Self> {
-        let wayface = base.join("wayface");
+        let rhyven = base.join("rhyven");
         let directory = base.join(THUMBNAIL_CACHE_DIRECTORY);
-        ensure_cache_directory(&wayface).ok()?;
+        ensure_cache_directory(&rhyven).ok()?;
         ensure_cache_directory(&directory).ok()?;
         let cache = Self { directory };
         cache.trim();
@@ -765,7 +765,7 @@ impl GalleryWorker {
         let worker_wake = Arc::clone(&wake);
         let worker_timing = timing.clone();
         let thread = thread::Builder::new()
-            .name("wayface-wallpaper".into())
+            .name("rhyven-wallpaper".into())
             .spawn(move || {
                 run_gallery_worker(
                     directory,
@@ -1391,7 +1391,7 @@ mod tests {
 
     fn temporary_directory(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "wayface-wallpaper-{name}-{}",
+            "rhyven-wallpaper-{name}-{}",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()

@@ -34,7 +34,7 @@ const AGENT_INTERFACE: &CStr = c"org.freedesktop.NetworkManager.SecretAgent";
 /// NetworkManager only looks for an agent at this exact path. It is not a choice.
 const AGENT_PATH: &CStr = c"/org/freedesktop/NetworkManager/SecretAgent";
 /// What NetworkManager files this agent's registration under. Reverse-DNS, like every other one.
-const IDENTIFIER: &str = "org.wayface.SecretAgent";
+const IDENTIFIER: &str = "org.rhyven.SecretAgent";
 
 /// The settings whose secrets this agent can answer, and the one key inside each that a single
 /// field carries.
@@ -510,7 +510,7 @@ mod tests {
         fn g_object_remove_weak_pointer(object: *mut c_void, location: *mut *mut c_void);
     }
 
-    const ORDERING_CHILD: &str = "WAYFACE_TEST_SECRET_AGENT_ORDERING_CHILD";
+    const ORDERING_CHILD: &str = "RHYVEN_TEST_SECRET_AGENT_ORDERING_CHILD";
 
     #[test]
     fn the_agent_outlives_the_bus_it_was_exported_on() {

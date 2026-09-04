@@ -69,7 +69,7 @@ impl BacklightSnapshotWorker {
         let result = Arc::new(Mutex::new(None));
         let stopped = Arc::new(AtomicBool::new(false));
         let thread = thread::Builder::new()
-            .name("wayface-backlight".into())
+            .name("rhyven-backlight".into())
             .spawn({
                 let demand = Arc::clone(&demand);
                 let result = Arc::clone(&result);

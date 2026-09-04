@@ -175,7 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn the_full_radius_capsules_any_control_wayface_draws() {
+    fn the_full_radius_capsules_any_control_rhyven_draws() {
         // Rounding is clamped to half the shorter side, so one value pills every control height
         // instead of each one carrying its own arithmetic.
         const { assert!(Metrics::DEFAULT.radius.full >= 999.0) };

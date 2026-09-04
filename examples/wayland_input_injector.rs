@@ -14,7 +14,7 @@
 //! Bindings are hand-rolled in the style of `src/platform/wayland.rs` — opaque `#[repr(C)]`
 //! proxies, static `wl_interface` metadata transcribed from the protocol XML, and one `marshal`
 //! helper over `wl_proxy_marshal_array_flags`. This file is a standalone example rather than a
-//! crate module because Wayface builds no library target, so it repeats that minimal subset on
+//! crate module because Rhyven builds no library target, so it repeats that minimal subset on
 //! purpose rather than reaching into `src/`.
 //!
 //! Opcodes and signatures come from `wlr-virtual-pointer-unstable-v1.xml` and
@@ -271,7 +271,7 @@ const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 
-/// One wheel notch in 24.8 fixed point. Wayface reads exactly this per row —
+/// One wheel notch in 24.8 fixed point. Rhyven reads exactly this per row —
 /// see `AxisStepAccumulator::UNITS_PER_STEP` in `src/runtime/scroll.rs`.
 const AXIS_UNITS_PER_NOTCH: i32 = 15 * 256;
 
@@ -669,7 +669,7 @@ impl Injector {
 
     /// Scrolls `steps` wheel notches: negative is up, positive is down.
     ///
-    /// Both `axis` and `axis_discrete` carry the same travel. Wayface's accumulator prefers the
+    /// Both `axis` and `axis_discrete` carry the same travel. Rhyven's accumulator prefers the
     /// discrete count and discards the continuous one when both arrive in a frame, so sending
     /// both cannot double-count and covers a compositor that forwards only one of them.
     fn scroll(&self, steps: i32) {
@@ -823,7 +823,7 @@ fn button_code(name: &str) -> Option<u32> {
 
 /// Hands the keymap to the compositor over an anonymous file descriptor.
 fn send_keymap(keyboard: *mut zwp_virtual_keyboard_v1) -> Result<(), String> {
-    let name = c"wayface-injector-keymap";
+    let name = c"rhyven-injector-keymap";
     // SAFETY: a NUL-terminated name and no flags; the call only creates a descriptor.
     let fd = unsafe { memfd_create(name.as_ptr(), 0) };
     if fd < 0 {

@@ -29,10 +29,10 @@ const INTERFACE: &CStr = c"org.freedesktop.Notifications";
 const CAPABILITIES: [&CStr; 3] = [c"actions", c"body", c"body-hyperlinks"];
 /// The hint naming a local file the notification is about.
 ///
-/// Wayface's own, rather than one of the specification's. Nothing standard means "this
+/// Rhyven's own, rather than one of the specification's. Nothing standard means "this
 /// notification is about this file", and reading a value that means something else — an icon
 /// path, say — would put an Open button on every notification that happened to carry one.
-const FILE_HINT: &str = "x-wayface-file";
+const FILE_HINT: &str = "x-rhyven-file";
 /// The notification's own picture, named rather than attached.
 ///
 /// Two spellings, because the hyphenated one is the specification's and the underscored one is
@@ -337,7 +337,7 @@ impl NotificationDbus {
 
     pub(crate) fn return_capabilities(&self, invocation: *mut c_void) {
         // Only capabilities with a complete end-to-end path belong here, and every one of them
-        // must be here: under-advertising makes senders downgrade content Wayface does render.
+        // must be here: under-advertising makes senders downgrade content Rhyven does render.
         // `actions` earns its place because the center renders the buttons, invocation reaches
         // the reducer, and the reducer emits ActionInvoked before exactly one close. `body`
         // earns its place because toast and center both display body text.
@@ -356,8 +356,8 @@ impl NotificationDbus {
 
     pub(crate) fn return_server_information(&self, invocation: *mut c_void) {
         let mut children = [
-            unsafe { g_variant_new_string(c"Wayface".as_ptr()) },
-            unsafe { g_variant_new_string(c"Wayface".as_ptr()) },
+            unsafe { g_variant_new_string(c"Rhyven".as_ptr()) },
+            unsafe { g_variant_new_string(c"Rhyven".as_ptr()) },
             unsafe { g_variant_new_string(c"0.1.0".as_ptr()) },
             unsafe { g_variant_new_string(c"1.3".as_ptr()) },
         ];
@@ -588,11 +588,11 @@ fn parse_notify(parameters: &Variant) -> Result<NotificationRequest, ()> {
     let hints = parameters.child(6).ok_or(())?;
     let timeout_value = parameters.child(7).ok_or(())?;
     // Only the wire types are checked here, never the encoded size of the dictionary or the
-    // action array. What has to stay bounded is what Wayface *retains*, and each of those is
+    // action array. What has to stay bounded is what Rhyven *retains*, and each of those is
     // capped where it is read: every string by MAX_NOTIFY_STRING_BYTES and the actions by
     // MAX_ACTION_PAIRS. Gating on the encoded size instead rejected whole notifications for
     // bytes that are then never copied — a sender that attaches an avatar through `image-data`
-    // sends tens of kilobytes of bitmap Wayface deliberately ignores, and the notification
+    // sends tens of kilobytes of bitmap Rhyven deliberately ignores, and the notification
     // itself was thrown away with them. GDBus has already decoded and bounded the message by
     // the time this runs, so refusing it here frees nothing.
     let valid = replaces.is("u") && actions.is("as") && hints.is("a{sv}") && timeout_value.is("i");
@@ -1288,7 +1288,7 @@ mod tests {
     #[test]
     fn an_attached_image_no_longer_costs_the_user_the_notification() {
         // Senders that show an avatar attach it as `image-data`: tens of kilobytes of raw
-        // bitmap. Wayface ignores the pixels by design, but it used to weigh the whole hints
+        // bitmap. Rhyven ignores the pixels by design, but it used to weigh the whole hints
         // dictionary against a byte budget first and refuse the entire call — the user simply
         // never saw the notification, and nothing said why.
         let pixels: String = std::iter::repeat_n('A', 64 * 1024).collect();
@@ -1346,7 +1346,7 @@ mod tests {
 
     #[test]
     fn a_hint_value_too_long_to_retain_is_dropped_without_the_notification() {
-        // Bounding what Wayface *keeps* is still the rule; it just cannot cost the record.
+        // Bounding what Rhyven *keeps* is still the rule; it just cannot cost the record.
         let overlong: String = std::iter::repeat_n('n', MAX_NOTIFY_STRING_BYTES + 1).collect();
         let request = with_hints(&format!("@a{{sv}} {{'desktop-entry': <'{overlong}'>}}"));
 

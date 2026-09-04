@@ -32,7 +32,7 @@ use std::os::fd::{AsRawFd, RawFd};
 
 /// The name under the runtime directory. One per session, beside the sockets.
 const GUARD_NAME: &str = "lock.guard";
-const APPLICATION_DIRECTORY: &str = "wayface";
+const APPLICATION_DIRECTORY: &str = "rhyven";
 
 /// `flock(2)`'s exclusive, non-blocking request. Advisory, which is all this needs: nothing else
 /// opens this file, and the question is about processes rather than about bytes.
@@ -144,14 +144,14 @@ mod tests {
 
     /// The scratch directory these tests claim inside, as the descriptor `claim_in` wants.
     fn scratch_dir() -> std::fs::File {
-        let directory = std::env::temp_dir().join(format!("wayface-guard-{}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("rhyven-guard-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&directory);
         std::fs::File::open(&directory).expect("the scratch directory opens")
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
         std::env::temp_dir()
-            .join(format!("wayface-guard-{}", std::process::id()))
+            .join(format!("rhyven-guard-{}", std::process::id()))
             .join(name)
     }
 
@@ -165,7 +165,7 @@ mod tests {
         assert_eq!(claim, Claim::Held);
         assert!(guard.is_some());
 
-        // A second claim from a forked child is what a second `wayface lock` really is, and the
+        // A second claim from a forked child is what a second `rhyven lock` really is, and the
         // fork is what makes the answer meaningful: flock is held per open file description, so
         // a second open inside this same process would be granted its own and prove nothing.
         assert_eq!(
@@ -227,7 +227,7 @@ mod tests {
         // fork copies the description rather than the claim, so a child forked while a claim is
         // open holds that claim for as long as it lives — including after the process that made
         // it has gone. A lock screen whose checker outlived it would then look, to the next
-        // `wayface lock`, exactly like a session that is already covered.
+        // `rhyven lock`, exactly like a session that is already covered.
         let directory = scratch_dir();
         let path = scratch("ordering.guard");
         let _ = std::fs::remove_file(&path);

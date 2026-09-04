@@ -11,7 +11,7 @@ fn main() {
 
     let output = PathBuf::from(env::var("OUT_DIR").expect("Cargo must set OUT_DIR"));
     let object = output.join("png_rows.o");
-    let library = output.join("libwayface_png_rows.a");
+    let library = output.join("librhyven_png_rows.a");
 
     let cflags = Command::new("pkg-config")
         .args(["--cflags", "libpng"])
@@ -53,5 +53,5 @@ fn main() {
             .success()
     );
     println!("cargo:rustc-link-search=native={}", output.display());
-    println!("cargo:rustc-link-lib=static=wayface_png_rows");
+    println!("cargo:rustc-link-lib=static=rhyven_png_rows");
 }

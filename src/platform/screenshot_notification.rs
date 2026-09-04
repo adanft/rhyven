@@ -10,7 +10,7 @@ const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(35);
 /// seconds later it exited and took them with it. The shell that receives this hint is the one
 /// that is still running an hour later, so the offer to open a capture is still there when
 /// somebody scrolls back to it.
-const FILE_HINT: &str = "x-wayface-file";
+const FILE_HINT: &str = "x-rhyven-file";
 
 /// Shows the notification before returning.
 ///
@@ -23,7 +23,7 @@ pub(super) fn notify_blocking(summary: &str, body: &str, image: Option<&Path>) {
         image: image.map(Path::to_path_buf),
     });
     if !delivered {
-        eprintln!("wayface: screenshot notification could not be delivered");
+        eprintln!("rhyven: screenshot notification could not be delivered");
     }
 }
 
@@ -74,7 +74,7 @@ fn notification_command(notification: &Notification) -> Command {
     let mut command = Command::new("notify-send");
     command
         .arg("-a")
-        .arg("Wayface")
+        .arg("Rhyven")
         .stdin(Stdio::null())
         // Nothing reads it any more: the answer this used to wait for is now the shell's, and a
         // pipe nobody drains is a child that can block writing to it.
@@ -135,12 +135,12 @@ mod tests {
             arguments,
             [
                 OsString::from("-a"),
-                OsString::from("Wayface"),
+                OsString::from("Rhyven"),
                 OsString::from("--icon=image"),
                 // The path travels as a hint rather than as two actions this process would have
                 // to stay alive to answer. Semicolons and substitutions inside it are characters
                 // in an argument, because nothing here builds a shell line.
-                OsString::from("--hint=string:x-wayface-file:/tmp/capture;$(ignored).png"),
+                OsString::from("--hint=string:x-rhyven-file:/tmp/capture;$(ignored).png"),
                 OsString::from("Saved"),
                 OsString::from("Saved capture"),
             ]
@@ -166,7 +166,7 @@ mod tests {
             arguments,
             [
                 OsString::from("-a"),
-                OsString::from("Wayface"),
+                OsString::from("Rhyven"),
                 OsString::from("Copied"),
                 OsString::from("Copied to the clipboard"),
             ]

@@ -104,7 +104,7 @@ use std::time::{Duration, Instant};
 /// The status bar's hosting half: everything that exists only to put modules on a bar.
 mod bar;
 
-/// Starting `wayface lock` for whoever asked, and holding sleep off until it is up.
+/// Starting `rhyven lock` for whoever asked, and holding sleep off until it is up.
 mod lock;
 
 /// The background every other surface is drawn in front of.
@@ -526,7 +526,7 @@ impl Toasts {
     }
 }
 
-/// The resident `wayface` service. Notifications are its reason to exist: D-Bus, storage, and
+/// The resident `rhyven` service. Notifications are its reason to exist: D-Bus, storage, and
 /// the toast/center surfaces that present a record are all one feature. The status bar is a
 /// passenger, not a peer — it has no logic in common with notifications and lives here only
 /// because it shares this runtime's Wayland connection, listener tables, and poll cycle.
@@ -540,7 +540,7 @@ struct ResidentRuntime {
     /// The output whose bar opened the centre, so the panel appears on the screen that was
     /// pressed rather than on whichever one the compositor considers focused.
     ///
-    /// None when nothing pressed it — the `wayface notifications` command has no origin to
+    /// None when nothing pressed it — the `rhyven notifications` command has no origin to
     /// offer, and neither does a bar that has since gone.
     center_origin: Option<u32>,
     /// Where on the bar the module that opened the center sits, and nothing when no module did.
@@ -563,7 +563,7 @@ struct ResidentRuntime {
     /// bodies a session actually sees, against a frame budget it was otherwise spending twice.
     measured: MeasuredText,
     /// Bounded recovery for the open-center socket. It carries one command and nothing else, so
-    /// a socket that cannot be bound costs `wayface notifications` and leaves the rest running.
+    /// a socket that cannot be bound costs `rhyven notifications` and leaves the rest running.
     notification_ipc_retry: ServiceRetry,
     /// Bounded recovery for the exported D-Bus service itself, which is the whole feature.
     notification_service_retry: ServiceRetry,
@@ -644,7 +644,7 @@ struct ResidentRuntime {
     /// system bus to reach, which leaves those three modules out and nothing else affected.
     system_bus: Option<SystemBus>,
     /// The seat manager, when there is one. Absent leaves the lock screen reachable only by
-    /// running `wayface lock`, and everything else in this runtime unaffected — which is the
+    /// running `rhyven lock`, and everything else in this runtime unaffected — which is the
     /// same feature-local bargain every other daemon here is held to.
     logind: Option<Logind>,
     /// The lock screen this runtime started, while it is up.
@@ -2317,7 +2317,7 @@ impl ResidentRuntime {
             // Without this line the button looks broken for a reason nothing reports.
             None => self.log.state(
                 "session.logind",
-                "no seat manager; the screen can be locked only by running `wayface lock`",
+                "no seat manager; the screen can be locked only by running `rhyven lock`",
             ),
         }
         self.system_bus = Some(bus);
@@ -2718,7 +2718,7 @@ impl ResidentRuntime {
 
     /// Binds the open-center socket once the bus name is held, no more often than backoff allows.
     ///
-    /// Never fatal. This socket carries one command — the `wayface notifications` toggle — and
+    /// Never fatal. This socket carries one command — the `rhyven notifications` toggle — and
     /// the reasons binding fails are a runtime directory that is not there yet, a stale object
     /// under the name, a descriptor ceiling. Ending the session over any of them would trade
     /// every feature this process runs for the one it could not export.
@@ -8865,7 +8865,7 @@ mod tests {
             }
         }"##;
         let root = std::env::temp_dir().join(format!(
-            "wayface-resident-theme-watch-{}-{}",
+            "rhyven-resident-theme-watch-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -8874,7 +8874,7 @@ mod tests {
         ));
         std::fs::create_dir(&root).unwrap();
         let config = root.join("config");
-        let target = config.join("wayface");
+        let target = config.join("rhyven");
         let mut runtime = runtime_with_notification();
         runtime.theme_watch = Some(DirectoryWatcher::open(&target).unwrap());
         runtime.theme = Theme::DEFAULT;
@@ -9616,7 +9616,7 @@ mod tests {
             vec![HistoryRecord {
                 // Absent on purpose: pressing a button whose file has gone is the one outcome
                 // this path can observe without opening something on somebody's desktop.
-                file: Some("/nonexistent/wayface/capture.png".to_owned()),
+                file: Some("/nonexistent/rhyven/capture.png".to_owned()),
                 ..entry
             }],
             false,
@@ -9663,7 +9663,7 @@ mod tests {
         // rather than the card it sits on.
         runtime.state.restore(
             vec![HistoryRecord {
-                file: Some("/nonexistent/wayface/capture.png".to_owned()),
+                file: Some("/nonexistent/rhyven/capture.png".to_owned()),
                 ..runtime.state.history()[0].clone()
             }],
             false,
@@ -9671,7 +9671,7 @@ mod tests {
         runtime.press_center(open.x - 4.0, open.y + open.height * 0.5);
         assert_eq!(
             runtime.state.history()[0].file.as_deref(),
-            Some("/nonexistent/wayface/capture.png")
+            Some("/nonexistent/rhyven/capture.png")
         );
     }
 
@@ -9684,7 +9684,7 @@ mod tests {
         let id = runtime.state.history()[0].id;
         runtime.state.restore(
             vec![HistoryRecord {
-                file: Some("/nonexistent/wayface/capture.png".to_owned()),
+                file: Some("/nonexistent/rhyven/capture.png".to_owned()),
                 ..runtime.state.history()[0].clone()
             }],
             false,
@@ -9701,7 +9701,7 @@ mod tests {
         let mut runtime = runtime_with_notification();
         runtime.state.restore(
             vec![HistoryRecord {
-                file: Some("/nonexistent/wayface/capture.png".to_owned()),
+                file: Some("/nonexistent/rhyven/capture.png".to_owned()),
                 ..runtime.state.history()[0].clone()
             }],
             false,

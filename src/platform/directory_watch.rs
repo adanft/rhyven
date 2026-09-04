@@ -264,7 +264,7 @@ mod tests {
 
     fn temporary_directory(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "wayface-directory-watch-{name}-{}",
+            "rhyven-directory-watch-{name}-{}",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -346,7 +346,7 @@ mod tests {
     fn absent_ancestors_rearm_until_the_target_is_watched() {
         let root = temporary_directory("absent-target");
         let config = root.join("config");
-        let target = config.join("wayface");
+        let target = config.join("rhyven");
         let mut watcher = DirectoryWatcher::open(&target).unwrap();
 
         assert!(!config.exists());
@@ -361,7 +361,7 @@ mod tests {
 
         assert!(watcher.drain().rescan);
         assert!(watcher.directory_watch >= 0);
-        assert_eq!(watcher.parent_entry.as_deref(), Some(OsStr::new("wayface")));
+        assert_eq!(watcher.parent_entry.as_deref(), Some(OsStr::new("rhyven")));
 
         fs::write(target.join("theme"), b"rose-pine\n").unwrap();
         assert!(watcher.drain().rescan);
@@ -371,9 +371,9 @@ mod tests {
 
     #[test]
     fn unsafe_watch_paths_degrade_without_installing_a_watcher() {
-        assert!(DirectoryWatcher::open(Path::new("relative/wayface")).is_err());
+        assert!(DirectoryWatcher::open(Path::new("relative/rhyven")).is_err());
         let unrepresentable =
-            PathBuf::from(OsString::from_vec(b"/tmp/wayface-invalid\0watch".to_vec()));
+            PathBuf::from(OsString::from_vec(b"/tmp/rhyven-invalid\0watch".to_vec()));
         assert!(DirectoryWatcher::open(&unrepresentable).is_err());
     }
 

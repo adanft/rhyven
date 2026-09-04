@@ -418,7 +418,7 @@ mod tests {
 
     #[test]
     fn scanner_follows_desktop_file_symlinks_but_not_directories() {
-        let root = std::env::temp_dir().join(format!("wayface-apps-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rhyven-apps-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir(&root).unwrap();
         std::fs::write(
@@ -464,7 +464,7 @@ mod tests {
     #[test]
     fn exact_hidden_and_no_display_entries_still_supply_notification_icons() {
         let root = std::env::temp_dir().join(format!(
-            "wayface-app-icons-{}-{:?}",
+            "rhyven-app-icons-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));

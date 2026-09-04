@@ -208,7 +208,7 @@ mod tests {
 
     fn power_supply(supplies: &[Supply<'_>], tag: &str) -> PathBuf {
         let root =
-            std::env::temp_dir().join(format!("wayface-battery-{}-{tag}", std::process::id()));
+            std::env::temp_dir().join(format!("rhyven-battery-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         create_dir_all(&root).expect("root");
         for supply in supplies {
@@ -331,7 +331,7 @@ mod tests {
     /// does and what combining turns on.
     fn energetic(cells: &[(&str, u64, u64, &str)], tag: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "wayface-battery-energy-{}-{tag}",
+            "rhyven-battery-energy-{}-{tag}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);

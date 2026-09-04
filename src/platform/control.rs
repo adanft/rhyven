@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const APPLICATION_DIRECTORY: &str = "wayface";
+const APPLICATION_DIRECTORY: &str = "rhyven";
 /// The menu slot's own socket, beside the modal one.
 const MENU_SOCKET_NAME: &str = "control-center.sock";
 const SOCKET_NAME: &str = "control.sock";

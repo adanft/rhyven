@@ -10,7 +10,7 @@
 //! through a timer or a thread. Events trigger, a read resolves — the same rule the compositor
 //! and the audio server already follow.
 //!
-//! The client is deliberately read-only. Wayface reports what these daemons say and never asks
+//! The client is deliberately read-only. Rhyven reports what these daemons say and never asks
 //! them to change anything, so there is no method call here that could alter system state.
 
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
@@ -1073,7 +1073,7 @@ unsafe extern "C" fn on_properties_changed(
 mod tests {
     use super::*;
 
-    const UNAVAILABLE_BUS_CHILD: &str = "WAYFACE_TEST_UNAVAILABLE_SYSTEM_BUS_CHILD";
+    const UNAVAILABLE_BUS_CHILD: &str = "RHYVEN_TEST_UNAVAILABLE_SYSTEM_BUS_CHILD";
 
     /// A caller that fails partway undoes its own watches and leaves every earlier one alone.
     ///
@@ -1104,7 +1104,7 @@ mod tests {
         }
 
         let address = format!(
-            "unix:path={}/wayface-missing-system-bus-{}",
+            "unix:path={}/rhyven-missing-system-bus-{}",
             std::env::temp_dir().display(),
             std::process::id()
         );

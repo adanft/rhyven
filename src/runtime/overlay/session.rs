@@ -975,7 +975,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
         self.apply_panel_input_region();
         match self.render_scene(scene, physical_width, physical_height) {
             Ok(()) => self.pacing.mark_render_succeeded(),
-            Err(error) => self.fail(format!("wayface renderer: {error}")),
+            Err(error) => self.fail(format!("rhyven renderer: {error}")),
         }
     }
 
@@ -2858,7 +2858,7 @@ mod tests {
         session.height = 600;
 
         // Hyprland keeps the grabbed surface focused while the pointer crosses its input-region
-        // boundary, so Wayface receives this motion and then the button with the same coordinates.
+        // boundary, so Rhyven receives this motion and then the button with the same coordinates.
         let motion = session.input.pointer_motion(10, 10);
         session.handle_input(motion);
         let press = session

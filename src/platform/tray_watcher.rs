@@ -746,7 +746,7 @@ mod tests {
         assert!(state.admit_refusal(0, start + crate::platform::log::Log::INTERVAL));
     }
 
-    const ORDERING_CHILD: &str = "WAYFACE_TEST_TRAY_WATCHER_ORDERING_CHILD";
+    const ORDERING_CHILD: &str = "RHYVEN_TEST_TRAY_WATCHER_ORDERING_CHILD";
 
     fn signal(name: &str, old_owner: &str, new_owner: &str) -> Variant {
         Variant::parsed(&format!("('{name}', '{old_owner}', '{new_owner}')"))

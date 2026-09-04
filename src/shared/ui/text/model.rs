@@ -26,7 +26,7 @@ impl FontStack {
     }
 }
 
-/// How heavy a run is drawn. Pango takes a numeric weight; naming the few Wayface uses keeps
+/// How heavy a run is drawn. Pango takes a numeric weight; naming the few Rhyven uses keeps
 /// call sites from carrying magic numbers and keeps the set small enough to stay consistent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FontWeight {

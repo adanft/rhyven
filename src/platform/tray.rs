@@ -1,6 +1,6 @@
 //! System-tray items, read through the StatusNotifierItem protocol.
 //!
-//! Wayface is always a host, and becomes the watcher when nobody else is one — see
+//! Rhyven is always a host, and becomes the watcher when nobody else is one — see
 //! [`super::tray_watcher`]. The functions here only ever read items and talk to them; who owns
 //! the registry is that module's business.
 //!

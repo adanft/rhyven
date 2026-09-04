@@ -1,6 +1,6 @@
 //! Output and input volume, read through PulseAudio's own command-line client.
 //!
-//! Wayface links no audio library. A missing one would stop the whole shell from starting, which
+//! Rhyven links no audio library. A missing one would stop the whole shell from starting, which
 //! contradicts audio being feature-local — the same reasoning that already keeps notification
 //! sound playback on a spawned player rather than a linked library.
 //!
@@ -144,7 +144,7 @@ impl AudioEvents {
     /// Reports whether anything happened worth a refresh.
     ///
     /// `None` means the subscription ended and the caller should start again — a sound server
-    /// restarting must not require restarting Wayface, the same way a compositor restart does
+    /// restarting must not require restarting Rhyven, the same way a compositor restart does
     /// not.
     pub(crate) fn drain(&mut self) -> Option<bool> {
         match self {
@@ -225,7 +225,7 @@ impl Subscription {
     /// Reads whatever is ready and reports whether any of it was worth a refresh.
     ///
     /// `None` means the subscription ended and the caller should restart it — a PulseAudio
-    /// restart must not require restarting Wayface, the same way a Hyprland restart does not.
+    /// restart must not require restarting Rhyven, the same way a Hyprland restart does not.
     fn drain(&mut self) -> Option<bool> {
         let mut chunk = [0_u8; 4096];
         loop {

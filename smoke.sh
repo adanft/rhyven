@@ -20,7 +20,7 @@
 
 set -eu
 
-BINARY="./target/debug/wayface"
+BINARY="./target/debug/rhyven"
 WORK="$(mktemp -d)"
 ORIGINAL_HEADLESS=""
 PASSED=0
@@ -106,7 +106,7 @@ with_shell() {
 # that were already on the machine.
 command -v hyprctl >/dev/null 2>&1 && ORIGINAL_HEADLESS="$(headless_outputs | tr '\n' ' ')"
 
-printf 'wayface smoke\n\n'
+printf 'rhyven smoke\n\n'
 
 printf 'a shell whose bus name is already taken\n'
 # The one scenario that wants the session's real bus: it only conflicts if something is there to
@@ -130,31 +130,31 @@ with_shell owner "
 "
 grep -q '^PID=' "$WORK/owner.txt" && check 'the name is owned' 'yes' ||
     check 'the name is owned' 'no'
-grep -q 'Delivered' "$WORK/owner/wayface/notifications/history" 2>/dev/null &&
+grep -q 'Delivered' "$WORK/owner/rhyven/notifications/history" 2>/dev/null &&
     check 'the notification reached history' 'yes' ||
     check 'the notification reached history' 'no'
 printf '\n'
 
 printf 'do not disturb, across a restart\n'
-mkdir -p "$WORK/dnd/wayface/notifications"
+mkdir -p "$WORK/dnd/rhyven/notifications"
 # Every directory on the way in, at the mode the store insists on. `mkdir` gives 0755 under the
 # ordinary umask, and the store refuses that — private history does not live somewhere the rest
 # of the machine can read. Seeding it any other way tests the refusal below instead of this.
-chmod 0700 "$WORK/dnd/wayface" "$WORK/dnd/wayface/notifications"
+chmod 0700 "$WORK/dnd/rhyven" "$WORK/dnd/rhyven/notifications"
 # Written rather than toggled: turning it on needs a pointer on a panel, and what this scenario
 # is actually about is whether the choice survives being read back at all.
-printf 'wayface-notifications v4\ndnd 1\n' > "$WORK/dnd/wayface/notifications/history"
+printf 'rhyven-notifications v4\ndnd 1\n' > "$WORK/dnd/rhyven/notifications/history"
 # And the file itself, which the store insists on separately: it is opened as a private regular
 # file, so a seed left at the umask's 0644 is refused and the whole history discarded.
-chmod 0600 "$WORK/dnd/wayface/notifications/history"
+chmod 0600 "$WORK/dnd/rhyven/notifications/history"
 with_shell dnd "
     notify-send -a smoke 'Quiet' 'arrived while do not disturb was on'
     sleep 1
 "
-grep -q '^dnd 1' "$WORK/dnd/wayface/notifications/history" &&
+grep -q '^dnd 1' "$WORK/dnd/rhyven/notifications/history" &&
     check 'do not disturb survived the restart' 'yes' ||
     check 'do not disturb survived the restart' 'no'
-grep -q 'Quiet' "$WORK/dnd/wayface/notifications/history" &&
+grep -q 'Quiet' "$WORK/dnd/rhyven/notifications/history" &&
     check 'the notification is still delivered and kept' 'yes' ||
     check 'the notification is still delivered and kept' 'no'
 printf '\n'
@@ -163,8 +163,8 @@ printf 'a state directory this shell may not use\n'
 # The shell's own directory, left group- and world-readable. This is what a restored backup or a
 # changed umask actually leaves behind, and the store refuses it by design: private history does
 # not live somewhere the rest of the machine can read. What has to survive is everything else.
-mkdir -p "$WORK/unsafe/wayface"
-chmod 0755 "$WORK/unsafe/wayface"
+mkdir -p "$WORK/unsafe/rhyven"
+chmod 0755 "$WORK/unsafe/rhyven"
 with_shell_unsafe() {
     dbus-run-session -- sh -c "
         XDG_STATE_HOME='$WORK/unsafe' '$BINARY' > '$WORK/unsafe.log' 2>&1 &
@@ -180,7 +180,7 @@ with_shell_unsafe
 grep -q 'history is not persisted' "$WORK/unsafe.log" &&
     check 'the shell says persistence is off' 'yes' ||
     check 'the shell says persistence is off' 'no'
-[ -f "$WORK/unsafe/wayface/notifications/history" ] &&
+[ -f "$WORK/unsafe/rhyven/notifications/history" ] &&
     check 'nothing was written where it may not write' 'no' ||
     check 'nothing was written where it may not write' 'yes'
 grep -q 'panicked' "$WORK/unsafe.log" && check 'delivery continued regardless' 'no' ||

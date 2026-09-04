@@ -61,7 +61,7 @@ pub(super) enum Ending {
     Unlocked,
     /// The compositor answered `finished` before it ever said `locked`, and the guard had already
     /// said another process holds it. Nothing was covered and nothing was taken away: this is the
-    /// answer a second `wayface lock` expects, and the only shape of refusal that is ordinary.
+    /// answer a second `rhyven lock` expects, and the only shape of refusal that is ordinary.
     Declined,
     /// The compositor revoked a live lock, or the connection failed.
     Failed,

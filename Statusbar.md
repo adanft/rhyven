@@ -2,7 +2,7 @@
 
 ## Decision And Scope
 
-Wayface provides a status bar with workspaces, a centered clock, and two clusters of readings. A module is added only when it has a stated purpose, not because other bars ship one.
+Rhyven provides a status bar with workspaces, a centered clock, and two clusters of readings. A module is added only when it has a stated purpose, not because other bars ship one.
 
 The bar exists first to make the notification center reachable. Everything else it shows is there because the space is already reserved and the surface already exists.
 
@@ -31,7 +31,7 @@ Every sampled reading is stored at display precision, so a sample landing on the
 
 One bar is presented per live output. This matches every bar users already run, and it is the only arrangement where the clock and the notification indicator are reachable from whichever screen the pointer is on. The alternative — a single bar that follows focus — was rejected: a bar that moves between screens as focus changes is worse than no bar.
 
-The bar runs inside the resident `wayface` process rather than as a separate command. That is not an optimization detail: it is why the notification indicator can call the center's toggle directly, with no IPC hop, no second D-Bus name, and no possibility of the bar and the center disagreeing about whether the center is open.
+The bar runs inside the resident `rhyven` process rather than as a separate command. That is not an optimization detail: it is why the notification indicator can call the center's toggle directly, with no IPC hop, no second D-Bus name, and no possibility of the bar and the center disagreeing about whether the center is open.
 
 The implementation remains Rust 2024 with no third-party Rust crates. Bar surfaces are `zwlr_layer_shell_v1` surfaces owned by the same runtime that owns the toast and center surfaces, and they reuse its `LayerSurface` and shared `poll` cycle. Layer-shell absence disables the bar and nothing else.
 
@@ -80,7 +80,7 @@ The behaviour the roadmap promises is delivered and tested. `ToastRuntime`'s nam
 | Exclusive zone | Each bar reserves its own height so maximized windows do not sit underneath it. A bar that cannot reserve its zone is still drawn; overlap is a worse failure than absence only when it is silent. |
 | Event socket | Read `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock`, falling back to `/tmp/hypr/$SIGNATURE`. Lines are `EVENT>>DATA\n`. Parse only the allowlisted events; ignore every other line without diagnostics. |
 | Bounded ingress | Cap the accumulated read buffer and the length of any single line. A line longer than the cap is discarded up to its terminator rather than grown. The socket is a local compositor, but a bounded parser costs nothing and an unbounded one is a latent stall. |
-| Reconnection | A closed or failed event socket disables workspace presentation, retries on a bounded backoff, and never blocks the poll loop. Hyprland restarting must not require restarting Wayface. |
+| Reconnection | A closed or failed event socket disables workspace presentation, retries on a bounded backoff, and never blocks the poll loop. Hyprland restarting must not require restarting Rhyven. |
 | No polling | Once the event socket is connected, no periodic child process may be spawned for compositor state. Initial state comes from one request on `.socket.sock`; every later change comes from an event. |
 | Absent compositor | Without `HYPRLAND_INSTANCE_SIGNATURE`, or with an unreachable socket, the workspace module is empty and the clock and indicator are unaffected. The bar degrades one module, never all three. |
 | Clock | Convert wall-clock seconds to local fields through the system timezone database. Redraw is scheduled to the next minute boundary, not on a one-second tick: a bar that wakes sixty times a minute to draw the same digits is a defect. |
@@ -135,7 +135,7 @@ The behaviour the roadmap promises is delivered and tested. `ToastRuntime`'s nam
 
 **Non-goals:** workspace presentation and workspace input.
 
-**Acceptance criteria:** focus changes are observed without a child process; a malformed, oversized, or unknown line is ignored without affecting later lines; a socket that closes reconnects without restarting Wayface; an absent signature disables only compositor-sourced state.
+**Acceptance criteria:** focus changes are observed without a child process; a malformed, oversized, or unknown line is ignored without affecting later lines; a socket that closes reconnects without restarting Rhyven; an absent signature disables only compositor-sourced state.
 
 ### 3. Workspaces And Indicator
 
@@ -160,7 +160,7 @@ The behaviour the roadmap promises is delivered and tested. `ToastRuntime`'s nam
 
 - [x] Scope: workspaces, clock, and notification indicator only. A module is added only with a stated purpose.
 - [x] Topology: one bar per live output, not a single bar following focus.
-- [x] Process: the bar runs inside the resident `wayface` process, so the indicator calls the center's toggle directly rather than through IPC.
+- [x] Process: the bar runs inside the resident `rhyven` process, so the indicator calls the center's toggle directly rather than through IPC.
 - [x] Compositor source: Hyprland's event socket, replacing the periodic `hyprctl` child the notification runtime spawns today. Two sources for one fact is the defect being removed.
 - [x] Clock policy: fixed 24-hour `HH:MM`, no seconds, no date, no configuration surface; redraw scheduled to the minute boundary.
 - [x] Workspace policy: the bar's own output, ascending id, existing workspaces whether or not occupied, click to switch, no special workspaces.
@@ -181,6 +181,6 @@ The behaviour the roadmap promises is delivered and tested. `ToastRuntime`'s nam
 
 The v2 workspace events carry an id and a name, but not the output the workspace belongs to. That mapping cannot be maintained from the event stream alone.
 
-Noctalia resolves it by treating events as a **trigger** and a request as the **source of truth**: on activation, creation, destruction, and move it re-reads `j/workspaces` and `j/monitors` over the request socket rather than inferring the mapping. Wayface adopts the same rule, for the same reason — a mapping reconstructed from event history drifts the moment one event is missed, and a bar whose workspaces appear on the wrong monitor is worse than a bar that asks.
+Noctalia resolves it by treating events as a **trigger** and a request as the **source of truth**: on activation, creation, destruction, and move it re-reads `j/workspaces` and `j/monitors` over the request socket rather than inferring the mapping. Rhyven adopts the same rule, for the same reason — a mapping reconstructed from event history drifts the moment one event is missed, and a bar whose workspaces appear on the wrong monitor is worse than a bar that asks.
 
 This is still event-driven. A request happens because something changed, never on a timer, and it travels over the already-open request socket rather than by spawning a process. The periodic child this plan removes is removed either way.

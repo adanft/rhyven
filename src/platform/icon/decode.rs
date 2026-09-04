@@ -81,7 +81,7 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
-    fn wayface_png_read_rows(
+    fn rhyven_png_read_rows(
         bytes: *const u8,
         length: usize,
         max_row_bytes: usize,
@@ -698,7 +698,7 @@ fn decode_png_thumbnail(
     // SAFETY: the callback only borrows `thumbnail` for this synchronous call; the C shim validates
     // libpng dimensions before allocating a row and never retains either pointer.
     if unsafe {
-        wayface_png_read_rows(
+        rhyven_png_read_rows(
             bytes.as_ptr(),
             bytes.len(),
             MAX_PNG_THUMBNAIL_ROW_BYTES,
@@ -2065,7 +2065,7 @@ mod tests {
         //
         // What comes back is therefore at or above the request, never below it: `cover` frames
         // whatever arrives, but it cannot invent pixels that are not there.
-        let corpus = match std::env::var("WAYFACE_TIMING_IMAGE") {
+        let corpus = match std::env::var("RHYVEN_TIMING_IMAGE") {
             Ok(path) => std::path::PathBuf::from(path),
             Err(_) => return,
         };
@@ -2098,7 +2098,7 @@ mod tests {
 
     #[test]
     fn wallpaper_decode_timings() {
-        let Ok(path) = std::env::var("WAYFACE_TIMING_IMAGE") else {
+        let Ok(path) = std::env::var("RHYVEN_TIMING_IMAGE") else {
             return;
         };
         let path = std::path::Path::new(&path);
@@ -2183,7 +2183,7 @@ mod tests {
 
     fn temporary_directory(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "wayface-icon-{name}-{}",
+            "rhyven-icon-{name}-{}",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()

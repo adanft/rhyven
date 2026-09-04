@@ -72,7 +72,7 @@ impl NavigationWorker {
         let results = Arc::new(Mutex::new(None));
         let cancelled = Arc::new(AtomicBool::new(false));
         let thread = thread::Builder::new()
-            .name("wayface-tray-menu".into())
+            .name("rhyven-tray-menu".into())
             .spawn({
                 let state = Arc::clone(&state);
                 let results = Arc::clone(&results);

@@ -160,7 +160,7 @@ mod tests {
     /// on when a laptop exposes more than one.
     fn typed_sysfs(devices: &[(&str, &str, u64, u64)]) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "wayface-backlight-typed-{}-{:p}",
+            "rhyven-backlight-typed-{}-{:p}",
             std::process::id(),
             devices
         ));
@@ -182,7 +182,7 @@ mod tests {
     /// most development machines do not have.
     fn sysfs(devices: &[(&str, u64, u64)]) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "wayface-backlight-{}-{:p}",
+            "rhyven-backlight-{}-{:p}",
             std::process::id(),
             devices
         ));

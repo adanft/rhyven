@@ -1,10 +1,10 @@
-//! The one place Wayface decides what things look like.
+//! The one place Rhyven decides what things look like.
 //!
 //! A theme is a palette plus a size vocabulary. Features read roles and ladder steps from it and
 //! never write a hex or a magic number of their own, which is what lets a whole shell change
 //! appearance from a single value.
 //!
-//! It is a plain value, not a global. Wayface's scenes are pure functions of their inputs, and a
+//! It is a plain value, not a global. Rhyven's scenes are pure functions of their inputs, and a
 //! mutable global appearance would quietly become an input none of them declared — untestable,
 //! and impossible to vary per output later. Passing a theme costs a reference and keeps both
 //! doors open.
@@ -26,7 +26,7 @@ pub(crate) struct Theme {
 }
 
 impl Theme {
-    /// What Wayface draws with when nothing has been configured.
+    /// What Rhyven draws with when nothing has been configured.
     pub(crate) const DEFAULT: Self = Self {
         palette: Palette::CATPPUCCIN_MOCHA,
         metrics: Metrics::DEFAULT,

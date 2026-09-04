@@ -401,7 +401,7 @@ mod tests {
     #[test]
     fn real_files_from_a_real_writer_read_back_at_their_own_size() {
         let directory = std::path::Path::new(
-            &std::env::var("WAYFACE_BMP_CORPUS")
+            &std::env::var("RHYVEN_BMP_CORPUS")
                 .unwrap_or_default()
                 .to_owned(),
         )

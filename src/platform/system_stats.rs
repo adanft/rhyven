@@ -1,7 +1,7 @@
 //! CPU and memory pressure, read from the kernel's own counters in `/proc`.
 //!
 //! Neither figure has an event source: the kernel exposes counters, not notifications, so this is
-//! the one place in Wayface that genuinely has to sample on a timer. Everything except the two
+//! the one place in Rhyven that genuinely has to sample on a timer. Everything except the two
 //! file reads is pure, so the arithmetic that turns counters into a percentage is testable
 //! without a `/proc` at all.
 //!

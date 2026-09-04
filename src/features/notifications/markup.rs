@@ -473,7 +473,7 @@ mod tests {
     #[test]
     fn the_address_that_prompted_this_becomes_a_link() {
         // The real one, from a real notification that showed it as plain text.
-        let Ok(url) = std::env::var("WAYFACE_LINK_SAMPLE") else {
+        let Ok(url) = std::env::var("RHYVEN_LINK_SAMPLE") else {
             return;
         };
         let body = sanitize(&format!("Papo: {url}"));

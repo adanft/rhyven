@@ -1383,7 +1383,7 @@ mod tests {
     /// not change with whatever theme the machine running this has chosen.
     fn feature() -> WallpaperFeature {
         WallpaperFeature::wearing(
-            WallpaperDirectory::new(std::path::PathBuf::from("/tmp/wayface-wallpapers"))
+            WallpaperDirectory::new(std::path::PathBuf::from("/tmp/rhyven-wallpapers"))
                 .expect("absolute test directory"),
             Theme::DEFAULT,
         )

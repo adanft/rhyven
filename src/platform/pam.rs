@@ -57,7 +57,7 @@ const REPLY_LIMIT: usize = REPLY_HEADER + MESSAGE_LIMIT;
 const SECRET_PAGE: usize = 4096;
 
 /// Where the distribution would install this shell's own PAM service.
-const SERVICE_FILE: &str = "/etc/pam.d/wayface";
+const SERVICE_FILE: &str = "/etc/pam.d/rhyven";
 
 /// How long `Drop` gives the child to leave on its own before it is killed. The child exits on
 /// the request pipe's EOF as soon as it is not inside `pam_authenticate`; a module's failure
@@ -203,7 +203,7 @@ unsafe extern "C" {
 /// screen exists to be under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ServiceName {
-    Wayface,
+    Rhyven,
     Login,
 }
 
@@ -215,7 +215,7 @@ impl ServiceName {
 
     fn detect_with(installed: impl Fn(&str) -> bool) -> Self {
         if installed(SERVICE_FILE) {
-            Self::Wayface
+            Self::Rhyven
         } else {
             Self::Login
         }
@@ -224,7 +224,7 @@ impl ServiceName {
     /// The name `pam_start` is given.
     pub(crate) fn as_cstr(self) -> &'static CStr {
         match self {
-            Self::Wayface => c"wayface",
+            Self::Rhyven => c"rhyven",
             Self::Login => c"login",
         }
     }
@@ -1182,13 +1182,13 @@ mod tests {
     fn the_service_is_this_shells_own_when_installed_and_login_otherwise() {
         assert_eq!(
             ServiceName::detect_with(|path| path == SERVICE_FILE),
-            ServiceName::Wayface
+            ServiceName::Rhyven
         );
         assert_eq!(ServiceName::detect_with(|_| false), ServiceName::Login);
-        assert_eq!(ServiceName::Wayface.as_cstr(), c"wayface");
+        assert_eq!(ServiceName::Rhyven.as_cstr(), c"rhyven");
         assert_eq!(ServiceName::Login.as_cstr(), c"login");
         assert!(ServiceName::Login.fell_back());
-        assert!(!ServiceName::Wayface.fell_back());
+        assert!(!ServiceName::Rhyven.fell_back());
     }
 
     #[test]
@@ -1241,7 +1241,7 @@ mod tests {
     /// user's own stack — and without a failure counted against their account.
     #[test]
     fn the_child_answers_a_bogus_password_without_hanging() {
-        let mut authenticator = Authenticator::spawn_for(c"wayface-no-such-service").unwrap();
+        let mut authenticator = Authenticator::spawn_for(c"rhyven-no-such-service").unwrap();
         let mut secret = Secret::new().unwrap();
         for character in "not-the-password".chars() {
             secret.push_char(character);
@@ -1272,7 +1272,7 @@ mod tests {
 
     #[test]
     fn a_child_that_left_fails_every_pending_question_once() {
-        let mut authenticator = Authenticator::spawn_for(c"wayface-no-such-service").unwrap();
+        let mut authenticator = Authenticator::spawn_for(c"rhyven-no-such-service").unwrap();
         let secret = Secret::new().unwrap();
         let first = authenticator.submit(&secret).unwrap();
         let second = authenticator.submit(&secret).unwrap();

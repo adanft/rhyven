@@ -1,5 +1,5 @@
 [package]
-name = "wayface"
+name = "rhyven"
 version = "0.1.0"
 edition = "2024"
 description = "A session-scoped Wayland shell client for Hyprland: bar, notifications, lock screen, and overlays"

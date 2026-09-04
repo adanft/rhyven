@@ -1,4 +1,4 @@
-//! Minimal, generated-code-free bindings for the Wayland objects used by Wayface.
+//! Minimal, generated-code-free bindings for the Wayland objects used by Rhyven.
 //! Protocol opcodes come from wayland.xml, wlr-layer-shell-unstable-v1.xml,
 //! fractional-scale-v1.xml, viewporter.xml, and cursor-shape-v1.xml.
 
@@ -1099,7 +1099,7 @@ fn layer_surface_request_args(
         wl_argument { o: output.cast() },
         wl_argument { u: layer },
         wl_argument {
-            s: c"wayface".as_ptr(),
+            s: c"rhyven".as_ptr(),
         },
     ]
 }
@@ -1903,7 +1903,7 @@ mod tests {
             assert_eq!(args[1].o, surface.cast());
             assert_eq!(args[2].o, output.cast());
             assert_eq!(args[3].u, 2);
-            assert_eq!(CStr::from_ptr(args[4].s).to_bytes(), b"wayface");
+            assert_eq!(CStr::from_ptr(args[4].s).to_bytes(), b"rhyven");
         }
     }
 }

@@ -60,7 +60,7 @@ impl WallpaperWorker {
         let thread_wake = Arc::clone(&wake);
         let thread_cancelled = Arc::clone(&cancelled);
         let thread = thread::Builder::new()
-            .name("wayface-wallpaper".into())
+            .name("rhyven-wallpaper".into())
             .spawn(move || {
                 run(rx, result_tx, thread_wake, thread_cancelled);
             })

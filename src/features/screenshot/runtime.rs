@@ -48,7 +48,7 @@ impl FailureReporter {
                 worker: Some(worker),
             },
             Err(error) => {
-                eprintln!("wayface: unable to start screenshot failure reporter: {error}");
+                eprintln!("rhyven: unable to start screenshot failure reporter: {error}");
                 Self {
                     sender: None,
                     worker: None,
@@ -67,7 +67,7 @@ impl FailureReporter {
         if let Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) =
             sender.try_send(report)
         {
-            eprintln!("wayface: screenshot failure notification was not admitted");
+            eprintln!("rhyven: screenshot failure notification was not admitted");
         }
     }
 }

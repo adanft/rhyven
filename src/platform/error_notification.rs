@@ -17,7 +17,7 @@ pub(crate) fn notify(summary: &str, detail: &str) {
         child,
         |child| {
             thread::Builder::new()
-                .name("wayface-error-notification".into())
+                .name("rhyven-error-notification".into())
                 .spawn(move || {
                     if let Some(child) = take_resource(&child) {
                         wait(child);
@@ -35,7 +35,7 @@ fn command(summary: &str, detail: &str) -> Command {
     let mut command = Command::new("notify-send");
     command
         .arg("--app-name")
-        .arg("Wayface")
+        .arg("Rhyven")
         .arg("--icon")
         .arg("dialog-error")
         .arg("--urgency")

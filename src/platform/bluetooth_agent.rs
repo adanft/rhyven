@@ -36,7 +36,7 @@ const AGENT_XML: &CStr = c"<node><interface name='org.bluez.Agent1'>\
 </interface></node>";
 
 const AGENT_INTERFACE: &CStr = c"org.bluez.Agent1";
-const AGENT_PATH: &CStr = c"/org/wayface/BluetoothAgent";
+const AGENT_PATH: &CStr = c"/org/rhyven/BluetoothAgent";
 /// A screen and a keyboard, which is what this machine has. BlueZ reads it to decide which
 /// question to ask.
 const CAPABILITY: &str = "KeyboardDisplay";
@@ -604,7 +604,7 @@ mod tests {
         fn g_object_remove_weak_pointer(object: *mut c_void, location: *mut *mut c_void);
     }
 
-    const ORDERING_CHILD: &str = "WAYFACE_TEST_BLUETOOTH_AGENT_ORDERING_CHILD";
+    const ORDERING_CHILD: &str = "RHYVEN_TEST_BLUETOOTH_AGENT_ORDERING_CHILD";
 
     #[test]
     fn the_agent_outlives_the_bus_it_was_exported_on() {
@@ -705,7 +705,7 @@ mod tests {
         // Two agents at one path would be one agent, and the other shell's.
         let path = AGENT_PATH.to_str().expect("the path is text");
         assert!(path.starts_with('/'));
-        assert!(path.contains("wayface"));
+        assert!(path.contains("rhyven"));
     }
 
     #[test]

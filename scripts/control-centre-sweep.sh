@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# control-centre-sweep.sh — drive the whole Wayface control centre on a real
+# control-centre-sweep.sh — drive the whole Rhyven control centre on a real
 # screen, screenshot every step, and CHECK what it drew and what it changed.
 #
 # ---------------------------------------------------------------------------
@@ -8,7 +8,7 @@
 #
 #   Starts a second Hyprland *nested inside* the one you are already running,
 #   places that nested session on your 1920x1080 output at exactly that size,
-#   runs the Wayface control centre inside it, and drives it with synthetic
+#   runs the Rhyven control centre inside it, and drives it with synthetic
 #   pointer and keyboard input: hovering every kind of control, opening and
 #   closing every section, scrolling every scrollable list to its end and back,
 #   the Wi-Fi list and its rescan, the password modal, Bluetooth and its scan,
@@ -60,7 +60,7 @@
 #       deletes. Your shell, your windows, your focus and your clipboard are
 #       never touched, and your monitor layout is never changed.
 #     * Everything that only affects APPEARANCE is inherited from your session
-#       on purpose — HOME, and with it your wayface theme and wallpaper, your
+#       on purpose — HOME, and with it your rhyven theme and wallpaper, your
 #       fonts, your icon and cursor themes, your locale. Isolating those made
 #       the nested shell render in the wrong palette and the wrong font, which
 #       made every screenshot worthless. See the Isolation section below.
@@ -87,7 +87,7 @@
 #
 #     report.txt      the summary, also printed at the end
 #     NN-<step>.png   the screen right after step NN
-#     wayface.err     everything the shell wrote to stderr
+#     rhyven.err     everything the shell wrote to stderr
 #     hyprland.log    the nested compositor's log
 #     injector.log    every command the input injector was given
 #
@@ -264,7 +264,7 @@ printf '  pixel probing        python3, on the same capture the report shows\n'
 # Build before anything is started, so a compile error costs nothing.
 printf '  building             '
 BUILD_LOG=$(mktemp)
-if ! (cd "$REPO" && cargo build --bin wayface --example wayland_input_injector) \
+if ! (cd "$REPO" && cargo build --bin rhyven --example wayland_input_injector) \
     >"$BUILD_LOG" 2>&1; then
     printf 'FAILED\n'
     cat "$BUILD_LOG" >&2
@@ -273,7 +273,7 @@ if ! (cd "$REPO" && cargo build --bin wayface --example wayland_input_injector) 
 fi
 rm -f "$BUILD_LOG"
 printf 'ok\n'
-WAYFACE_BIN="$REPO/target/debug/wayface"
+RHYVEN_BIN="$REPO/target/debug/rhyven"
 INJECTOR_BIN="$REPO/target/debug/examples/wayland_input_injector"
 
 # ---------------------------------------------------------------------------
@@ -283,7 +283,7 @@ INJECTOR_BIN="$REPO/target/debug/examples/wayland_input_injector"
 # the accent, an unlit one the panel's own floor — and the roles are read from
 # the theme the shell would actually resolve, never from a hex written down
 # here. `sweep-probe.py palette` applies the shell's own rule
-# (src/theme/catalogue.rs): the key stored in ~/.config/wayface/theme is looked
+# (src/theme/catalogue.rs): the key stored in ~/.config/rhyven/theme is looked
 # up in the catalogue in force, and a key naming nothing falls to the
 # catalogue's first entry.
 # ---------------------------------------------------------------------------
@@ -480,8 +480,8 @@ for line in sys.stdin:
 mkdir -p "$OUT"
 REPORT="$OUT/report.txt"
 : >"$REPORT"
-: >"$OUT/wayface.err"
-: >"$OUT/wayface.out"
+: >"$OUT/rhyven.err"
+: >"$OUT/rhyven.out"
 
 # ---------------------------------------------------------------------------
 # Isolation
@@ -492,7 +492,7 @@ REPORT="$OUT/report.txt"
 # this harness overrides:
 #
 #   XDG_RUNTIME_DIR   The shell's single-instance IPC socket lives at
-#                     $XDG_RUNTIME_DIR/wayface/. Share it and `wayface
+#                     $XDG_RUNTIME_DIR/rhyven/. Share it and `rhyven
 #                     controlcenter` in here would not start a nested panel at
 #                     all — it would reach through the socket and toggle the
 #                     panel on the user's REAL screen. It also keeps the nested
@@ -506,9 +506,9 @@ REPORT="$OUT/report.txt"
 # also gave the nested session its own HOME, XDG_CONFIG_HOME, XDG_DATA_HOME and
 # XDG_CACHE_HOME, and the result was a shell that did not look like the shell:
 #
-#   * ~/.config/wayface/theme names the user's palette. Cut off from it, the
+#   * ~/.config/rhyven/theme names the user's palette. Cut off from it, the
 #     shell fell back to its built-in default and every colour was wrong.
-#   * ~/.config/wayface/wallpaper names the wallpaper behind it.
+#   * ~/.config/rhyven/wallpaper names the wallpaper behind it.
 #   * The shell asks Pango for "SF Pro Display" (src/shared/ui/text/model.rs).
 #     That font is installed under ~/.local/share/fonts, so with a private HOME
 #     `fc-match "SF Pro Display"` answered "Noto Sans" and every label was set
@@ -522,7 +522,7 @@ REPORT="$OUT/report.txt"
 # leaves them, so they resolve under it.
 #
 # Sharing HOME is safe here because the control centre never writes to it: the
-# only writers under ~/.config/wayface are the theme chooser and the wallpaper
+# only writers under ~/.config/rhyven are the theme chooser and the wallpaper
 # picker (src/platform/preferences.rs), and this harness runs neither.
 # ---------------------------------------------------------------------------
 
@@ -600,7 +600,7 @@ done <<<"$(harvest_session_environment)"
 
 NESTED_PID=""
 INJECTOR_PID=""
-WAYFACE_PID=""
+RHYVEN_PID=""
 BAR_PID=""
 # The cost sampler and the step timeline it is read against. Declared here with
 # everything else the run owns, because `step` writes the timeline and `step`
@@ -630,10 +630,10 @@ NESTED_WINDOW_CLASS="aquamarine"
 rules_install() {
     local answer
     answer=$(hyprctl repl "
-_G.WAYFACE_SWEEP_RULES = _G.WAYFACE_SWEEP_RULES or {}
+_G.RHYVEN_SWEEP_RULES = _G.RHYVEN_SWEEP_RULES or {}
 local function add(spec)
   local ok, rule = pcall(function() return hl.window_rule(spec) end)
-  if ok then _G.WAYFACE_SWEEP_RULES[#_G.WAYFACE_SWEEP_RULES + 1] = rule end
+  if ok then _G.RHYVEN_SWEEP_RULES[#_G.RHYVEN_SWEEP_RULES + 1] = rule end
 end
 local match = { class = '$NESTED_WINDOW_CLASS' }
 add({ match = match, float = true })
@@ -641,7 +641,7 @@ add({ match = match, monitor = '$TARGET_OUTPUT' })
 add({ match = match, size = { 1920, 1080 } })
 add({ match = match, move = { $TARGET_X, $TARGET_Y } })
 add({ match = match, no_initial_focus = true })
-return #_G.WAYFACE_SWEEP_RULES
+return #_G.RHYVEN_SWEEP_RULES
 " 2>&1 | head -1)
 
     case "$answer" in
@@ -680,11 +680,11 @@ rules_remove() {
     RULES_INSTALLED=0
     if [ "$PARENT_MODE" = lua ]; then
         hyprctl repl '
-if _G.WAYFACE_SWEEP_RULES then
-  for _, rule in ipairs(_G.WAYFACE_SWEEP_RULES) do
+if _G.RHYVEN_SWEEP_RULES then
+  for _, rule in ipairs(_G.RHYVEN_SWEEP_RULES) do
     pcall(function() rule:set_enabled(false) end)
   end
-  _G.WAYFACE_SWEEP_RULES = nil
+  _G.RHYVEN_SWEEP_RULES = nil
 end
 return "removed"' >/dev/null 2>&1
     else
@@ -726,7 +726,7 @@ teardown() {
         wait "$INJECTOR_PID" 2>/dev/null
     fi
     # The bar outlives the panel, so it needs asking separately.
-    for pid in "$BAR_PID" "$WAYFACE_PID"; do
+    for pid in "$BAR_PID" "$RHYVEN_PID"; do
         [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null
     done
 
@@ -2114,7 +2114,7 @@ step() {
     printf '%s\t%s\n' "$(date +%s.%N)" "$label" >>"$COST_TIMELINE" 2>/dev/null
 
     local before_err
-    before_err=$(wc -l <"$OUT/wayface.err")
+    before_err=$(wc -l <"$OUT/rhyven.err")
 
     # Where the pointer was when the previous frame was captured, so the diff
     # can discount the cursor at both ends of the move this step makes.
@@ -2169,7 +2169,7 @@ step() {
 
     # Anything new on the shell's stderr belongs to this step.
     local after_err
-    after_err=$(wc -l <"$OUT/wayface.err")
+    after_err=$(wc -l <"$OUT/rhyven.err")
     if [ "$after_err" -gt "$before_err" ]; then
         notes="$notes [stderr: $((after_err - before_err)) new line(s)]"
     fi
@@ -2177,10 +2177,10 @@ step() {
     # The shell dying mid-sweep is the loudest failure there is, and it also
     # ends the run: everything after it would be driving a screen with nothing
     # on it.
-    if [ -n "$WAYFACE_PID" ] && ! kill -0 "$WAYFACE_PID" 2>/dev/null; then
-        wait "$WAYFACE_PID" 2>/dev/null
+    if [ -n "$RHYVEN_PID" ] && ! kill -0 "$RHYVEN_PID" 2>/dev/null; then
+        wait "$RHYVEN_PID" 2>/dev/null
         local status=$?
-        WAYFACE_PID=""
+        RHYVEN_PID=""
         PANEL_GONE=1
         PANEL_GONE_AT=$STEP_INDEX
         if [ "$status" -gt 128 ]; then
@@ -2242,16 +2242,16 @@ skip_step() {
 cost_sampling_start() {
     [ -z "$COST_PID" ] || return 0
     : >"$COST_TIMELINE"
-    python3 "$REPO/scripts/sample-proc.py" "$WAYFACE_BIN" "$ROOT/run" \
+    python3 "$REPO/scripts/sample-proc.py" "$RHYVEN_BIN" "$ROOT/run" \
         "$COST_SAMPLES" 3600 >/dev/null 2>&1 &
     COST_PID=$!
 }
 
 open_panel() {
     cost_sampling_start
-    nested "$WAYFACE_BIN" controlcenter "$ANCHOR_X" \
-        >>"$OUT/wayface.out" 2>>"$OUT/wayface.err" &
-    WAYFACE_PID=$!
+    nested "$RHYVEN_BIN" controlcenter "$ANCHOR_X" \
+        >>"$OUT/rhyven.out" 2>>"$OUT/rhyven.err" &
+    RHYVEN_PID=$!
     # A fresh panel clears the block: steps after this one have something to
     # aim at again.
     PANEL_GONE=0
@@ -2283,7 +2283,7 @@ render_check() {
     # The bar is the resident shell, the same process the user runs with no
     # arguments. It is safe to start here: it queues for the notification bus
     # name rather than replacing whoever owns it.
-    nested "$WAYFACE_BIN" >>"$OUT/wayface.out" 2>>"$OUT/wayface.err" &
+    nested "$RHYVEN_BIN" >>"$OUT/rhyven.out" 2>>"$OUT/rhyven.err" &
     BAR_PID=$!
     sleep 4
     dismiss_nested_notifications
@@ -2394,8 +2394,8 @@ render_check() {
     sleep 0.3
 
     printf '\nStderr from the shell:\n'
-    if [ -s "$OUT/wayface.err" ]; then
-        sed 's/^/  /' "$OUT/wayface.err"
+    if [ -s "$OUT/rhyven.err" ]; then
+        sed 's/^/  /' "$OUT/rhyven.err"
     else
         printf '  (empty)\n'
     fi
@@ -2638,7 +2638,7 @@ restore_starting_state() {
 # ---------------------------------------------------------------------------
 
 {
-    printf 'Wayface control centre sweep\n'
+    printf 'Rhyven control centre sweep\n'
     printf '  when          %s\n' "$(date -Is)"
     printf '  commit        %s\n' "$(cd "$REPO" && git rev-parse --short HEAD 2>/dev/null || echo unknown)"
     printf '  screen        %s, 1920x1080, nested inside your session\n' "$TARGET_OUTPUT"
@@ -3775,9 +3775,9 @@ restore_starting_state
         awk -F'\t' '{ printf "  %s\n      %s\n      %s\n\n", $1, $2, $3 }' "$FINDINGS_FILE"
     fi
 
-    if [ -s "$OUT/wayface.err" ]; then
-        printf 'Shell stderr — %d line(s):\n\n' "$(wc -l <"$OUT/wayface.err")"
-        sed 's/^/  /' "$OUT/wayface.err"
+    if [ -s "$OUT/rhyven.err" ]; then
+        printf 'Shell stderr — %d line(s):\n\n' "$(wc -l <"$OUT/rhyven.err")"
+        sed 's/^/  /' "$OUT/rhyven.err"
         printf '\n'
     else
         printf 'Shell stderr: empty.\n'

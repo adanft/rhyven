@@ -1021,8 +1021,8 @@ impl Renderer {
         }
         self.reported_image_failure = true;
         eprintln!(
-            "wayface: no picture can be drawn on this display — {error}\n\
-             wayface: every icon, wallpaper and avatar will fall back to a glyph"
+            "rhyven: no picture can be drawn on this display — {error}\n\
+             rhyven: every icon, wallpaper and avatar will fall back to a glyph"
         );
     }
 
