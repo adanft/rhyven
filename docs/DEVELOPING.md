@@ -1,0 +1,830 @@
+# Developing Rhyven
+
+This page is about changing the source. For running and configuring it, see
+[USAGE.md](USAGE.md).
+
+Read [AGENTS.md](../AGENTS.md) first. It carries the rules this codebase is
+held to, and it is the authority — where this page and AGENTS.md disagree,
+AGENTS.md wins and this page is the bug.
+
+---
+
+## Contents
+
+- [The shape of it](#the-shape-of-it)
+- [Building and the gate](#building-and-the-gate)
+- [The source tree](#the-source-tree)
+- [The three runtimes](#the-three-runtimes)
+- [The event loop](#the-event-loop)
+- [Render pacing](#render-pacing)
+- [Workers](#workers)
+- [FFI](#ffi)
+- [Adding a bar module](#adding-a-bar-module)
+- [Testing](#testing)
+- [Scripts and probes](#scripts-and-probes)
+- [Known gaps](#known-gaps)
+
+---
+
+## The shape of it
+
+Rhyven is one binary, no dependencies, ~133,000 lines of Rust across `src/`,
+roughly a third of which is inline tests.
+
+```toml
+# Cargo.toml, in full
+[dependencies]
+```
+
+That empty table is the constraint everything else follows from. There is no
+toolkit, no async runtime, no serde, no `libc` crate. Every OS and C-library
+boundary is a hand-written `extern "C"` block, and every protocol table is
+hand-maintained and checked by a test.
+
+Three process shapes, and the choice of which hosts what is `runtime`'s
+concern, never a feature's:
+
+| Shape | Command | Lives |
+| --- | --- | --- |
+| Resident service | `rhyven` | The whole session |
+| Overlay session | `rhyven launcher`, and the rest | One invocation |
+| Lock session | `rhyven lock` | As long as the screen is covered |
+
+`src/main.rs` (215 lines) is the entire dispatch. `src/cli.rs` (428) parses.
+
+---
+
+## Building and the gate
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build
+```
+
+All four, before completing any change. There is no justfile, no Makefile, no
+cargo alias, and no CI config in the tree — the four commands above are the
+gate.
+
+For lifecycle or rendering changes, add a bounded live check from a real
+Wayland session:
+
+```sh
+if timeout 5s cargo run --quiet; then
+  exit 0                       # dismissed normally
+else
+  test "$?" -eq 124            # expected: still alive after five seconds
+fi
+```
+
+Exit code `124` is success **only** because `timeout` stopped a still-running
+process. Anything else is a startup or runtime failure.
+
+### `build.rs`
+
+56 lines, one job: compile `src/platform/icon/png_rows.c` and link it
+statically.
+
+1. `cargo:rerun-if-changed=src/platform/icon/png_rows.c`
+2. `pkg-config --cflags libpng` — panics if pkg-config or libpng is missing
+3. `$CC` (default `cc`) with `-std=c11 -fPIC -c` → `$OUT_DIR/png_rows.o`
+4. `$AR` (default `ar`) `crs` → `librhyven_png_rows.a`
+5. `cargo:rustc-link-search=native` + `cargo:rustc-link-lib=static`
+
+`CC` and `AR` are overridable through the environment (`build.rs:5`).
+
+This is the only C file compiled into the crate. `vendor/_pam_types.h` and
+`vendor/wp-init-flags.h` are ABI references held for tests to check against;
+they are not compiled.
+
+---
+
+## The source tree
+
+| Path | Lines | What it owns |
+| --- | --- | --- |
+| `src/platform/` | 38,491 | Every OS and C-library adapter. Technical ownership boundary |
+| `src/features/` | 56,374 | Model, policy, pure layout. One directory per behaviour |
+| `src/runtime/` | 27,950 | The three process shapes and the session machinery they share |
+| `src/render.rs` | 2,959 | EGL / wayland-egl / GLESv2. Consumes UI primitives, mutates no state |
+| `src/shared/ui/` | 4,068 | Pure geometry and style. No Wayland, no GL |
+| `src/theme/` | 1,630 | Palettes, metrics, and the catalogue file parser |
+| `src/cli.rs` + `src/main.rs` | 643 | Parse and dispatch |
+
+The heaviest files, so you know where the weight is:
+
+```
+13,165  src/runtime/resident/mod.rs
+ 7,636  src/features/controlcenter/scene.rs
+ 5,867  src/features/controlcenter/runtime.rs
+ 4,506  src/features/controlcenter/model.rs
+ 3,938  src/features/bar/layout.rs
+ 3,282  src/features/notifications/card.rs
+ 3,188  src/runtime/overlay/session.rs
+```
+
+### `src/platform/` — 59 modules, flat
+
+Only four are private (`cairo`, `descriptor`, `screenshot_notification`,
+`settings`), and `machine_writes` is `#[cfg(test)]`-gated
+(`platform/mod.rs:28`).
+
+| Group | Modules |
+| --- | --- |
+| Wayland and graphics ABI | `wayland`, `xkb`, `cairo`, `font` |
+| Linux syscall ABI | `descriptor` (open flags, `set_nonblocking`), `timer` (timerfd/poll), `wake` (eventfd), `directory_watch` (inotify), `process`, `secure_dir`, `state_dir` |
+| Bus and services | `system_bus`, `gvariant`, `gio`, `glib_context`, `logind`, `system_services`, `tray_watcher`, `dbusmenu`, `secret_agent`, `bluetooth*`, `network*`, `wifi` |
+| Media and decode | `icon/` (`mod`, `decode`, `theme`, `bmp`, `png_rows.c`), `wallpaper`, `screenshot`, `wireplumber`, `audio` |
+| Workers | `audio_worker`, `backlight_worker`, `hyprland_snapshot_worker`, `icon_worker`, `system_services_worker`, `tray_worker`, `wallpaper_worker` |
+| Everything else | `log`, `retry` (`ServiceRetry` backoff), `preferences`, `local_time`, `pam`, `control`, `notification_ipc` |
+
+Each worker pairs with a non-worker sibling. The sibling knows the domain; the
+worker only knows how to get off the thread and back.
+
+### `src/features/` — one directory per behaviour
+
+| Dir | Lines | |
+| --- | --- | --- |
+| `controlcenter/` | 20,698 | `model` / `scene` / `runtime` / `prompt` / `scan` / `worker` |
+| `notifications/` | 11,667 | D-Bus server, state machine, card/toast/center layout, markup |
+| `bar/` | 7,012 | `config` (TOML), `layout` (pure geometry), `model` (value types), `modules/` (15 files) |
+| `traymenu/` | 2,906 | DBusMenu popup |
+| `wallpaper/` | 2,625 | Gallery overlay |
+| `launcher/` | 2,481 | XDG desktop entries |
+| `screenshot/` | 2,068 | Capture overlay |
+| `lockscreen/` | 2,024 | Lock model, layout, scene, and `[session]` config |
+| `themeselector/` | 1,840 | |
+| `powermenu/` | 1,636 | |
+| `pairing/` | 1,392 | BlueZ pairing dialog |
+
+Named for the behaviour, never the technology. The pairing dialog is
+`pairing/`, not `bluetooth/`.
+
+Nothing in `features/bar/` reads a clock, a socket, or a file. That is the
+functional-core line, and it is the one worth defending hardest when adding
+code here.
+
+### `src/shared/ui/`
+
+`control, field, glyph, grid, image, input, modal, motion, pill, role,
+rounded_rect, scroll, seam, stance, text/{edit,model,shaped}, toggle, volume`.
+
+`seam.rs` is 26 lines and is the single owner of the hairline every bar-opened
+surface hangs under the bar's end. Three separate consumers each pin it with a
+test of their own — a copy in each is what once put them twenty-one pixels
+apart.
+
+---
+
+## The three runtimes
+
+### Resident — `src/runtime/resident/`
+
+- Entry: `main.rs` → `features::notifications::service::run()` →
+  `runtime::resident::run()` (`resident/mod.rs:1015`).
+- `struct ResidentRuntime` (`resident/mod.rs:533`), roughly 200 fields.
+- Files: `mod.rs` (13,165 — the loop and notifications), `bar.rs` (2,529 — bar
+  hosting), `wallpaper.rs` (709), `lock.rs` (499 — the lock supervisor).
+
+Owns one Wayland display and registry, one GLib main context, one `SystemBus`,
+the Hyprland IPC event stream and snapshot worker, `NotificationState` and its
+store worker, the toast column, the notification centre, the pairing surface
+and BlueZ agent, one `LayerSurface` per output for the bar, wallpaper surfaces,
+the tray watcher and host, an `IconWorker` and `IconCache`, the audio /
+backlight / services workers, three `PacedTimer`s, logind and the idle
+notification, lock-child supervision, a theme directory watch, and a bar value
+width cache.
+
+**It never forks.** It holds a display, GPU contexts and threads, so it cannot.
+To lock, it *spawns* `rhyven lock` as a child (`resident/lock.rs`) and passes
+`--ready-fd`. That is the reason the lock supervisor lives here and nowhere
+closer to the lock.
+
+### Overlay — `src/runtime/overlay/`
+
+- Entry: `main.rs::run_overlay_for` → `platform::control::acquire`; on
+  `Acquire::Owner`, the feature's `run(control)` builds an `OverlaySession<F>`
+  and calls `run()` (`overlay/session.rs:505`); loop in `event_loop`
+  (`session.rs:743`).
+- The contract is `trait OverlayFeature: 'static` (`session.rs:100`).
+  - Required: `resized`, `handle_input`, `scene`, `panel_bounds`.
+  - Defaulted: `is_modal` (true), `hovered_cursor`, `field_text_size`,
+    `take_clipboard_intent`, `clipboard_completed`, `start_background`,
+    `overlay_unmapped`, `background_{active,polling,fd,ready}`,
+    `poll_background`, `cancel_background`, `prepare_sources`, `sources_ready`.
+
+Each overlay owns its own display, registry, compositor, layer shell, seat,
+pointer and keyboard; its own clipboard (`wl_data_device_manager` is
+feature-local — an absent global just disables copy and paste);
+`hyprland_focus_grab_manager_v1` when modal; `wp_viewporter` and
+`wp_fractional_scale_v1`; one `wl_surface` and `zwlr_layer_surface_v1`; its own
+`RenderPacing`, `Renderer`, `IconWorker` and `IconCache`; a `SessionPump`; and
+a `ControlServer`.
+
+**It shares no runtime state with the resident.** Separate process, separate
+bus connection. Two consequences you will meet:
+
+- The control centre registers its **own** NetworkManager secret agent — it
+  exists to answer a passphrase prompt only that panel can put on screen.
+- The bar passes `bar_bottom` and `anchor_x` on the **command line**
+  (`cli::Command::ControlCenter`). A panel cannot look up the bar's height, and
+  a constant copied into the panel became wrong the first time a file changed a
+  margin.
+
+### Lock — `src/runtime/lock/`
+
+- Entry: `runtime::lock::run(ready_fd)` (`lock/mod.rs:44`), called directly
+  from `main.rs` — **not** through `run_overlay`.
+- `struct LockSession` (`lock/session.rs:206`), loop at `session.rs:356`, poll
+  at `:975`.
+
+**The ordering in `run()` is the design**, documented at `lock/mod.rs:29`:
+
+1. `ServiceName::detect()` then `Authenticator::spawn(service)` — the PAM
+   checker fork, before *anything* is opened or connected.
+2. `Guard::claim()` — an advisory `flock`, after the fork so the claim dies
+   with this process.
+3. Connect Wayland and `ext_session_lock_v1`.
+4. Read the account identity over the bus, only once the screen is covered.
+
+Everything else can only follow that. The guard is advisory only — the real
+authority is the compositor answering a second `lock` with `finished`
+(`guard.rs:12`).
+
+It shares with the overlay **exactly four modules**, and `overlay/mod.rs:1`
+says so in as many words: `overlay::input` (keyboard and repeat),
+`overlay::pump` (the poll transaction), `overlay::pacing` (render eligibility),
+`overlay::registry` (`Bound<T>`). It shares no layer-shell lifecycle, takes no
+focus grab, has no `panel_bounds`, no clipboard, no control socket, and cannot
+be dismissed. A lock surface has its own role — the reasons an overlay exists
+are the reasons a lock must not be one.
+
+---
+
+## The event loop
+
+There are **two** implementations, deliberately not shared. Both keep the same
+rule: never blocking `wl_display_dispatch`, never busy polling, never a worker
+thread driving the display.
+
+### Resident — `src/runtime/resident/mod.rs`
+
+Split across two methods so the descriptor set can be assembled between them:
+
+**`prepare_wayland` (`mod.rs:2772`)**
+
+```rust
+loop {
+    wl_display_dispatch_pending();
+    if wl_display_prepare_read() == 0 { break }
+}
+wl_display_flush();   // errno != 11 (EAGAIN) => cancel_read, error out
+```
+
+**`finish_wayland(revents)` (`mod.rs:2796`)**
+
+| revents | Action |
+| --- | --- |
+| `POLLERR \| POLLHUP \| POLLNVAL` | `cancel_read`, error |
+| `POLLIN` | `read_events` → `dispatch_pending` → `try_render` |
+| anything else | `cancel_read` |
+
+The descriptor set is built inline in `run` (`mod.rs:1347`),
+`Vec::with_capacity(28)` at `mod.rs:1375`, each source recording an
+`Option<usize>` index so its revents can be found again. In order: the Wayland
+fd, the expiry `TimerFd`, the clock and stats `PacedTimer`s, the backlight
+worker, the audio events fd, the audio worker, the GLib `plan.fds()`, the
+notification IPC sockets, the Hyprland event stream, the Hyprland snapshot
+worker, and the wallpaper / tray / store / services / icon workers, the lock
+child's ready pipe, and the theme directory watch.
+
+`poll` is at `mod.rs:1537`; `EINTR` drops the GLib plan and continues.
+
+**The timeout is the interesting part.** `bounded_timeout(plan.timeout())`
+(`mod.rs:1890`) folds `-1` (infinite) against every soft deadline the runtime
+holds: motion remaining, frame-recovery remaining, toast arrival, departure,
+countdown and opening, centre opening, `prompt_deadline`, `link_wakeup`,
+`lock_wakeup`, theme and wallpaper settle, wallpaper crossfade, seven
+`ServiceRetry::remaining` calls, `timerless_expiry_remaining`, and the two
+`PacedTimer::remaining`s.
+
+Motion is capped to `motion::FRAME` — one frame, not the whole animation. Add a
+new soft deadline and you must add it here, or the loop sleeps through it.
+
+Turn instrumentation: `TURN_PHASES = 5` (`mod.rs:118`), `RENDER_TARGETS`
+(`:125`), and `note_phase` (`:4527`), which subtracts render time from the
+enclosing stretch so the clauses actually sum to the turn.
+
+### Overlay and lock — `src/runtime/overlay/pump.rs`
+
+156 lines, and it owns the whole transaction: `SessionPump::wait(display,
+sources)`. Same shape — dispatch until `prepare_read` succeeds (`pump.rs:64`),
+flush with the EAGAIN exception (`:77`), build `[wayland, timer, ...sources]`,
+blocking `poll(..., -1)` (`:101`), `cancel_read` on **every** early exit
+(`:80`, `:106`, `:117`, `:132`), `read_events` and `dispatch_pending` only on
+`POLLIN`.
+
+`MAX_EXTRA_SOURCES = 11` (`pump.rs:10`), enforced and pinned by a test at
+`pump.rs:139`.
+
+The difference from the resident: deadlines are **armed on the pump's own
+timerfd** rather than passed as a poll timeout. `SessionPump::arm_after(delay)`
+(`pump.rs:47`). The overlay computes the deadline in `event_loop`
+(`session.rs:743`) as the minimum of `input.next_deadline()`,
+`next_icon_theme_check`, a 25 ms background tick, and then
+`bounded_deadline(...)` (`session.rs:215`) — where **a feature may only shorten
+the wait, never lengthen it**. The lock arms at `lock/session.rs:949`.
+
+`SessionPump::across_suspend()` (`pump.rs:38`) uses `CLOCK_BOOTTIME`. The lock
+uses it (`lock/session.rs:367`); overlays use `CLOCK_MONOTONIC`.
+
+### timerfd
+
+`src/platform/timer.rs` is the only module with `timerfd_create`,
+`timerfd_settime` and `poll` FFI (`#[link(name = "c")]`, `timer.rs:46`).
+`CLOCK_MONOTONIC = 1`, `CLOCK_BOOTTIME = 7`.
+
+`src/runtime/paced_timer.rs` wraps it for the resident's recurring cadences.
+Its whole point is that **the cadence survives losing the descriptor**:
+`remaining(now)` returns `None` while a descriptor exists — it wakes the poll
+itself — and `Some(min(work_owed, retry_attempt))` when it does not, which is
+what `bounded_timeout` folds in. `ensure` re-opens under `ServiceRetry` backoff
+and arms it at the moment already recorded (`paced_timer.rs:88`).
+
+---
+
+## Render pacing
+
+One owner for all three runtimes: `src/runtime/overlay/pacing.rs`.
+
+```rust
+can_render(w, h) == dirty && frame_ready && w > 0 && h > 0   // pacing.rs:22
+```
+
+| Transition | Effect |
+| --- | --- |
+| `mark_dirty` | `dirty = true` |
+| `mark_frame_submitted` | `frame_ready = false` |
+| `accept_frame_completion` | `frame_ready = true` |
+| `mark_render_succeeded` | `dirty = false` |
+| `reset` | both back to defaults |
+
+`LayerSurface::can_render()` (`layer_surface.rs:73`) adds `!surface.is_null()
+&& self.configured`.
+
+`prepare_frame` (`layer_surface.rs:181`) is the **single arming point**. It
+returns `FramePrep::Skip` when it cannot render or has no physical size,
+`RendererLost` when `Renderer::new` fails, and otherwise `Ready { width,
+height }` after submitting exactly one `wl_surface.frame` callback and
+recording `frame_submitted_at`.
+
+At most one pending callback is enforced two ways:
+
+- `retire_frame(callback)` (`layer_surface.rs:135`) ignores foreign callbacks.
+- Starvation recovery: `FRAME_STARVATION_THRESHOLD = 150 ms`
+  (`layer_surface.rs:15`); `frame_is_starved` (`:33`) and
+  `frame_recovery_deadline` (`:17`) feed `bounded_timeout`, and
+  `recover_stale_frame` (`:110`) destroys the stuck proxy and restores
+  `frame_ready`. Called on every bar render at `resident/bar.rs:1811`.
+
+Layout stays in **logical** coordinates. `render` converts to physical using
+the active integer output scale, and applies that scale to buffer dimensions,
+primitives, radii, borders and antialias softness *together*. Shaders output
+premultiplied alpha so anti-aliased edges composite without halos.
+
+---
+
+## Workers
+
+### The wake channel
+
+`src/platform/wake.rs` — `WakeChannel` (`wake.rs:37`) is the **only** module
+with `eventfd` FFI. Its module doc records that it replaced nine hand-rolled
+copies.
+
+Three methods, and each is the way it is for a reason:
+
+- `as_raw_fd()` — the loop polls it, borrowed rather than owned.
+- `signal()` — one 8-byte write, takes `&self`, callable from any thread,
+  failure ignored.
+- `drain()` — **one** read, not a loop. Without `EFD_SEMAPHORE` a single read
+  zeroes the accumulated counter.
+
+`new()` takes `CLOEXEC | NONBLOCK` from `platform::descriptor` rather than
+spelling the flags again.
+
+### The shape every worker has
+
+Canonical example, `src/platform/icon_worker.rs`:
+
+```rust
+pub struct IconWorker {
+    jobs:      Option<SyncSender<IconRequest>>,   // bounded, JOB_CAPACITY = 16
+    results:   Option<Receiver<DecodedIcon>>,     // bounded, RESULT_CAPACITY = 8
+    wake:      Arc<WakeChannel>,
+    cancelled: Arc<AtomicBool>,
+    thread:    Option<JoinHandle<()>>,
+}
+```
+
+- Threads are named: `rhyven-icon`, `rhyven-tray`, `rhyven-audio`,
+  `rhyven-system-services`.
+- `submit()` is `try_send` → `Admission::{Accepted, Full, Closed}`
+  (`icon_worker.rs:47`). **It never blocks the loop.**
+- `drain()` calls `wake.drain()` **first**, then `try_recv` to exhaustion
+  (`icon_worker.rs:93`).
+- `shutdown()` drops the job sender, sets `cancelled`, drops the result
+  receiver, joins. `Drop` calls it (`icon_worker.rs:110`).
+
+Two channel shapes: an mpsc `sync_channel` (icon, tray, services) or an
+`Arc<Mutex<Option<T>>>` latest-value slot with `Thread::unpark` (audio). The
+services worker is a hybrid — `SyncSender` in, `Mutex` out.
+
+Twelve files hold a `WakeChannel`: the seven `platform/*_worker.rs`, plus
+`notification_store.rs`, `wallpaper.rs`, `features/controlcenter/worker.rs` and
+`features/traymenu/worker.rs`.
+
+### Generation tags, concretely
+
+The request struct carries a `u64` the **main thread** owns and increments. The
+worker copies it into the result verbatim. The main thread drops any result
+whose tag is not the current one.
+
+- Types: `IconRequest { key, generation }` (`icon_worker.rs:36`),
+  `TraySnapshotRequest/Result { generation, .. }` (`tray_worker.rs:12`),
+  `system_services_worker::{Demand, Result}` (`:11`), and
+  `AudioSnapshotDemand { generation, connection_epoch, intent, request }`
+  (`audio_worker.rs:9`) — three tags, not one.
+- Counters live on the runtime: `backlight_generation`, `tray_generation`,
+  `services_generation`, `audio_generation`, incremented with
+  `wrapping_add(1)` at submission (`resident/bar.rs:727, 963, 1008, 1072,
+  1109`).
+- Discard sites: `resident/bar.rs:814` (backlight), `:1037` (services), `:1188`
+  (audio — checks `generation` **and** `intent`), `:1219` (tray).
+- Icons go through `icon_worker::result_is_current(&request, generation)`
+  (`icon_worker.rs:264`) against `IconCache::{begin_request, complete_request}`
+  (`runtime/icon_cache.rs:93`), which holds a `HashMap<IconBitmapKey, u64>` of
+  in-flight generations.
+
+**If you add a worker, add its tag.** A result that arrives after the question
+changed is not a late answer, it is a wrong one.
+
+---
+
+## FFI
+
+### `#[link]` blocks
+
+27 of them, in 11 files. Each is a bare `#[link(name = "...")] unsafe extern
+"C" { ... }`, one per library, grouped at the top of the module.
+
+| Library | Owner |
+| --- | --- |
+| `wayland-client` | `platform/wayland.rs:160` |
+| `EGL`, `wayland-egl`, `GLESv2` | `render.rs:78, 114, 121` |
+| `pangocairo-1.0`, `pango-1.0` | `platform/font.rs:231, 234` |
+| `cairo` | `platform/cairo.rs:29` |
+| `xkbcommon` | `platform/xkb.rs:82` |
+| `pam` | `platform/pam.rs:149` |
+| `c` (timerfd, poll) | `platform/timer.rs:46` |
+| `wireplumber-0.5` | `platform/wireplumber.rs:103` |
+| `png16`, `rsvg-2`, `turbojpeg`, `webp` | `platform/icon/decode.rs:66, 94, 109, 140` |
+| `gio-2.0` | `platform/gio.rs:14` |
+| `glib-2.0`, `gobject-2.0` | see [Known gaps](#known-gaps) — no single owner |
+
+A further 25 files declare `unsafe extern "C"` **without** `#[link]`, relying
+on libc or transitive linkage: `wake.rs`, `descriptor.rs`, `gvariant.rs`,
+`system_bus.rs`, `local_time.rs`, `process.rs`, `secure_dir.rs`,
+`directory_watch.rs`, `clipboard.rs`, `control.rs`, `glib_context.rs`,
+`notification_ipc.rs`, `hyprland_ipc.rs`, `screenshot.rs`, `secret_agent.rs`,
+`tray_watcher.rs`, `wifi.rs`, `audio.rs`, `bluetooth_agent.rs`,
+`features/notifications/dbus.rs`, and `runtime/lock/guard.rs` (`flock`, plus a
+nested `fork`/`waitpid`/`kill`/`pause`/`_exit` block at `guard.rs:329`). The
+`runtime/*` occurrences are almost entirely callback definitions, not imports.
+
+### SAFETY comments
+
+642 `// SAFETY:` lines, 64 `/// # Safety` sections. The convention actually in
+use:
+
+- `// SAFETY:` sits immediately above the `unsafe { ... }` expression, on the
+  same statement, and states **the invariant that makes the call sound** — not
+  what the call does.
+
+  ```rust
+  // SAFETY: timerfd_create has no pointer arguments and returns an owned
+  // descriptor.                                              (timer.rs:80)
+
+  // SAFETY: 'counter' is eight initialized bytes, and the descriptor is this
+  // channel's own nonblocking eventfd, which is open for as long as '&self'
+  // is.                                                       (wake.rs:88)
+  ```
+
+- `/// # Safety` goes on `pub(crate) unsafe fn` declarations and states the
+  **caller's** obligation (`layer_surface.rs:88, 107, 119, 144, 179`;
+  `pump.rs:55`).
+- Where one `prepare_read` transaction has several exits, **each `cancel_read`
+  gets its own SAFETY line** (`pump.rs:76, 79, 105, 116, 131`).
+- C strings use the `c"..."` literal form throughout.
+- `wake.rs:31` is worth reading as the model: it argues that *owning* the
+  descriptor is what makes the unsafe blocks provable rather than merely
+  asserted.
+
+### Rules that are not negotiable
+
+- Never panic or `expect` in an `extern "C"` callback. Mark the app unavailable
+  or stop cleanly.
+- Close every descriptor a Wayland protocol transfers, `wl_keyboard.keymap`
+  included.
+- Verify hand-maintained opcodes, signatures and interface versions against the
+  upstream protocol XML before changing them. Where the XML is vendored under
+  `protocols/`, a test does this and **fails rather than skips**.
+- Bind globals at `min(advertised, supported)`, handle
+  `wl_registry.global_remove`, and destroy dependent proxies only after
+  removal.
+- One role per `wl_surface`, for its whole lifetime.
+- Configure layer-surface properties before the initial null-buffer commit, and
+  never attach a buffer before the first `configure` is acknowledged.
+
+---
+
+## Adding a bar module
+
+The single most useful trace in this document. The bar splits four ways:
+`model.rs` is value types, `modules/*.rs` is pure presentation policy,
+`layout.rs` is placement that knows nothing about meaning, and `config.rs` is
+names and arrangement.
+
+### 1. `src/features/bar/model.rs`
+
+- Add a variant to `enum ModuleId` (`model.rs:71`). All are unit except
+  `Tray(usize)`, which carries a runtime-assigned handle.
+- Add it to `ModuleId::is_control()` (`model.rs:120`). This is a `!matches!`
+  list of the *readings*. **Omitting it makes your module a control** — hover
+  highlight, pointer cursor, press dispatch.
+- Optionally `starts_island(id)` (`model.rs:205`, currently `Date | Clock`) to
+  open its own plate by default, and `floats_free(id)` (`model.rs:226`,
+  currently `Tray(_) | PowerProfile | ControlCenter`) to have nothing drawn
+  under it. Both are only defaults — a file's `bare` list or bracket groups
+  override them.
+
+Constructors: `ModuleContent::glyph(id, glyph, tint)` (`model.rs:278`),
+`::valued(id, glyph, value, tint)` (`:295`), `::workspaces(pills)` (`:318`),
+plus `.with_badge(bool)` and `.with_bitmap_slot()`. `ModuleTint` has seven
+variants: `Normal | Muted | Warning | Danger | Accent | Engaged | Calm`.
+
+### 2. `src/features/bar/modules/<name>.rs`
+
+One pure function taking its reading as an argument. The whole of
+`modules/clock.rs`:
+
+```rust
+const GLYPH_CLOCK: &str = "\u{f1442}";
+
+pub(crate) fn clock(formatted: &str) -> ModuleContent {
+    ModuleContent::valued(ModuleId::Clock, GLYPH_CLOCK, formatted, ModuleTint::Normal)
+}
+```
+
+Modules sharing a rule share a file: `load.rs` holds `processor` and `ram`,
+`audio.rs` holds `sound` and `microphone`. Shared helper:
+`modules::ramp_glyph(&[&str; 9], percentage)` (`modules/mod.rs:47`).
+
+### 3. `src/features/bar/modules/mod.rs`
+
+Add `mod <name>;` (alphabetical, lines 14–28) and `pub(crate) use
+<name>::<fn>;` (lines 30–44).
+
+### 4. `src/features/bar/config.rs`
+
+- Add `("your-name", Self::Fixed(ModuleId::Yours))` to `Slot::NAMES`
+  (`config.rs:40`). **The array length is in the type** — `const NAMES:
+  [(&'static str, Self); 18]` — so bump the 18.
+- Add the arm to `Slot::holds()` (`config.rs:72`), an exhaustive `matches!` of
+  `(wanted, id)` pairs. **Without it the name parses but `arrange` never picks
+  your module out of the pool, and it silently never appears.** This is the
+  step that bites.
+
+`parse` and `arrange` need no change. `MAX_BYTES = 4096`, `MAX_ENTRIES = 64`.
+
+### 5. `src/features/bar/layout.rs` — only if the shape is unusual
+
+| Function | Line | What it decides |
+| --- | --- | --- |
+| `glyph_slot_width` | 1165 | `TRAY_ICON_SIZE` for bitmap slots, `FLANK_SLOT_WIDTH` for `ControlCenter \| PowerProfile \| WindowTitle`, else `MODULE_GLYPH_WIDTH` |
+| `glyph_size` | 1183 | `FLANK_GLYPH_SIZE` vs `LABEL_SIZE` |
+| `reading_width` | 1198 | Measured width when present, else a char-count bootstrap |
+| `Spacing::gap_between` | 1206 | Tray-to-tray pairs get half spacing |
+| `Spacing::module_width_within` | 1238 | The width-constrained path; only `Workspaces` shrinks today |
+| `breaks_run` / `module_islands` | 971 / 1018 | Where plates open |
+| `tint_color` | 1284 | The one `ModuleTint` → `Color` map; already exhaustive |
+
+Paint is `draw_module` (`layout.rs:1062`), called from `BarLayout::scene`
+(`:759`), which emits shapes, text, and `bitmap_slots: Vec<(ModuleId, Rect)>`
+for host-filled images.
+
+Hit-testing is `hit` (`:888`) → `BarIntent`, `hover` (`:901`) → `BarZone`,
+`module_at` (`:915`), `module_geometry_at` (`:925`). These walk the same placed
+rows the paint does, so an ordinary module needs nothing here.
+
+### 6. `src/runtime/resident/bar.rs` — data and behaviour
+
+- Push into the pool in `bar_modules(workspaces)` (`resident/bar.rs:1880`).
+  Pool order does not matter — `arrange` picks by slot. Use
+  `pool.extend(option.map(bar_modules::yours))` when the hardware may be
+  absent: **absence means no module, not a dashed one.**
+- If the reading needs sampling, gate it in `advance_stats`
+  (`resident/bar.rs:680`) behind `self.bar_config.shows(ModuleId::Yours)`. A
+  gated sampler is skipped whole, previous-sample state included.
+- If it is a control, add arms to `press_bar_module` (`:1489` — the match is
+  exhaustive, so the compiler will find you), the secondary press (`:1252`),
+  and scroll routing (`:1343`).
+- Readings with `width: None` are shaped once by `measure_bar_values`
+  (`:1976`), cached in `bar_value_widths: HashMap<(String, FontWeight), f32>`
+  (`resident/mod.rs:692`) and stamped back onto `ModuleReading.width` at
+  `:1945`, so render, press and hover all budget identically.
+
+Render entry is `render_bar(index)` (`:2066`) → `bar_layout` (`:2052`),
+`bar_colors` (`:2063`), `recover_stale_frame`, `prepare_frame`, then
+`layout.scene(...)` (`:2115`).
+
+### 7. Docs and tests
+
+- [USAGE.md](USAGE.md#the-eighteen-modules) and the README both list the module
+  names. AGENTS.md's "Current scope" describes the file grammar.
+- Tests you will trip:
+  `features/bar/model.rs::readings_are_not_controls_and_everything_else_is`
+  (`model.rs:378` — two exhaustive arrays), and the `config.rs` tests around
+  `Slot::NAMES`.
+
+**Minimum files touched:** `model.rs`, `modules/<new>.rs`, `modules/mod.rs`,
+`config.rs`, `runtime/resident/bar.rs`, plus the docs. Add `layout.rs` only if
+the shape is unusual.
+
+---
+
+## Testing
+
+**Everything is an inline `#[cfg(test)] mod tests`.** There is no `tests/`
+directory and no integration-test target. `examples/wayland_input_injector.rs`
+(1,101 lines) is the only Rust outside `src/`.
+
+```
+2,244  #[test] in src/
+  1,116  features/
+    610  platform/
+    377  runtime/
+     76  shared/
+     27  render.rs
+     23  theme/
+     15  cli.rs
+```
+
+158 files carry a `mod tests`. There is exactly one `#[should_panic]`, and it
+is load-bearing — see below.
+
+### The seams worth knowing
+
+**1. Protocol XML against the hand-written tables** — `platform/wayland.rs`.
+The XML is `include_str!`ed from `protocols/`, so the check runs everywhere
+rather than only where wayland-protocols happens to be installed.
+
+- `metadata_messages(&wl_interface)` (`:1702`) reads the C `wl_message` arrays
+  into `(name, signature)` pairs; `protocol_messages(XML, interface)` parses
+  the XML. The comparison is the **ordered list**, because opcodes are
+  positions.
+- `session_lock_protocol_metadata_matches_the_vendored_xml` (`:1734`) — three
+  interfaces, asserting name, `version == 1`, and full message lists.
+- `session_lock_wrappers_send_the_opcodes_the_tables_name` (`:1761`) — indexes
+  the tables *by the constants the wrappers marshal*.
+- `idle_notify_*` equivalents at `:1806` and `:1826` (`version == 2`).
+- `an_interface_missing_from_the_vendored_xml_fails_the_check` (`:1861`) — the
+  one `#[should_panic]`, guarding against a silently-empty comparison. Do not
+  delete it.
+- Argument-order tests at `:1868`, `:1850`, `:1888`.
+
+`grep -l '_OPCODE'` returns `wayland.rs` alone, and it should stay that way.
+
+**2. Deterministic time** — no injected clock trait. `ResidentRuntime::now()`
+is `self.started.elapsed()` (`resident/mod.rs:5301`) over a `started: Instant`
+field, and tests rewind it directly:
+
+```rust
+runtime.started = Instant::now() - motion::SHORT * 4;      // mod.rs:9523
+runtime.hypr_retry_at = Instant::now() - Duration::from_millis(1);
+```
+
+Wall clock is pinned by `const TEST_WALL_CLOCK: u64 = 1_700_000_000`
+(`mod.rs:8736`). Pure timing policy is tested with plain `Duration` arithmetic
+and no clock at all — see `paced_timer.rs`, `layer_surface.rs`,
+`lock/clock.rs::until_next_minute`, `input_timing.rs`.
+
+**3. Synthetic proxies** — `ResidentRuntime.synthetic_proxies: bool`
+(`mod.rs:1010`) behind `uses_synthetic_proxies()`, which is `#[cfg(test)]`
+returning the field and `#[cfg(not(test))]` returning a constant `false`
+(`mod.rs:5305`). Surfaces are built from `NonNull::dangling()`
+(`synthetic_toast_surface()`, `:8742`), and every `destroy` /
+`cancel_pending_frame` / `recover_stale_frame` takes a `synthetic: bool` that
+skips the `proxy_destroy`. Effects that would reach the compositor are diverted
+into vectors like `bar_buffer_scale_requests` (`resident/bar.rs:1787`).
+
+**4. Machine-write recording** — `platform/machine_writes.rs`, declared
+`#[cfg(test)]` at `platform/mod.rs:28`. A `thread_local! RefCell<Vec<String>>`
+with `record(line)` and `taken()`. Under `cfg(test)` every mutating shell-out
+(`pactl`, `brightnessctl`, `nmcli`) records the line it *would* have run
+instead of running it. Reads stay real. Per-thread is per-test, since the
+harness gives each `#[test]` its own thread.
+
+**5. The wake probe** — `platform::wake::probe::{is_woken, woken_within}`
+(`wake.rs:117`), `#[cfg(test)]`. It exists because `drain()` clears the wake
+*and* takes the result in one call, so asserting only on the result passes
+against a worker that never signals.
+
+**6. Injectable readers** — narrow, caller-owned closures at exactly the
+volatile boundaries, and nowhere else:
+`AudioSnapshotWorker::with_reader(Box<dyn Fn(AudioSnapshotDemand) ->
+AudioState + Send>)` (`audio_worker.rs:84`),
+`BacklightSnapshotWorker::with_test_executor` (`backlight_worker.rs:62`),
+`HyprlandSnapshotWorker::with_test_requester`
+(`hyprland_snapshot_worker.rs:135`), `TrayWorker`'s `SnapshotReader`
+(`tray_worker.rs:31`), `process::output_until_with_reader` (`process.rs:359`).
+
+**7. Live smoke** — `smoke.sh` (261 lines) runs bounded scenarios against a
+real compositor that unit tests cannot reach: a bus name already held, an
+unwritable state directory, output hotplug via `hyprctl output create`. It
+deliberately does **not** compare pixels.
+
+### What to write
+
+Add focused unit tests for pure UI and layout behaviour — that is what the
+functional core is for. Add nested-compositor tests before relying on hotplug,
+global-removal, or scaling behaviour in a release.
+
+---
+
+## Scripts and probes
+
+None of `scripts/` is wired into the build.
+
+| Script | Lines | |
+| --- | --- | --- |
+| `control-centre-sweep.sh` | 3,817 | Drives the whole control centre on a real screen, screenshots every step, and asserts on pixels and palette rather than frame-diffing |
+| `resource-sweep.sh` | 675 | Per-surface cost measurement |
+| `sample-proc.py` | 135 | Samples `/proc` accounting at a cadence; shared by both sweeps |
+| `step-cost.py` | 135 | Slices a sampler CSV by a sweep's timeline TSV |
+| `sweep-probe.py` | 682 | Decodes `grim` frames and reads the resolved theme, so a sweep can assert instead of diff |
+
+Runtime probes:
+
+- `RHYVEN_LOG_LEVEL=debug` raises the log level.
+- `RHYVEN_TIMING_IMAGE=<path>` makes the icon decoder emit bounded timing
+  records for that image to stderr — event names, counts, microsecond
+  durations, never image content.
+- `RHYVEN_WALLPAPERS_DIR`, `RHYVEN_DIRECTORY` override discovery roots.
+- `RHYVEN_BMP_CORPUS`, `RHYVEN_LINK_SAMPLE`, and the `RHYVEN_TEST_*` variables
+  are test fixtures.
+
+---
+
+## Known gaps
+
+Honest ones, current as of this writing. Each is a real hole, not a style
+preference.
+
+**1. Two protocols are hand-written with no XML to check them against.**
+`protocols/` vendors only `ext-idle-notify-v1.xml` and
+`ext-session-lock-v1.xml`. `zwlr-layer-shell-v1` and `hyprland-focus-grab-v1`
+tables are covered only by argument-order tests
+(`wayland.rs:1888`) — not by a comparison against upstream. The layer shell is
+what every surface in this shell is built on, so this is the widest gap in the
+tree. Vendoring its XML and extending `metadata_messages` would close it.
+
+**2. GLib, GObject and GIO have no single owner.** `gobject-2.0` is `#[link]`ed
+from five files (`settings.rs`, `font.rs`, `wireplumber.rs`,
+`icon/decode.rs`, `gio.rs`), `glib-2.0` from four, `gio-2.0` from two.
+AGENTS.md names an owner for wayland, font, cairo, xkb, pam, descriptor, timer,
+wake, gvariant and logind, and assigns none for these. The code reflects that
+gap rather than violating a rule — but it is the one C boundary here without
+the ownership the others have.
+
+**3. AGENTS.md contradicts itself about Fontconfig and FreeType.** The
+module-boundaries bullet says `font.rs` "is the only module that knows
+Fontconfig/FreeType/Pango/PangoCairo". There is no Fontconfig or FreeType
+symbol anywhere in this tree — no `#[link]`, no `Fc*`, no `FT_*`. The
+constraints paragraph at the top of AGENTS.md already says so ("Fontconfig and
+FreeType are named nowhere in this tree") and is the accurate one. The bullet
+should be corrected.
+
+**4. `render.rs` is a C boundary that the boundary list does not name.** It is
+the only file with `#[link]` blocks for `EGL`, `wayland-egl` and `GLESv2`, and
+it appears in AGENTS.md only under "Render contract", not under "Module
+boundaries" where the other ABI owners are listed.
+
+**5. `src/platform/icon/png_rows.c` is not mentioned in AGENTS.md.** One C file
+is compiled into this crate and linked statically by `build.rs`, and the
+constraints section does not say so.
+
+**6. The lock screen has never run against a live compositor.** Its Wayland
+lifecycle is covered only by unit tests over pure decisions. `smoke.sh` does
+not cover it.
