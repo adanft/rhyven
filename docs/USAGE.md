@@ -140,18 +140,19 @@ end)
 ```
 
 Everything else is a short-lived process, one per invocation, that exits when
-dismissed. Bind those to keys:
+dismissed. Five of them have no other way in and are worth a key:
 
 ```lua
-hl.bind("SUPER + SPACE", hl.dsp.exec_cmd("rhyven launcher"))
-hl.bind("SUPER + L", hl.dsp.exec_cmd("rhyven lock"))
-hl.bind("SUPER + N", hl.dsp.exec_cmd("rhyven notifications"))
-hl.bind("SUPER + SHIFT + S", hl.dsp.exec_cmd("rhyven screenshot"))
+hl.bind("SUPER + D", hl.dsp.exec_cmd("rhyven launcher"))
+hl.bind("SUPER + B", hl.dsp.exec_cmd("rhyven wallpaper"))
+hl.bind("SUPER + T", hl.dsp.exec_cmd("rhyven theme"))
+hl.bind("Print", hl.dsp.exec_cmd("rhyven screenshot"))
+hl.bind("SUPER + X", hl.dsp.exec_cmd("rhyven powermenu"))
 ```
 
-**The first time you run the lock, keep a TTY reachable.** Its Wayland
-lifecycle is covered by unit tests over pure decisions, not yet by a live
-compositor.
+The rest need no binding. The control centre, the notification centre and tray
+menus open from the bar, and the lock screen arrives on its own — every one of
+them still has a command, listed below, if you want a key for it anyway.
 
 ---
 

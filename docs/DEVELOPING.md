@@ -671,15 +671,18 @@ directory and no integration-test target. `examples/wayland_input_injector.rs`
 (1,101 lines) is the only Rust outside `src/`.
 
 ```
-2,244  #[test] in src/
+2,246  #[test] in src/          # rg -o '#\[test\]' src --no-filename | wc -l
   1,116  features/
-    610  platform/
+    612  platform/
     377  runtime/
      76  shared/
      27  render.rs
      23  theme/
      15  cli.rs
 ```
+
+Those numbers are a sense of scale, not a contract — they are stale the moment
+somebody adds a test. The command beside them is the part worth keeping.
 
 158 files carry a `mod tests`. There is exactly one `#[should_panic]`, and it
 is load-bearing — see below.
@@ -825,6 +828,10 @@ boundaries" where the other ABI owners are listed.
 is compiled into this crate and linked statically by `build.rs`, and the
 constraints section does not say so.
 
-**6. The lock screen has never run against a live compositor.** Its Wayland
-lifecycle is covered only by unit tests over pure decisions. `smoke.sh` does
-not cover it.
+**6. Nothing automated exercises the lock's Wayland lifecycle.** Its decisions
+are covered by unit tests over pure functions, and it has been run by hand
+against a live compositor — but `smoke.sh` does not touch it, so a regression
+in how it maps its surfaces would reach a release. This is the gap worth
+closing first, because `ext-session-lock-v1` forbids a compositor from
+unlocking when its client dies: a lock that fails to map is a session locked
+with nothing left to unlock it.

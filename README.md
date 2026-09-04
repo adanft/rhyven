@@ -44,11 +44,6 @@ is developed and used on. It may well run elsewhere — nothing in it is
 Arch-specific — but nobody has checked, and this README will not claim it until
 somebody has.
 
-> **The lock screen has not yet been exercised against a live compositor.**
-> Every claim here is backed by the source and by 2,244 tests, and the lock's
-> Wayland lifecycle is covered only by unit tests over its pure decisions. Keep
-> a TTY reachable the first time you run it.
-
 ---
 
 ## Requirements
@@ -65,39 +60,21 @@ sudo pacman -S hyprland wayland libglvnd pango cairo libxkbcommon glib2 \
                pipewire wireplumber grim slurp wl-clipboard
 ```
 
-What that pulls in, in case you already have some of it:
+Two package names do not match what they provide, if you are checking what you
+already have or packaging this elsewhere: EGL and GLESv2 come from `libglvnd`,
+and `glib2` covers all three of GLib, GIO and GObject.
 
-| | |
-| --- | --- |
-| `hyprland` | The compositor |
-| `wayland libglvnd pango cairo libxkbcommon glib2 librsvg libpng libjpeg-turbo libwebp libwireplumber pam` | The libraries Rhyven links against. `libglvnd` is what provides EGL and GLESv2; `glib2` provides all three of GLib, GIO and GObject |
-| `pipewire wireplumber` | What the volume controls talk to |
-| `grim slurp wl-clipboard` | Used only by screenshots |
-
-**Optional at runtime.** Each of these degrades exactly one feature and nothing
-else — a missing one is never a startup failure:
-
-| Missing | Cost |
-| --- | --- |
-| `wp_viewporter`, `wp_fractional_scale_v1` | Overlays fall back to integer scaling |
-| `wl_data_device_manager` | No copy/paste in text fields |
-| `ext_idle_notifier_v1` | No idle locking |
-| `hyprland_focus_grab_manager_v1` | Overlays lose the focus grab |
-| logind | Every lock trigger except `rhyven lock` itself |
+Every optional protocol degrades exactly one feature and nothing else — a
+missing one is never a startup failure. The full list is in
+[docs/USAGE.md](docs/USAGE.md#requirements).
 
 ---
 
 ## Install
 
-There is no prebuilt package yet — a binary release is planned, and when it
-arrives this section becomes one download. Until then Rhyven is built from
-source, which needs a toolchain:
-
-```sh
-sudo pacman -S rust gcc binutils pkgconf
-```
-
-Then:
+A binary release is planned, and when it arrives this section is one download.
+Until then Rhyven is compiled on the machine that runs it, so start with
+[Building it yourself](#building-it-yourself) for the toolchain, then:
 
 ```sh
 git clone https://github.com/adanft/rhyven.git
@@ -130,8 +107,14 @@ costs you a log line rather than a locked-out session.
 
 ## Building it yourself
 
-`install.sh` already does this for you. This section is for building without
-installing, or for working on the source.
+Compiling needs a toolchain on top of the libraries above:
+
+```sh
+sudo pacman -S rust gcc binutils pkgconf
+```
+
+`./install.sh` does the rest. To build without installing, or to run a change
+before it goes anywhere:
 
 ```sh
 cargo build --release        # the binary lands in target/release/rhyven
@@ -178,22 +161,24 @@ hl.on("hyprland.start", function()
 end)
 ```
 
-Then bind the things you open deliberately:
+Then bind the five things nothing else opens for you:
 
 ```lua
 local main_mod = "SUPER"
+local rhyven = "rhyven"
 
-hl.bind(main_mod .. " + SPACE",     hl.dsp.exec_cmd("rhyven launcher"))
-hl.bind(main_mod .. " + L",         hl.dsp.exec_cmd("rhyven lock"))
-hl.bind(main_mod .. " + N",         hl.dsp.exec_cmd("rhyven notifications"))
-hl.bind(main_mod .. " + C",         hl.dsp.exec_cmd("rhyven controlcenter"))
-hl.bind(main_mod .. " + W",         hl.dsp.exec_cmd("rhyven wallpaper"))
-hl.bind(main_mod .. " + T",         hl.dsp.exec_cmd("rhyven theme"))
-hl.bind(main_mod .. " + SHIFT + S", hl.dsp.exec_cmd("rhyven screenshot"))
-hl.bind(main_mod .. " + SHIFT + E", hl.dsp.exec_cmd("rhyven powermenu"))
+hl.bind(main_mod .. " + D", hl.dsp.exec_cmd(rhyven .. " launcher"))
+hl.bind(main_mod .. " + B", hl.dsp.exec_cmd(rhyven .. " wallpaper"))
+hl.bind(main_mod .. " + T", hl.dsp.exec_cmd(rhyven .. " theme"))
+hl.bind(main_mod .. " + X", hl.dsp.exec_cmd(rhyven .. " powermenu"))
+hl.bind("Print",            hl.dsp.exec_cmd(rhyven .. " screenshot"))
 ```
 
-Each of those is a **toggle**: running one while it is already open dismisses
+Nothing else is needed. The control centre, the notification centre and tray
+menus are a press away on the bar, and the lock screen arrives on its own — on
+idle, before suspend, and whenever anything asks logind to lock the session.
+
+Each of the five is a **toggle**: running it while it is already open dismisses
 it, because there is one control slot per command.
 
 ### Sharing the theme with Hyprland
@@ -254,125 +239,28 @@ nothing of your own in it.
 
 ## Features
 
-Every command below can be bound in `hyprland.lua` exactly as shown.
+| | How it opens |
+| --- | --- |
+| **Status bar** | Always on. Three lanes, 18 modules, one bar per output |
+| **Notification server** | Toasts arrive on their own; the centre opens from the bar's bell |
+| **Control centre** | The bar — `control-center`, or `wifi` / `bluetooth` / `sound` / `microphone` / `backlight` straight onto their own card |
+| **Tray** | The bar. A StatusNotifier watcher and host, plus a BlueZ pairing agent |
+| **Lock screen** | On its own: idle, before suspend, or any logind lock request |
+| **Application launcher** | `rhyven launcher` |
+| **Screenshots** | `rhyven screenshot` |
+| **Wallpaper gallery** | `rhyven wallpaper` |
+| **Power menu** | `rhyven powermenu` |
+| **Themes** | `rhyven theme`, or the chooser |
 
-### Status bar
+Two things are worth knowing before the manual. On the bar, **left press opens
+the place a thing is adjusted and right press acts in place** — right-pressing
+`sound` mutes it rather than raising a panel, and the wheel moves the level.
+And the lock screen forks its password checker **before** this process connects
+to Wayland, so the process that draws never loads a PAM module.
 
-Always on, one bar per output, part of the resident service. Three lanes and 18
-named modules: `processor`, `ram`, `temperature`, `throughput`, `wifi`,
-`bluetooth`, `sound`, `microphone`, `backlight`, `battery`, `clock`, `date`,
-`workspaces`, `window-title`, `notifications`, `tray`, `control-center`,
-`power-profile`.
+[docs/USAGE.md](docs/USAGE.md) documents all of it — every module, every key,
+every configuration measure, and what to check when something is missing.
 
-The two mouse buttons mean different things, consistently:
-
-- **Left press — open the place this is adjusted.** `wifi`, `bluetooth`,
-  `sound`, `microphone` and `backlight` open the control centre *on their own
-  card*. `notifications` opens the notification centre. `power-profile` steps to
-  the next profile in place, because a three-state switch opens nothing.
-  Readings like `processor` or `date` do nothing — they are facts, not settings.
-- **Right press — act here, without raising a panel.** Mute output, mute input,
-  flip the Wi-Fi radio, flip the Bluetooth radio, toggle do-not-disturb.
-- **Wheel** over `sound`, `microphone` or `backlight` moves that level one step
-  per notch.
-
-### Notifications
-
-```lua
-hl.bind("SUPER + N", hl.dsp.exec_cmd("rhyven notifications"))
-```
-
-A freedesktop `org.freedesktop.Notifications` server in the resident service:
-toasts on every monitor with expansion and departure animation, a notification
-centre, do-not-disturb, body markup with link extraction, and actions. History
-is bounded and persists across restarts.
-
-A toast's expiry does not start until it is actually shown, and any hover pauses
-the countdown — not just a hover on its buttons. Inline reply is not
-implemented, and `GetCapabilities` advertises only what works end to end.
-
-### Application launcher
-
-```lua
-hl.bind("SUPER + SPACE", hl.dsp.exec_cmd("rhyven launcher"))
-```
-
-Over XDG desktop entries, with icon-theme tiles. Escape or an outside click
-dismisses it.
-
-### Control centre
-
-```lua
-hl.bind("SUPER + C", hl.dsp.exec_cmd("rhyven controlcenter"))
-hl.bind("SUPER + C", hl.dsp.exec_cmd("rhyven controlcenter 900 wifi"))  -- centred at x=900, on one card
-```
-
-Output and input volume with per-application streams, device switching,
-brightness, Wi-Fi with PSK *and* enterprise secret prompts, wired profiles, and
-Bluetooth. The optional second argument is one of `sound`, `microphone`, `wifi`,
-`ethernet`, `bluetooth`, `brightness`, and opens the panel compact on that card.
-
-### Lock screen
-
-```lua
-hl.bind("SUPER + L", hl.dsp.exec_cmd("rhyven lock"))
-```
-
-Built on `ext-session-lock-v1`: one surface per output, the wallpaper under a
-scrim, the clock with its locale's long date, the keyboard layout, and a
-password field. One password between every screen.
-
-Authentication runs in a child process forked **before** this process connects
-to Wayland, so the process that draws never runs a PAM module. The password
-lives in one locked, undumpable page that is zeroed by hand, and never in a
-`String`.
-
-Four things can ask for it: this command, `loginctl lock-session` (which is what
-the power menu runs), the machine going to sleep, and the seat going quiet.
-A `Unlock` request from logind is deliberately ignored — the only thing that
-opens this lock screen is the password.
-
-### Screenshots
-
-```lua
-hl.bind("SUPER + SHIFT + S", hl.dsp.exec_cmd("rhyven screenshot"))
-```
-
-Area, window, monitor or everything, with delay and cursor options.
-
-### Wallpaper
-
-```lua
-hl.bind("SUPER + W", hl.dsp.exec_cmd("rhyven wallpaper"))
-```
-
-A gallery over `~/Wallpapers`. The resident service paints the selection, and
-the lock screen uses the same image under its scrim.
-
-### Themes
-
-```sh
-rhyven theme          # the chooser
-rhyven theme list     # keys, one per line
-rhyven theme rose-pine
-```
-
-Thirteen palettes ship built in: `catppuccin`, `rose-pine`, `ayu-dark`, `aura`,
-`hack-the-box`, `aurora-x`, `palenight`, `one-dark`, `kanagawa-wave`,
-`kanagawa-dragon`, `catppuccin-latte`, `atom-one-light`, `kanagawa-lotus`.
-Selecting one also rewrites the Hyprland variable file described above.
-
-### Power menu and tray
-
-```lua
-hl.bind("SUPER + SHIFT + E", hl.dsp.exec_cmd("rhyven powermenu"))
-```
-
-Session and power actions. The tray is a StatusNotifier watcher and host in the
-resident service — tray items get their own menus, and a BlueZ pairing agent
-answers a device asking to be trusted.
-
----
 
 ## Configuration
 
@@ -479,23 +367,16 @@ especially useful — right now "it works on Arch" is the whole of what is known
 Rhyven reimplements everything in its own architecture and distributes no
 third-party code.
 
-**Inspiration**
+**Shell Inspiration**
 
-- **[Noctalia](https://github.com/noctalia-dev/noctalia)** (MIT) — the largest
-  influence by far.
-- **[DankMaterialShell](https://github.com/AvengeMedia/DankMaterialShell)** — a
-  Quickshell and Go desktop shell for Wayland compositors.
-- **[myrk](https://github.com/adanft/myrk)** — the author's own Quickshell
-  shell, where several of these ideas were tried first.
+- **[Noctalia](https://github.com/noctalia-dev/noctalia)**
+- **[DankMaterialShell](https://github.com/AvengeMedia/DankMaterialShell)**
+- **[myrk](https://github.com/adanft/myrk)**
 
-**Lock screen**
+**Lock screen Inspiration**
 
-- **[swaylock](https://github.com/swaywm/swaylock)** — the screen locker for
-  wlroots compositors. It forks its password checker before connecting to
-  anything and keeps it on two pipes, so the process that draws never loads a
-  PAM module.
-
-Individual borrowings are attributed at each site in the source.
+- **[swaylock](https://github.com/swaywm/swaylock)**
+- **[hyprlock](https://github.com/hyprwm/hyprlock)**
 
 ---
 
