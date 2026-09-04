@@ -126,9 +126,11 @@ fn autolink(text: &str, seams: &[usize], links: &mut Vec<BodyLink>) {
             index = end;
             continue;
         }
-        if let Some(link) = BodyLink::new(text, start..end, text[start..end].to_owned()) {
-            links.push(link);
-        }
+        // Through the same gate an anchor goes through, bound included. A bare address pushed
+        // straight onto the list could carry a body past the store's limit, and the store
+        // refused the whole record for it — seventeen links in one chat message was a history
+        // that stopped being written for the rest of the session.
+        push_link(links, text, start..end, text[start..end].to_owned());
         index = end;
     }
 }
@@ -661,6 +663,17 @@ mod tests {
 
         let many: String = (0..MAX_LINKS + 5)
             .map(|index| format!("<a href='https://example.com/{index}'>l</a>"))
+            .collect();
+
+        assert_eq!(links(&many).len(), MAX_LINKS);
+    }
+
+    #[test]
+    fn bare_addresses_are_bounded_the_same_as_anchors() {
+        // Found by a chat message carrying seventeen links: anchors were capped and addresses
+        // were not, and the store refused the record for it — which stopped every save after.
+        let many: String = (0..MAX_LINKS + 5)
+            .map(|index| format!("https://example.com/{index} "))
             .collect();
 
         assert_eq!(links(&many).len(), MAX_LINKS);

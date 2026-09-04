@@ -546,13 +546,14 @@ impl NotificationStoreWorker {
         self.parker.unpark();
         SaveAdmission::Accepted
     }
+    /// Takes the latest result, if the worker has produced one.
+    ///
+    /// An error result does not disable the worker: it is still running and will take the next
+    /// request. Whether and when to offer one again is the caller's decision, made with a
+    /// backoff this side knows nothing about.
     pub(crate) fn drain(&mut self) -> Option<SaveResult> {
         self.wake.drain();
-        let result = self.results.try_lock().ok().and_then(|mut s| s.take());
-        if result.as_ref().is_some_and(|r| r.error.is_some()) {
-            self.disabled = true;
-        }
-        result
+        self.results.try_lock().ok().and_then(|mut s| s.take())
     }
     pub(crate) fn shutdown_with_latest(
         &mut self,
@@ -622,14 +623,18 @@ fn run_store_worker(
                     error: Some(error),
                 },
             };
-            let terminal = result.error.is_some();
+            // A failed save is reported and the worker stays. It used to leave on the first
+            // error, on the reasoning that a store which refused once would refuse again — and
+            // for a record the validator rejects that was true. But the validator is fed by the
+            // same bounds the sanitizer keeps, and every other failure here is the disk: a
+            // volume that filled once, a transient `EIO`, a directory that could not be synced
+            // this second. Leaving on those made a full disk the end of history for the session,
+            // and nothing offered it again after the space came back. The runtime owns the retry
+            // and its backoff; this thread only has to still be here when it comes.
             if let Ok(mut s) = results.lock() {
                 *s = Some(result);
             }
             wake.signal();
-            if terminal {
-                break;
-            }
             continue;
         }
         if stop.load(Ordering::Acquire) {
@@ -1242,31 +1247,40 @@ mod tests {
     }
 
     #[test]
-    fn store_worker_failure_is_terminal_and_reported_once() {
+    fn store_worker_failure_is_reported_and_the_worker_stays() {
+        // A failed save used to end the worker: the thread left, `drain` marked the worker
+        // disabled, and nothing was ever offered again. A disk that filled once was the end of
+        // history for the session. Now the failure is reported and the worker is still there for
+        // the next request, which is the runtime's to time.
         let calls = Arc::new(Mutex::new(0));
         let saver_calls = Arc::clone(&calls);
         let mut worker = NotificationStoreWorker::new_with_saver(move |_| {
             *saver_calls.lock().unwrap() += 1;
             Err("save failed".to_owned())
         })
-        .unwrap();
-        accept(
-            &mut worker,
-            1,
-            &Snapshot {
-                records: vec![record(1, "one", "")],
-                ..Snapshot::default()
-            },
-        );
-        let result = worker
-            .shutdown_with_latest(None)
-            .expect("failure is reported");
-        assert_eq!(result.generation, 1);
-        assert_eq!(result.error.as_deref(), Some("save failed"));
-        assert_eq!(*calls.lock().unwrap(), 1);
-        assert_eq!(worker.drain(), None);
+        .expect("test worker starts");
+        let snapshot = Snapshot {
+            records: vec![record(1, "one", "")],
+            ..Snapshot::default()
+        };
+
+        accept(&mut worker, 1, &snapshot);
+        assert!(woken_within(worker.fd(), std::time::Duration::from_secs(2)));
+        let first = worker.drain().expect("the failure is reported");
+        assert_eq!(first.generation, 1);
+        assert_eq!(first.error.as_deref(), Some("save failed"));
+
+        // Still running: the next request is taken and tried, not refused.
+        accept(&mut worker, 2, &snapshot);
+        assert!(woken_within(worker.fd(), std::time::Duration::from_secs(2)));
+        let second = worker.drain().expect("the second failure is reported too");
+        assert_eq!(second.generation, 2);
+        assert_eq!(*calls.lock().unwrap(), 2);
+
+        // Only shutdown disables it.
+        worker.shutdown_with_latest(None);
         assert_eq!(
-            worker.submit(2, Snapshot::default()),
+            worker.submit(3, Snapshot::default()),
             SaveAdmission::Disabled
         );
     }

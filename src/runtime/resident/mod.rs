@@ -567,6 +567,9 @@ struct ResidentRuntime {
     notification_ipc_retry: ServiceRetry,
     /// Bounded recovery for the exported D-Bus service itself, which is the whole feature.
     notification_service_retry: ServiceRetry,
+    /// When a save that failed is worth offering again. A full disk is the usual reason and it
+    /// empties; the history stays owed until it does.
+    store_retry: ServiceRetry,
     /// Absent when the state path is unusable, in which case history lives only in memory.
     store: Option<StoreRoot>,
     store_worker: Option<NotificationStoreWorker>,
@@ -1118,6 +1121,7 @@ impl ResidentRuntime {
             measured: MeasuredText::default(),
             notification_ipc_retry: ServiceRetry::default(),
             notification_service_retry: ServiceRetry::default(),
+            store_retry: ServiceRetry::default(),
             store,
             store_worker: None,
             history_generation: 0,
@@ -1795,12 +1799,20 @@ impl ResidentRuntime {
     /// further, so that one offer is the last.
     fn apply_save_result(&mut self, result: crate::platform::notification_store::SaveResult) {
         if let Some(error) = result.error.as_ref() {
+            // Owed again, after a wait. A full disk or a transient write error used to be the
+            // end of persistence for the session; now the history is offered once the backoff
+            // has run, and the log says what it will do rather than what it has given up on.
             self.log.error(
                 "notifications.storage",
-                &format!("history is no longer persisted: {error}"),
+                &format!("history could not be saved and will be offered again: {error}"),
             );
             self.history_dirty = true;
-        } else if result.retained < result.requested {
+            self.store_retry.failed(self.now());
+            return;
+        }
+        // Saved. A store that recovered begins any later backoff from the start again.
+        self.store_retry.healthy();
+        if result.retained < result.requested {
             self.log.state(
                 "notifications.retention",
                 &format!(
@@ -1846,6 +1858,12 @@ impl ResidentRuntime {
 
     fn persist_history(&mut self) {
         if !self.history_dirty {
+            return;
+        }
+        // After a failed save the history is still owed, but not this instant: the backoff
+        // decides when the store is worth asking again, and the poll is bounded by it so the
+        // turn arrives.
+        if !self.store_retry.ready(self.now()) {
             return;
         }
         // Before the copy, which carries every retained record's pixels. A history with nowhere to
@@ -1963,6 +1981,7 @@ impl ResidentRuntime {
             .chain(self.hypr_snapshot_retry.remaining(self.now()))
             .chain(self.notification_ipc_retry.remaining(self.now()))
             .chain(self.notification_service_retry.remaining(self.now()))
+            .chain(self.store_retry.remaining(self.now()))
             .chain(self.expiry_timer_retry.remaining(self.now()))
             .chain(self.timerless_expiry_remaining())
             .chain(self.clock.remaining(self.now()))
@@ -9598,11 +9617,13 @@ mod tests {
     }
 
     #[test]
-    fn a_save_that_failed_is_offered_once_more_and_then_let_go() {
-        // A store that broke says so, and the history is worth one more attempt. But the worker
-        // refuses everything after a failure, so that attempt must also be the last: a history
-        // left marked would be copied -- every retained record's pixels with it -- on every turn
-        // for the rest of the session, to be refused every time.
+    fn a_save_that_failed_stays_owed_and_is_offered_again_after_a_backoff() {
+        // A store that broke says so, and the history stays owed. It used to be offered once more
+        // and then let go, because the worker refused everything after a failure and a history
+        // left marked would have been rebuilt -- every retained record's pixels with it -- on
+        // every turn to be refused every time. The worker no longer leaves on a failure, so the
+        // history is offered again -- but only once the backoff has run, which is what keeps the
+        // rebuild off the turns in between.
         let mut runtime = runtime_with_notification();
         runtime.history_dirty = true;
         runtime.persist_history();
@@ -9613,12 +9634,23 @@ mod tests {
             retained: 1,
             error: Some("no room on the device".into()),
         });
-        assert!(runtime.history_dirty, "a failure is worth one more offer");
+        assert!(runtime.history_dirty, "a failure leaves the history owed");
 
-        // Whatever that offer meets -- a store that has given up, or none at all -- the history
-        // stops being owed rather than being rebuilt for nobody.
+        // Not on the next turn: the backoff has not run, and nothing is rebuilt for it.
         runtime.persist_history();
-        assert!(!runtime.history_dirty);
+        assert!(
+            runtime.history_dirty,
+            "a history is not offered again before its backoff has run"
+        );
+
+        // Once it has, the offer is made. This fixture has no store to take it, and an offer
+        // that meets no store clears the flag rather than owing a history to nobody.
+        runtime.started -= Duration::from_secs(2);
+        runtime.persist_history();
+        assert!(
+            !runtime.history_dirty,
+            "a history is offered again once its backoff has run"
+        );
     }
 
     #[test]
