@@ -19,7 +19,7 @@ use crate::features::lockscreen::layout::Layout;
 use crate::features::lockscreen::model::{Effect, Event, Lockscreen};
 use crate::features::lockscreen::scene::scene;
 use crate::platform::icon::IconPixels;
-use crate::platform::log;
+use crate::platform::log::{self, Log};
 use crate::platform::pam::Authenticator;
 use crate::platform::wallpaper_worker::{WallpaperRequest, WallpaperWorker};
 use crate::platform::wayland::*;
@@ -225,6 +225,8 @@ pub(super) struct LockSession {
     finished: bool,
     outputs: Vec<LockOutput>,
     input: SessionInput,
+    /// Rate-limited diagnostics, for the things that can recur many times a second.
+    log: Log,
     pump: Option<SessionPump>,
     /// Absent when the decoder thread could not be started: the lock screen then shows its floor
     /// and its words, which is the whole of it minus the picture.
@@ -294,7 +296,11 @@ impl LockSession {
             locked: false,
             finished: false,
             outputs: Vec::new(),
-            input: SessionInput::default(),
+            // The lock's claim on the keyboard is the protocol's: while the session is locked
+            // the compositor gives input to nothing else, so a key that reaches this process is
+            // this process's by construction rather than by permission.
+            input: SessionInput::for_session_lock(),
+            log: Log::default(),
             pump: None,
             images: WallpaperWorker::new().ok(),
             decoded: Vec::new(),
@@ -1432,12 +1438,21 @@ unsafe extern "C" fn keyboard_key(
     let Some(session) = (unsafe { session_from(data) }) else {
         return;
     };
-    if let Some(event) =
-        session
-            .input
-            .keyboard_key(serial, key, state == WL_KEYBOARD_KEY_STATE_PRESSED)
-    {
+    let pressed = state == WL_KEYBOARD_KEY_STATE_PRESSED;
+    if let Some(event) = session.input.keyboard_key(serial, key, pressed) {
         session.handle_input(event);
+        return;
+    }
+    // A press that produced nothing is ordinary when the key simply has no meaning here — a
+    // media key, a function key nobody bound. It is a fault when there is no keymap to read it
+    // with, and that fault looks exactly like a screen that ignores the password: the clock goes
+    // on turning while every keystroke falls through. Nothing about the key itself is said,
+    // because this is a password field.
+    if pressed && !session.input.can_read_keys() {
+        session.log.error(
+            "lock.input",
+            "a key arrived with no keymap to read it; the field cannot be typed into",
+        );
     }
 }
 

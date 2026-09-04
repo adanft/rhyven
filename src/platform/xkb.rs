@@ -440,6 +440,15 @@ impl Keyboard {
             .map(str::to_owned)
     }
 
+    /// Whether a keymap has been installed, so a key can be turned into anything at all.
+    ///
+    /// A keyboard without one reads every press as nothing. That is indistinguishable at the call
+    /// site from a key this shell assigns no meaning to, and the two deserve different answers:
+    /// one is a fault worth saying out loud, the other is an ordinary key nobody uses.
+    pub fn has_keymap(&self) -> bool {
+        !self.state.is_null()
+    }
+
     /// Converts a pressed key into an editor command or printable UTF-8 text.
     pub fn input_for_key(&mut self, evdev_key: u32) -> Option<KeyInput> {
         if self.state.is_null() {

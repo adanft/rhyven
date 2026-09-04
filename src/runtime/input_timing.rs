@@ -36,6 +36,11 @@ impl InputTiming {
         !was_visible && self.caret_is_visible()
     }
 
+    /// Whether repeat and the caret currently believe there is somewhere for a key to go.
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
     pub fn focus_lost(&mut self) -> bool {
         let was_visible = self.caret_is_visible();
         self.focused = false;

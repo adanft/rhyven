@@ -65,6 +65,17 @@ pub(crate) struct SessionInput {
     clock_started: Instant,
     pointer: Option<(i32, i32)>,
     keyboard_focused: bool,
+    /// Whether this session's right to the keyboard comes from the protocol rather than from the
+    /// compositor saying so.
+    ///
+    /// An overlay has to be told: the user can click away from a launcher, and typing into a
+    /// panel that lost focus would put text somewhere nobody is looking. A session lock is the
+    /// other case entirely — while the session is locked the compositor "must stop rendering and
+    /// providing input to normal clients", so a key delivered to that process is for the lock,
+    /// because there is nothing else it could be for. Asking anyway means a `leave` the
+    /// compositor sends around a suspend costs the user every keystroke until it thinks to say
+    /// `enter` again, with nothing on screen or in the log to say the password went nowhere.
+    focus_is_implicit: bool,
 }
 
 impl Default for SessionInput {
@@ -76,11 +87,33 @@ impl Default for SessionInput {
             clock_started: Instant::now(),
             pointer: None,
             keyboard_focused: false,
+            focus_is_implicit: false,
         }
     }
 }
 
 impl SessionInput {
+    /// Input for a session lock, whose claim on the keyboard is the protocol's rather than the
+    /// compositor's bookkeeping. [`Default`] gives the overlay's, which waits to be told.
+    pub(crate) fn for_session_lock() -> Self {
+        Self {
+            focus_is_implicit: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether a key arriving now has somewhere to go.
+    pub(crate) fn has_keyboard_focus(&self) -> bool {
+        self.focus_is_implicit || self.keyboard_focused
+    }
+
+    /// Whether a press could be turned into anything at all: a keyboard exists and a keymap has
+    /// been installed on it. False means every key reads as nothing, which is a fault rather than
+    /// an unmapped key.
+    pub(crate) fn can_read_keys(&self) -> bool {
+        self.keyboard.as_ref().is_some_and(Keyboard::has_keymap)
+    }
+
     pub(crate) fn now(&self) -> Duration {
         self.clock_started.elapsed()
     }
@@ -193,8 +226,14 @@ impl SessionInput {
             self.timing.stop_repeat_for(key);
             return None;
         }
-        if !self.keyboard_focused {
+        if !self.has_keyboard_focus() {
             return None;
+        }
+        // Repeat asks the same question separately, and a `leave` answered it too. Where focus is
+        // the protocol's, a key arriving is the evidence — and without this a held key after a
+        // suspend types once and then stops, which is the same bug wearing a smaller coat.
+        if self.focus_is_implicit && !self.timing.is_focused() {
+            self.timing.focus_gained(self.now());
         }
         let input = self
             .keyboard
@@ -284,6 +323,57 @@ impl SessionInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_reads_a_key_the_compositor_never_announced_focus_for() {
+        // The defect this exists for: a suspend takes the focus away, the resume does not give it
+        // back until something provokes it, and every keystroke in between is dropped in silence
+        // while the clock goes on ticking. A lock cannot lose focus in the first place — the
+        // compositor gives input to nothing else while the session is locked.
+        let mut lock = SessionInput::for_session_lock();
+        assert!(lock.has_keyboard_focus(), "before any enter");
+        assert!(matches!(
+            lock.keyboard_key(1, ESCAPE_KEY, true),
+            Some(SessionInputEvent::Key { .. })
+        ));
+
+        // And it still reads one after the leave that used to cost the password.
+        lock.keyboard_enter(true, 2);
+        lock.keyboard_leave();
+        assert!(
+            lock.has_keyboard_focus(),
+            "a lock does not lose the keyboard"
+        );
+        assert!(matches!(
+            lock.keyboard_key(3, ESCAPE_KEY, true),
+            Some(SessionInputEvent::Key { .. })
+        ));
+    }
+
+    #[test]
+    fn an_overlay_still_waits_to_be_told_it_has_the_keyboard() {
+        // The other half of the same rule. A launcher can be clicked away from, and typing into a
+        // panel nobody is looking at would put the text somewhere it was never meant to go.
+        let mut overlay = SessionInput::default();
+        assert!(!overlay.has_keyboard_focus());
+        assert!(overlay.keyboard_key(1, ESCAPE_KEY, true).is_none());
+
+        overlay.keyboard_enter(true, 2);
+        assert!(matches!(
+            overlay.keyboard_key(3, ESCAPE_KEY, true),
+            Some(SessionInputEvent::Key { .. })
+        ));
+        overlay.keyboard_leave();
+        assert!(overlay.keyboard_key(4, ESCAPE_KEY, true).is_none());
+    }
+
+    #[test]
+    fn a_session_with_no_keymap_cannot_read_a_key_at_all() {
+        // What tells a fault apart from a key nobody bound: with no keymap every press reads as
+        // nothing, which on a password field looks exactly like a screen that ignores typing.
+        assert!(!SessionInput::for_session_lock().can_read_keys());
+        assert!(!SessionInput::default().can_read_keys());
+    }
 
     #[test]
     fn focus_loss_cancels_pointer_and_repeat_authority() {
