@@ -3,5 +3,7 @@ name = "rhyven"
 version = "0.1.0"
 edition = "2024"
 description = "A session-scoped Wayland shell client for Hyprland: bar, notifications, lock screen, and overlays"
+license = "MIT"
+repository = "https://github.com/adanft/rhyven"
 
 [dependencies]

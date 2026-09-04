@@ -118,18 +118,20 @@ notification server, the wallpaper, the tray watcher, the Bluetooth pairing
 agent, and the supervisor that starts the lock. Rhyven ships no systemd unit
 and no autostart file. Under Hyprland, put it in your config:
 
-```
-exec-once = rhyven
+```lua
+hl.on("hyprland.start", function()
+	hl.exec_cmd("rhyven")
+end)
 ```
 
 Everything else is a short-lived process, one per invocation, that exits when
 dismissed. Bind those to keys:
 
-```
-bind = SUPER, SPACE, exec, rhyven launcher
-bind = SUPER, L,     exec, rhyven lock
-bind = SUPER, N,     exec, rhyven notifications
-bind = SUPER SHIFT, S, exec, rhyven screenshot
+```lua
+hl.bind("SUPER + SPACE", hl.dsp.exec_cmd("rhyven launcher"))
+hl.bind("SUPER + L", hl.dsp.exec_cmd("rhyven lock"))
+hl.bind("SUPER + N", hl.dsp.exec_cmd("rhyven notifications"))
+hl.bind("SUPER + SHIFT + S", hl.dsp.exec_cmd("rhyven screenshot"))
 ```
 
 **The first time you run the lock, keep a TTY reachable.** Its Wayland
