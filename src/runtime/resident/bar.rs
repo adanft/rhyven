@@ -1770,6 +1770,18 @@ impl ResidentRuntime {
         }
         for (global, scale) in live {
             if !self.bars.has_output(global) {
+                // Not straight away after a failure. A bar that lost its renderer is worth
+                // another try — GPU resets pass — but on a backoff, not on the next turn: each
+                // attempt is a surface, a layer surface and an EGL context created and torn
+                // down, and the compositor answers every one with a configure that starts the
+                // next.
+                if !self
+                    .bar_retries
+                    .get(&global)
+                    .is_none_or(|retry| retry.ready(self.now()))
+                {
+                    continue;
+                }
                 self.create_bar(global, scale);
                 continue;
             }
@@ -1848,6 +1860,21 @@ impl ResidentRuntime {
             // SAFETY: the bar owns every proxy it destroys here.
             unsafe { surface.destroy(synthetic) };
         }
+    }
+
+    /// Takes a bar down because it could not draw, and books the output for a later try.
+    ///
+    /// Split from [`Self::destroy_bar`] so the two reasons a bar goes stay apart: an output that
+    /// left owes nothing, while one whose renderer failed is retried on a backoff rather than on
+    /// the next turn. A failure while a wait is already armed leaves the wait alone — the retry
+    /// type does that itself — so a burst of failures cannot reset it to zero.
+    pub(super) fn retire_bar_after_failure(&mut self, output_global: u32) {
+        let now = self.now();
+        self.bar_retries
+            .entry(output_global)
+            .or_default()
+            .failed(now);
+        self.destroy_bar(output_global);
     }
 
     pub(super) fn destroy_bars(&mut self) {
@@ -2095,7 +2122,7 @@ impl ResidentRuntime {
                         "bar.render",
                         "a status bar lost its renderer and was removed",
                     );
-                    self.destroy_bar(global);
+                    self.retire_bar_after_failure(global);
                     return;
                 }
                 FramePrep::Ready { width, height } => (width, height),
@@ -2214,14 +2241,18 @@ impl ResidentRuntime {
                 .render(target, width, height, scene)
         };
         if result.is_ok() {
+            let global = bar.output_global;
             bar.surface.pacing.mark_render_succeeded();
+            // A frame that drew settles any wait this output was under: the next failure, if
+            // there is one, starts its backoff from the beginning again.
+            self.bar_retries.remove(&global);
         } else {
             let global = bar.output_global;
             self.log.error(
                 "bar.render",
                 "a status bar could not be drawn and was removed",
             );
-            self.destroy_bar(global);
+            self.retire_bar_after_failure(global);
         }
     }
 }

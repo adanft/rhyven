@@ -570,6 +570,12 @@ struct ResidentRuntime {
     /// When a save that failed is worth offering again. A full disk is the usual reason and it
     /// empties; the history stays owed until it does.
     store_retry: ServiceRetry,
+    /// Outputs whose bar was taken down by a render failure, and when each is worth another
+    /// try. Keyed by registry global, removed on the first frame that draws and when the output
+    /// leaves. Without it a renderer that could not be created was created again on the next
+    /// turn, one full round trip later, forever — 100% of one core here and one in the
+    /// compositor for as long as the GPU stayed unhappy.
+    bar_retries: HashMap<u32, ServiceRetry>,
     /// Absent when the state path is unusable, in which case history lives only in memory.
     store: Option<StoreRoot>,
     store_worker: Option<NotificationStoreWorker>,
@@ -1122,6 +1128,7 @@ impl ResidentRuntime {
             notification_ipc_retry: ServiceRetry::default(),
             notification_service_retry: ServiceRetry::default(),
             store_retry: ServiceRetry::default(),
+            bar_retries: HashMap::new(),
             store,
             store_worker: None,
             history_generation: 0,
@@ -1982,6 +1989,12 @@ impl ResidentRuntime {
             .chain(self.notification_ipc_retry.remaining(self.now()))
             .chain(self.notification_service_retry.remaining(self.now()))
             .chain(self.store_retry.remaining(self.now()))
+            .chain(
+                self.bar_retries
+                    .values()
+                    .filter_map(|retry| retry.remaining(self.now()))
+                    .min(),
+            )
             .chain(self.expiry_timer_retry.remaining(self.now()))
             .chain(self.timerless_expiry_remaining())
             .chain(self.clock.remaining(self.now()))
@@ -4506,6 +4519,9 @@ impl ResidentRuntime {
 
     /// Removes one registry output and every presentation object tied to its global.
     fn remove_output(&mut self, global: u32) {
+        // An output that left owes no retry; the entry would otherwise outlive it, and a global
+        // is never reused within a connection so it could never be met again.
+        self.bar_retries.remove(&global);
         if let Some(index) = self
             .outputs
             .iter()
@@ -12248,6 +12264,49 @@ mod tests {
                 .iter()
                 .any(|row| row.id == focused)
         );
+    }
+
+    #[test]
+    fn a_bar_taken_down_by_a_render_failure_is_retried_on_a_backoff_the_poll_waits_for() {
+        // A bar whose renderer failed was created again on the very next turn, one round trip
+        // later, for as long as the failure lasted. Now the output is booked for a later try —
+        // and the poll has to be bounded by it, or a quiet session would sleep past the moment.
+        let mut runtime = runtime_with_notification();
+        settle_paced_timers(&mut runtime);
+        runtime.bars = crate::runtime::bar::Bars::default();
+        runtime.center_openings.clear();
+        runtime.toast_arrivals.clear();
+        runtime.departures.clear();
+        runtime.hypr_sockets = None;
+        runtime.center.pacing.mark_render_succeeded();
+        runtime.prompt.pacing.mark_render_succeeded();
+        for toast in runtime.toasts.toasts_mut() {
+            toast.surface.pacing.mark_render_succeeded();
+        }
+        // Anything in motion caps the poll at one frame, and this fixture has a toast counting
+        // down, so the floor here is sixteen milliseconds whatever else is owed. The retry is
+        // proved by going under it: a bound below one frame can only be the retry's.
+        let floor = runtime.bounded_timeout(-1);
+        assert!(floor > 5, "the fixture's own floor: {floor}");
+
+        let now = runtime.now();
+        runtime.retire_bar_after_failure(7);
+        let retry = runtime.bar_retries.get(&7).expect("the output is booked");
+        assert!(!retry.ready(now), "not on the next turn");
+
+        runtime.started -= Duration::from_millis(995);
+        let timeout = runtime.bounded_timeout(-1);
+        assert!(
+            (0..=5).contains(&timeout),
+            "the poll is bounded by the retry, under everything else: {timeout}"
+        );
+
+        // Once the wait has run, the output is worth trying; and an output that leaves owes
+        // nothing at all.
+        runtime.started -= Duration::from_secs(1);
+        assert!(runtime.bar_retries[&7].ready(runtime.now()));
+        runtime.remove_output(7);
+        assert!(!runtime.bar_retries.contains_key(&7));
     }
 
     #[test]
