@@ -47,8 +47,13 @@ use std::time::Duration;
 /// that as an ordinary end is how a machine suspends with a desktop on show.
 fn finished_means(covered: bool, expected_another: bool) -> Ending {
     match (covered, expected_another) {
-        // A live lock taken away is a failure however it is dressed.
-        (true, _) => Ending::Failed,
+        // A live lock taken away. Not a failure of this process, and not a screen left covered:
+        // the protocol has this side answer with `unlock_and_destroy`, and the compositor has
+        // already stopped treating the session as locked. Reporting it as `Failed` told the
+        // resident the screen was still covered with no prompt on it, and the resident — rightly,
+        // for that reading — left `LockedHint` at true for the rest of the session while the
+        // desktop was in plain view.
+        (true, _) => Ending::Revoked,
         (false, true) => Ending::Declined,
         (false, false) => Ending::Failed,
     }
@@ -63,7 +68,11 @@ pub(super) enum Ending {
     /// said another process holds it. Nothing was covered and nothing was taken away: this is the
     /// answer a second `rhyven lock` expects, and the only shape of refusal that is ordinary.
     Declined,
-    /// The compositor revoked a live lock, or the connection failed.
+    /// The compositor ended a live lock. The session is open — this side answered with
+    /// `unlock_and_destroy`, as the protocol asks — but not because a password was accepted, so
+    /// it is worth a line of its own in the log. Whoever reads `LockedHint` must see it cleared.
+    Revoked,
+    /// The connection failed, or the compositor refused a lock nobody predicted it would.
     Failed,
 }
 
@@ -1762,10 +1771,16 @@ mod tests {
         // reporting one of those as success is how a suspend proceeds over a desktop on show.
         assert_eq!(finished_means(false, true), Ending::Declined);
         assert_eq!(finished_means(false, false), Ending::Failed);
-        // A live lock taken away is a failure whatever the guard said, because something was
-        // covered and now is not.
-        assert_eq!(finished_means(true, true), Ending::Failed);
-        assert_eq!(finished_means(true, false), Ending::Failed);
+    }
+
+    #[test]
+    fn a_live_lock_taken_away_leaves_the_session_open_and_says_so() {
+        // Whatever the guard said: something was covered and the compositor ended it. This side
+        // answers `unlock_and_destroy` and the session is open, which is what the resident has
+        // to hear — read as a failure, it kept `LockedHint` at true over a desktop in plain view.
+        assert_eq!(finished_means(true, true), Ending::Revoked);
+        assert_eq!(finished_means(true, false), Ending::Revoked);
+        assert_eq!(let_go(true, Ending::Revoked, true), LetGo::Unlock);
     }
 
     #[test]

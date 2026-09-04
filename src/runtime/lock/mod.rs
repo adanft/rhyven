@@ -118,6 +118,17 @@ pub(crate) fn run(ready_fd: Option<i32>) -> Result<(), String> {
         // refusal nobody predicted is not this — it lands in `Failed` and is reported, because a
         // screen that was never covered must never be reported as an ordinary end.
         Ending::Declined => Ok(()),
+        // The session is open, so this exits as an opened session does and the resident clears
+        // the hint. The line is what keeps that honest: nobody typed a password, and a lock the
+        // compositor ends is worth knowing about.
+        Ending::Revoked => {
+            crate::platform::log::line(
+                crate::platform::log::Level::State,
+                "session.lock",
+                "the compositor ended this lock; the session is open",
+            );
+            Ok(())
+        }
         Ending::Failed => Err("the session lock ended without being unlocked".into()),
     }
 }
