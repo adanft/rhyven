@@ -70,6 +70,7 @@ pub(crate) struct LogindEvents {
 }
 
 impl LogindEvents {
+    #[cfg(test)]
     fn is_empty(self) -> bool {
         self == Self::default()
     }
@@ -80,10 +81,20 @@ pub(crate) struct Logind {
     /// The object path of the session this process belongs to. Resolved once: a session's path
     /// does not change under it, and the process would be gone with the session if it did.
     session: String,
-    /// Set by the signal callbacks. Read and cleared by [`Self::drain`] on the runtime thread,
-    /// which is the only other thread that touches it — the subscription was created under the
-    /// runtime's own context, so its callbacks run there too.
-    signalled: Box<bool>,
+    /// Set by the signal callbacks, one flag per subscription. Read and cleared by
+    /// [`Self::drain`] on the runtime thread, which is the only other thread that touches them —
+    /// the subscriptions were created under the runtime's own context, so their callbacks run
+    /// there too.
+    ///
+    /// Three flags rather than one. They shared a flag once, on the reasoning that a lock and an
+    /// unlock could be reported together and the caller would sort it out — and the caller
+    /// sorted it out by locking, so `loginctl unlock-session` covered the screen. The sleep
+    /// signal on the same flag was worse: a lock request arriving in the same look as a resume
+    /// was lost under it, and a suspend that came and went between two looks read as a lock
+    /// request instead of the resume it was.
+    lock_signalled: Box<bool>,
+    unlock_signalled: Box<bool>,
+    sleep_signalled: Box<bool>,
     /// What the last read of `PreparingForSleep` said, so a flag that fires for an unrelated
     /// signal does not report a suspend that is not new.
     sleeping: bool,
@@ -116,35 +127,42 @@ impl Logind {
     fn subscribe(bus: &mut SystemBus, session: String) -> Option<Self> {
         let mut logind = Self {
             session,
-            signalled: Box::new(false),
+            lock_signalled: Box::new(false),
+            unlock_signalled: Box::new(false),
+            sleep_signalled: Box::new(false),
             sleeping: false,
             inhibitor: None,
         };
-        // The boxed flag rather than a field: this pointer outlives the constructor, and the
-        // struct it belongs to is returned by value. Moving a `Box` moves the pointer and not
-        // what it points at, so the address handed to the subscription stays the address the
-        // callbacks write to.
-        let flag: *mut c_void = std::ptr::from_mut::<bool>(logind.signalled.as_mut()).cast();
+        // Boxed flags rather than fields: these pointers outlive the constructor, and the struct
+        // they belong to is returned by value. Moving a `Box` moves the pointer and not what it
+        // points at, so the address handed to each subscription stays the address its callback
+        // writes to.
+        let lock_flag: *mut c_void =
+            std::ptr::from_mut::<bool>(logind.lock_signalled.as_mut()).cast();
+        let unlock_flag: *mut c_void =
+            std::ptr::from_mut::<bool>(logind.unlock_signalled.as_mut()).cast();
+        let sleep_flag: *mut c_void =
+            std::ptr::from_mut::<bool>(logind.sleep_signalled.as_mut()).cast();
         bus.watch_signal(
             SERVICE,
             &logind.session,
             SESSION_INTERFACE,
             LOCK_SIGNAL,
-            flag,
+            lock_flag,
         )?;
         bus.watch_signal(
             SERVICE,
             &logind.session,
             SESSION_INTERFACE,
             UNLOCK_SIGNAL,
-            flag,
+            unlock_flag,
         )?;
         bus.watch_signal(
             SERVICE,
             MANAGER_PATH,
             MANAGER_INTERFACE,
             PREPARE_FOR_SLEEP_SIGNAL,
-            flag,
+            sleep_flag,
         )?;
         Some(logind)
     }
@@ -198,15 +216,21 @@ impl Logind {
 
     /// Takes whatever logind said since the last look.
     ///
-    /// A signal only means "something moved"; which of the three moved is settled here. Lock and
-    /// unlock cannot be told apart by the flag alone, so both are reported and the caller decides
-    /// — which costs nothing, because acting on a lock that was really an unlock is locking a
-    /// screen the user just asked about, and acting on an unlock is by design a no-op.
+    /// A lock or unlock signal means exactly what it says and is reported as such. A sleep
+    /// signal only means the sleep state moved; which way is settled by reading
+    /// `PreparingForSleep` — the signal is the trigger and the property is the source of truth,
+    /// the rule every bus client here follows.
     pub(crate) fn drain(&mut self, bus: &SystemBus) -> LogindEvents {
-        // Cleared through the box rather than by replacing it: the subscription holds the address
-        // of what is inside, and a fresh box would leave the callbacks writing to freed memory.
-        if !std::mem::replace(self.signalled.as_mut(), false) {
-            return LogindEvents::default();
+        // Cleared through the boxes rather than by replacing them: each subscription holds the
+        // address of what is inside, and a fresh box would leave its callback writing to freed
+        // memory.
+        let mut events = LogindEvents {
+            lock_asked: std::mem::replace(self.lock_signalled.as_mut(), false),
+            unlock_asked: std::mem::replace(self.unlock_signalled.as_mut(), false),
+            ..LogindEvents::default()
+        };
+        if !std::mem::replace(self.sleep_signalled.as_mut(), false) {
+            return events;
         }
         let sleeping = bus
             .bool(Property {
@@ -216,37 +240,35 @@ impl Logind {
                 name: PREPARING_FOR_SLEEP,
             })
             .unwrap_or(self.sleeping);
-        let events = sleep_transition(self.sleeping, sleeping);
+        let sleep = sleep_transition(self.sleeping, sleeping);
         self.sleeping = sleeping;
-        // A flag set by something other than the sleep signal is a lock or unlock request: those
-        // are the only other two subscriptions this holds. Reported as both, per the note above.
-        if events.is_empty() {
-            return LogindEvents {
-                lock_asked: true,
-                unlock_asked: true,
-                ..LogindEvents::default()
-            };
-        }
+        events.preparing_for_sleep = sleep.preparing_for_sleep;
+        events.resumed = sleep.resumed;
         events
     }
 }
 
-/// Which way the machine crossed the sleep boundary, if it crossed at all.
+/// Which way the machine crossed the sleep boundary, given that the sleep signal fired.
 ///
 /// Split out because it is the one decision here that has nothing to do with D-Bus: given what
 /// `PreparingForSleep` said last time and what it says now, either the machine is on its way
-/// down, on its way back, or in the same place it was.
+/// down, on its way back, or — the case that used to be read as nothing — already back.
+///
+/// Only called once the signal has fired, which is what makes the third case decidable: a
+/// signal with no visible transition, from a machine that was not sleeping and is not now, is a
+/// suspend that came and went between two looks. The inhibitor it consumed is gone either way,
+/// and reporting the resume is what gets it replaced.
 fn sleep_transition(was_sleeping: bool, sleeping: bool) -> LogindEvents {
     match (was_sleeping, sleeping) {
         (false, true) => LogindEvents {
             preparing_for_sleep: true,
             ..LogindEvents::default()
         },
-        (true, false) => LogindEvents {
+        (true, false) | (false, false) => LogindEvents {
             resumed: true,
             ..LogindEvents::default()
         },
-        _ => LogindEvents::default(),
+        (true, true) => LogindEvents::default(),
     }
 }
 
@@ -326,11 +348,21 @@ mod tests {
     }
 
     #[test]
-    fn a_sleep_reading_that_did_not_move_reports_nothing() {
-        // The case that matters: a `Lock` signal sets the same flag the sleep signal does, and
-        // the property read that follows it answers "awake" both times. Reporting a resume there
-        // would take the inhibitor back on every lock request.
-        assert!(sleep_transition(false, false).is_empty());
+    fn a_sleep_signal_with_no_visible_transition_is_a_suspend_already_over() {
+        // The sleep signal fired, and the property says "awake" on both sides of it. That is not
+        // nothing: it is a suspend that began after the last read and ended before this one —
+        // a short sleep, or a runtime that was frozen through the whole of it. The inhibitor it
+        // consumed is gone, and the resume is what gets it replaced. Safe to report because the
+        // lock signal has a flag of its own now; this function is only ever asked after the
+        // sleep signal, so "awake both times" cannot be a lock request in disguise any more.
+        assert_eq!(
+            sleep_transition(false, false),
+            LogindEvents {
+                resumed: true,
+                ..LogindEvents::default()
+            }
+        );
+        // Still on its way down, and the property still says so: nothing new to report.
         assert!(sleep_transition(true, true).is_empty());
     }
 
