@@ -232,6 +232,12 @@ impl Logind {
         if !std::mem::replace(self.sleep_signalled.as_mut(), false) {
             return events;
         }
+        // A read that fails is answered with the opposite of last time, not with last time: the
+        // signal has just said the state moved, and "it did not" is the one reading that cannot
+        // be right. Answering "unchanged" here on a machine going down reported a lock request
+        // with no deadline, so nothing waited on the screen and nothing released the inhibitor —
+        // logind gave up on it at its own limit, with the suspend already past the point the
+        // hold existed for.
         let sleeping = bus
             .bool(Property {
                 service: SERVICE,
@@ -239,7 +245,7 @@ impl Logind {
                 interface: MANAGER_INTERFACE,
                 name: PREPARING_FOR_SLEEP,
             })
-            .unwrap_or(self.sleeping);
+            .unwrap_or(!self.sleeping);
         let sleep = sleep_transition(self.sleeping, sleeping);
         self.sleeping = sleeping;
         events.preparing_for_sleep = sleep.preparing_for_sleep;
