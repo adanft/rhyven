@@ -18,6 +18,7 @@
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::platform::process::{DirectCommand, READY_FD, RunningProcess};
@@ -158,12 +159,19 @@ impl LockChild {
     /// exactly the lock a suspend arriving a second later has to wait on, and a child spawned
     /// without one could never be asked. The cost is a descriptor.
     ///
-    /// The program is this executable's own absolute path rather than a name to resolve: the lock
-    /// screen is this shell, and going through `PATH` would let the environment decide what
-    /// covers the screen.
+    /// The program is this executable itself rather than a name to resolve: the lock screen is
+    /// this shell, and going through `PATH` would let the environment decide what covers the
+    /// screen.
+    ///
+    /// Reached through `/proc/self/exe` rather than `current_exe()`. That call reads the same
+    /// link, but as a *path* — and once an upgrade has replaced the file on disk the path reads
+    /// `rhyven (deleted)` and nothing can be started from it. Every lock then failed until the
+    /// shell was restarted, and the one before a suspend released the inhibitor on its way out,
+    /// so the machine slept with nothing covering it. Executing the link directly reaches the
+    /// binary this process is still running, whatever the directory says now — which is also the
+    /// version whose readiness protocol this side speaks.
     pub(super) fn spawn(reason: LockReason, now: Duration) -> Result<Self, String> {
-        let program = std::env::current_exe()
-            .map_err(|error| format!("this executable has no path: {error}"))?;
+        let program = PathBuf::from("/proc/self/exe");
         let command = DirectCommand::direct(
             program,
             vec![

@@ -1536,9 +1536,17 @@ impl ResidentRuntime {
             // SAFETY: all descriptors are live for this one poll transaction.
             let result = unsafe { poll(fds.as_mut_ptr(), fds.len(), timeout) };
             if result < 0 {
+                let interrupted =
+                    std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted;
                 // `plan` is dropped on both exits below, which is what releases the context.
                 drop(plan);
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                // The read intent taken by `prepare_wayland` is still outstanding, and it has to
+                // be given back on this exit as on every other: a second `prepare_read` on the
+                // next turn would raise the reader count to two, and `read_events` would then
+                // block forever waiting for a second reader that is this same thread.
+                // SAFETY: `display` is the live connection `prepare_wayland` just prepared.
+                unsafe { wl_display_cancel_read(self.display) };
+                if interrupted {
                     continue;
                 }
                 return Err("unable to poll notification runtime file descriptors".into());
@@ -2379,6 +2387,15 @@ impl ResidentRuntime {
 
     /// Starts a lock screen, unless one is already up.
     fn start_lock(&mut self, reason: LockReason) {
+        // Settle the previous lock before deciding about this one. A child that has exited is
+        // reaped only by `follow_lock`, and nothing wakes the loop for its exit once it has
+        // reported covered — so a request arriving on the same wakeup that would have reaped it
+        // was answered `AlreadyRunning` against a process that no longer existed. That dropped
+        // the request outright, and for a suspend it was worse: the dead child still answered
+        // "covered", the inhibitor was released, and the machine slept with the desktop on show.
+        // Reaping here rather than reordering the loop covers every caller, including the idle
+        // notification, which arrives from inside Wayland dispatch before either.
+        self.follow_lock();
         if lock::decide(self.lock.is_some()) == LockDecision::AlreadyRunning {
             // A suspend arriving while a lock is already up waits on *that* one rather than
             // letting the machine go at once: a screen asked for a second ago is still on its

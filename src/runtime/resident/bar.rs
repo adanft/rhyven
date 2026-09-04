@@ -1409,15 +1409,12 @@ impl ResidentRuntime {
         else {
             return;
         };
-        // By its own path rather than by name, exactly as the control centre is: a shell started
-        // from a build directory has to open its own menu, not whichever older copy happens to
-        // be installed on `PATH`.
-        let Ok(executable) = std::env::current_exe() else {
-            return;
-        };
-        let Some(executable) = executable.to_str() else {
-            return;
-        };
+        // This executable itself rather than a name, exactly as the control centre and the lock
+        // are: a shell started from a build directory has to open its own menu, not whichever
+        // older copy happens to be installed on `PATH`. Through `/proc/self/exe` rather than
+        // `current_exe()`, which reads the same link as a path and answers `(deleted)` once an
+        // upgrade has replaced the file — see `LockChild::spawn` for the whole of it.
+        let executable = "/proc/self/exe";
         // The bus name and the object path are passed as separate arguments to a process, never
         // interpolated into a shell: both are chosen by whichever application published the item.
         // Where the icon sits and where the bar ends, so the menu opens under the thing that was
@@ -1562,16 +1559,12 @@ impl ResidentRuntime {
     /// the same as the launcher and the screenshot tool, and its own control socket already makes
     /// a second copy refuse to start — so pressing twice cannot open two.
     ///
-    /// The binary is found by asking the running process where it lives rather than by name on
-    /// `PATH`: a shell started from a build directory has to open its own panel, not whichever
-    /// older copy happens to be installed.
+    /// The binary is this process's own rather than a name on `PATH`: a shell started from a
+    /// build directory has to open its own panel, not whichever older copy happens to be
+    /// installed. Reached through `/proc/self/exe`, which keeps working after an upgrade has
+    /// replaced the file on disk — see `LockChild::spawn` for why `current_exe()` does not.
     fn open_control_centre(&mut self, anchor_x: Option<i32>, quick: Option<Quick>) {
-        let Ok(executable) = std::env::current_exe() else {
-            return;
-        };
-        let Some(executable) = executable.to_str() else {
-            return;
-        };
+        let executable = "/proc/self/exe";
         // Where the pressed module sits goes along, the same way the tray menu's anchor does:
         // the overlay is its own process, and its arguments are the only way across. The card
         // travels the same way, and it is also what the running panel is known by, so pressing
