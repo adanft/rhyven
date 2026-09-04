@@ -78,21 +78,35 @@ Screenshots shell out to `grim`, `slurp`, `hyprctl` and `wl-copy`.
 ## Building and installing
 
 ```sh
-cargo build --release
-./install.sh          # builds, then `sudo install`s to /usr/local/bin/rhyven
+./install.sh
 ```
 
-`install.sh` does exactly that and nothing else — no unit files, no autostart,
-no dotfile writing. What starts Rhyven is your business.
+It builds a release, then installs two files with `sudo`:
+
+| | Mode | |
+| --- | --- | --- |
+| `/usr/local/bin/rhyven` | `755` | The binary |
+| `/etc/pam.d/rhyven` | `644`, root-owned | The PAM stack |
+
+Both are replaced whole on every run, so re-running it is how you upgrade.
+Nothing else is touched — no unit files, no autostart, no dotfile writing. What
+starts Rhyven is your business.
+
+To build without installing:
+
+```sh
+cargo build --release        # the binary lands in target/release/rhyven
+```
 
 ---
 
 ## The PAM stack
 
-The lock screen authenticates through PAM. Install the stack Rhyven asks for:
+The lock screen authenticates through PAM, and `install.sh` places the stack it
+asks for. To put it there by hand:
 
 ```sh
-sudo install -m 644 pam/rhyven /etc/pam.d/rhyven
+sudo install -m 644 -o root -g root pam/rhyven /etc/pam.d/rhyven
 ```
 
 The shipped stack is one line, `auth include login` — it defers to whatever
@@ -100,8 +114,9 @@ your distribution already decided a login is. If `/etc/pam.d/rhyven` is absent
 the lock asks the `login` stack directly and writes the fallback to its log, so
 a missing file costs you a log line rather than a locked-out session.
 
-> Do not leave that file writable by your own user. A file in `/etc/pam.d`
-> anyone can edit is precisely the door a lock screen exists to close.
+> The owner and mode above are not decoration. A file in `/etc/pam.d` that the
+> logged-in user can edit is precisely the door a lock screen exists to close,
+> which is why `install.sh` states both rather than leaving them to a umask.
 
 ---
 

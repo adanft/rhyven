@@ -9,4 +9,15 @@ cargo build --release
 install_dir="/usr/local/bin"
 sudo install -m 755 target/release/rhyven "$install_dir/rhyven"
 
+# The stack the lock screen's checker asks for. Replaced whole rather than merged: it is this
+# project's file and carries no user content, so a copy left behind by an older install would be
+# the lock authenticating against rules nobody chose.
+#
+# Owner and mode are stated rather than inherited. `sudo install` would land it root-owned here
+# anyway, but a file under /etc/pam.d that the logged-in user can edit is exactly the door a lock
+# screen exists to close, and that is not a property to leave to the caller's umask.
+pam_dir="/etc/pam.d"
+sudo install -m 644 -o root -g root pam/rhyven "$pam_dir/rhyven"
+
 printf '%s\n' "Installed the current release build at $install_dir/rhyven"
+printf '%s\n' "Installed the PAM stack at $pam_dir/rhyven"

@@ -105,24 +105,26 @@ cd rhyven
 ./install.sh
 ```
 
-`install.sh` compiles a release build and installs the binary to
-`/usr/local/bin/rhyven`. It does nothing else — no unit files, no autostart, no
-config written behind your back. Compiling takes a few minutes the first time
-and there is nothing to configure before it.
+Compiling takes a few minutes the first time, and there is nothing to configure
+before it. `install.sh` then installs two files, asking for `sudo` as it goes:
 
-Then install the PAM stack the lock screen asks for:
+| | |
+| --- | --- |
+| `/usr/local/bin/rhyven` | The binary |
+| `/etc/pam.d/rhyven` | The PAM stack the lock screen asks for |
 
-```sh
-sudo install -m 644 pam/rhyven /etc/pam.d/rhyven
-```
+Both are replaced whole on every run, so re-running it is how you upgrade.
+Nothing else is touched — no unit files, no autostart, no config written behind
+your back.
 
-That file is one line, `auth include login` — it defers to whatever your
+The PAM stack is one line, `auth include login`, which defers to whatever your
 distribution already decided a login is. Without it the lock screen falls back
-to the `login` stack directly and says so in its log, so a missing file costs
-you a log line rather than a locked-out session.
+to the `login` stack directly and says so in its log, so a failed install there
+costs you a log line rather than a locked-out session.
 
-> Never leave `/etc/pam.d/rhyven` writable by your own user. A file there that
-> anyone can edit is precisely the door a lock screen exists to close.
+> `install.sh` writes it root-owned and `644` deliberately. If you ever place
+> that file by hand, do the same — a file under `/etc/pam.d` that the logged-in
+> user can edit is precisely the door a lock screen exists to close.
 
 ---
 
