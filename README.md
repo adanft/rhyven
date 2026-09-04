@@ -197,72 +197,56 @@ it, because there is one control slot per command.
 ### Sharing the theme with Hyprland
 
 Rhyven draws its own surfaces, but window borders belong to the compositor. On
-every theme change it writes `~/.config/hypr/rhyven-theme.conf` and asks
-Hyprland to reload, so the whole desktop follows whichever palette is selected.
+every theme change it writes `~/.config/hypr/rhyven.lua` and asks Hyprland to
+reload, so the borders follow whichever palette is selected.
 
-That file is **hyprlang**, not Lua — it has to be, because `hyprlock` can only
-source hyprlang and both programs should take their colours from the same
-place. From a Lua config you read it back rather than sourcing it:
+From `hyprland.lua`, `require` it:
 
 ```lua
-local function read_theme()
-	local theme = {}
-	local file = io.open(os.getenv("HOME") .. "/.config/hypr/rhyven-theme.conf", "r")
-	if not file then
-		return theme
-	end
-	for line in file:lines() do
-		local name, value = line:match("^%s*%$([%w_]+)%s*=%s*(.-)%s*$")
-		if name then
-			theme[name] = value
-		end
-	end
-	file:close()
-	return theme
-end
-
-local theme = read_theme()
-
--- A missing file should cost the theme, not the borders. The empty check is not
--- redundant: in Lua an empty string is truthy, so `theme[name] or fallback`
--- would hand Hyprland a blank colour instead of the fallback.
-local function color(name, fallback)
-	local value = theme[name]
-	if value == nil or value == "" then
-		return fallback
-	end
-	return value
-end
+local ok, theme = pcall(require, "rhyven")
+theme = ok and theme or {}
 
 hl.config({
 	general = {
 		col = {
-			active_border   = color("primary", "rgb(cba6f7)"),
-			inactive_border = color("outline", "rgb(6c7086)"),
+			active_border   = theme.primary or "rgb(cba6f7)",
+			inactive_border = theme.outline or "rgb(45475a)",
 		},
+	},
+
+	misc = {
+		background_color = theme.shadow or "rgb(11111b)",
 	},
 })
 ```
 
-The file is rewritten whole on every change and carries a header saying so —
-put nothing of your own in it. Names are roles rather than pigments, so a config
-reading `$primary` keeps meaning the same thing when the theme changes under it:
+That is all three roles: the two border tones under `general.col`, and the
+ground behind everything under `misc.background_color` — what you see on an
+empty workspace, where Rhyven's own wallpaper is not covering it.
 
+`pcall` rather than a bare `require` because the file does not exist until a
+theme has been applied at least once, and a missing theme should cost you the
+colours rather than the whole config.
+
+The file is a Lua module returning three roles — named for the job rather than
+the shade, so a config reading `theme.primary` keeps meaning the same thing when
+the palette changes under it:
+
+```lua
+return {
+	primary = "rgb(cba6f7)",   -- the active tone
+	outline = "rgb(45475a)",   -- borders and separators
+	shadow  = "rgb(11111b)",   -- the floor everything sits on
+}
 ```
-$primary  $secondary  $accent  $warning  $error  $outline
-$shadow  $surface  $surfaceRaised  $on_surface  $on_surfaceMuted
-$surfaceVeil                      half-transparent $surface, for overlays
-```
 
-Each also exists as `$nameHex` with the bare digits and no `rgb()` wrapper,
-because Hyprland does not accept the wrapped form everywhere a colour is
-allowed.
+Three and not eleven because these are the colours a compositor config sets.
+Rhyven paints its own panels and its own lock screen, so the rest of the palette
+has no reader out here, and a generated file carrying values nobody names is
+values that go stale unnoticed.
 
-`hyprlock` sources the file directly, since it is hyprlang already:
-
-```ini
-source = ~/.config/hypr/rhyven-theme.conf
-```
+It is rewritten whole on every change and carries a header saying so — put
+nothing of your own in it.
 
 ---
 

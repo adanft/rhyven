@@ -5,9 +5,9 @@
 //! fingerprint daemon, count failures on disk. None of that belongs in the process that holds a
 //! Wayland connection, an EGL context and every key the user types. swaylock settled the shape
 //! years ago: fork a checker before connecting to anything, keep it on two pipes, and let the
-//! rendering process know only that a password was accepted or was not. hyprlock runs PAM on a
-//! thread of the same process, and a module that hangs or crashes there takes the lock surface
-//! with it; here it takes a child nothing else depends on.
+//! rendering process know only that a password was accepted or was not. A lock that instead runs
+//! PAM on a thread of its own process loses the lock surface to any module that hangs or
+//! crashes; here that takes a child nothing else depends on.
 //!
 //! The child answers one question at a time. A request is a length and the bytes of a password;
 //! a reply is one byte of outcome, a length, and a message the user may see. The password never

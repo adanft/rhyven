@@ -1,14 +1,19 @@
 //! Publishing the chosen theme to the compositor.
 //!
-//! Rhyven draws its own surfaces, but a desktop is more than one program: window borders and the
-//! lock screen belong to Hyprland, and a theme that stopped at Rhyven's own panels would leave
-//! half the screen on yesterday's colours.
+//! Rhyven draws its own surfaces, but a desktop is more than one program: window borders belong
+//! to Hyprland, and a theme that stopped at Rhyven's own panels would leave half the screen on
+//! yesterday's colours.
+//!
+//! What is written is a Lua module, because that is what a Hyprland config can read. Its Lua API
+//! has no `source` and `get_config` answers Hyprland's own options rather than a file's
+//! variables, so a config wanting these colours from a hyprlang file had to open it and match
+//! every line out of it by hand. A table `require` returns is one line instead.
 //!
 //! The file written here is Rhyven's alone. It carries a header saying so, it lives at a path
 //! nothing else owns by convention, and it is rewritten whole on every change rather than edited
 //! — a managed file with no user content in it has nothing to preserve, and merging into one
 //! would be inventing a problem. Anything the user wants to keep goes in their own config, which
-//! `source`s this one.
+//! `require`s this one.
 //!
 //! Failure is silent and feature-local. A machine without Hyprland, a read-only config directory,
 //! a compositor that is not listening — none of those are reasons to refuse to change the theme
@@ -25,51 +30,37 @@ use std::process::{Command, Stdio};
 
 const CONFIG_HOME_FALLBACK: &str = ".config";
 const HYPR_DIRECTORY: &str = "hypr";
-const THEME_FILE: &str = "rhyven-theme.conf";
+/// Named for the shell rather than for what it holds, so `require("rhyven")` reads it.
+const THEME_FILE: &str = "rhyven.lua";
 
-/// Renders the compositor's variable file for one palette.
+/// Renders the compositor's Lua module for one palette.
 ///
-/// Hyprland's own syntax: `$name = rgb(rrggbb)`. Each variable is named for the job it does
-/// rather than the shade it is, exactly as the palette is — so a config that reads `$primary`
-/// keeps meaning the same thing when the theme changes under it.
-pub(crate) fn hyprland_variables(theme: &CatalogueTheme) -> String {
+/// Three roles, because these are the colours a compositor config sets: the tone an active
+/// border takes, the tone an inactive one takes, and the floor behind everything. Rhyven paints
+/// its own panels and its own lock screen, so the rest of the palette has no reader out here —
+/// and a generated file carrying eight values nobody names is eight values that go stale
+/// unnoticed.
+///
+/// Named for the job rather than the shade, exactly as the palette is: a config reading
+/// `theme.primary` keeps meaning the same thing when the theme changes under it.
+fn lua_module(theme: &CatalogueTheme) -> String {
     let palette = theme.palette();
     let mut out = String::new();
-    out.push_str("# Written by rhyven. Edits are lost on the next theme change.\n");
-    out.push_str("# Source this from hyprland.conf; hyprlock can source it too.\n");
-    out.push_str(&format!("# theme = {}\n\n", theme.key()));
+    out.push_str("-- Written by rhyven. Edits are lost on the next theme change.\n");
+    out.push_str("-- require(\"rhyven\") from hyprland.lua.\n");
+    out.push_str(&format!("-- theme = {}\n\nreturn {{\n", theme.key()));
 
     for (name, color) in [
         ("primary", palette.primary),
-        ("secondary", palette.secondary),
-        ("accent", palette.info),
-        ("warning", palette.warning),
-        ("error", palette.danger),
         ("outline", palette.border),
-        // `$shadow` is the floor and `$surface` the rung above it, the same order the shell
-        // paints in. Exported from the surface roles rather than from `on_accent`, which only
-        // happens to equal the floor in the dark palettes and is a text colour everywhere.
+        // The floor, not the surface a rung above it: a compositor's background is what windows
+        // are absent from, which is the same thing this shell paints under its own panels.
         ("shadow", palette.background),
-        ("surface", palette.surface),
-        ("surfaceRaised", palette.surface_raised),
-        ("on_surface", palette.text),
-        ("on_surfaceMuted", palette.text_muted),
     ] {
-        out.push_str(&format!("${name} = rgb({})\n", hex(color)));
-        // The bare form too: Hyprland's `rgb()` is not accepted everywhere a colour is, and a
-        // config that needs the plain digits should not have to strip the wrapper itself.
-        out.push_str(&format!("${name}Hex = {}\n", hex(color)));
+        out.push_str(&format!("\t{name} = \"rgb({})\",\n", hex(color)));
     }
 
-    // A translucent ground, which is what a blurred panel or a lock screen overlay wants. Written
-    // out rather than left to the config, because composing an alpha onto a variable is exactly
-    // the kind of string surgery Hyprland's syntax makes awkward.
-    // Half-transparent `$surface`, not `$shadow`: a veil is laid over something rather than under
-    // it, so it takes the tone a panel is made of, not the floor a panel sits on.
-    out.push_str(&format!(
-        "\n$surfaceVeil = rgba({}80)\n",
-        hex(palette.surface)
-    ));
+    out.push_str("}\n");
     out
 }
 
@@ -83,7 +74,7 @@ fn hex(color: Color) -> String {
     )
 }
 
-/// Writes the variable file and asks the compositor to re-read its config.
+/// Writes the module and asks the compositor to re-read its config.
 ///
 /// Reports whether the file was written. The reload is best-effort and its outcome is not part of
 /// that answer: a compositor that is not running is an ordinary state for a shell that can also
@@ -92,7 +83,7 @@ pub(crate) fn publish(theme: &CatalogueTheme) -> bool {
     let Some(directory) = open_hypr_directory() else {
         return false;
     };
-    if write_file(&directory, &hyprland_variables(theme)).is_none() {
+    if write_file(&directory, &lua_module(theme)).is_none() {
         return false;
     }
     request_reload();
@@ -148,50 +139,82 @@ mod tests {
     }
 
     #[test]
-    fn every_variable_is_written_in_the_compositors_own_syntax() {
-        let rendered = hyprland_variables(&entry(ThemeId::CatppuccinMocha));
+    fn the_module_returns_a_table_hyprland_can_require() {
+        let rendered = lua_module(&entry(ThemeId::CatppuccinMocha));
 
-        assert!(rendered.contains("$primary = rgb(cba6f7)"));
-        assert!(rendered.contains("$surface = rgb(1e1e2e)"));
-        assert!(rendered.contains("$on_surface = rgb(cdd6f4)"));
-        // The bare form as well, for the places `rgb()` is not accepted.
-        assert!(rendered.contains("$primaryHex = cba6f7"));
-        // And a translucent ground for anything blurred behind a panel.
-        assert!(rendered.contains("$surfaceVeil = rgba(1e1e2e80)"));
+        // A module is what `require` wants: one expression returning a table. Anything else
+        // returns nil, and the config reading it fails on the field access rather than on the
+        // require, which is a much harder error to place.
+        assert!(rendered.contains("return {"));
+        assert!(rendered.trim_end().ends_with('}'));
+        assert!(rendered.contains(r#"primary = "rgb(cba6f7)","#));
+        assert!(rendered.contains(r#"outline = "rgb(45475a)","#));
+        // The floor rather than the surface a rung above it, which is 1e1e2e.
+        assert!(rendered.contains(r#"shadow = "rgb(11111b)","#));
     }
 
     #[test]
-    fn the_file_says_who_wrote_it_and_which_theme_it_is() {
-        let rendered = hyprland_variables(&entry(ThemeId::KanagawaWave));
+    fn the_module_carries_only_the_roles_a_compositor_config_sets() {
+        let rendered = lua_module(&entry(ThemeId::CatppuccinMocha));
+
+        // Rhyven paints its own panels and its own lock screen, so nothing out here reads the
+        // rest of the palette. Writing it anyway would be values going stale unnoticed in a file
+        // nobody edits.
+        for absent in [
+            "secondary",
+            "accent",
+            "warning",
+            "surface",
+            "on_surface",
+            "Veil",
+        ] {
+            assert!(
+                !rendered.contains(absent),
+                "the module should not carry {absent}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_module_says_who_wrote_it_and_which_theme_it_is() {
+        let rendered = lua_module(&entry(ThemeId::KanagawaWave));
 
         // A managed file that did not announce itself would look hand-written to whoever opens
         // it next, and their edits would vanish without explanation.
-        assert!(rendered.starts_with("# Written by rhyven."));
-        assert!(rendered.contains("# theme = kanagawa-wave"));
+        assert!(rendered.starts_with("-- Written by rhyven."));
+        assert!(rendered.contains("-- theme = kanagawa-wave"));
+        // And it says how to read it, so finding the file is enough to use it.
+        assert!(rendered.contains(r#"require("rhyven")"#));
     }
 
     #[test]
-    fn every_theme_renders_without_a_gap() {
-        // A missing variable is worse than a wrong colour: the compositor fails to parse a
-        // config that references it, and the failure lands on the whole desktop.
+    fn every_theme_renders_all_three_roles() {
+        // A missing field is not a wrong colour: it is `nil` reaching `hl.config`, and the
+        // failure lands on the whole desktop rather than on one border.
         for theme in ThemeId::ALL {
-            let rendered = hyprland_variables(&entry(theme));
-            for name in [
-                "primary",
-                "secondary",
-                "accent",
-                "warning",
-                "error",
-                "outline",
-                "surface",
-                "surfaceRaised",
-                "shadow",
-                "on_surface",
-                "on_surfaceMuted",
-            ] {
+            let rendered = lua_module(&entry(theme));
+            for name in ["primary", "outline", "shadow"] {
                 assert!(
-                    rendered.contains(&format!("${name} = rgb(")),
-                    "{} is missing ${name}",
+                    rendered.contains(&format!("\t{name} = \"rgb(")),
+                    "{} is missing {name}",
+                    theme.key()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_value_is_a_quoted_lua_string() {
+        // An unquoted `rgb(...)` parses as a call to a function the config has never defined, and
+        // the error names the config rather than this file.
+        for theme in ThemeId::ALL {
+            for line in lua_module(&entry(theme))
+                .lines()
+                .filter(|line| line.starts_with('\t'))
+            {
+                assert!(
+                    line.ends_with("\","),
+                    "{} renders a bare value: {line}",
                     theme.key()
                 );
             }
@@ -208,8 +231,8 @@ mod tests {
     #[test]
     fn two_themes_never_render_the_same_file() {
         // Otherwise publishing would be a no-op the user could see was wrong.
-        let mocha = hyprland_variables(&entry(ThemeId::CatppuccinMocha));
-        let latte = hyprland_variables(&entry(ThemeId::CatppuccinLatte));
+        let mocha = lua_module(&entry(ThemeId::CatppuccinMocha));
+        let latte = lua_module(&entry(ThemeId::CatppuccinLatte));
 
         assert_ne!(mocha, latte);
     }

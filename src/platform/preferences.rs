@@ -494,7 +494,7 @@ mod tests {
             .ok()
             .filter(|path| !path.is_empty())
             .unwrap_or_else(|| format!("{}/.config", env::var("HOME").unwrap_or_default()));
-        std::path::PathBuf::from(home).join("hypr/rhyven-theme.conf")
+        std::path::PathBuf::from(home).join("hypr/rhyven.lua")
     }
 
     #[test]
