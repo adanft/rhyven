@@ -104,14 +104,18 @@ fn run(
     cancelled: Arc<AtomicBool>,
     reader: Option<SnapshotReader>,
 ) {
-    let bus = if reader.is_some() {
-        None
-    } else {
-        SystemBus::connect_session()
-    };
+    let mut bus: Option<SystemBus> = None;
     while let Ok(request) = requests.recv() {
         if cancelled.load(Ordering::Acquire) {
             break;
+        }
+        // Connected on demand rather than once at the start. A thread that started before the
+        // session bus was up used to answer "session bus unavailable" to every request for the
+        // rest of the session, and the runtime discarded each answer without a word — a tray
+        // that was empty forever because of a race at login. Each request that finds no
+        // connection tries again; the runtime's own backoff paces how often it asks.
+        if reader.is_none() && bus.is_none() {
+            bus = SystemBus::connect_session();
         }
         let items = if let Some(reader) = reader.as_ref() {
             reader(&request)

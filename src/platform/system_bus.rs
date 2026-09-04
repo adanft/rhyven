@@ -107,6 +107,8 @@ unsafe extern "C" {
     fn g_unix_fd_list_get_length(list: *mut c_void) -> c_int;
     fn g_unix_fd_list_get(list: *mut c_void, index: c_int, error: *mut *mut GError) -> c_int;
     fn g_dbus_connection_signal_unsubscribe(connection: *mut c_void, id: c_uint);
+    fn g_dbus_connection_set_exit_on_close(connection: *mut c_void, exit_on_close: c_int);
+    fn g_dbus_connection_is_closed(connection: *mut c_void) -> c_int;
     fn g_variant_new(format: *const c_char, ...) -> *mut c_void;
     fn g_variant_new_boolean(value: c_int) -> *mut c_void;
     fn g_variant_new_string(value: *const c_char) -> *mut c_void;
@@ -174,10 +176,29 @@ impl SystemBus {
             // SAFETY: GLib set this error and transferred ownership of it.
             unsafe { g_error_free(error) };
         }
-        (!connection.is_null()).then(|| Self {
+        if connection.is_null() {
+            return None;
+        }
+        // The shared bus singletons default to ending the process when the connection closes.
+        // A daemon restarting, or a session bus going away, would then take the bar, the
+        // notifications and the idle lock with it — and nothing here ever chose that. Closed is
+        // reported by [`Self::is_closed`] instead, and the owner reconnects on its own terms.
+        // SAFETY: `connection` was just returned live by GDBus.
+        unsafe { g_dbus_connection_set_exit_on_close(connection, 0) };
+        Some(Self {
             connection,
             subscriptions: Vec::new(),
         })
+    }
+
+    /// Whether the connection has closed under this object.
+    ///
+    /// A closed connection answers every call with an error and delivers no signal; the
+    /// subscriptions on it are dead weight. The only cure is a fresh connection, which means a
+    /// fresh everything that was attached to this one.
+    pub(crate) fn is_closed(&self) -> bool {
+        // SAFETY: the connection is owned by this value and unreferenced only in `Drop`.
+        unsafe { g_dbus_connection_is_closed(self.connection) != 0 }
     }
 
     /// Reads one property, or `None` when the daemon, object, or property is absent.

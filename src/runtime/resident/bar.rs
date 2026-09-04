@@ -877,6 +877,38 @@ impl ResidentRuntime {
     /// the other owner exits. Alone, the claim lands and the tray exists because this process
     /// answers for it — in which case registering as a host over the bus would be a call to
     /// ourselves, which is why it only happens when the watcher is somebody else.
+    /// Keeps the tray's session bus connected, no more often than backoff allows.
+    ///
+    /// [`Self::connect_tray`] used to run exactly once and give up in silence, so a shell that
+    /// started before the session bus had no tray for the rest of the session and never said
+    /// why. A missing bus is now tried again on a backoff; a bus that closed is let go of, with
+    /// the watcher claim and the subscriptions that lived on it, and claimed afresh.
+    pub(super) fn ensure_tray(&mut self, now: Duration) {
+        if self.session_bus.as_ref().is_some_and(SystemBus::is_closed) {
+            self.log
+                .error("tray.bus", "the session bus closed; reconnecting the tray");
+            // The watcher first, while its bus is there to release the name on; then the bus,
+            // which takes the item and watcher subscriptions with it.
+            self.tray_watcher = None;
+            self.session_bus = None;
+            self.tray_bus_retry.failed(now);
+        }
+        if self.session_bus.is_some() || !self.tray_bus_retry.ready(now) {
+            return;
+        }
+        self.tray_bus_retry.cancel();
+        self.connect_tray();
+        if self.session_bus.is_some() {
+            self.tray_bus_retry.healthy();
+        } else {
+            self.tray_bus_retry.failed(now);
+            self.log.error(
+                "tray.bus",
+                "the session bus is unavailable; the tray will be tried again",
+            );
+        }
+    }
+
     pub(super) fn connect_tray(&mut self) {
         if self.session_bus.is_some() {
             return;

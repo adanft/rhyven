@@ -576,6 +576,13 @@ struct ResidentRuntime {
     /// turn, one full round trip later, forever — 100% of one core here and one in the
     /// compositor for as long as the GPU stayed unhappy.
     bar_retries: HashMap<u32, ServiceRetry>,
+    /// When the system bus is worth connecting to again. Both buses used to be tried exactly
+    /// once, at startup: a shell that won the race against D-Bus at login had no tray, no
+    /// logind, and no pairing agent for the rest of the session, and only one of the three
+    /// said so.
+    system_bus_retry: ServiceRetry,
+    /// The same, for the session bus the tray lives on.
+    tray_bus_retry: ServiceRetry,
     /// Absent when the state path is unusable, in which case history lives only in memory.
     store: Option<StoreRoot>,
     store_worker: Option<NotificationStoreWorker>,
@@ -1129,6 +1136,8 @@ impl ResidentRuntime {
             notification_service_retry: ServiceRetry::default(),
             store_retry: ServiceRetry::default(),
             bar_retries: HashMap::new(),
+            system_bus_retry: ServiceRetry::default(),
+            tray_bus_retry: ServiceRetry::default(),
             store,
             store_worker: None,
             history_generation: 0,
@@ -1361,8 +1370,11 @@ impl ResidentRuntime {
         self.advance_clock();
         self.advance_stats();
         self.connect_audio();
-        self.connect_system_bus();
-        self.connect_tray();
+        // Through the ensuring paths rather than the connecting ones, so a bus that is not there
+        // yet arms its backoff on this first miss instead of being forgotten for the session.
+        let now = self.now();
+        self.ensure_system_bus(now);
+        self.ensure_tray(now);
         self.connect_compositor();
         self.connect_wayland();
         // Where a turn's work went, refilled every turn and never regrown. Kept because a turn
@@ -1587,6 +1599,8 @@ impl ResidentRuntime {
                 .collect();
             self.glib.complete_poll(plan, &glib_revents)?;
             self.ensure_notification_ipc(self.now());
+            self.ensure_system_bus(self.now());
+            self.ensure_tray(self.now());
             let ipc_revents: Option<Vec<_>> = ipc_start.map(|(start, count)| {
                 fds[start..start + count]
                     .iter()
@@ -1989,6 +2003,8 @@ impl ResidentRuntime {
             .chain(self.notification_ipc_retry.remaining(self.now()))
             .chain(self.notification_service_retry.remaining(self.now()))
             .chain(self.store_retry.remaining(self.now()))
+            .chain(self.system_bus_retry.remaining(self.now()))
+            .chain(self.tray_bus_retry.remaining(self.now()))
             .chain(
                 self.bar_retries
                     .values()
@@ -2299,6 +2315,53 @@ impl ResidentRuntime {
     /// The connection is created under the resident runtime's own main context, which is what
     /// puts every signal it later delivers onto the poll cycle already running here. Without a
     /// system bus the three readings stay absent and nothing else is affected.
+    /// Keeps a system bus connected, no more often than backoff allows.
+    ///
+    /// Everything on the system bus — logind, the pairing agent, the service watchers — is
+    /// attached in [`Self::connect_system_bus`], and used to be attached exactly once. A shell
+    /// that won the race against D-Bus at login had none of it for the rest of the session, and
+    /// a bus that closed later ended the process outright. Now a missing bus is tried again on
+    /// a backoff, and a closed one is torn down with everything on it and connected afresh.
+    fn ensure_system_bus(&mut self, now: Duration) {
+        if self.system_bus.as_ref().is_some_and(SystemBus::is_closed) {
+            self.log.error(
+                "system.bus",
+                "the system bus closed; reconnecting to it and to everything on it",
+            );
+            self.drop_system_bus();
+            self.system_bus_retry.failed(now);
+        }
+        if self.system_bus.is_some() || !self.system_bus_retry.ready(now) {
+            return;
+        }
+        // Before the attempt, so a failure arms a fresh deadline rather than finding the expired
+        // one already set and leaving this to be retried every turn.
+        self.system_bus_retry.cancel();
+        self.connect_system_bus();
+        if self.system_bus.is_some() {
+            self.system_bus_retry.healthy();
+        } else {
+            self.system_bus_retry.failed(now);
+            self.log.error(
+                "system.bus",
+                "the system bus is unavailable; logind, pairing and the service readings wait \
+                 on it and will be tried again",
+            );
+        }
+    }
+
+    /// Lets go of the system bus and everything attached to it, in the order that is safe.
+    ///
+    /// The agent and logind first, while the connection they registered on still exists to be
+    /// told; the bus last, which takes the remaining subscriptions with it. Nothing GDBus
+    /// dispatches can run between these statements — dispatch only happens inside the poll —
+    /// so no callback can fire against a flag that has already gone.
+    fn drop_system_bus(&mut self) {
+        self.bluetooth_agent = None;
+        self.logind = None;
+        self.system_bus = None;
+    }
+
     fn connect_system_bus(&mut self) {
         let flag: *mut c_void = std::ptr::from_mut::<bool>(&mut self.services_dirty).cast();
         let mut bus = match self.glib.with_thread_default(SystemBus::connect) {
@@ -12263,6 +12326,41 @@ mod tests {
                 .rows(&center_records(&runtime), runtime.center_scroll_offset)
                 .iter()
                 .any(|row| row.id == focused)
+        );
+    }
+
+    #[test]
+    fn a_bus_that_was_missed_is_not_asked_for_again_before_its_backoff_has_run() {
+        // Both buses used to be tried once, at startup. Now a miss arms a backoff, and the
+        // ensuring paths must honour it: a bus asked for on every turn is the retry storm the
+        // backoff exists to prevent. Standing a bus up or down is not something a test can do,
+        // so what is proved is the gate — and the poll bound that makes the next try arrive.
+        let mut runtime = runtime_with_notification();
+        settle_paced_timers(&mut runtime);
+        runtime.drop_system_bus();
+        runtime.tray_watcher = None;
+        runtime.session_bus = None;
+
+        let now = runtime.now();
+        runtime.system_bus_retry.failed(now);
+        runtime.tray_bus_retry.failed(now);
+        runtime.ensure_system_bus(now);
+        runtime.ensure_tray(now);
+        assert!(
+            runtime.system_bus.is_none(),
+            "not before the backoff has run"
+        );
+        assert!(
+            runtime.session_bus.is_none(),
+            "not before the backoff has run"
+        );
+
+        // The wait bounds the poll, under the one-frame floor this fixture already has.
+        runtime.started -= Duration::from_millis(995);
+        let timeout = runtime.bounded_timeout(-1);
+        assert!(
+            (0..=5).contains(&timeout),
+            "the poll is bounded by the bus backoff: {timeout}"
         );
     }
 
