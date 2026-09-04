@@ -1943,6 +1943,11 @@ impl ResidentRuntime {
             .motion_remaining(self.now())
             .into_iter()
             .chain(self.bars.frame_recovery_remaining(self.now()))
+            .chain(crate::runtime::layer_surface::frame_recovery_deadline(
+                self.center.pacing.is_dirty(),
+                self.center.frame_submitted_at,
+                self.now(),
+            ))
             .chain(self.toast_arrival_remaining())
             .chain(self.toast_departure_remaining())
             // A running countdown is a movement too: its bar owes a frame for the same reason
@@ -2024,7 +2029,10 @@ impl ResidentRuntime {
                     timeout.min(deadline)
                 }
             });
-        if self.hypr_events.is_some() || self.hypr_sockets.is_none() {
+        // Bounded whenever there is no stream, whether or not a socket has ever resolved: the
+        // retry that resolves one for the first time needs its turn to arrive as much as the
+        // retry that reconnects does.
+        if self.hypr_events.is_some() {
             return timeout;
         }
         let remaining = self
@@ -4966,6 +4974,13 @@ impl ResidentRuntime {
 
     fn render_center(&mut self) {
         let now = self.now();
+        // The same recovery the bar has. A frame callback the compositor never answers left
+        // `frame_ready` false for good, and the centre — which stays open until somebody closes
+        // it — showed its last frame for as long as that was. The bar's recovery was written for
+        // exactly this and applied to the bar alone.
+        let synthetic = self.uses_synthetic_proxies();
+        // SAFETY: production callbacks are live and owned by this layer surface.
+        unsafe { self.center.recover_stale_frame(now, synthetic) };
         let data = (self as *mut Self).cast();
         // SAFETY: the display owns this surface and the runtime outlives its frame listener.
         let (width, height) = match unsafe {
@@ -10462,7 +10477,7 @@ mod tests {
 
         // With the descriptor holding the deadline the loop has no reason of its own to return.
         runtime.timer = Some(TimerFd::new().expect("a timer descriptor"));
-        assert_eq!(runtime.bounded_timeout(-1), -1);
+        assert!(only_the_compositor_look_is_owed(&runtime));
 
         // Without it, the poll has to be what brings the loop back when the record comes due.
         runtime.timer = None;
@@ -10728,6 +10743,20 @@ mod tests {
         assert!(runtime.stats_timer.ensure(now).is_none());
         assert_eq!(runtime.clock.remaining(now), None);
         assert_eq!(runtime.stats_timer.remaining(now), None);
+        // The compositor retry as well. A runtime with no socket resolved is owed a look for
+        // one, and that look bounds the poll like any other; a test measuring something else
+        // pushes it out of the way, exactly as it does the clock and the sampler.
+        runtime.hypr_retry_at = Instant::now() + Duration::from_secs(60);
+    }
+
+    /// Whether nothing of the runtime's own bounds the poll.
+    ///
+    /// What "nothing" means since a missing compositor socket became something to look for
+    /// again: the only bound left is that look, which [`settle_paced_timers`] pushed a minute
+    /// out. A runtime with a socket and a live stream would answer with no bound at all; this
+    /// fixture has neither, so the minute is the floor an idle poll rests on.
+    fn only_the_compositor_look_is_owed(runtime: &ResidentRuntime) -> bool {
+        runtime.bounded_timeout(-1) >= 59_000
     }
 
     fn outputs() -> Vec<NamedOutput> {
@@ -12470,12 +12499,19 @@ mod tests {
         assert!(runtime.bounded_timeout(10_000) <= 500);
         assert_eq!(runtime.bounded_timeout(10), 10);
 
-        // With no compositor configured at all there is nothing to wait for — once the visible
-        // toast's countdown is frozen, so it stops bounding the poll as well.
+        // With no socket resolved there is still something to wait for: the next look for one.
+        // A shell started before the compositor's socket accepted a connection used to have no
+        // workspaces for the rest of the session, because nothing ever looked again. The
+        // visible toast's countdown is frozen so it stops bounding the poll, and what remains
+        // is the retry alone.
         runtime.hypr_sockets = None;
         let token = runtime.state.visible_toasts()[0];
         runtime.state.pause_expiry(token, runtime.now());
-        assert_eq!(runtime.bounded_timeout(-1), -1);
+        let timeout = runtime.bounded_timeout(-1);
+        assert!(
+            (1..=500).contains(&timeout),
+            "bounded by the next look: {timeout}"
+        );
     }
 
     #[test]
@@ -12497,7 +12533,7 @@ mod tests {
         let token = runtime.state.visible_toasts()[0];
         runtime.state.pause_expiry(token, runtime.now());
         assert_eq!(runtime.toast_countdown_remaining(), None);
-        assert_eq!(runtime.bounded_timeout(-1), -1);
+        assert!(only_the_compositor_look_is_owed(&runtime));
 
         // Resuming continues from the frozen remainder, so the frames come back with it.
         runtime.state.resume_expiry(token, runtime.now());
@@ -12517,7 +12553,7 @@ mod tests {
         let token = runtime.state.visible_toasts()[0];
         runtime.state.pause_expiry(token, runtime.now());
         assert!(!runtime.toast_column_owes_a_frame());
-        assert_eq!(runtime.bounded_timeout(-1), -1);
+        assert!(only_the_compositor_look_is_owed(&runtime));
 
         runtime.toast_openings.start(token, runtime.now());
 
@@ -12532,7 +12568,7 @@ mod tests {
         runtime.started = std::time::Instant::now() - motion::SHORT * 4;
         assert_eq!(runtime.toast_opening_remaining(), None);
         assert!(!runtime.toast_column_owes_a_frame());
-        assert_eq!(runtime.bounded_timeout(-1), -1);
+        assert!(only_the_compositor_look_is_owed(&runtime));
     }
 
     #[test]

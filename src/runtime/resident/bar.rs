@@ -356,7 +356,7 @@ impl ResidentRuntime {
     /// Retries a dropped stream on a bounded interval, so a compositor restart brings the
     /// workspaces back without restarting Rhyven.
     pub(super) fn retry_compositor(&mut self) {
-        if self.hypr_events.is_some() || self.hypr_sockets.is_none() {
+        if self.hypr_events.is_some() {
             return;
         }
         if Instant::now() < self.hypr_retry_at {
@@ -368,6 +368,15 @@ impl ResidentRuntime {
         if let Some(fresh) = (self.hypr_resolve)() {
             self.hypr_sockets = Some(fresh);
         }
+        // Nothing resolved, at startup or since. This used to return before resolving whenever
+        // nothing had ever resolved — so a shell started before the compositor's socket would
+        // accept a connection had no workspaces and no window title for the rest of the
+        // session, while a compositor that *restarted* was followed perfectly well. Paced like
+        // any other miss; the next look is a turn away, not a restart away.
+        let Some(_) = self.hypr_sockets.as_ref() else {
+            self.hypr_retry_at = Instant::now() + HYPR_RETRY_INTERVAL;
+            return;
+        };
         self.connect_compositor();
     }
 
