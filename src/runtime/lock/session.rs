@@ -692,8 +692,8 @@ impl LockSession {
     }
 
     /// Takes every answer the checker has ready.
-    fn drain_authenticator(&mut self) {
-        while let Some((generation, outcome)) = self.authenticator.drain() {
+    fn drain_authenticator(&mut self, revents: i16) {
+        while let Some((generation, outcome)) = self.authenticator.drain_ready(revents) {
             self.apply(Event::Outcome(generation, outcome));
         }
         if self.authenticator.exited() {
@@ -988,10 +988,8 @@ impl LockSession {
                     break;
                 }
             };
-            if let Some(index) = authenticator_index
-                && ready.sources[index] & crate::platform::timer::POLLIN != 0
-            {
-                self.drain_authenticator();
+            if let Some(index) = authenticator_index {
+                self.drain_authenticator(ready.sources[index]);
             }
             if let Some(index) = images_index
                 && ready.sources[index] & crate::platform::timer::POLLIN != 0

@@ -587,6 +587,28 @@ impl Authenticator {
         self.exited
     }
 
+    /// Dispatches readiness from the session's poll without waiting for a reply.
+    pub(crate) fn drain_ready(&mut self, revents: i16) -> Option<(Generation, Outcome)> {
+        use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL};
+
+        if revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL) == 0 {
+            return None;
+        }
+        // An invalid descriptor must never be read. Already buffered replies still precede
+        // failures for unanswered questions, just as they do after EOF.
+        if revents & POLLNVAL != 0 {
+            self.exited = true;
+        }
+        let answer = self.drain();
+        if answer.is_some() || revents & (POLLHUP | POLLERR | POLLNVAL) == 0 {
+            return answer;
+        }
+        // Drain readable bytes before retiring a terminal source. Even if a terminal error
+        // read returns EAGAIN, it cannot leave this source in the session's next poll set.
+        self.exited = true;
+        self.drain()
+    }
+
     /// The next reply, if a whole one has arrived. A child that closed its end without answering
     /// fails every question still pending, once each, and never blocks.
     ///
@@ -594,7 +616,7 @@ impl Authenticator {
     /// `decode_reply` swallows a header announcing more than a frame may hold, so the buffer
     /// never carries more than one incomplete frame plus one read; replies the pipe coalesced
     /// are handed out one call at a time.
-    pub(crate) fn drain(&mut self) -> Option<(Generation, Outcome)> {
+    fn drain(&mut self) -> Option<(Generation, Outcome)> {
         loop {
             if let Some((outcome, used)) = decode_reply(&self.buffered) {
                 self.buffered.drain(..used);
@@ -1052,7 +1074,141 @@ fn release(replies: *mut PamResponse, count: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::timer::{POLLIN, PollFd, poll};
+    use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, poll};
+
+    fn reply_fixture() -> (Authenticator, OwnedFd) {
+        let (reply, writer) = pipe().unwrap();
+        assert!(set_nonblocking(reply.as_raw_fd()));
+        (
+            Authenticator {
+                request: None,
+                reply,
+                child: 0,
+                next: 2,
+                pending: VecDeque::from([Generation(0), Generation(1)]),
+                buffered: Vec::new(),
+                exited: false,
+            },
+            writer,
+        )
+    }
+
+    fn reply_readiness(authenticator: &Authenticator) -> i16 {
+        let mut fd = PollFd {
+            fd: authenticator.fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one writable PollFd, with a zero timeout; no process or service is involved.
+        assert!(unsafe { poll(&mut fd, 1, 0) } >= 0);
+        fd.revents
+    }
+
+    #[test]
+    fn checker_readiness_empty_hangup_fails_pending_once_and_retires() {
+        use crate::features::lockscreen::model::{Effect, Event, Lockscreen, Phase};
+
+        let (mut authenticator, writer) = reply_fixture();
+        let mut model = Lockscreen::new("fixture", None, None).unwrap();
+        model.handle(Event::Locked);
+        model.submitted(Generation(0));
+        assert_eq!(model.phase(), Phase::Checking(Generation(0)));
+        drop(writer);
+        let ready = reply_readiness(&authenticator);
+        assert_eq!(ready, POLLHUP, "an empty closed pipe has no POLLIN");
+        for generation in [Generation(0), Generation(1)] {
+            let answer = authenticator.drain_ready(ready);
+            assert!(matches!(answer, Some((id, Outcome::Failed(_))) if id == generation));
+            let (id, outcome) = answer.unwrap();
+            assert_ne!(model.handle(Event::Outcome(id, outcome)), Effect::Unlock);
+        }
+        assert_eq!(model.phase(), Phase::Locked);
+        assert!(
+            authenticator.exited(),
+            "the session must stop polling this checker"
+        );
+        assert_eq!(authenticator.drain_ready(ready), None);
+        assert!(authenticator.submit(&Secret::new().unwrap()).is_none());
+    }
+
+    #[test]
+    fn checker_readiness_idle_hangup_retires_without_an_outstanding_question() {
+        let (mut authenticator, writer) = reply_fixture();
+        authenticator.pending.clear();
+        drop(writer);
+        assert_eq!(
+            authenticator.drain_ready(reply_readiness(&authenticator)),
+            None
+        );
+        assert!(authenticator.exited());
+    }
+
+    #[test]
+    fn checker_readiness_delivers_reply_before_hangup_failure() {
+        let (mut authenticator, writer) = reply_fixture();
+        write_all(writer.as_raw_fd(), &encode_reply(&Outcome::Accepted)).unwrap();
+        drop(writer);
+        let ready = reply_readiness(&authenticator);
+        assert_eq!(ready, POLLIN | POLLHUP);
+        assert_eq!(
+            authenticator.drain_ready(ready),
+            Some((Generation(0), Outcome::Accepted))
+        );
+        assert!(matches!(
+            authenticator.drain_ready(ready),
+            Some((Generation(1), Outcome::Failed(_)))
+        ));
+        assert_eq!(authenticator.drain_ready(ready), None);
+        assert!(authenticator.exited());
+    }
+
+    #[test]
+    fn checker_readiness_terminal_flags_retire_even_without_readable_bytes() {
+        // Synthetic terminal flags keep descriptor ownership valid; never close a borrowed FD
+        // to manufacture POLLNVAL, which could race another test reusing its number.
+        for ready in [POLLERR, POLLNVAL, POLLIN | POLLNVAL] {
+            let (mut authenticator, _writer) = reply_fixture();
+            for generation in [Generation(0), Generation(1)] {
+                assert!(
+                    matches!(authenticator.drain_ready(ready), Some((id, Outcome::Failed(_))) if id == generation)
+                );
+            }
+            assert!(authenticator.exited());
+            assert_eq!(authenticator.drain_ready(ready), None);
+        }
+    }
+
+    #[test]
+    fn checker_readiness_invalid_descriptor_does_not_read_pipe_bytes() {
+        let (mut authenticator, writer) = reply_fixture();
+        write_all(writer.as_raw_fd(), &encode_reply(&Outcome::Accepted)).unwrap();
+        assert!(matches!(
+            authenticator.drain_ready(POLLIN | POLLNVAL),
+            Some((Generation(0), Outcome::Failed(_)))
+        ));
+        assert!(authenticator.exited());
+    }
+
+    #[test]
+    fn checker_readiness_quiet_live_pipe_remains_available() {
+        let (mut authenticator, writer) = reply_fixture();
+        assert_eq!(reply_readiness(&authenticator), 0);
+        assert_eq!(authenticator.drain_ready(0), None);
+        assert!(!authenticator.exited());
+        write_all(
+            writer.as_raw_fd(),
+            &encode_reply(&Outcome::Rejected(String::new())),
+        )
+        .unwrap();
+        let ready = reply_readiness(&authenticator);
+        assert_eq!(ready, POLLIN);
+        assert_eq!(
+            authenticator.drain_ready(ready),
+            Some((Generation(0), Outcome::Rejected(String::new())))
+        );
+        assert_eq!(authenticator.drain_ready(ready), None);
+        assert!(!authenticator.exited());
+    }
 
     const HEADER: &str = "/usr/include/security/_pam_types.h";
 
