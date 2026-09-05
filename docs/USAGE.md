@@ -228,8 +228,6 @@ center = ["control-center", ["clock"], "power-profile"]
 right  = ["throughput", "wifi", "bluetooth", "sound", "battery", "notifications", "date"]
 ```
 
-`centre` is accepted as a spelling of `center`.
-
 Order and presence are yours. What a module *says* is not configurable — there
 is no format string, and that is deliberate.
 

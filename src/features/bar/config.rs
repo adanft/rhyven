@@ -569,9 +569,9 @@ fn apply(
         None => return,
     };
     match key {
-        "centre" | "center" => {
+        "center" => {
             if std::mem::replace(&mut seen.2, true) {
-                complaints.push(format!("line {line}: `{key}` was already given"));
+                complaints.push(format!("line {line}: `center` was already given"));
             }
             lanes.center = slots;
         }
@@ -1237,17 +1237,20 @@ mod tests {
         }
     }
 
-    /// Both spellings of the middle, because people write both.
+    /// The middle answers to one name. A file that still spells it the other way is told
+    /// which line to look at, rather than losing that lane without a word.
     #[test]
-    fn the_middle_answers_to_centre_and_center() {
-        for key in ["centre", "center"] {
-            let (lanes, complaints) = parse(&format!("[bar]\n{key} = [\"clock\"]\n"));
-            assert!(complaints.is_empty(), "{key}: {complaints:?}");
-            assert_eq!(
-                lanes.center,
-                vec![Group::alone(Slot::Fixed(ModuleId::Clock))]
-            );
-        }
+    fn the_middle_is_named_center_and_the_older_spelling_is_refused() {
+        let (lanes, complaints) = parse("[bar]\ncenter = [\"clock\"]\n");
+        assert!(complaints.is_empty(), "{complaints:?}");
+        assert_eq!(
+            lanes.center,
+            vec![Group::alone(Slot::Fixed(ModuleId::Clock))]
+        );
+
+        let (refused, complaints) = parse("[bar]\ncentre = [\"clock\"]\n");
+        assert_eq!(complaints, ["line 2: `centre` is not a lane of this bar"]);
+        assert_eq!(refused.center, parse("[bar]\n").0.center);
     }
 
     /// The center takes what it names before either cluster can claim it.
