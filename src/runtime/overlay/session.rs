@@ -648,11 +648,21 @@ impl<F: OverlayFeature> OverlaySession<F> {
     }
 
     unsafe fn begin_background_unmap(&mut self) {
-        if self.surface.is_null() || !self.unmap_callback.is_null() {
+        if !self.running {
+            return;
+        }
+        if self.display.is_null() || self.surface.is_null() || !self.unmap_callback.is_null() {
             self.fail("unable to unmap the overlay before starting background work");
             return;
         }
         self.mapping.begin_unmap();
+        // Hiding ends the interactive grab, not the confirmed background action. Release it
+        // before the NULL commit so the hidden surface cannot retain compositor focus.
+        if !self.focus_grab.is_null() {
+            let grab = std::mem::replace(&mut self.focus_grab, ptr::null_mut());
+            // SAFETY: the session owns this live grab and has removed its stored reference.
+            unsafe { focus_grab_destroy(grab) };
+        }
         // A callback from the old mapping can otherwise make a dirty renderer submit after
         // the NULL attach. Destroy it before committing the unmap and clear its pacing state.
         unsafe { proxy_destroy(self.frame_callback.cast()) };
@@ -681,13 +691,24 @@ impl<F: OverlayFeature> OverlaySession<F> {
     }
 
     fn finish_background_unmap(&mut self, callback: *mut wl_callback) {
-        if self.unmap_callback == callback {
+        if !callback.is_null() && self.unmap_callback == callback {
             self.unmap_callback = ptr::null_mut();
-            self.mapping.finish_unmap();
+            self.complete_background_unmap();
+        }
+    }
+
+    fn complete_background_unmap(&mut self) {
+        if self.mapping != SurfaceMapping::Unmapping {
+            return;
+        }
+        self.mapping.finish_unmap();
+        // A close, failure or explicit cancellation can precede sync.done in the same batch.
+        // The barrier still completes, but it must never authorize work after cancellation.
+        if self.running && self.control_shutdown_response.is_none() {
             let effect = self.feature.overlay_unmapped();
             self.apply_effect(effect);
-            self.advance_control_shutdown();
         }
+        self.advance_control_shutdown();
     }
 
     fn handle_control_ready(&mut self, revents: i16) {
@@ -990,7 +1011,13 @@ impl<F: OverlayFeature> OverlaySession<F> {
         // A menu keeps its whole surface as input: with no focus grab to catch an outside
         // press, the surface itself has to see it to dismiss — exactly the reference's
         // full-screen close area.
-        if !self.feature.is_modal() {
+        if !self.running
+            || !self.feature.is_modal()
+            || matches!(
+                self.mapping,
+                SurfaceMapping::Unmapping | SurfaceMapping::AwaitingRemapConfigure
+            )
+        {
             return;
         }
         let bounds = self.feature.panel_bounds(self.width, self.height);
@@ -2278,7 +2305,14 @@ unsafe extern "C" fn focus_grab_cleared<F: OverlayFeature>(
     _: *mut hyprland_focus_grab_v1,
 ) {
     if let Some(app) = unsafe { app_from_data::<F>(data) } {
-        app.apply_effect(OverlayEffect::Dismiss);
+        // A cleared event already queued when we released the grab belongs to the intentional
+        // hide. Only an interactive surface interprets losing its grab as dismissal.
+        if !matches!(
+            app.mapping,
+            SurfaceMapping::Unmapping | SurfaceMapping::AwaitingRemapConfigure
+        ) {
+            app.apply_effect(OverlayEffect::Dismiss);
+        }
     }
 }
 unsafe extern "C" fn pointer_leave<F: OverlayFeature>(
@@ -2713,7 +2747,7 @@ mod tests {
         ClipboardOffer, ClipboardSerialTransition, ClipboardSource, OverlayEffect, OverlayFeature,
         OverlayIconGlyph, OverlayRotatedIconGlyph, OverlayScene, OverlaySession, OverlayText,
         SurfaceMapping, bounded_deadline, icon_dimension, physical_images,
-        physical_rotated_icon_glyphs, physical_text, registry_remove, wl_callback,
+        physical_rotated_icon_glyphs, physical_text, registry_remove,
     };
     use crate::{
         runtime::overlay::{OverlayImage, PointerButton, SessionInputEvent},
@@ -2775,6 +2809,7 @@ mod tests {
         inputs: Vec<SessionInputEvent>,
         panel: Option<Rect>,
         non_modal: bool,
+        background_active: bool,
     }
 
     impl OverlayFeature for Feature {
@@ -2811,6 +2846,10 @@ mod tests {
         fn overlay_unmapped(&mut self) -> OverlayEffect {
             self.unmap_completions += 1;
             OverlayEffect::None
+        }
+
+        fn background_active(&self) -> bool {
+            self.background_active
         }
     }
 
@@ -2951,15 +2990,118 @@ mod tests {
     #[test]
     fn background_work_starts_only_after_its_unmap_callback() {
         let mut session = OverlaySession::with_optional_control(Feature::default(), None);
-        let callback = std::ptr::dangling_mut::<wl_callback>();
-        session.unmap_callback = callback;
-
+        session.complete_background_unmap();
+        assert_eq!(session.feature.unmap_completions, 0);
+        session.mapping.begin_unmap();
         session.finish_background_unmap(ptr::null_mut());
         assert_eq!(session.feature.unmap_completions, 0);
-
-        session.finish_background_unmap(callback);
+        session.complete_background_unmap();
         assert_eq!(session.feature.unmap_completions, 1);
         assert!(session.unmap_callback.is_null());
+    }
+
+    #[test]
+    fn intentional_unmap_clear_keeps_the_session_alive_through_one_launch() {
+        let mut session = OverlaySession::with_optional_control(
+            Feature {
+                background_active: true,
+                ..Feature::default()
+            },
+            None,
+        );
+        session.mapping = SurfaceMapping::Mapped;
+        // The production transition immediately before the committed NULL attach.
+        session.mapping.begin_unmap();
+        let data = (&mut session as *mut OverlaySession<Feature>).cast();
+
+        // SAFETY: the session is live; the cleared callback does not use its proxy argument.
+        unsafe { super::focus_grab_cleared::<Feature>(data, ptr::null_mut()) };
+        assert!(session.running, "intentional unmap is not cancellation");
+        assert_eq!(session.feature.unmap_completions, 0);
+        session.complete_background_unmap();
+        assert_eq!(session.feature.unmap_completions, 1);
+        assert!(
+            session.running,
+            "the session must own the unfinished action"
+        );
+        // SAFETY: the same live session and unused proxy argument, now after sync.done.
+        unsafe { super::focus_grab_cleared::<Feature>(data, ptr::null_mut()) };
+        assert!(session.running);
+        assert!(session.feature.background_active());
+        session.complete_background_unmap();
+        assert_eq!(session.feature.unmap_completions, 1);
+    }
+
+    #[test]
+    fn genuine_grab_clear_still_dismisses_an_interactive_overlay() {
+        let mut session = OverlaySession::with_optional_control(
+            Feature {
+                background_active: true,
+                ..Feature::default()
+            },
+            None,
+        );
+        session.mapping = SurfaceMapping::Mapped;
+        // Even staged work is not permission to ignore a clear before intentional hiding.
+        let data = (&mut session as *mut OverlaySession<Feature>).cast();
+        // SAFETY: the session is live and the proxy argument is unused.
+        unsafe { super::focus_grab_cleared::<Feature>(data, ptr::null_mut()) };
+        assert!(!session.running);
+        assert_eq!(session.feature.unmap_completions, 0);
+    }
+
+    #[test]
+    fn cancellation_before_unmap_sync_never_launches_background_work() {
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+        session.mapping.begin_unmap();
+        session.apply_effect(OverlayEffect::Dismiss);
+        session.complete_background_unmap();
+        assert!(!session.running);
+        assert_eq!(session.feature.unmap_completions, 0);
+    }
+
+    #[test]
+    fn failed_unmap_never_launches_background_work_on_late_completion() {
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+        session.mapping.begin_unmap();
+        session.fail("unable to synchronize the overlay unmap with the compositor");
+        session.complete_background_unmap();
+        assert!(!session.running);
+        assert_eq!(session.feature.unmap_completions, 0);
+    }
+
+    #[test]
+    fn closed_layer_before_unmap_sync_never_launches_background_work() {
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+        session.mapping.begin_unmap();
+        let data = (&mut session as *mut OverlaySession<Feature>).cast();
+        // SAFETY: the session is live and the layer proxy argument is unused.
+        unsafe { super::layer_closed::<Feature>(data, ptr::null_mut()) };
+        session.complete_background_unmap();
+        assert!(!session.running);
+        assert_eq!(session.feature.unmap_completions, 0);
+    }
+
+    #[test]
+    fn control_shutdown_before_unmap_sync_never_launches_background_work() {
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+        session.mapping.begin_unmap();
+        session.control_shutdown_response = Some(super::ControlResponse::Handoff);
+        session.complete_background_unmap();
+        assert_eq!(session.feature.unmap_completions, 0);
+        assert_eq!(session.mapping, SurfaceMapping::AwaitingRemapConfigure);
+    }
+
+    #[test]
+    fn absent_display_fails_unmap_without_launching_work() {
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+        // SAFETY: absent display/surface are rejected before any Wayland operation.
+        unsafe { session.begin_background_unmap() };
+        session.finish_background_unmap(ptr::null_mut());
+        session.complete_background_unmap();
+        assert!(!session.running);
+        assert!(session.failure.is_some());
+        assert_eq!(session.feature.unmap_completions, 0);
     }
 
     #[test]
