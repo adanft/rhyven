@@ -13,13 +13,14 @@
 #[cfg(test)]
 use super::gvariant::Variant;
 use super::system_bus::{Call, Property, SystemBus};
+use crate::platform::process;
 #[cfg(not(test))]
 use std::ffi::CString;
 use std::ffi::{CStr, c_char, c_void};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::Command;
 #[cfg(not(test))]
-use std::time::Instant;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 unsafe extern "C" {
     fn g_variant_new_parsed(format: *const c_char, ...) -> *mut c_void;
@@ -39,6 +40,8 @@ const NM_ROOT: &str = "/org/freedesktop/NetworkManager";
 const DEVICE: &str = "org.freedesktop.NetworkManager.Device";
 const WIRELESS: &str = "org.freedesktop.NetworkManager.Device.Wireless";
 const ACCESS_POINT: &str = "org.freedesktop.NetworkManager.AccessPoint";
+const COMMAND_DEADLINE: Duration = Duration::from_secs(5);
+const MAX_QUERY_OUTPUT: usize = 16 * 1024;
 
 /// `NM_DEVICE_TYPE_WIFI`.
 const DEVICE_TYPE_WIFI: u32 = 2;
@@ -241,18 +244,23 @@ fn active_access_point(bus: &SystemBus, device: &str) -> Option<String> {
     .filter(|path| path != "/")
 }
 
+fn known_networks_output(
+    command: Command,
+    deadline: Instant,
+) -> std::io::Result<Option<std::process::Output>> {
+    process::output_until(command, deadline, MAX_QUERY_OUTPUT)
+}
+
 /// The names of the wireless profiles NetworkManager has saved.
 ///
 /// What "known" means for a network in range: joining it again needs no password, and there is
 /// a profile to forget. Read through nmcli rather than another page of D-Bus plumbing, exactly
 /// as joining already goes through it.
 pub(crate) fn known_networks() -> Vec<String> {
-    let output = Command::new("nmcli")
-        .args(["-t", "-f", "NAME,TYPE", "connection", "show"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    let Ok(output) = output else {
+    let mut command = Command::new("nmcli");
+    command.args(["-t", "-f", "NAME,TYPE", "connection", "show"]);
+    let output = known_networks_output(command, Instant::now() + COMMAND_DEADLINE);
+    let Ok(Some(output)) = output else {
         return Vec::new();
     };
     let Ok(listing) = String::from_utf8(output.stdout) else {
@@ -275,15 +283,19 @@ pub(crate) fn forget(ssid: &str) -> bool {
     spawn_forget(ssid)
 }
 
+fn forget_status(
+    command: Command,
+    deadline: Instant,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    process::status_until(command, deadline)
+}
+
 #[cfg(not(test))]
 fn spawn_forget(ssid: &str) -> bool {
-    Command::new("nmcli")
-        .args(["connection", "delete", "id", ssid])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    let mut command = Command::new("nmcli");
+    command.args(["connection", "delete", "id", ssid]);
+    forget_status(command, Instant::now() + COMMAND_DEADLINE)
+        .is_ok_and(|status| status.is_some_and(|status| status.success()))
 }
 
 /// What the test build runs instead: the command is recorded, and no profile is deleted.
@@ -293,6 +305,11 @@ fn spawn_forget(ssid: &str) -> bool {
     true
 }
 
+/// Requests a disconnect and reports whether `nmcli` was admitted to run.
+///
+/// A successful return does not mean NetworkManager completed the request: the existing caller
+/// contract is admission-only, while the bounded wait below ensures this overlay worker still
+/// owns and reaps the child if it does not finish promptly.
 pub(crate) fn disconnect(ssid: &str) -> bool {
     if ssid.is_empty() {
         return false;
@@ -300,15 +317,18 @@ pub(crate) fn disconnect(ssid: &str) -> bool {
     spawn_disconnect(ssid)
 }
 
+fn disconnect_status(
+    command: Command,
+    deadline: Instant,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    process::status_until(command, deadline)
+}
+
 #[cfg(not(test))]
 fn spawn_disconnect(ssid: &str) -> bool {
-    Command::new("nmcli")
-        .args(["connection", "down", "id", ssid])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
+    let mut command = Command::new("nmcli");
+    command.args(["connection", "down", "id", ssid]);
+    disconnect_status(command, Instant::now() + COMMAND_DEADLINE).is_ok()
 }
 
 #[cfg(test)]
@@ -1067,6 +1087,56 @@ mod tests {
             classify("Error: No network with SSID 'secrets were required' found."),
             JoinOutcome::Unreachable
         );
+    }
+
+    #[test]
+    fn bounded_known_network_query_times_out_and_reaps_the_child() {
+        let mut command = Command::new("sleep");
+        command.arg("60");
+        let started = std::time::Instant::now();
+
+        let result = known_networks_output(command, started + Duration::from_millis(20));
+
+        assert!(matches!(result, Ok(None)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn known_network_query_rejects_output_over_the_cap() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "head -c 16385 /dev/zero"]);
+
+        let result =
+            known_networks_output(command, std::time::Instant::now() + Duration::from_secs(2));
+
+        assert!(matches!(
+            result,
+            Err(error) if error.to_string().contains("exceeded its limit")
+        ));
+    }
+
+    #[test]
+    fn bounded_forget_command_times_out_and_reaps_the_child() {
+        let mut command = Command::new("sleep");
+        command.arg("60");
+        let started = std::time::Instant::now();
+
+        let result = forget_status(command, started + Duration::from_millis(20));
+
+        assert!(matches!(result, Ok(None)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn bounded_disconnect_command_times_out_and_reaps_the_child() {
+        let mut command = Command::new("sleep");
+        command.arg("60");
+        let started = std::time::Instant::now();
+
+        let result = disconnect_status(command, started + Duration::from_millis(20));
+
+        assert!(matches!(result, Ok(None)));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
