@@ -312,6 +312,15 @@ type ThemeReload = (preferences::CatalogueRead, Option<String>);
 #[cfg(test)]
 type ThemeLoader = Box<dyn FnMut() -> ThemeReload>;
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum SyntheticWaylandStartupFailure {
+    Display,
+    Registry,
+    Listener,
+    Roundtrip,
+}
+
 /// Drawn while a bitmap is decoding and kept when none resolves, so the slot is never blank.
 const ICON_FALLBACK: &str = "\u{f009c}";
 
@@ -1376,7 +1385,8 @@ impl ResidentRuntime {
         self.ensure_system_bus(now);
         self.ensure_tray(now);
         self.connect_compositor();
-        self.connect_wayland();
+        let wayland = self.connect_wayland();
+        self.continue_after_wayland_startup(wayland);
         // Where a turn's work went, refilled every turn and never regrown. Kept because a turn
         // that took a second is a fault, and one that only says how long it took leaves the
         // reader exactly where `/proc` counters left this shell's author: certain that something
@@ -2867,26 +2877,145 @@ impl ResidentRuntime {
         }
     }
 
-    fn connect_wayland(&mut self) {
+    fn connect_wayland(&mut self) -> Result<(), String> {
         // SAFETY: the display is exclusively owned by this runtime thread.
         self.display = unsafe { wl_display_connect(ptr::null()) };
         if self.display.is_null() {
-            return;
+            return self.fail_wayland_startup("unable to connect to the Wayland compositor");
         }
         // SAFETY: the display is live while this runtime runs.
-        unsafe {
-            self.registry = display_get_registry(self.display);
-            let data = (self as *mut Self).cast();
-            let listener = &self.registry_listener;
-            if self.registry.is_null()
-                || add_listener(self.registry.cast(), listener, data).is_err()
-                || wl_display_roundtrip(self.display) < 0
-            {
-                self.disable_presentation();
-                return;
-            }
+        self.registry = unsafe { display_get_registry(self.display) };
+        if self.registry.is_null() {
+            return self.fail_wayland_startup("unable to create the Wayland registry");
+        }
+        let data = (self as *mut Self).cast();
+        let listener = &self.registry_listener;
+        // SAFETY: the registry is live and owned by this runtime.
+        if let Err(error) = unsafe { add_listener(self.registry.cast(), listener, data) } {
+            return self.fail_wayland_startup(format!(
+                "unable to add the Wayland registry listener: {error}"
+            ));
+        }
+        // SAFETY: the display is live while this runtime runs.
+        if unsafe { wl_display_roundtrip(self.display) } < 0 {
+            return self.fail_wayland_startup("initial Wayland roundtrip failed");
         }
         self.resolve_presentation();
+        Ok(())
+    }
+
+    fn fail_wayland_startup(&mut self, error: impl Into<String>) -> Result<(), String> {
+        self.cleanup_wayland_startup();
+        Err(error.into())
+    }
+
+    fn continue_after_wayland_startup(&mut self, result: Result<(), String>) {
+        if let Err(error) = result {
+            self.log.error(
+                "wayland.startup",
+                &format!("presentation unavailable; continuing without it: {error}"),
+            );
+        }
+    }
+
+    #[cfg(test)]
+    fn connect_wayland_synthetic(
+        &mut self,
+        failure: SyntheticWaylandStartupFailure,
+    ) -> Result<(), String> {
+        let pointer = std::ptr::NonNull::<u8>::dangling().as_ptr();
+        if matches!(failure, SyntheticWaylandStartupFailure::Display) {
+            return self.fail_wayland_startup("unable to connect to the Wayland compositor");
+        }
+        self.display = pointer.cast();
+        if matches!(failure, SyntheticWaylandStartupFailure::Registry) {
+            return self.fail_wayland_startup("unable to create the Wayland registry");
+        }
+        self.registry = pointer.cast();
+        if matches!(failure, SyntheticWaylandStartupFailure::Listener) {
+            return self.fail_wayland_startup(
+                "unable to add the Wayland registry listener: synthetic listener failure",
+            );
+        }
+        if matches!(failure, SyntheticWaylandStartupFailure::Roundtrip) {
+            self.compositor = pointer.cast();
+            self.compositor_global = Some(1);
+            self.layer_shell = pointer.cast();
+            self.layer_shell_global = Some(2);
+            self.seat = pointer.cast();
+            self.seat_global = Some(3);
+            self.outputs.push(NamedOutput {
+                global: 4,
+                proxy: pointer.cast(),
+                name: "synthetic".into(),
+                scale: 1,
+                height: 0,
+            });
+            return self.fail_wayland_startup("initial Wayland roundtrip failed");
+        }
+        self.resolve_presentation();
+        Ok(())
+    }
+
+    /// Releases every proxy acquired during startup before the display goes away.
+    ///
+    /// The initial registry roundtrip invokes callbacks synchronously, so a failed roundtrip may
+    /// have bound optional globals, seats, outputs, or child objects before reporting the loss.
+    /// Each release helper takes ownership of its pointer before destroying it, making this safe
+    /// to call again while unwinding or from a future shutdown path.
+    fn cleanup_wayland_startup(&mut self) {
+        // Keep this proxy reachable across `disable_presentation`, which clears the field as part
+        // of the feature-local removal path.
+        let layer_shell = std::mem::replace(&mut self.layer_shell, ptr::null_mut());
+        self.presentation_disabled = true;
+        self.disable_presentation();
+        self.release_seat();
+        self.release_focus_grab_manager();
+
+        let idle_notifier = std::mem::replace(&mut self.idle_notifier, ptr::null_mut());
+        self.idle_notifier_global = None;
+        if !idle_notifier.is_null() && !self.uses_synthetic_proxies() {
+            // SAFETY: this global proxy is owned by the runtime and its children are gone.
+            unsafe { proxy_destroy(idle_notifier.cast()) };
+        }
+        let cursor_shape_manager =
+            std::mem::replace(&mut self.cursor_shape_manager, ptr::null_mut());
+        self.cursor_shape_manager_global = None;
+        if !cursor_shape_manager.is_null() && !self.uses_synthetic_proxies() {
+            // SAFETY: this global proxy is owned by the runtime and its child is gone.
+            unsafe { proxy_destroy(cursor_shape_manager.cast()) };
+        }
+
+        let synthetic = self.uses_synthetic_proxies();
+        for output in self.outputs.drain(..) {
+            if !output.proxy.is_null() && !synthetic {
+                // SAFETY: this output proxy is owned by the runtime.
+                unsafe { proxy_destroy(output.proxy.cast()) };
+            }
+        }
+        let compositor = std::mem::replace(&mut self.compositor, ptr::null_mut());
+        self.compositor_version = 0;
+        self.compositor_global = None;
+        if !compositor.is_null() && !self.uses_synthetic_proxies() {
+            // SAFETY: this global proxy is owned by the runtime.
+            unsafe { proxy_destroy(compositor.cast()) };
+        }
+        self.layer_shell_version = 0;
+        self.layer_shell_global = None;
+        if !layer_shell.is_null() && !self.uses_synthetic_proxies() {
+            // SAFETY: this global proxy is owned by the runtime.
+            unsafe { proxy_destroy(layer_shell.cast()) };
+        }
+        let registry = std::mem::replace(&mut self.registry, ptr::null_mut());
+        if !registry.is_null() && !self.uses_synthetic_proxies() {
+            // SAFETY: this registry proxy is owned by the runtime.
+            unsafe { proxy_destroy(registry.cast()) };
+        }
+        let display = std::mem::replace(&mut self.display, ptr::null_mut());
+        if !display.is_null() && !self.uses_synthetic_proxies() {
+            // SAFETY: this display is owned by the runtime and all child proxies are gone.
+            unsafe { wl_display_disconnect(display) };
+        }
     }
 
     fn prepare_wayland(&mut self) -> Result<(), String> {
@@ -7014,9 +7143,15 @@ unsafe extern "C" fn registry_global(
                 )
                 .cast();
                 let listener = &app.output_listener;
-                if !proxy.is_null() && add_listener(proxy.cast(), listener, data).is_ok() {
-                    app.register_output(global, proxy);
+                if proxy.is_null() {
+                    return;
                 }
+                if add_listener(proxy.cast(), listener, data).is_err() {
+                    // SAFETY: the output proxy was just bound and remains locally owned.
+                    proxy_destroy(proxy.cast());
+                    return;
+                }
+                app.register_output(global, proxy);
             }
             _ => {}
         }
@@ -7566,6 +7701,109 @@ unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn startup_failure_cleanup_releases_synthetic_wayland_resources() {
+        let mut runtime = runtime_with_notification();
+        let pointer = std::ptr::NonNull::<u8>::dangling().as_ptr();
+        runtime.display = pointer.cast();
+        runtime.registry = pointer.cast();
+        runtime.compositor = pointer.cast();
+        runtime.compositor_global = Some(1);
+        runtime.layer_shell = pointer.cast();
+        runtime.layer_shell_global = Some(2);
+        runtime.seat = pointer.cast();
+        runtime.seat_global = Some(3);
+        runtime.pointer = pointer.cast();
+        runtime.keyboard = pointer.cast();
+        runtime.idle_notifier = pointer.cast();
+        runtime.idle_notifier_global = Some(4);
+        runtime.idle_notification = pointer.cast();
+        runtime.cursor_shape_manager = pointer.cast();
+        runtime.cursor_shape_manager_global = Some(5);
+        runtime.cursor_shape_device = pointer.cast();
+        runtime.focus_grab_manager = pointer.cast();
+        runtime.focus_grab_manager_global = Some(6);
+        runtime.focus_grab = pointer.cast();
+        runtime.outputs.push(NamedOutput {
+            global: 7,
+            proxy: pointer.cast(),
+            name: "synthetic".into(),
+            scale: 1,
+            height: 0,
+        });
+
+        runtime.cleanup_wayland_startup();
+        runtime.cleanup_wayland_startup();
+
+        assert!(runtime.display.is_null());
+        assert!(runtime.registry.is_null());
+        assert!(runtime.compositor.is_null());
+        assert!(runtime.compositor_global.is_none());
+        assert!(runtime.layer_shell.is_null());
+        assert!(runtime.layer_shell_global.is_none());
+        assert!(runtime.seat.is_null());
+        assert!(runtime.pointer.is_null());
+        assert!(runtime.keyboard.is_null());
+        assert!(runtime.idle_notifier.is_null());
+        assert!(runtime.idle_notifier_global.is_none());
+        assert!(runtime.idle_notification.is_null());
+        assert!(runtime.cursor_shape_manager.is_null());
+        assert!(runtime.cursor_shape_manager_global.is_none());
+        assert!(runtime.cursor_shape_device.is_null());
+        assert!(runtime.focus_grab_manager.is_null());
+        assert!(runtime.focus_grab_manager_global.is_none());
+        assert!(runtime.focus_grab.is_null());
+        assert!(runtime.outputs.is_empty());
+    }
+
+    #[test]
+    fn wayland_startup_failure_does_not_abort_notification_service_setup() {
+        let mut runtime = runtime_with_notification();
+        let startup = runtime.connect_wayland_synthetic(SyntheticWaylandStartupFailure::Display);
+        runtime.continue_after_wayland_startup(startup);
+
+        assert!(runtime.presentation_disabled);
+        assert_presentation_torn_down(&runtime);
+        assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    #[test]
+    fn synthetic_startup_failures_report_the_stage_and_clean_up() {
+        let failures = [
+            (
+                SyntheticWaylandStartupFailure::Display,
+                "unable to connect to the Wayland compositor",
+            ),
+            (
+                SyntheticWaylandStartupFailure::Registry,
+                "unable to create the Wayland registry",
+            ),
+            (
+                SyntheticWaylandStartupFailure::Listener,
+                "unable to add the Wayland registry listener: synthetic listener failure",
+            ),
+            (
+                SyntheticWaylandStartupFailure::Roundtrip,
+                "initial Wayland roundtrip failed",
+            ),
+        ];
+        for (failure, expected) in failures {
+            let mut runtime = runtime_with_notification();
+            let error = runtime
+                .connect_wayland_synthetic(failure)
+                .expect_err("synthetic startup failure");
+            assert_eq!(error, expected);
+            assert!(runtime.display.is_null());
+            assert!(runtime.registry.is_null());
+            assert!(runtime.compositor.is_null());
+            assert!(runtime.layer_shell.is_null());
+            assert!(runtime.seat.is_null());
+            assert!(runtime.outputs.is_empty());
+            runtime.cleanup_wayland_startup();
+            assert!(runtime.display.is_null(), "cleanup must be idempotent");
+        }
+    }
 
     /// What a bar tells the overlays it opens is that bar's own end, not a number.
     ///
