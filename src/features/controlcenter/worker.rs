@@ -6,6 +6,7 @@ use crate::platform::wifi::JoinOutcome;
 use crate::platform::{audio, backlight, bluetooth, log, network_devices, system_services, wifi};
 use std::collections::VecDeque;
 use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex};
@@ -103,6 +104,7 @@ struct Mailbox {
 pub(crate) struct RefreshWorker {
     wake: Arc<WakeChannel>,
     state: Arc<(Mutex<Mailbox>, Condvar)>,
+    stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     #[cfg(test)]
     observer: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -196,7 +198,9 @@ impl RefreshWorker {
         let wake = Arc::new(WakeChannel::new().ok()?);
         let worker_wake = Arc::clone(&wake);
         let state = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
+        let stop = Arc::new(AtomicBool::new(false));
         let worker_state = Arc::clone(&state);
+        let worker_stop = Arc::clone(&stop);
         #[cfg(test)]
         let worker_observer = observer.clone();
         #[cfg(test)]
@@ -214,7 +218,7 @@ impl RefreshWorker {
                     while mailbox.actions.is_empty() && !mailbox.demand && !mailbox.stopping {
                         mailbox = signal.wait(mailbox).expect("control center worker wait");
                     }
-                    if mailbox.stopping {
+                    if mailbox.stopping || worker_stop.load(Ordering::Acquire) {
                         break;
                     }
                     mailbox.demand = false;
@@ -229,6 +233,7 @@ impl RefreshWorker {
                         actions,
                         scope,
                         &mut wired,
+                        worker_stop.as_ref(),
                         #[cfg(test)]
                         worker_observer.as_deref(),
                         #[cfg(test)]
@@ -245,18 +250,35 @@ impl RefreshWorker {
                     // together made a wireless refusal arrive after the panel had given up
                     // waiting, and "the network did not say why" is what it says when nothing
                     // arrives, not when nothing was said.
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
                     if let Some(reported) = reported {
                         let mut mailbox = lock.lock().expect("control center worker mailbox");
+                        if mailbox.stopping {
+                            break;
+                        }
                         mailbox.join = Some(reported);
                         drop(mailbox);
                         worker_wake.signal();
                     }
-                    #[cfg(test)]
-                    let snapshot = worker_reader.as_ref()(scope);
-                    #[cfg(not(test))]
-                    let snapshot = read_snapshot(scope);
+                    let Some(snapshot) = read_snapshot_if_running(worker_stop.as_ref(), || {
+                        #[cfg(test)]
+                        {
+                            worker_reader.as_ref()(scope)
+                        }
+                        #[cfg(not(test))]
+                        {
+                            read_snapshot(scope)
+                        }
+                    }) else {
+                        break;
+                    };
                     generation = generation.wrapping_add(1);
                     let mut mailbox = lock.lock().expect("control center worker mailbox");
+                    if mailbox.stopping || worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
                     publish(&mut mailbox.result, generation, snapshot);
                     drop(mailbox);
                     worker_wake.signal();
@@ -266,6 +288,7 @@ impl RefreshWorker {
         Some(Self {
             wake,
             state,
+            stop,
             thread: Some(thread),
             #[cfg(test)]
             observer,
@@ -351,15 +374,34 @@ impl RefreshWorker {
 
 impl Drop for RefreshWorker {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
         let (lock, signal) = &*self.state;
         let mut mailbox = lock.lock().expect("control center worker mailbox");
-        mailbox.stopping = true;
-        mailbox.demand = false;
-        signal.notify_one();
+        request_stop(&mut mailbox);
+        signal.notify_all();
         drop(mailbox);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+fn request_stop(mailbox: &mut Mailbox) {
+    mailbox.stopping = true;
+    mailbox.demand = false;
+    mailbox.actions.clear();
+    mailbox.result = None;
+    mailbox.join = None;
+}
+
+fn read_snapshot_if_running(
+    stop: &AtomicBool,
+    reader: impl FnOnce() -> ControlCenterSnapshot,
+) -> Option<ControlCenterSnapshot> {
+    if stop.load(Ordering::Acquire) {
+        None
+    } else {
+        Some(reader())
     }
 }
 
@@ -406,18 +448,28 @@ fn apply_actions(
     actions: Vec<WorkerAction>,
     scope: SnapshotScope,
     wired: &mut WiredMemory,
+    stop: &AtomicBool,
     #[cfg(test)] observer: Option<&(dyn Fn() + Send + Sync)>,
     #[cfg(test)] reader: &(dyn Fn(SnapshotScope) -> ControlCenterSnapshot + Send + Sync),
     #[cfg(not(test))] _observer: Option<&()>,
     #[cfg(not(test))] reader: fn(SnapshotScope) -> ControlCenterSnapshot,
 ) -> Option<JoinReport> {
+    if stop.load(Ordering::Acquire) {
+        return None;
+    }
     #[cfg(test)]
     let bus = None;
     #[cfg(not(test))]
     let bus = SystemBus::connect();
+    if stop.load(Ordering::Acquire) {
+        return None;
+    }
     let before = reader(scope);
     let mut reported = None;
     for intent in actions {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         // The last join in a batch wins: two of them is somebody who answered twice, and the
         // second is the one they are waiting on.
         if let Some(report) = apply_action(&intent, bus.as_ref(), &before, wired) {
@@ -709,6 +761,25 @@ fn read_snapshot(scope: SnapshotScope) -> ControlCenterSnapshot {
 mod tests {
     use super::*;
     use crate::platform::wake::probe::is_woken;
+
+    fn empty_snapshot() -> ControlCenterSnapshot {
+        ControlCenterSnapshot {
+            bus_available: false,
+            audio: Default::default(),
+            outputs: None,
+            inputs: None,
+            streams: None,
+            networks: None,
+            wifi_last_scan: None,
+            adapters: Vec::new(),
+            bluetooth_adapter: None,
+            wired_profiles: None,
+            bluetooth_devices: None,
+            brightness: None,
+            services: Default::default(),
+            uptime: None,
+        }
+    }
     /// The answer somebody is holding a modal open for does not wait for housekeeping.
     ///
     /// It used to be handed back together with the reading taken after the action — a reading
@@ -718,6 +789,7 @@ mod tests {
     #[test]
     fn a_join_is_answered_without_waiting_for_the_reading_that_follows_it() {
         let mut wired = WiredMemory::default();
+        let stop = std::sync::atomic::AtomicBool::new(false);
         let taken = std::sync::atomic::AtomicUsize::new(0);
         let reader = |scope: SnapshotScope| {
             taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -731,6 +803,7 @@ mod tests {
             }],
             SnapshotScope::default(),
             &mut wired,
+            &stop,
             None,
             &reader,
         );
@@ -884,6 +957,71 @@ mod tests {
         // will not fill until the next turn.
         assert_eq!(m.scope, wifi);
     }
+    #[test]
+    fn stopping_clears_pending_work_and_results() {
+        let mut mailbox = Mailbox {
+            demand: true,
+            actions: VecDeque::from([WorkerAction::Intent(ControlIntent::RescanWifi)]),
+            result: Some((1, empty_snapshot())),
+            join: Some(JoinReport {
+                ssid: "Cafe".into(),
+                outcome: JoinOutcome::Joined,
+            }),
+            ..Mailbox::default()
+        };
+
+        request_stop(&mut mailbox);
+
+        assert!(mailbox.stopping);
+        assert!(!mailbox.demand);
+        assert!(mailbox.actions.is_empty());
+        assert!(mailbox.result.is_none());
+        assert!(mailbox.join.is_none());
+    }
+
+    #[test]
+    fn cancellation_skips_actions_queued_after_the_checkpoint() {
+        crate::platform::machine_writes::taken();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let after_first = Arc::clone(&stop);
+        let observer = || after_first.store(true, std::sync::atomic::Ordering::Release);
+        let snapshot = empty_snapshot();
+        let reader = move |_scope: SnapshotScope| snapshot.clone();
+        let mut wired = WiredMemory::default();
+
+        let reported = apply_actions(
+            vec![
+                WorkerAction::Intent(ControlIntent::SetBrightness { percent: 10 }),
+                WorkerAction::Intent(ControlIntent::SetBrightness { percent: 20 }),
+            ],
+            SnapshotScope::default(),
+            &mut wired,
+            &stop,
+            Some(&observer),
+            &reader,
+        );
+
+        assert!(reported.is_none());
+        assert_eq!(
+            crate::platform::machine_writes::taken(),
+            vec!["brightnessctl set 10%"]
+        );
+    }
+
+    #[test]
+    fn cancellation_skips_the_post_action_snapshot() {
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+
+        let snapshot = read_snapshot_if_running(&stop, || {
+            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            empty_snapshot()
+        });
+
+        assert!(snapshot.is_none());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn busy_submit_wakes_event_loop_and_retries_after_contention() {
         let w = RefreshWorker::new().expect("worker starts");
