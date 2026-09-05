@@ -75,7 +75,7 @@ pub(crate) const TIMEOUT_BAR_INSET: f32 = 12.0;
 /// The right margin. It matches the top one so the close control sits as far from the card's
 /// right edge as it does from its top edge.
 const RIGHT_INSET: f32 = TOP_INSET;
-/// The top margin. It matches the bottom one so the block of content sits centred between the
+/// The top margin. It matches the bottom one so the block of content sits centered between the
 /// card's two horizontal edges rather than riding high in it.
 const TOP_INSET: f32 = BOTTOM_INSET;
 /// The left margin, measured from the card's edge so content clears the border with it.
@@ -86,11 +86,11 @@ const BOTTOM_INSET: f32 = 12.0;
 /// The bottom margin under text.
 ///
 /// Deeper than the top by exactly the half-leading the header row puts above its own text. The
-/// sender is a 12 px run optically centred in a 24 px row, so the white space the eye reads
+/// sender is a 12 px run optically centered in a 24 px row, so the white space the eye reads
 /// above it is the margin plus that leading; matching only the margins would leave the card
 /// looking top-heavy even though the numbers agreed.
 const TEXT_BOTTOM_INSET: f32 = BOTTOM_INSET + (HEADER_HEIGHT - HEADER_SIZE) * 0.5;
-/// The icon slot is reserved whether or not an icon resolves, and the icon is centred inside it.
+/// The icon slot is reserved whether or not an icon resolves, and the icon is centered inside it.
 /// A card that shifted its text depending on icon availability would jitter as bitmaps arrive.
 const ICON_SLOT: f32 = 36.0;
 const ICON_SIZE: f32 = 36.0;
@@ -107,7 +107,7 @@ const HEADER_CONTROL_GAP: f32 = 6.0;
 pub(crate) const HEADER_SIZE: f32 = 12.0;
 const HEADER_TOP: f32 = TOP_INSET;
 /// The header is a row, not a line of text: the sender, the age and the close control share it
-/// and share a centre. Its height is the tallest thing in it, which is the control.
+/// and share a center. Its height is the tallest thing in it, which is the control.
 const HEADER_HEIGHT: f32 = DISMISS_SIZE;
 const HEADER_BASELINE: f32 = HEADER_TOP + 16.0;
 /// The narrowest the age may be squeezed before the sender's name has to give way instead.
@@ -708,7 +708,7 @@ pub(crate) struct CardLayout {
     ///
     /// The summary row's own band, not the card's height: a slot measured against the whole card
     /// moves every time the body under it grows, so the icon would sit beside the summary on a
-    /// collapsed card and halfway down the paragraph on an open one. The icon centres inside it
+    /// collapsed card and halfway down the paragraph on an open one. The icon centers inside it
     /// and is therefore body-length independent.
     pub icon_column: Rect,
     /// What is left of the card's inner width once the close control takes its share. The rows
@@ -717,7 +717,7 @@ pub(crate) struct CardLayout {
     pub text_column: Rect,
     /// What the close control takes out of the text column, separated from it by one gap.
     pub close_column: Rect,
-    /// The sender, the age and the close control share this row, and therefore its centre.
+    /// The sender, the age and the close control share this row, and therefore its center.
     pub header_row: Rect,
     pub summary_row: Rect,
     /// As tall as the lines currently shown, which is what makes the card grow with its message.
@@ -778,8 +778,8 @@ impl CardLayout {
         }
     }
 
-    /// A square centred inside a box, for a control that is smaller than the slot holding it.
-    fn centred(slot: Rect, size: f32) -> Rect {
+    /// A square centered inside a box, for a control that is smaller than the slot holding it.
+    fn centered(slot: Rect, size: f32) -> Rect {
         Rect::new(
             slot.x + (slot.width - size) * 0.5,
             slot.y + (slot.height - size) * 0.5,
@@ -854,10 +854,10 @@ impl Card {
 
         Self {
             surface,
-            icon: CardLayout::centred(layout.icon_column, ICON_SIZE),
+            icon: CardLayout::centered(layout.icon_column, ICON_SIZE),
             // The close control is where its column crosses the header row, so it can only ever
-            // share that row's centre.
-            dismiss: CardLayout::centred(
+            // share that row's center.
+            dismiss: CardLayout::centered(
                 Rect::new(
                     layout.close_column.x,
                     layout.header_row.y,
@@ -1180,9 +1180,9 @@ const fn action_block_height(rows: usize) -> f32 {
     ACTION_HEIGHT * rows as f32 + ACTION_GAP * (rows - 1) as f32
 }
 
-/// One symbol-font control mark visually centred in the exact box that receives its press.
+/// One symbol-font control mark visually centered in the exact box that receives its press.
 ///
-/// Set at the shell's own control mark size rather than at the box it is centred in, so the circle
+/// Set at the shell's own control mark size rather than at the box it is centered in, so the circle
 /// under it stays visible as the surface that answers the press.
 fn control_glyph(content: &str, visual_bounds: Rect, color: Color, factor: f32) -> IconGlyph<'_> {
     IconGlyph::new(
@@ -1240,7 +1240,7 @@ const fn content_width() -> f32 {
 /// Where one card's countdown bar draws at `fraction`.
 ///
 /// Flush under the top border, inset from either side so it clears the rounded corners, and
-/// centred so it shrinks toward the middle from both ends at once. Linear on purpose: the bar
+/// centered so it shrinks toward the middle from both ends at once. Linear on purpose: the bar
 /// reports how much time is left, and eased time would misreport it.
 pub(crate) fn timeout_bar_bounds(bounds: Rect, fraction: f32) -> Rect {
     // Bounded like every motion value: the fraction crosses from runtime state into geometry,
@@ -1557,7 +1557,7 @@ mod tests {
         let opened = Card::new(16.0, 92.0, &long);
 
         // A slot measured against the card's height drifts with the body under it, which puts the
-        // icon halfway down the paragraph of an open card. Centred on the summary row it answers
+        // icon halfway down the paragraph of an open card. Centered on the summary row it answers
         // to the one band whose position and size never change.
         assert_eq!(
             collapsed.icon,
@@ -1734,7 +1734,7 @@ mod tests {
     }
 
     #[test]
-    fn the_countdown_bar_shrinks_toward_the_centre_from_both_ends() {
+    fn the_countdown_bar_shrinks_toward_the_center_from_both_ends() {
         let mut subject = record(&[], &[]);
         subject.expiry_fraction = Some(1.0);
         let full = countdown_bar(&subject).expect("a full countdown draws a full bar");
@@ -1813,16 +1813,16 @@ mod tests {
     }
 
     #[test]
-    fn the_header_row_shares_one_centre() {
+    fn the_header_row_shares_one_center() {
         let subject = record(&[], &[]);
         let card = Card::new(16.0, 92.0, &subject);
         let mut text = Vec::new();
         compose_text_and_shapes(&card, &subject, None, 1.0, &mut Vec::new(), &mut text);
-        let row_centre = card.layout.bounds.y + HEADER_TOP + HEADER_HEIGHT * 0.5;
+        let row_center = card.layout.bounds.y + HEADER_TOP + HEADER_HEIGHT * 0.5;
 
         // The close control fills the row, so the row is exactly as tall as it is.
         assert_eq!(card.dismiss.height, HEADER_HEIGHT);
-        assert_eq!(card.dismiss.y + card.dismiss.height * 0.5, row_centre);
+        assert_eq!(card.dismiss.y + card.dismiss.height * 0.5, row_center);
         // Sender, age and control read as one line rather than three things at three heights.
         for content in ["Example App", HEADER_SEPARATOR, "2m"] {
             let baseline = text
@@ -1830,8 +1830,8 @@ mod tests {
                 .find(|item| item.content == content)
                 .map(|item| item.baseline.1)
                 .expect("the run was composed");
-            // A baseline sits below the optical centre by roughly a third of the size.
-            assert!((baseline - row_centre - HEADER_SIZE * 0.33).abs() < 2.0);
+            // A baseline sits below the optical center by roughly a third of the size.
+            assert!((baseline - row_center - HEADER_SIZE * 0.33).abs() < 2.0);
         }
     }
 
@@ -1971,7 +1971,7 @@ mod tests {
         // with a control are laid out to.
         assert_eq!(layout.text_column.width, action_row_width());
 
-        // Controls sit centred in the box that owns them, so neither can drift on its own.
+        // Controls sit centered in the box that owns them, so neither can drift on its own.
         assert_eq!(
             card.icon.x + card.icon.width * 0.5,
             layout.icon_column.x + layout.icon_column.width * 0.5
@@ -1984,7 +1984,7 @@ mod tests {
             card.dismiss.x + card.dismiss.width * 0.5,
             layout.close_column.x + layout.close_column.width * 0.5
         );
-        // The close control shares the header row's centre because it is placed from that row.
+        // The close control shares the header row's center because it is placed from that row.
         assert_eq!(
             card.dismiss.y + card.dismiss.height * 0.5,
             layout.header_row.y + layout.header_row.height * 0.5
@@ -2417,7 +2417,7 @@ mod tests {
         // out to the whole pill, its ellipsis lands on the button's own edge.
         let crowded = Card::new(16.0, 92.0, &measured(&actions, &[400.0, 400.0, 400.0]));
         // One that fits comfortably must land in the same box, so the padding is a property of
-        // the button rather than something short labels get for free by being centred.
+        // the button rather than something short labels get for free by being centered.
         let roomy = Card::new(16.0, 92.0, &measured(&actions, &[20.0, 20.0, 20.0]));
 
         // The row is the only thing that caps a button, so an over-long label stops there rather
@@ -2602,7 +2602,7 @@ mod tests {
         assert!(
             card.dismiss.x + card.dismiss.width <= card.layout.bounds.x + CARD_WIDTH - RIGHT_INSET
         );
-        // The icon is centred against the summary row, which is the one band that never moves.
+        // The icon is centered against the summary row, which is the one band that never moves.
         assert_eq!(
             card.icon.y + card.icon.height * 0.5,
             card.layout.summary_row.y + card.layout.summary_row.height * 0.5
@@ -3232,7 +3232,7 @@ mod tests {
 
     #[test]
     fn opening_a_card_does_not_move_the_control_that_opened_it() {
-        // It is anchored beside the close control rather than centred in the body, so a second
+        // It is anchored beside the close control rather than centered in the body, so a second
         // press lands on the same place the first one did.
         let mut record = sized(BODY_LINES + 6);
         let collapsed = Card::new(0.0, 0.0, &record).expand;

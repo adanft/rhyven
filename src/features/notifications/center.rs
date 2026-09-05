@@ -70,7 +70,7 @@ const OUTER_PADDING: f32 = 16.0;
 const SECTION_GAP: f32 = 12.0;
 const HEADER_HEIGHT: f32 = 30.0;
 const CLEAR_WIDTH: f32 = 72.0;
-/// The two header controls share a height and sit centred in the header row.
+/// The two header controls share a height and sit centered in the header row.
 const HEADER_CONTROL: f32 = 26.0;
 const PANEL_BORDER_WIDTH: f32 = 1.0;
 /// One wheel notch or accumulated trackpad row moves like a compact Control Center detail row.
@@ -646,7 +646,7 @@ mod tests {
             Rect::new(0.0, 0.0, 412.0, 720.0)
         );
         assert_eq!(layout.title(), Rect::new(16.0, 16.0, 296.0, 30.0));
-        // Both header controls sit centred in the header row, the circle left of the pill.
+        // Both header controls sit centered in the header row, the circle left of the pill.
         assert_eq!(layout.clear_bounds(), Rect::new(324.0, 18.0, 72.0, 26.0));
         assert_eq!(layout.dnd_bounds(), Rect::new(286.0, 18.0, 26.0, 26.0));
         // The viewport is exactly one card wide, so the shared card needs no center-specific size.

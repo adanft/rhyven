@@ -190,7 +190,7 @@ const CENTER_MARGIN: i32 = 24;
 
 /// Where the center's right edge sits, as a margin from the output's own.
 ///
-/// The panel hangs under the module that opened it, the way the control center's does — centred
+/// The panel hangs under the module that opened it, the way the control center's does — centered
 /// on it and clamped so the whole panel stays on the screen. Both are panels a bar module opens,
 /// and one of them snapping to a corner while the other follows its module was a difference
 /// nothing justified. It became visible when a lane could name `notifications` anywhere: the
@@ -212,8 +212,8 @@ fn center_right_margin(anchor_x: Option<i32>, bar: BarFrame) -> i32 {
     if near < corner {
         return corner;
     }
-    let centred = bar.output_width() - anchor_x - CENTER_WIDTH as i32 / 2;
-    centred.clamp(corner, near)
+    let centered = bar.output_width() - anchor_x - CENTER_WIDTH as i32 / 2;
+    centered.clamp(corner, near)
 }
 
 /// Where a bar sits on its output, for the surfaces that open against it.
@@ -264,7 +264,7 @@ const PAIRING_TIMEOUT: Duration = Duration::from_secs(90);
 /// should be reachable until it has one.
 ///
 /// All four edges, which is how layer-shell spells "fill this output" — the dialog is then
-/// centred inside that surface rather than being the surface, so the scrim it sits on can take
+/// centered inside that surface rather than being the surface, so the scrim it sits on can take
 /// every press the dialog does not. Anchored to nothing, it was a small window over an undimmed
 /// desktop: modal in what it was owed and in nothing that could be seen.
 const PROMPT_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT | ANCHOR_BOTTOM | ANCHOR_LEFT;
@@ -715,7 +715,7 @@ struct ResidentRuntime {
     /// renderer has measured yet falls back to the layout's per-character budget — which only
     /// lasts until the first paint, since painting is what fills this map.
     bar_value_widths: std::collections::HashMap<(String, crate::shared::ui::FontWeight), f32>,
-    /// Where the bar's font sets its baseline below a line's centre, per unit of size — measured
+    /// Where the bar's font sets its baseline below a line's center, per unit of size — measured
     /// once through a live renderer, `None` until one exists. The layout's budget stands until
     /// then, exactly as a reading's per-character budget does.
     bar_text_anchor: Option<f32>,
@@ -5786,7 +5786,7 @@ impl ResidentRuntime {
             }
             // Zero on both, which layer-shell reads as "whatever the anchors give you".
             layer_set_size(self.prompt.layer, 0, 0);
-            // Anchored to nothing, which is how layer-shell spells "centre me".
+            // Anchored to nothing, which is how layer-shell spells "center me".
             layer_set_anchor(self.prompt.layer, PROMPT_ANCHOR);
             layer_set_margin(self.prompt.layer, 0, 0, 0, 0);
             layer_set_exclusive_zone(self.prompt.layer, 0);
@@ -7950,7 +7950,7 @@ mod tests {
         let title_shown = |runtime: &mut ResidentRuntime| {
             runtime
                 .bar_modules(Vec::new())
-                .centre
+                .center
                 .iter()
                 .find(|module| module.id == crate::features::bar::model::ModuleId::WindowTitle)
                 .and_then(|module| module.readings.first().map(|reading| reading.text.clone()))
@@ -8021,7 +8021,7 @@ mod tests {
         let title_width = |runtime: &mut ResidentRuntime| {
             let arranged = runtime.bar_modules(Vec::new());
             let module = arranged
-                .centre
+                .center
                 .iter()
                 .find(|module| module.id == ModuleId::WindowTitle)
                 .cloned()
@@ -8187,7 +8187,7 @@ mod tests {
         let panel = CENTER_WIDTH as i32;
 
         let middle = super::center_right_margin(Some(960), bar);
-        assert_eq!(middle, 1920 - 960 - panel / 2, "centred on the module");
+        assert_eq!(middle, 1920 - 960 - panel / 2, "centered on the module");
         let left = super::center_right_margin(Some(760), bar);
         assert_eq!(
             left - middle,
@@ -8570,13 +8570,13 @@ mod tests {
         assert!(ids(&left).contains(&ModuleId::Processor));
         assert!(ids(&right).contains(&ModuleId::Sound));
 
-        // And the centre: the door and the stance are ordinary modules of the pool now, so a lane
+        // And the center: the door and the stance are ordinary modules of the pool now, so a lane
         // that names them has to actually find them there.
-        let (centred, complaints) = config::parse(
+        let (centered, complaints) = config::parse(
             "[bar]\ncenter = [\"control-center\", \"clock\", \"workspaces\"]\nleft = []\nright = []\n",
         );
         assert!(complaints.is_empty(), "{complaints:?}");
-        runtime.bar_config = centred;
+        runtime.bar_config = centered;
         // The workspaces this bar's own output has, carried in like any other content.
         let arranged = runtime.bar_modules(vec![crate::features::bar::model::Workspace {
             id: 1,
@@ -8589,7 +8589,7 @@ mod tests {
             urgent: false,
         }]);
         assert_eq!(
-            ids(&arranged.centre),
+            ids(&arranged.center),
             vec![
                 ModuleId::ControlCenter,
                 ModuleId::Clock,
@@ -8599,7 +8599,7 @@ mod tests {
         );
         assert_eq!(
             arranged
-                .centre
+                .center
                 .iter()
                 .find(|module| module.id == ModuleId::Workspaces)
                 .map(|module| module.pills.len()),

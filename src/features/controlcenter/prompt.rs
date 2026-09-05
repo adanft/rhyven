@@ -6,7 +6,7 @@
 //! says so by hushing the panel behind a scrim and putting the question in the middle of the
 //! screen.
 //!
-//! The scrim, the centred sheet and the content column are [`Modal`]'s, shared so the next question
+//! The scrim, the centered sheet and the content column are [`Modal`]'s, shared so the next question
 //! this shell has to ask — the Bluetooth pairing prompt is the obvious one — cannot fork them. What
 //! lives here is only what this particular question is made of.
 
@@ -37,7 +37,7 @@ const TITLE: &str = "Connect to Wi-Fi";
 /// the palette's error tone.
 const ERROR_SIZE: f32 = METRICS.typography.caption;
 
-/// How much air the reveal mark keeps at the field's trailing end: whatever centring it vertically
+/// How much air the reveal mark keeps at the field's trailing end: whatever centering it vertically
 /// already costs, so it sits the same distance from the end as from the top and bottom.
 const REVEAL_INSET: f32 = (field::HEIGHT - control::SIZE) * 0.5;
 
@@ -165,7 +165,7 @@ impl PromptLayout {
         modal::Heading::new(self.header())
     }
 
-    /// The heading band: the two lines and the close control share it, and therefore its centre.
+    /// The heading band: the two lines and the close control share it, and therefore its center.
     pub(crate) fn header(self) -> Rect {
         self.block(0)
     }
@@ -400,7 +400,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
         let secret = offset == layout.secret_band();
         let text_band = layout.text_band(offset);
         // Where the glyphs go in either state. A field is typed into from its leading edge, so both
-        // branches lay out from the same inset bounds: measured out of one and centred in the
+        // branches lay out from the same inset bounds: measured out of one and centered in the
         // other, the same string would shift the moment focus arrived.
         let text_bounds = field_layout(text_band).text_bounds();
         let typed = editing
@@ -641,7 +641,7 @@ mod tests {
 
     /// What the renderer measured last frame, which is what a drawn field lays itself out from.
     ///
-    /// The UI face's own numbers at [`FIELD_TEXT_SIZE`], not at some other size: a baseline centred
+    /// The UI face's own numbers at [`FIELD_TEXT_SIZE`], not at some other size: a baseline centered
     /// from metrics of a size nobody is drawing sits off the middle of the band by the difference
     /// between the two ascenders.
     const FIELD_METRICS: LineMetrics = LineMetrics {
@@ -710,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn the_question_is_centred_on_any_screen_and_never_leaves_it() {
+    fn the_question_is_centered_on_any_screen_and_never_leaves_it() {
         // A modal that hung off an edge would put the answers where nobody can press them, and this
         // is the one surface in the shell nothing else can be reached around.
         for (width, height) in [
@@ -876,12 +876,12 @@ mod tests {
         for bounds in [layout.text_band(0), REFERENCE_FIELD] {
             let viewport = field_layout(bounds).viewport(FIELD_METRICS);
             let line = viewport.line_bounds;
-            let off_centre = (line.y + line.height * 0.5) - (bounds.y + bounds.height * 0.5);
+            let off_center = (line.y + line.height * 0.5) - (bounds.y + bounds.height * 0.5);
 
             assert_eq!(viewport.clip_bounds.height, bounds.height);
             assert!(
-                off_centre.abs() <= 0.5,
-                "the line sits {off_centre}px off the middle of a {}px band",
+                off_center.abs() <= 0.5,
+                "the line sits {off_center}px off the middle of a {}px band",
                 bounds.height
             );
         }
@@ -926,14 +926,14 @@ mod tests {
         // question must not be able to answer one.
         let control = secret("hunter2", false);
         let layout = layout_of(&control);
-        let centre = |bounds: Rect| {
+        let center = |bounds: Rect| {
             (
                 bounds.x + bounds.width * 0.5,
                 bounds.y + bounds.height * 0.5,
             )
         };
         let at = |bounds: Rect| {
-            let (x, y) = centre(bounds);
+            let (x, y) = center(bounds);
             layout.target_at(x, y)
         };
 
@@ -1364,7 +1364,7 @@ mod tests {
     #[test]
     fn an_answer_keeps_its_padding_whether_its_word_fits_or_is_cut_short() {
         // The padding is a property of the pill, not something a short word gets for free by being
-        // centred: laid out to the whole pill, a word that has to be cut ends on the pill's edge.
+        // centered: laid out to the whole pill, a word that has to be cut ends on the pill's edge.
         let control = secret("hunter2", false);
         let layout = layout_of(&control);
         let scene = drawn(view(&control));

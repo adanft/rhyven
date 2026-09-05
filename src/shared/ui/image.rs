@@ -61,7 +61,7 @@ mod tests {
             "shows {} of the width where clipping showed {shown}",
             placement.source[2]
         );
-        // Centred, so the same middle of the picture is kept either way.
+        // Centered, so the same middle of the picture is kept either way.
         assert!((placement.source[0] - (1.0 - shown) * 0.5).abs() < 0.0001);
         // And the whole height, since the output is the taller of the two shapes.
         assert_eq!(placement.source[1], 0.0);

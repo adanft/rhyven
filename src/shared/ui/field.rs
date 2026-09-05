@@ -50,7 +50,7 @@ pub(crate) enum FieldLead {
 ///
 /// The palette paints its surfaces deepest first, and a well reads as a well by being one rung
 /// above whatever holds it. Every surface that takes typing in this shell is a panel — the modal's
-/// sheet is a centred one — so that rung is `surface`, which is the role the palette names a search
+/// sheet is a centered one — so that rung is `surface`, which is the role the palette names a search
 /// field with. A field taking keys stands one rung further up, and a surface that never asks draws
 /// at the panel's own rung, so a panel with a single field looks exactly as it always has.
 ///
@@ -94,8 +94,8 @@ impl Field {
 
     /// The space reserved around the editable text.
     ///
-    /// Horizontal only. A line is centred in the box the insets leave, so a vertical inset shrinks
-    /// the box that centring is measured in and buys nothing.
+    /// Horizontal only. A line is centered in the box the insets leave, so a vertical inset shrinks
+    /// the box that centering is measured in and buys nothing.
     pub(crate) const fn insets(self) -> InputInsets {
         let leading = match self.lead {
             FieldLead::Icon => PADDING + ICON_SLOT_WIDTH,
@@ -125,7 +125,7 @@ impl Field {
         RoundedRect::new(self.bounds, CornerRadii::all(RADIUS), self.fill(palette))
     }
 
-    /// The box a leading mark is drawn in, centred in the field at its leading inset. `None` where
+    /// The box a leading mark is drawn in, centered in the field at its leading inset. `None` where
     /// the field keeps no slot for one.
     pub(crate) fn icon_bounds(self) -> Option<Rect> {
         match self.lead {
@@ -141,7 +141,7 @@ impl Field {
 
     /// Where a leading mark's own baseline run starts, for a surface that draws it as text rather
     /// than as a measured box. The same slot [`Self::icon_bounds`] reports, on the line that
-    /// centres a mark of [`ICON_SIZE`] in the whole field.
+    /// centers a mark of [`ICON_SIZE`] in the whole field.
     pub(crate) fn icon_origin(self) -> Option<(f32, f32)> {
         self.icon_bounds()
             .map(|icon| (icon.x, self.bounds.text_baseline(ICON_SIZE)))
@@ -174,7 +174,7 @@ mod tests {
         assert_eq!(
             icon.y + icon.height * 0.5,
             BOUNDS.y + BOUNDS.height * 0.5,
-            "the mark is centred in the field"
+            "the mark is centered in the field"
         );
         const { assert!(ICON_SLOT_WIDTH >= ICON_SIZE) };
     }
@@ -212,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    fn the_line_centres_in_the_field_whatever_the_lead_reserves() {
+    fn the_line_centers_in_the_field_whatever_the_lead_reserves() {
         let metrics = LineMetrics {
             ascender: 16.0,
             descender: -4.0,
@@ -223,12 +223,12 @@ mod tests {
             let field = Field::new(BOUNDS, lead);
             let viewport = field.viewport(metrics);
             let line = viewport.line_bounds;
-            let off_centre = (line.y + line.height * 0.5) - (BOUNDS.y + BOUNDS.height * 0.5);
+            let off_center = (line.y + line.height * 0.5) - (BOUNDS.y + BOUNDS.height * 0.5);
 
             // The whole field clips the text, so the box the caret rides is the field's own height.
             assert_eq!(viewport.clip_bounds.height, BOUNDS.height);
             // Within the half pixel rounding the baseline to a whole one may cost, and no more.
-            assert!(off_centre.abs() <= 0.5, "{lead:?} sits {off_centre}px off");
+            assert!(off_center.abs() <= 0.5, "{lead:?} sits {off_center}px off");
         }
     }
 }

@@ -1011,7 +1011,7 @@ BODY_TOP=$((PANEL_Y + PANEL_PADDING + HEADER_HEIGHT + ROW_GAP)) # 151
 line_top() { echo $((BODY_TOP + $1 * (ROW_HEIGHT + ROW_GAP))); }
 line_mid() { echo $(($(line_top "$1") + ROW_HEIGHT / 2)); }
 
-# A card's badge sits at row.x + 6, vertically centred in the row's band.
+# A card's badge sits at row.x + 6, vertically centered in the row's band.
 badge_x() { echo $(($1 + 6 + GLYPH_BOX / 2)); }
 # A card's body is everything right of the badge; pressing it opens the section.
 body_x() { echo $(($1 + GLYPH_BOX + 6 + (HALF_W - GLYPH_BOX - 6) / 2)); }
@@ -1034,7 +1034,7 @@ track_x() { # row_x row_width percent
 }
 
 # An application-mixer row's mute: the shell's circular glyph control, at the
-# row's trailing edge and centred against the whole two-line block (scene.rs,
+# row's trailing edge and centered against the whole two-line block (scene.rs,
 # `Layout::mute`). It used to be the leading badge, which is now the program's
 # own picture and answers nothing at all.
 mute_x() { # row_x row_width
@@ -1083,7 +1083,7 @@ DETAIL_ROW_1=$((DETAIL_TOP + HEADING_HEIGHT + ROW_GAP))
 HEADING_AFTER_INFO=$((DETAIL_ROW_1 + INFO_HEIGHT + ROW_GAP))
 HEADING_AFTER_ROW=$((DETAIL_ROW_1 + ROW_HEIGHT + ROW_GAP))
 
-# The centre of entry N in the list that follows a heading at $1.
+# The center of entry N in the list that follows a heading at $1.
 # A non-audio list is inset by DEVICE_GAP; an audio list is not.
 list_entry_y() { echo $(($1 + HEADING_HEIGHT + ROW_GAP + DEVICE_GAP + $2 * (DEVICE_HEIGHT + ROW_GAP) + DEVICE_HEIGHT / 2)); }
 audio_entry_y() { echo $(($1 + HEADING_HEIGHT + ROW_GAP + $2 * (DEVICE_HEIGHT + ROW_GAP) + DEVICE_HEIGHT / 2)); }
@@ -1098,7 +1098,7 @@ AUDIO_PILL_X=$((CONTENT_X + CONTENT_W - PANEL_PADDING - 24))
 ENTRY_BODY_X=$((CONTENT_X + 120))
 
 # The Wi-Fi rescan control is a 24px circle at the right end of its heading row.
-# The scan control's own centre. It is held off the trailing edge by the inset
+# The scan control's own center. It is held off the trailing edge by the inset
 # every plated row keeps, which it did not used to be — `wifi_scan_action` says
 # so itself: "It used to sit flush against it, alone among them in touching the
 # side of the panel." This kept aiming at where it was flush, which is its right
@@ -1111,7 +1111,7 @@ rescan_y() { echo $(($1 + HEADING_HEIGHT / 2)); }
 
 # --- the password modal, from src/features/controlcenter/prompt.rs -----------
 #
-# Centred on the whole surface and 420 wide, the panel's width. A WPA password
+# Centered on the whole surface and 420 wide, the panel's width. A WPA password
 # question stacks header(30) + field(42) + buttons(28) with modal::GAP between
 # them and modal::PADDING on each side: 156 tall.
 MODAL_W=$PANEL_WIDTH

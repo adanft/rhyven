@@ -33,7 +33,7 @@ const DELAY_OPTION_GAP: f32 = 6.0;
 const SWITCH_WIDTH: f32 = 40.0;
 const SWITCH_HEIGHT: f32 = 22.0;
 const SWITCH_KNOB: f32 = 16.0;
-/// How far the knob sits in from the track's edge. Derived, so the knob is centred in the track
+/// How far the knob sits in from the track's edge. Derived, so the knob is centered in the track
 /// however the two are sized rather than by a number that has to be kept in step with them.
 const SWITCH_INSET: f32 = (SWITCH_HEIGHT - SWITCH_KNOB) * 0.5;
 
@@ -304,7 +304,7 @@ mod tests {
             let knob = layout.cursor_knob(step as f32 / 10.0);
             assert!(knob.x >= track.x);
             assert!(knob.x + knob.width <= track.x + track.width);
-            // Centred vertically whatever the two heights are.
+            // Centered vertically whatever the two heights are.
             assert_eq!(knob.y + knob.height * 0.5, track.y + track.height * 0.5);
         }
         assert!(layout.cursor_knob(1.0).x > layout.cursor_knob(0.0).x);

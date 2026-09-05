@@ -1,7 +1,7 @@
 use crate::features::controlcenter::model::Quick;
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage: rhyven [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  lock                  Cover the session until the password opens it\n  controlcenter [X] [CARD]  Show quick controls, centred on screen x X. CARD opens\n                        compact on one of sound, microphone, wifi, ethernet,\n                        bluetooth, brightness\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
+pub(crate) const USAGE: &str = "Usage: rhyven [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  lock                  Cover the session until the password opens it\n  controlcenter [X] [CARD]  Show quick controls, centered on screen x X. CARD opens\n                        compact on one of sound, microphone, wifi, ethernet,\n                        bluetooth, brightness\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -25,7 +25,7 @@ pub(crate) enum Command {
         service: String,
         path: String,
         /// Where the icon that opened it sits, so the menu appears under it. Absent when the
-        /// command was typed rather than pressed, and the menu centres itself instead.
+        /// command was typed rather than pressed, and the menu centers itself instead.
         anchor: Option<(i32, i32)>,
     },
     /// Carries the screen x of the bar module that opened it, so the panel hangs under that

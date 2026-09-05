@@ -328,7 +328,7 @@ pub(crate) struct DeviceOption {
     /// delete, and a network in range is not something it can make go away.
     pub removable: bool,
     /// The line under the name — "78%", "Paired · Disconnected", "Active". Absent when the
-    /// name is the whole story, and the row centres it.
+    /// name is the whole story, and the row centers it.
     pub meta: Option<String>,
     /// Which trailing word the row offers, spelled as the reference spells it.
     pub action: RowAction,

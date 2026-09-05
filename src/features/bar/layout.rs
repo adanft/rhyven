@@ -229,24 +229,24 @@ const LABEL_SIZE: f32 = 16.0;
 /// of colour around the digit — the shape stops reading as a pill and starts reading as a
 /// number with a smudge behind it. The reference makes the same exception for the same slot.
 const WORKSPACE_LABEL_SIZE: f32 = 12.0;
-/// The budget for how far a baseline sits below its line box's centre, as a share of the text's
+/// The budget for how far a baseline sits below its line box's center, as a share of the text's
 /// size, until a paint has measured the real thing from the font.
 ///
 /// A budget like the reading's per-character one, and for the same reason: this layout is pure
-/// and cannot ask a font anything. What centring text actually needs is the font's own line —
-/// ascent above the baseline, descent below, the box `align-items: center` centres — and the
+/// and cannot ask a font anything. What centering text actually needs is the font's own line —
+/// ascent above the baseline, descent below, the box `align-items: center` centers — and the
 /// renderer measures exactly that once per style and hands it in. This number only ever decides
 /// a frame that nothing has measured yet.
-const CAP_CENTRE: f32 = 0.35;
+const CAP_CENTER: f32 = 0.35;
 
-/// The baseline that centres text of one size in a box of one height.
+/// The baseline that centers text of one size in a box of one height.
 ///
 /// The offset is a share of the text's OWN size, not of the box's, so text drawn at another size
-/// needs its own baseline to sit on the same centre line as its neighbours. Every caller passes
+/// needs its own baseline to sit on the same center line as its neighbours. Every caller passes
 /// the size it actually draws at — which is the entire reason this takes one — and the anchor
 /// the font was measured to, or the budget when nothing has measured it yet.
-fn centred_baseline(top: f32, height: f32, size: f32, anchor: Option<f32>) -> f32 {
-    top + height * 0.5 + size * anchor.unwrap_or(CAP_CENTRE)
+fn centered_baseline(top: f32, height: f32, size: f32, anchor: Option<f32>) -> f32 {
+    top + height * 0.5 + size * anchor.unwrap_or(CAP_CENTER)
 }
 
 /// How much an empty workspace's fill dims relative to an occupied one — the two share a hue and
@@ -373,14 +373,14 @@ pub(crate) enum BarZone {
 /// Bundled rather than passed as three slices so a caller cannot silently swap them, and so the
 /// scene, hit-test, and hover paths all take exactly the same thing.
 ///
-/// Three lists of the same kind. The centre used to be a pair either side of a clock the layout
+/// Three lists of the same kind. The center used to be a pair either side of a clock the layout
 /// carried itself, which is what made the time the one module a lane could not move.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct BarModules<'a> {
     /// Sits after the workspace pills and grows rightward.
     pub left: &'a [ModuleContent],
-    /// Centred on the bar itself, so it stays put as workspaces come and go.
-    pub centre: &'a [ModuleContent],
+    /// Centered on the bar itself, so it stays put as workspaces come and go.
+    pub center: &'a [ModuleContent],
     /// Anchored to the bar's right edge and grows leftward.
     pub right: &'a [ModuleContent],
 }
@@ -429,7 +429,7 @@ impl BarShape {
 pub(crate) struct BarLayout {
     width: f32,
     shape: BarShape,
-    /// Where the font's baseline sits below its line's centre, per unit of size.
+    /// Where the font's baseline sits below its line's center, per unit of size.
     ///
     /// A measurement, not configuration — which is why it is not on [`BarShape`]. The renderer
     /// measures it once per style, the way it measures a reading's width, and the layout carries
@@ -543,32 +543,32 @@ impl BarLayout {
         )
     }
 
-    /// What the centre lane occupies, its plates' padding and the seams between them included.
+    /// What the center lane occupies, its plates' padding and the seams between them included.
     ///
     /// Derived from the modules the caller handed over rather than remembered on the layout. It
-    /// was remembered once, and a layout built without them placed its centre as though it were
+    /// was remembered once, and a layout built without them placed its center as though it were
     /// empty while the geometry placed real modules there — two answers to one question, which is
     /// exactly what a caller cannot check.
     ///
-    /// Walked the same way [`Self::centre_row`] walks it, and a test holds the two together: the
+    /// Walked the same way [`Self::center_row`] walks it, and a test holds the two together: the
     /// width is what the row it produces actually spans, or the clusters stop against an edge
     /// nothing is drawn at.
-    fn centre_width(shape: BarShape, modules: BarModules<'_>) -> f32 {
+    fn center_width(shape: BarShape, modules: BarModules<'_>) -> f32 {
         let spacing = shape.spacing;
         let mut span = 0.0;
-        for run in runs(modules.centre) {
+        for run in runs(modules.center) {
             span += spacing.slice_padding(run) * 2.0 + spacing.row_width(run) + spacing.plate;
         }
         // The seam belongs between two runs, never past the last one.
         (span - spacing.plate).max(0.0)
     }
 
-    /// Where the centre begins, which is what the left cluster and the pills stop against.
+    /// Where the center begins, which is what the left cluster and the pills stop against.
     ///
-    /// The centre is centred on the bar itself and not on the space left over by its neighbours,
+    /// The center is centered on the bar itself and not on the space left over by its neighbours,
     /// so it stays put as workspaces appear and disappear.
-    fn centre_left(self, modules: BarModules<'_>) -> f32 {
-        (self.width - Self::centre_width(self.shape, modules)) * 0.5
+    fn center_left(self, modules: BarModules<'_>) -> f32 {
+        (self.width - Self::center_width(self.shape, modules)) * 0.5
     }
 
     /// The right-side module row, placed right to left so the last module in the slice ends at
@@ -586,9 +586,9 @@ impl BarLayout {
     /// from whatever survived rather than reserved up front, so a run that loses its leftmost
     /// readings gets a shorter plate instead of the row losing the whole group at once.
     fn right_row<'a>(self, modules: BarModules<'a>) -> Vec<ModuleGeometry<'a>> {
-        // The row stops against the centre's own far edge, whatever the centre holds.
-        let limit = self.centre_left(modules)
-            + Self::centre_width(self.shape, modules)
+        // The row stops against the center's own far edge, whatever the center holds.
+        let limit = self.center_left(modules)
+            + Self::center_width(self.shape, modules)
             + self.spacing().plate;
         let modules = modules.right;
         let mut right = self.content_right();
@@ -635,8 +635,8 @@ impl BarLayout {
     /// right cluster nothing here is exempt: these are readings, and a reading nobody can see is
     /// only a missing number, not an unreachable control.
     fn left_row<'a>(self, modules: BarModules<'a>) -> Vec<ModuleGeometry<'a>> {
-        // Stops against the centre's own near edge, exactly as the right row does on its side.
-        let limit = self.centre_left(modules) - self.spacing().plate;
+        // Stops against the center's own near edge, exactly as the right row does on its side.
+        let limit = self.center_left(modules) - self.spacing().plate;
         let mut left = self.content_left();
         let modules = modules.left;
         let mut placed = Vec::new();
@@ -675,22 +675,22 @@ impl BarLayout {
         placed
     }
 
-    /// The centre lane, laid left to right from where the centre begins.
+    /// The center lane, laid left to right from where the center begins.
     ///
-    /// Nothing is dropped here. The centre is what the other two stop against, so a module it let
+    /// Nothing is dropped here. The center is what the other two stop against, so a module it let
     /// go would move the edge they measure themselves from — the crowding belongs on the clusters,
     /// which already drop from the inside out.
-    fn centre_row<'a>(self, modules: BarModules<'a>) -> Vec<ModuleGeometry<'a>> {
-        let mut placed = Vec::with_capacity(modules.centre.len());
-        let mut x = self.centre_left(modules);
-        for run in runs(modules.centre) {
+    fn center_row<'a>(self, modules: BarModules<'a>) -> Vec<ModuleGeometry<'a>> {
+        let mut placed = Vec::with_capacity(modules.center.len());
+        let mut x = self.center_left(modules);
+        for run in runs(modules.center) {
             let padding = self.spacing().slice_padding(run);
             x += padding;
             for (index, module) in run.iter().enumerate() {
                 if index > 0 {
                     x += self.spacing().gap_between(&run[index - 1], module);
                 }
-                // The centre is the anchor the clusters stop against, so nothing here is
+                // The center is the anchor the clusters stop against, so nothing here is
                 // crowded and every module gets the room it asks for.
                 let width = self.spacing().module_width(module);
                 placed.push(ModuleGeometry {
@@ -744,7 +744,7 @@ impl BarLayout {
     fn workspaces_geometry<'a>(self, modules: BarModules<'a>) -> Option<ModuleGeometry<'a>> {
         self.left_row(modules)
             .into_iter()
-            .chain(self.centre_row(modules))
+            .chain(self.center_row(modules))
             .chain(self.right_row(modules))
             .find(|placed| placed.module.id == ModuleId::Workspaces)
     }
@@ -769,7 +769,7 @@ impl BarLayout {
         labels.extend(pills.iter().map(|pill| pill.workspace.id.to_string()));
 
         let left_row = self.left_row(modules);
-        let centre_row = self.centre_row(modules);
+        let center_row = self.center_row(modules);
         let right_row = self.right_row(modules);
 
         let mut shapes = Vec::with_capacity(4 + pills.len());
@@ -779,7 +779,7 @@ impl BarLayout {
 
         let plates: Vec<Rect> = module_islands(self.spacing(), &left_row)
             .into_iter()
-            .chain(module_islands(self.spacing(), &centre_row))
+            .chain(module_islands(self.spacing(), &center_row))
             .chain(module_islands(self.spacing(), &right_row))
             .collect();
 
@@ -834,7 +834,7 @@ impl BarLayout {
                 &labels[index],
                 (
                     pill.bounds.x,
-                    centred_baseline(
+                    centered_baseline(
                         pill.bounds.y,
                         PILL_HEIGHT,
                         WORKSPACE_LABEL_SIZE,
@@ -856,7 +856,7 @@ impl BarLayout {
         // where it sits. The time used to be the exception, drawn here by hand.
         for placed in left_row
             .iter()
-            .chain(centre_row.iter())
+            .chain(center_row.iter())
             .chain(right_row.iter())
         {
             draw_module(
@@ -930,7 +930,7 @@ impl BarLayout {
     ) -> Option<(ModuleId, Rect)> {
         self.left_row(modules)
             .iter()
-            .chain(self.centre_row(modules).iter())
+            .chain(self.center_row(modules).iter())
             .chain(self.right_row(modules).iter())
             // The workspaces module is its pills. A point inside it that is not on one is the
             // plate around them, as inert as the padding of any other island — and reported as a
@@ -1054,7 +1054,7 @@ struct Paint {
     spacing: Spacing,
     factor: f32,
     colors: BarColors,
-    /// Where this font's baseline sits below its line's centre, per unit of size — measured, or
+    /// Where this font's baseline sits below its line's center, per unit of size — measured, or
     /// nothing while the budget stands.
     text_anchor: Option<f32>,
 }
@@ -1089,7 +1089,7 @@ fn draw_module<'a>(
         0.0
     };
     let ink = tint_color(placed.module.tint, colors);
-    let baseline_y = centred_baseline(bounds.y, MODULE_HEIGHT, LABEL_SIZE, paint.text_anchor);
+    let baseline_y = centered_baseline(bounds.y, MODULE_HEIGHT, LABEL_SIZE, paint.text_anchor);
     let glyph_slot = Rect::new(
         bounds.x + MODULE_PADDING_X,
         bounds.y + (MODULE_HEIGHT - slot) * 0.5,
@@ -1160,7 +1160,7 @@ fn draw_module<'a>(
 ///
 /// One box whatever the mark is spelled with. A mark drawn from two glyphs is still one mark and
 /// still paints one shape — throughput's pair of arrows measures no wider than the widest single
-/// mark on the row — and giving it a box per glyph only centred that shape in twice the room it
+/// mark on the row — and giving it a box per glyph only centered that shape in twice the room it
 /// needed, holding it half a slot away from the reading it belongs to.
 fn glyph_slot_width(module: &ModuleContent) -> f32 {
     if module.bitmap_slot {
@@ -1333,8 +1333,8 @@ fn bar_text_style(size: f32, color: Color, weight: crate::shared::ui::FontWeight
 ///
 /// Which is the whole difference between a mark and a reading. A letter is placed by its
 /// baseline, so a descender never shifts the line it sits on; a mark has no baseline that means
-/// anything and no cap height to be centred on — only the shape it paints. The renderer crops it
-/// to that shape and centres what is left in this box, so the bar states where a mark belongs
+/// anything and no cap height to be centered on — only the shape it paints. The renderer crops it
+/// to that shape and centers what is left in this box, so the bar states where a mark belongs
 /// and never how far down to nudge it.
 fn mark(content: &str, box_: Rect, size: f32, color: Color, factor: f32) -> IconGlyph<'_> {
     IconGlyph::new(
@@ -1497,12 +1497,12 @@ mod tests {
     /// the right. Which is what this shell draws when nothing has said otherwise.
     fn whole_bar<'a>(
         held: &'a [ModuleContent],
-        centre: &'a [ModuleContent],
+        center: &'a [ModuleContent],
         row: &'a [ModuleContent],
     ) -> BarModules<'a> {
         BarModules {
             left: held,
-            centre,
+            center,
             right: row,
         }
     }
@@ -1511,7 +1511,7 @@ mod tests {
     fn bar<'a>(held: &'a [ModuleContent], row: &'a [ModuleContent]) -> BarModules<'a> {
         BarModules {
             left: held,
-            centre: &[],
+            center: &[],
             right: row,
         }
     }
@@ -1547,7 +1547,7 @@ mod tests {
         let module = pills(workspaces);
         let modules = BarModules {
             left: &module,
-            centre: &[],
+            center: &[],
             right: &row,
         };
         let mut labels = Vec::new();
@@ -1598,31 +1598,31 @@ mod tests {
         }
     }
 
-    /// The time on a plate of its own: the centre this shell comes with, and what the tests
+    /// The time on a plate of its own: the center this shell comes with, and what the tests
     /// below mean when they say "the clock". It is an ordinary module now, so a test that wants
     /// one in the middle has to put it there.
     fn a_clock() -> Vec<ModuleContent> {
         vec![crate::features::bar::modules::clock("14:32")]
     }
 
-    /// That centre, with a right cluster beside it.
+    /// That center, with a right cluster beside it.
     fn clock_and_right<'a>(
-        centre: &'a [ModuleContent],
+        center: &'a [ModuleContent],
         modules: &'a [ModuleContent],
     ) -> BarModules<'a> {
         BarModules {
             left: &[],
-            centre,
+            center,
             right: modules,
         }
     }
 
-    /// Where the centre's plate begins and ends, for a centre holding one plated run.
-    fn centre_island(layout: BarLayout, modules: BarModules<'_>) -> Rect {
-        module_islands(Spacing::STANDARD, &layout.centre_row(modules))
+    /// Where the center's plate begins and ends, for a center holding one plated run.
+    fn center_island(layout: BarLayout, modules: BarModules<'_>) -> Rect {
+        module_islands(Spacing::STANDARD, &layout.center_row(modules))
             .into_iter()
             .next()
-            .expect("the centre draws a plate")
+            .expect("the center draws a plate")
     }
 
     /// A reading is painted at the weight it carries, not at the row's.
@@ -1664,7 +1664,7 @@ mod tests {
     /// Every mark the bar draws — both clusters, the pills, the clock, and the two flanks that
     /// are the only things on the row drawn a size up.
     #[test]
-    fn every_mark_on_the_row_paints_its_ink_on_one_centre_line() {
+    fn every_mark_on_the_row_paints_its_ink_on_one_center_line() {
         let workspaces = workspaces(3, 0);
         let left = vec![
             crate::features::bar::modules::processor(37),
@@ -1680,7 +1680,7 @@ mod tests {
             crate::features::bar::modules::notifications(IndicatorState::Empty),
             crate::features::bar::modules::date("08-12"),
         ];
-        let centre = flat(vec![
+        let center = flat(vec![
             crate::features::bar::modules::control_center(),
             crate::features::bar::modules::clock("14:32"),
             crate::features::bar::modules::power_profile(
@@ -1694,7 +1694,7 @@ mod tests {
         let scene = BarLayout::new(1920.0).scene(
             BarModules {
                 left: &lane,
-                centre: &centre,
+                center: &center,
                 right: &right_modules,
             },
             None,
@@ -1704,7 +1704,7 @@ mod tests {
         );
 
         // Every size the bar draws is present, which is the whole point: the flanks are marks a
-        // size up, and anything that centred by one figure would put the others off the line.
+        // size up, and anything that centered by one figure would put the others off the line.
         let mark_sizes: Vec<f32> = scene
             .icon_glyphs
             .iter()
@@ -1716,21 +1716,21 @@ mod tests {
         assert!(text_sizes.contains(&LABEL_SIZE));
         assert!(text_sizes.contains(&WORKSPACE_LABEL_SIZE));
 
-        let centre = standard_island_top() + ISLAND_HEIGHT * 0.5;
-        // A reading is placed by its baseline and centred on its cap height, deliberately, and
+        let center = standard_island_top() + ISLAND_HEIGHT * 0.5;
+        // A reading is placed by its baseline and centered on its cap height, deliberately, and
         // never on the box its ink happens to fill: it is not allowed to jump up the row because
         // the string it is showing this second has no descender in it.
         for text in &scene.text {
-            assert_eq!(text.baseline.1 - text.style.size * CAP_CENTRE, centre);
+            assert_eq!(text.baseline.1 - text.style.size * CAP_CENTER, center);
         }
         // A mark carries no baseline at all. It states the box it belongs in, and the renderer
-        // crops it to its own ink and centres that — so there is no figure here to get wrong,
-        // and the box's centre is the whole of what this has to check.
+        // crops it to its own ink and centers that — so there is no figure here to get wrong,
+        // and the box's center is the whole of what this has to check.
         for glyph in &scene.icon_glyphs {
             assert_eq!(
                 glyph.visual_bounds.y + glyph.visual_bounds.height * 0.5,
-                centre,
-                "{:?} is composed into a box that is not on the row's centre line",
+                center,
+                "{:?} is composed into a box that is not on the row's center line",
                 glyph.content
             );
         }
@@ -1934,15 +1934,15 @@ mod tests {
     #[test]
     fn the_clock_is_spaced_exactly_as_a_module_and_its_reading() {
         let measured = 42.0;
-        let centre = vec![measured_clock(measured)];
+        let center = vec![measured_clock(measured)];
         let modules = BarModules {
-            centre: &centre,
+            center: &center,
             ..Default::default()
         };
         let layout = BarLayout::new(1920.0);
 
         // The plate is derived from what sits on it, so it cannot end up deeper on one side.
-        let placed = layout.centre_row(modules);
+        let placed = layout.center_row(modules);
         let clock = placed.first().expect("the clock is placed").bounds;
         let island = module_islands(Spacing::STANDARD, &placed)
             .into_iter()
@@ -1967,7 +1967,7 @@ mod tests {
             .expect("the clock draws its time");
 
         // One gap after the face's own slot, and drawn from that edge — the same two facts that
-        // hold for every module's reading. Centred instead, the box's slack would be split and
+        // hold for every module's reading. Centered instead, the box's slack would be split and
         // pushed in between, which is what had the face sitting a gap and a half from its time.
         assert_eq!(
             digits.baseline.0 - face.visual_bounds.x,
@@ -1980,18 +1980,18 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_plate_follows_the_digits_without_leaving_the_centre() {
+    fn the_clock_plate_follows_the_digits_without_leaving_the_center() {
         // A measured plate is a plate that changes width. It must still be the same plate in the
-        // same place, or a centre holding only the time would walk with the minutes.
+        // same place, or a center holding only the time would walk with the minutes.
         for measured in [37.0, 42.0, 46.0] {
-            let centre = vec![measured_clock(measured)];
+            let center = vec![measured_clock(measured)];
             let modules = BarModules {
-                centre: &centre,
+                center: &center,
                 ..Default::default()
             };
             let island = module_islands(
                 Spacing::STANDARD,
-                &BarLayout::new(1920.0).centre_row(modules),
+                &BarLayout::new(1920.0).center_row(modules),
             )
             .into_iter()
             .next()
@@ -2075,21 +2075,21 @@ mod tests {
         assert_eq!(icon.y, standard_island_top());
     }
 
-    /// What is centred is the centre, not the clock's plate.
+    /// What is centered is the center, not the clock's plate.
     ///
-    /// With one flank present and not the other, centring the plate alone left the group visibly
+    /// With one flank present and not the other, centering the plate alone left the group visibly
     /// off to one side — and nothing here noticed: the flanks could stop counting toward the
-    /// centre entirely and every test still passed. Measured as symmetry, because that is what
-    /// "centred" means and it holds whatever the clock happens to measure.
+    /// center entirely and every test still passed. Measured as symmetry, because that is what
+    /// "centered" means and it holds whatever the clock happens to measure.
     #[test]
-    fn the_whole_centre_is_centred_rather_than_the_clock_alone() {
+    fn the_whole_center_is_centered_rather_than_the_clock_alone() {
         let button = crate::features::bar::modules::control_center();
         let profile = crate::features::bar::modules::power_profile(
             crate::platform::system_services::PowerProfile::Balanced,
         );
 
         let clock = crate::features::bar::modules::clock("14:32");
-        for centre in [
+        for center in [
             vec![button.clone(), clock.clone(), profile.clone()],
             vec![button.clone(), clock.clone()],
             vec![clock.clone(), profile.clone()],
@@ -2098,28 +2098,28 @@ mod tests {
             Vec::new(),
         ] {
             let modules = BarModules {
-                centre: &centre,
+                center: &center,
                 ..Default::default()
             };
             let layout = BarLayout::new(1920.0);
-            let left = layout.centre_left(modules);
-            let right = left + BarLayout::centre_width(BarShape::standard(), modules);
+            let left = layout.center_left(modules);
+            let right = left + BarLayout::center_width(BarShape::standard(), modules);
             let (before_air, after_air) = (left, layout.width - right);
             assert!(
                 (before_air - after_air).abs() < 0.001,
-                "the centre sits {before_air} from one edge and {after_air} from the other"
+                "the center sits {before_air} from one edge and {after_air} from the other"
             );
         }
     }
 
-    /// The width the clusters stop against is the width the centre actually draws.
+    /// The width the clusters stop against is the width the center actually draws.
     ///
     /// Two walks over the same lane: one measures it, the other places it. They are what makes
-    /// the centre an edge at all, and nothing else can catch them drifting — a row placed wider
+    /// the center an edge at all, and nothing else can catch them drifting — a row placed wider
     /// than the width reserved for it simply runs under whatever stops there, which reads as a
     /// crowded bar rather than as a fault.
     #[test]
-    fn what_the_centre_measures_is_what_it_places() {
+    fn what_the_center_measures_is_what_it_places() {
         let button = crate::features::bar::modules::control_center();
         let profile = crate::features::bar::modules::power_profile(
             crate::platform::system_services::PowerProfile::Balanced,
@@ -2127,45 +2127,45 @@ mod tests {
         let clock = crate::features::bar::modules::clock("14:32");
         let date = crate::features::bar::modules::date("08-31");
 
-        for centre in [
+        for center in [
             vec![clock.clone()],
             vec![button.clone(), clock.clone(), profile.clone()],
             vec![clock.clone(), date.clone()],
             vec![button.clone(), profile.clone()],
         ] {
             let modules = BarModules {
-                centre: &centre,
+                center: &center,
                 ..Default::default()
             };
             let layout = BarLayout::new(1920.0);
-            let placed = layout.centre_row(modules);
-            assert_eq!(placed.len(), centre.len(), "the centre drops nothing");
+            let placed = layout.center_row(modules);
+            assert_eq!(placed.len(), center.len(), "the center drops nothing");
 
             let first = placed.first().expect("something was placed");
             let last = placed.last().expect("something was placed");
             // Out past each end plate's own padding, which is inside the reserved width.
-            let runs = runs(&centre);
+            let runs = runs(&center);
             let opening = Spacing::STANDARD.slice_padding(runs.first().expect("a run"));
             let closing = Spacing::STANDARD.slice_padding(runs.last().expect("a run"));
             let left = first.bounds.x - opening;
             let right = last.bounds.x + last.bounds.width + closing;
 
             assert!(
-                (left - layout.centre_left(modules)).abs() < 0.001,
+                (left - layout.center_left(modules)).abs() < 0.001,
                 "placed from {left}, reserved from {}",
-                layout.centre_left(modules)
+                layout.center_left(modules)
             );
             assert!(
-                (right - left - BarLayout::centre_width(BarShape::standard(), modules)).abs()
+                (right - left - BarLayout::center_width(BarShape::standard(), modules)).abs()
                     < 0.001,
                 "placed {} wide, reserved {}",
                 right - left,
-                BarLayout::centre_width(BarShape::standard(), modules)
+                BarLayout::center_width(BarShape::standard(), modules)
             );
         }
     }
 
-    /// The pills stop before the centre's first module, not before the plate behind the time.
+    /// The pills stop before the center's first module, not before the plate behind the time.
     ///
     /// They took their limit from that plate, and a module beside it sits outside it — so the row
     /// was allowed one pill too many and it landed under the button that opens the control
@@ -2180,16 +2180,16 @@ mod tests {
     fn the_pills_stop_clear_of_whatever_flanks_the_clock() {
         let button = crate::features::bar::modules::control_center();
         let workspaces = workspaces(60, 0);
-        let centre = vec![button, crate::features::bar::modules::clock("14:32")];
+        let center = vec![button, crate::features::bar::modules::clock("14:32")];
         let modules = BarModules {
-            centre: &centre,
+            center: &center,
             ..Default::default()
         };
 
         let mut truncated = false;
         for width in (600..=1920).step_by(10) {
             let layout = BarLayout::new(width as f32);
-            let placed = layout.centre_row(modules);
+            let placed = layout.center_row(modules);
             let Some(flank) = placed.first() else {
                 continue;
             };
@@ -2268,12 +2268,12 @@ mod tests {
     #[test]
     fn modules_claim_their_own_edges_without_overlapping() {
         let layout = BarLayout::new(1920.0);
-        let centre = a_clock();
+        let center = a_clock();
         let modules = BarModules {
-            centre: &centre,
+            center: &center,
             ..Default::default()
         };
-        let clock = layout.centre_row(modules)[0].bounds;
+        let clock = layout.center_row(modules)[0].bounds;
         let row = bell(IndicatorState::Empty);
         let indicator = nth_module(layout, &row, 0);
         let list = workspaces(1, 0);
@@ -2402,7 +2402,7 @@ mod tests {
             crate::features::bar::modules::ram(40),
         ];
 
-        // Enough workspaces to fill the space up to the centre: unlike the indicator, a reading
+        // Enough workspaces to fill the space up to the center: unlike the indicator, a reading
         // nobody can see is only a missing number, never an unreachable control.
         let mut lane = vec![ModuleContent::workspaces(workspaces(40, 0))];
         lane.extend(load.iter().cloned());
@@ -2457,10 +2457,10 @@ mod tests {
             crate::features::bar::modules::ram(40),
         ];
         let row = bell(IndicatorState::Empty);
-        let centre = a_clock();
+        let center = a_clock();
         let modules = BarModules {
             left: &load,
-            centre: &centre,
+            center: &center,
             right: &row,
         };
 
@@ -2537,7 +2537,7 @@ mod tests {
         let single = crate::features::bar::modules::date("08-12");
 
         // One box per mark, however many glyphs spell it. The pair paints no wider than the
-        // widest single mark on the row, so a box per glyph left it centred in twice the room it
+        // widest single mark on the row, so a box per glyph left it centered in twice the room it
         // needed — half a slot of nothing between the arrows and the rate they belong to.
         assert_eq!(pair.glyph.chars().count(), 2);
         assert_eq!(glyph_slot_width(&pair), MODULE_GLYPH_WIDTH);
@@ -2575,8 +2575,8 @@ mod tests {
     #[test]
     fn the_clock_stays_put_as_workspaces_come_and_go() {
         let row = bell(IndicatorState::Empty);
-        let centre = a_clock();
-        let modules = clock_and_right(&centre, &row);
+        let center = a_clock();
+        let modules = clock_and_right(&center, &row);
         let layout = BarLayout::new(1920.0);
         let mut labels = Vec::new();
 
@@ -2708,10 +2708,10 @@ mod tests {
             "08-12",
             Some(IndicatorState::Empty),
         ));
-        let centre = a_clock();
+        let center = a_clock();
         let modules = BarModules {
             left: &held,
-            centre: &centre,
+            center: &center,
             right: &row,
         };
         let shape = BarShape {
@@ -2771,7 +2771,7 @@ mod tests {
             "08-12",
             Some(IndicatorState::Empty),
         ));
-        let centre = a_clock();
+        let center = a_clock();
         let shape = BarShape {
             margin: standard_margin(true),
             spacing: Spacing::STANDARD,
@@ -2793,7 +2793,7 @@ mod tests {
         // Both ends capped: the ground draws no cap at all, and stops where the plates are solid.
         let (bounds, radii) = painted(BarModules {
             left: &held,
-            centre: &centre,
+            center: &center,
             right: &row,
         });
         assert_eq!(bounds.x, outline.x + radius, "a radius inside the near end");
@@ -2811,7 +2811,7 @@ mod tests {
         // One end bare: that cap is the ground's, because nothing else is drawing it.
         let (bounds, radii) = painted(BarModules {
             left: &[],
-            centre: &centre,
+            center: &center,
             right: &row,
         });
         assert_eq!(bounds.x, outline.x, "the near end is the ground's own");
@@ -2903,7 +2903,7 @@ mod tests {
         ));
         let modules = BarModules {
             left: &held,
-            centre: &[],
+            center: &[],
             right: &row,
         };
         let shape = BarShape {
@@ -3037,9 +3037,9 @@ mod tests {
 
         // And the paint follows the width's rule, not one of its own: a glyphless module's
         // reading starts at the module's own edge, and no empty mark reaches the renderer.
-        let centre = flat(vec![wordy.clone()]);
+        let center = flat(vec![wordy.clone()]);
         let modules = BarModules {
-            centre: &centre,
+            center: &center,
             ..Default::default()
         };
         let layout = BarLayout::sized(
@@ -3051,7 +3051,7 @@ mod tests {
         );
         let mut labels = Vec::new();
         let scene = layout.scene(modules, None, 1.0, &mut labels, COLORS);
-        let placed = layout.centre_row(modules)[0].bounds;
+        let placed = layout.center_row(modules)[0].bounds;
         let reading = scene
             .text
             .iter()
@@ -3070,27 +3070,27 @@ mod tests {
         );
     }
 
-    /// Text centres on the measured line anchor once a paint has taken one, and on the budget
+    /// Text centers on the measured line anchor once a paint has taken one, and on the budget
     /// until then.
     ///
-    /// The anchor is what `align-items: center` centres: the font's own line, ascent above the
+    /// The anchor is what `align-items: center` centers: the font's own line, ascent above the
     /// baseline and descent below, measured once per style. The budget is a share of the size
     /// declared for faces nobody measured — it only ever decides a frame no renderer has seen.
     #[test]
-    fn text_centres_on_the_measured_anchor_once_one_exists() {
+    fn text_centers_on_the_measured_anchor_once_one_exists() {
         assert_eq!(
-            centred_baseline(0.0, 30.0, 16.0, None),
-            15.0 + 16.0 * CAP_CENTRE,
+            centered_baseline(0.0, 30.0, 16.0, None),
+            15.0 + 16.0 * CAP_CENTER,
             "the budget stands until something measures"
         );
         assert_eq!(
-            centred_baseline(0.0, 30.0, 16.0, Some(0.30)),
+            centered_baseline(0.0, 30.0, 16.0, Some(0.30)),
             15.0 + 16.0 * 0.30,
-            "and the measurement replaces it, scaled by the size it centres"
+            "and the measurement replaces it, scaled by the size it centers"
         );
         // The anchor is per unit of size, so both label sizes share one measurement.
         assert_eq!(
-            centred_baseline(0.0, 18.0, 12.0, Some(0.30)),
+            centered_baseline(0.0, 18.0, 12.0, Some(0.30)),
             9.0 + 12.0 * 0.30
         );
 
@@ -3107,7 +3107,7 @@ mod tests {
         assert_ne!(
             pill_label(&anchored),
             pill_label(&budgeted),
-            "a measured font moves every word to its real centre"
+            "a measured font moves every word to its real center"
         );
     }
 
@@ -3143,15 +3143,15 @@ mod tests {
         // And the paint agrees: the last thing drawn ends where the module does, so the plate's
         // padding is the only air after it. The clip box may reach further — that is insurance
         // against an output's scale rounding, not room the row reserved.
-        let centre = flat(vec![both.clone()]);
+        let center = flat(vec![both.clone()]);
         let modules = BarModules {
-            centre: &centre,
+            center: &center,
             ..Default::default()
         };
         let layout = BarLayout::new(1920.0);
         let mut labels = Vec::new();
         let scene = layout.scene(modules, None, 1.0, &mut labels, COLORS);
-        let placed = layout.centre_row(modules)[0].bounds;
+        let placed = layout.center_row(modules)[0].bounds;
         let words = scene
             .text
             .iter()
@@ -3358,28 +3358,28 @@ mod tests {
         let layout = BarLayout::new(1920.0);
         let list = workspaces(3, 0);
         let held = pills(&list);
-        let centre = a_clock();
+        let center = a_clock();
 
         let on_left = layout.visible_pills(BarModules {
             left: &held,
-            centre: &centre,
+            center: &center,
             right: &[],
         });
         let on_right = layout.visible_pills(BarModules {
             left: &[],
-            centre: &centre,
+            center: &center,
             right: &held,
         });
         let in_middle = layout.visible_pills(BarModules {
             left: &[],
-            centre: &held,
+            center: &held,
             right: &[],
         });
 
         for (name, placed) in [
             ("left", &on_left),
             ("right", &on_right),
-            ("centre", &in_middle),
+            ("center", &in_middle),
         ] {
             assert_eq!(placed.len(), list.len(), "{name}: every pill is drawn");
         }
@@ -3397,20 +3397,20 @@ mod tests {
             1920.0 - EDGE_PADDING - Spacing::STANDARD.padding_pills(),
             "the right lane anchors them to its own edge"
         );
-        // And in the middle they are centred on the bar with everything else the centre holds.
+        // And in the middle they are centered on the bar with everything else the center holds.
         assert!(
             in_middle[0].bounds.x > on_left[0].bounds.x && last.bounds.x > in_middle[0].bounds.x,
-            "the centre is between the two, not at either edge"
+            "the center is between the two, not at either edge"
         );
     }
 
     #[test]
     fn a_narrow_bar_drops_pills_rather_than_drawing_under_the_clock() {
         let row = bell(IndicatorState::Empty);
-        let centre = a_clock();
+        let center = a_clock();
         let many = workspaces(20, 0);
         let held = pills(&many);
-        let modules = whole_bar(&held, &centre, &row);
+        let modules = whole_bar(&held, &center, &row);
         let wide = BarLayout::new(1920.0);
         let narrow = BarLayout::new(200.0);
 
@@ -3432,7 +3432,7 @@ mod tests {
         // Whatever survived stays clear of the clock's own plate, not merely of its text: the
         // plate is what a person sees, and a pill tucked under its padding still overlaps it.
         for pill in on_islands(&shown) {
-            assert!(pill.bounds.x + pill.bounds.width <= centre_island(narrow, modules).x);
+            assert!(pill.bounds.x + pill.bounds.width <= center_island(narrow, modules).x);
         }
         // Even an absurdly narrow bar still draws its clock and indicator.
         let sliver = BarLayout::new(64.0);
@@ -3455,17 +3455,17 @@ mod tests {
         // Beside the time and on no plate of their own, which is where this shell puts them.
         button.plated = false;
         profile.plated = false;
-        let centre = vec![
+        let center = vec![
             button,
             crate::features::bar::modules::clock("14:32"),
             profile,
         ];
         let modules = BarModules {
-            centre: &centre,
+            center: &center,
             ..Default::default()
         };
         // The plate under the time alone: unplated neighbours break the run either side of it.
-        let plates = module_islands(Spacing::STANDARD, &layout.centre_row(modules));
+        let plates = module_islands(Spacing::STANDARD, &layout.center_row(modules));
         assert_eq!(plates.len(), 1, "only the time is on a plate");
         let island = plates[0];
 
@@ -3792,10 +3792,10 @@ mod tests {
     #[test]
     fn hovering_any_pill_or_the_indicator_tints_it_the_active_pill_included() {
         let row = bell(IndicatorState::Empty);
-        let centre = a_clock();
+        let center = a_clock();
         let list = workspaces(3, 1);
         let held = pills(&list);
-        let modules = whole_bar(&held, &centre, &row);
+        let modules = whole_bar(&held, &center, &row);
         let layout = BarLayout::new(1920.0);
 
         let mut labels = Vec::new();
@@ -3899,15 +3899,15 @@ mod tests {
         let narrow = BarLayout::new(200.0);
         let list = workspaces(6, 5);
         let held = pills(&list);
-        let centre = a_clock();
+        let center = a_clock();
         let modules = BarModules {
             left: &held,
-            centre: &centre,
+            center: &center,
             right: &[],
         };
 
         let pills = narrow.visible_pills(modules);
-        let clock = narrow.centre_row(modules)[0].bounds;
+        let clock = narrow.center_row(modules)[0].bounds;
 
         assert!(
             pills

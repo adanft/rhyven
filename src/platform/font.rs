@@ -524,17 +524,17 @@ impl FontRasterizer {
         Ok(logical.width as f32)
     }
 
-    /// How far above the baseline this run's ink is centred.
+    /// How far above the baseline this run's ink is centered.
     ///
-    /// The anchor that puts a run's actual pixels on a box's centre line — the same centre the
-    /// shell's marks are composed to, since a mark is cropped to its ink and centred. Centring
-    /// the font's declared line instead leaves text and marks on two different centres whenever
+    /// The anchor that puts a run's actual pixels on a box's center line — the same center the
+    /// shell's marks are composed to, since a mark is cropped to its ink and centered. Centering
+    /// the font's declared line instead leaves text and marks on two different centers whenever
     /// the font's metrics and its ink disagree, which is the misalignment every icon-font bar
-    /// ends up hand-tuning; centring declared metrics that lie is only as good as the lie.
+    /// ends up hand-tuning; centering declared metrics that lie is only as good as the lie.
     ///
     /// Ask it about a run whose ink is stable across what will actually be drawn — the digits,
     /// for a row of readings — and it is also an anchor nothing jumps on.
-    pub fn run_ink_centre(&mut self, request: TextRunRequest<'_>) -> Result<f32, String> {
+    pub fn run_ink_center(&mut self, request: TextRunRequest<'_>) -> Result<f32, String> {
         let layout = self.create_layout(request)?;
         let (ink, _) = layout.pixel_extents();
         let baseline = layout.baseline_pixels()?;
@@ -1235,17 +1235,17 @@ mod tests {
         assert!(analysis_run_is_visible(PANGO_ANALYSIS_FLAG_NEED_HYPHEN));
     }
 
-    /// The digits' ink centres a real distance above the baseline, for a face that exists.
+    /// The digits' ink centers a real distance above the baseline, for a face that exists.
     ///
-    /// Digits stand on the baseline and reach toward the cap height, so their ink's centre is
+    /// Digits stand on the baseline and reach toward the cap height, so their ink's center is
     /// above it — by more than nothing and less than the size. Zero would mean the measurement
     /// never reached the ink, and every reading on the bar would fall back to the budget forever
     /// while claiming to be measured.
     #[test]
-    fn the_digits_ink_centres_above_the_baseline_and_within_the_size() {
+    fn the_digits_ink_centers_above_the_baseline_and_within_the_size() {
         let mut fonts = FontRasterizer::new().expect("font rasterizer should initialize");
         let offset = fonts
-            .run_ink_centre(TextRunRequest {
+            .run_ink_center(TextRunRequest {
                 weight: FontWeight::default(),
                 content: "0123456789",
                 font_stack: FontStack::UI,

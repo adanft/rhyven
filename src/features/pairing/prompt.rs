@@ -117,7 +117,7 @@ impl PromptLayout {
         modal::Heading::new(self.header())
     }
 
-    /// The heading band: both lines and the close control share it, and therefore its centre.
+    /// The heading band: both lines and the close control share it, and therefore its center.
     pub(crate) fn header(self) -> Rect {
         self.block(0)
     }
@@ -307,7 +307,7 @@ pub(crate) fn compose<'a>(
         );
         // A band being typed into is the field the panel's own question is: the shell's reading
         // size, laid out from the leading edge, inside the same padding. A code being read off
-        // one screen and compared against another is not — it is set larger and centred, because
+        // one screen and compared against another is not — it is set larger and centered, because
         // at label type a six-digit number is a number people get wrong.
         let (size, alignment, weight, column) = match scratch.typed {
             true => (
@@ -443,11 +443,11 @@ fn run(
     }
 }
 
-/// One symbol centred in the square it names.
+/// One symbol centered in the square it names.
 ///
-/// Its own function rather than an argument on [`run`]: a symbol is centred by a different rule —
+/// Its own function rather than an argument on [`run`]: a symbol is centered by a different rule —
 /// the symbols face carries line metrics far taller than its ink, so the text rule lands a glyph
-/// visibly low — and it is always centred and always at the one weight. Passing those three as
+/// visibly low — and it is always centered and always at the one weight. Passing those three as
 /// arguments would ask every caller to restate what "a mark" means.
 fn mark(content: &str, bounds: Rect, size: f32, color: Color, factor: f32) -> Text<'_> {
     Text {
@@ -700,7 +700,7 @@ mod tests {
             Modal::backdrop(layout.modal.scrim, &Theme::DEFAULT.palette)
         );
 
-        // And the dialog is smaller than the surface and centred in it, rather than being it.
+        // And the dialog is smaller than the surface and centered in it, rather than being it.
         assert!(layout.panel.width < layout.modal.scrim.width);
         assert!(layout.panel.height < layout.modal.scrim.height);
         let inset = |a: f32, b: f32| (a - b).abs() < 0.5;
@@ -724,9 +724,9 @@ mod tests {
     ///
     /// The tests reached into `scene.text` already, but only ever for the x. Both baselines could
     /// be replaced by the top of their rect and every one of them still passed — so the rule that
-    /// centres a line in its band was carried by no test at all.
+    /// centers a line in its band was carried by no test at all.
     ///
-    /// Two rules, and the difference is the point: a symbol centred by the text rule lands
+    /// Two rules, and the difference is the point: a symbol centered by the text rule lands
     /// visibly low, because the symbols face carries line metrics far taller than its ink.
     #[test]
     fn every_line_sits_on_the_rule_its_own_rect_gives_it() {
@@ -735,7 +735,7 @@ mod tests {
         let scene = compose(layout, None, 1.0, &Theme::DEFAULT.palette, &scratch);
         let heading = layout.heading();
 
-        // The act and the device, each centred in its own line of the heading.
+        // The act and the device, each centered in its own line of the heading.
         assert_eq!(
             scene.text[0].baseline.1,
             heading.title().text_baseline(modal::TITLE_SIZE)
@@ -754,7 +754,7 @@ mod tests {
         assert_ne!(
             scene.text[2].baseline.1,
             close.text_baseline(control::GLYPH_SIZE),
-            "a symbol centred by the text rule sits visibly low"
+            "a symbol centered by the text rule sits visibly low"
         );
 
         // And none of them at the top of its rect, which is where a dropped rule would put them.
@@ -763,9 +763,9 @@ mod tests {
     }
 
     #[test]
-    fn a_code_stays_centred_and_larger_than_everything_around_it() {
+    fn a_code_stays_centered_and_larger_than_everything_around_it() {
         // This is the one band in the shell that is read rather than typed into, so it keeps the
-        // size and the centring that a comparison needs. A password field elsewhere takes its own
+        // size and the centering that a comparison needs. A password field elsewhere takes its own
         // panel's reading size and lays out from its leading edge; the two are not the same thing.
         let layout = PromptLayout::new(1920, 1080, &confirming());
         let scratch = PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }), "", 0);
@@ -856,7 +856,7 @@ mod tests {
     /// A band being typed into is the field the other dialog types into.
     ///
     /// The two bands were one size and one alignment: a PIN somebody was typing was set at the
-    /// size of a code being compared off another screen, and centred, which is not what typing
+    /// size of a code being compared off another screen, and centered, which is not what typing
     /// into a field looks like anywhere else in this shell.
     #[test]
     fn a_band_being_typed_into_reads_like_the_other_dialog_s_field() {
@@ -879,7 +879,7 @@ mod tests {
         );
         assert_eq!(x, layout.band().x + field::PADDING);
 
-        // Read: larger and centred, which is the one measurement this surface owns.
+        // Read: larger and centered, which is the one measurement this surface owns.
         let (_, size, constraint, _) = drawn(PairingPrompt::Confirm { passkey: 42 });
         assert_eq!(size, CODE_SIZE);
         assert_eq!(

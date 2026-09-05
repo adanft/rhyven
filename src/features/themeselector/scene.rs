@@ -450,7 +450,7 @@ fn append_search_field(scene: &mut OverlayScene, layout: Layout, view: &View<'_>
     );
 }
 
-/// A mark from the icon font, centred in `within`.
+/// A mark from the icon font, centered in `within`.
 fn glyph(content: &str, within: Rect, baseline: f32, size: f32, color: Color) -> OverlayText {
     OverlayText {
         content: content.to_owned(),

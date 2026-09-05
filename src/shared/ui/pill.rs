@@ -108,7 +108,7 @@ impl Pill {
     ///
     /// The one place the padding is spent, so measurement and drawing cannot disagree about how much
     /// room a label actually has. [`Self::around`] adds exactly this much to what it was given,
-    /// which is what makes a label that fits sit centred with its padding intact and one cut short
+    /// which is what makes a label that fits sit centered with its padding intact and one cut short
     /// ellipsize inside the padding rather than against the pill's edge.
     pub(crate) fn label_box(self, bounds: Rect) -> Rect {
         Rect::new(

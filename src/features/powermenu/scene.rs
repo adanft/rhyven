@@ -98,8 +98,8 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    /// Centres the bare tile row on the screen. There is no panel: the tiles sit directly on
-    /// the scrim, and both steps keep the same centre so nothing jumps under the pointer.
+    /// Centers the bare tile row on the screen. There is no panel: the tiles sit directly on
+    /// the scrim, and both steps keep the same center so nothing jumps under the pointer.
     pub(crate) fn centered(width: i32, height: i32) -> Self {
         let output_width = width.max(0) as f32;
         let output_height = height.max(0) as f32;
@@ -160,7 +160,7 @@ impl Layout {
         (0..SessionAction::ALL.len()).find(|index| self.tile(*index).contains(x, y))
     }
 
-    /// A confirmation tile's bounds: the same full tiles, just two of them, centred where the
+    /// A confirmation tile's bounds: the same full tiles, just two of them, centered where the
     /// row was.
     pub(crate) fn confirm_button(self, choice: ConfirmChoice) -> Rect {
         let pair_width = self.tile_size * 2.0 + self.gap;
@@ -286,7 +286,7 @@ fn draw_confirmation(
     }
 }
 
-/// One glyph centred in its tile. The symbols stack, because everything this menu says, it says
+/// One glyph centered in its tile. The symbols stack, because everything this menu says, it says
 /// in icons — a mark drawn through the UI face falls back to whatever font claims the codepoint.
 fn centered(content: &str, within: Rect, baseline: f32, size: f32, color: Color) -> OverlayText {
     OverlayText {
@@ -317,7 +317,7 @@ mod tests {
 
         // A dialog that resized on confirmation would move the buttons out from under the pointer
         // at exactly the moment precision matters most. Shape zero is the scrim, full-screen in
-        // both steps; the tiles keep the row's own centre.
+        // both steps; the tiles keep the row's own center.
         assert_eq!(
             choosing.shapes[0].bounds,
             Rect::new(0.0, 0.0, 1920.0, 1080.0)

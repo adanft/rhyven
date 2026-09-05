@@ -175,7 +175,7 @@ rhyven traymenu SVC PATH [X Y]   A tray item's own menu
 
 `CARD` for `controlcenter` is one of `sound`, `microphone`, `wifi`, `ethernet`,
 `bluetooth`, `brightness`; it opens the panel compact on that one card. `X` is
-the screen x-coordinate to centre on.
+the screen x-coordinate to center on.
 
 Overlays are acquired through a per-command control slot, and there is one
 slot. Running an overlay that is already open **dismisses it** — the second
@@ -245,8 +245,8 @@ Three things follow from a lane being a list:
 - **Whatever a lane puts last is that lane's anchor and is always drawn.** When
   a bar runs out of room the anchor survives. The file chooses what that is.
 
-The centre lane is centred on the *bar*, not on the room its neighbours left
-over, and what is centred is the whole lane rather than one plate inside it.
+The center lane is centered on the *bar*, not on the room its neighbours left
+over, and what is centered is the whole lane rather than one plate inside it.
 
 ### The eighteen modules
 

@@ -146,7 +146,7 @@ impl Layout {
                 content,
             };
         };
-        // Centred under the icon, then pushed back inside the display. The margin is what keeps
+        // Centered under the icon, then pushed back inside the display. The margin is what keeps
         // it from sitting flush against an edge, which reads as clipped rather than as placed.
         let left = (anchor_x as f32 - PANEL_WIDTH * 0.5)
             .min(width as f32 - PANEL_WIDTH - SCREEN_MARGIN)
@@ -444,12 +444,12 @@ pub(crate) fn compose(
         ));
         if matches!(entry.kind, EntryKind::Submenu | EntryKind::Back) {
             // A mark, not a word. It was pushed as text on the row's own baseline, and that
-            // baseline centres a capital's height — which is what a label is measured by and what
-            // an angle quotation mark is not: its ink lives in the lowercase band, so centring the
+            // baseline centers a capital's height — which is what a label is measured by and what
+            // an angle quotation mark is not: its ink lives in the lowercase band, so centering the
             // box a capital would fill left it sitting low in every row that has one.
             //
             // A mark states the box it belongs in and nothing else. The renderer crops it to its
-            // own ink and centres that, so there is no figure here to get wrong — which is how
+            // own ink and centers that, so there is no figure here to get wrong — which is how
             // every other mark in this shell is placed.
             scene.icon_glyphs.push(OverlayIconGlyph {
                 content: if entry.kind == EntryKind::Back {
@@ -517,14 +517,14 @@ mod tests {
 
     /// Both markers are marks, and a mark states a box rather than a baseline.
     ///
-    /// They were pushed as text on the row's own baseline, and that baseline centres a capital's
+    /// They were pushed as text on the row's own baseline, and that baseline centers a capital's
     /// height: it is what a label is measured by, and what an angle quotation mark is not — its
     /// ink lives in the lowercase band, so the box a capital would fill left the mark sitting low
     /// in every row that has one.
     ///
     /// A mark carries no baseline at all. It states the box it belongs in, the renderer crops it
-    /// to its own ink and centres that, and there is no figure here to get wrong. What this holds
-    /// is the box: as tall as the row, so its centre is the row's.
+    /// to its own ink and centers that, and there is no figure here to get wrong. What this holds
+    /// is the box: as tall as the row, so its center is the row's.
     #[test]
     fn both_markers_are_marks_in_the_row_s_own_box() {
         let entries = [
@@ -998,9 +998,9 @@ mod tests {
 
         let layout = Layout::placed(1920, 1080, &entries, Some((600, 40)), 0);
 
-        // Centred on the icon horizontally, and clear of the bar vertically.
-        let centre = layout.panel.x + layout.panel.width * 0.5;
-        assert!((centre - 600.0).abs() < 1.0, "centred at {centre}");
+        // Centered on the icon horizontally, and clear of the bar vertically.
+        let center = layout.panel.x + layout.panel.width * 0.5;
+        assert!((center - 600.0).abs() < 1.0, "centered at {center}");
         assert!(layout.panel.y > 40.0);
     }
 
@@ -1038,14 +1038,14 @@ mod tests {
     }
 
     #[test]
-    fn a_menu_with_no_anchor_still_centres() {
+    fn a_menu_with_no_anchor_still_centers() {
         // Typed rather than pressed: there is no icon to sit under.
         let entries = menu();
 
         let layout = Layout::placed(1920, 1080, &entries, None, 0);
 
-        let centre = layout.panel.x + layout.panel.width * 0.5;
-        assert!((centre - 960.0).abs() < 1.0, "centred at {centre}");
+        let center = layout.panel.x + layout.panel.width * 0.5;
+        assert!((center - 960.0).abs() < 1.0, "centered at {center}");
     }
 
     #[test]

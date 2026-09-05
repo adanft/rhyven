@@ -22,7 +22,7 @@ const PANEL_PADDING: f32 = 12.0;
 const PANEL_RADIUS: f32 = 16.0;
 /// How far under the bar the panel's top edge sits.
 ///
-/// Under the bar, never centred: this panel belongs to the bar module that opened it, and a menu
+/// Under the bar, never centered: this panel belongs to the bar module that opened it, and a menu
 /// that appears in the middle of the screen has walked away from the thing that was pressed.
 ///
 /// The bar's own end comes from the bar, and the seam below it from [`seam`] — shared with the
@@ -375,7 +375,7 @@ impl Layout {
         )
     }
 
-    /// Hangs the panel under the bar, horizontally centred on the module that opened it and
+    /// Hangs the panel under the bar, horizontally centered on the module that opened it and
     /// clamped to the screen — the reference's placement. Sized to its actual rows: a device
     /// list is taller than a slider, so a fixed row height would either clip the list or leave
     /// a gap under everything else.
@@ -439,7 +439,7 @@ impl Layout {
         } else {
             natural.max(360.0).min(safe_available)
         };
-        // The reference's clamps exactly: x follows the anchor's centre until an edge pushes
+        // The reference's clamps exactly: x follows the anchor's center until an edge pushes
         // back, and y is the fixed under-bar offset unless the screen is shorter than the panel.
         let x = (anchor_x - PANEL_WIDTH * 0.5)
             .min(width as f32 - PANEL_WIDTH - EDGE_MARGIN)
@@ -487,7 +487,7 @@ impl Layout {
             // sizes every card the same 54. The taller info height belongs to the detail
             // reports, which stack a name over an address, and a report with nothing to stack
             // keeps it too: the row's own height is untouched so nothing above or below it
-            // moves, and the lone name centres in it rather than holding the upper line's place.
+            // moves, and the lone name centers in it rather than holding the upper line's place.
             Some(ControlKind::Info { .. }) if controls[index].is_compact() => ROW_HEIGHT,
             Some(ControlKind::Info { .. }) => INFO_HEIGHT,
             Some(ControlKind::Quicks { .. }) => QUICK_ROW_HEIGHT,
@@ -501,8 +501,8 @@ impl Layout {
     /// The band a row's own marks sit in: its glyph, its name, its reading.
     ///
     /// The whole row for anything that draws one band — an info row is taller than a control and
-    /// centres in all of it — and only the top of a row that grows with what it lists, where a
-    /// badge centred in the whole thing would sit halfway down a device list with nothing beside
+    /// centers in all of it — and only the top of a row that grows with what it lists, where a
+    /// badge centered in the whole thing would sit halfway down a device list with nothing beside
     /// it.
     fn band(self, controls: &[Control], index: usize) -> f32 {
         match controls.get(index).map(|control| &control.kind) {
@@ -936,7 +936,7 @@ impl Layout {
             // The program's own picture, and the row's whole leading slot. Reserved whether or
             // not a picture resolves — a card that shifted its text depending on whether an icon
             // was found would jitter as bitmaps arrive, which is the rule a notification card
-            // already keeps. It centres against the two-line block rather than against either
+            // already keeps. It centers against the two-line block rather than against either
             // line, because it stands for the row and not for the name.
             return Rect::new(
                 row.x + TRACK_INSET,
@@ -1008,7 +1008,7 @@ impl Layout {
 
     /// Where each button of the compact row sits, in order. Empty on any other row.
     ///
-    /// Square and a fixed size, spread across the row with equal air between them and centred as
+    /// Square and a fixed size, spread across the row with equal air between them and centered as
     /// a group once that air reaches its cap. Sharing the width instead would make the buttons
     /// themselves change size with how much hardware the machine has, so the same panel would
     /// draw a different-sized Wi-Fi button on a laptop and on a desktop.
@@ -1060,7 +1060,7 @@ impl Layout {
         // it is carries the track's start with it and the two can never overlap.
         let start = left.x + left.width + TRACK_INSET * 0.5;
         if is_quick(controls.get(index)) {
-            // Centred in the row, and running to its far edge — except where an arrow is
+            // Centered in the row, and running to its far edge — except where an arrow is
             // already sitting there. With no name and no reading to make room for, everything
             // after the mark is the level, but a track under a chevron would still be a track
             // that cannot be dragged along its last twenty pixels.
@@ -1110,7 +1110,7 @@ impl Layout {
         Rect::new(start, row.y, (end - start).max(0.0), row.height)
     }
 
-    /// The two lines a per-application level stacks, centred in its row as one block.
+    /// The two lines a per-application level stacks, centered in its row as one block.
     ///
     /// Returned together because they are one arrangement: the name line's height and the gap
     /// under it are what put the track where it is, and a caller that computed either alone would
@@ -1197,7 +1197,7 @@ impl Layout {
     /// The control that silences one application, at its row's trailing edge.
     ///
     /// The shell's one glyph control, at the one measurement it is given everywhere else, and
-    /// centred against the whole two-line block rather than against either line — it belongs to
+    /// centered against the whole two-line block rather than against either line — it belongs to
     /// the row, not to the name or to the track.
     pub(crate) fn mute(self, controls: &[Control], index: usize) -> Option<Rect> {
         app_stream(controls.get(index))?;
@@ -1580,7 +1580,7 @@ pub(crate) struct View<'a> {
     pub prompt: Option<PromptView<'a>>,
     pub width: i32,
     pub height: i32,
-    /// The screen x the panel centres itself on: the middle of the bar module that opened it.
+    /// The screen x the panel centers itself on: the middle of the bar module that opened it.
     pub anchor_x: f32,
     /// Where the bar that opened this panel ends, given by that bar.
     pub bar_bottom: f32,
@@ -1679,7 +1679,7 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
     let text_x = avatar_bounds.x + AVATAR_SIZE + PANEL_PADDING;
     let text_width = (card.x + card.width - PANEL_PADDING - text_x).max(0.0);
     // A machine that cannot say how long it has been up leaves this card with one line, and that
-    // line centres beside the picture rather than staying where the first of two sat.
+    // line centers beside the picture rather than staying where the first of two sat.
     let (name_baseline, uptime_baseline) =
         stacked_baselines(card, USER_NAME_SIZE, uptime.map(|_| USER_UPTIME_SIZE));
     let text_column = Rect::new(text_x, card.y, text_width, card.height);
@@ -1853,7 +1853,7 @@ pub(crate) fn action_word(device: &DeviceOption) -> &'static str {
     }
 }
 
-/// Where a name and the reading under it go so that the block they make centres in `within`.
+/// Where a name and the reading under it go so that the block they make centers in `within`.
 ///
 /// One rule for every row that stacks the two, and for every one of them that has only the name
 /// to draw: alone the name lands exactly where [`Rect::text_baseline`] puts one line, and with a
@@ -1864,14 +1864,14 @@ pub(crate) fn action_word(device: &DeviceOption) -> &'static str {
 /// The row's height is the caller's and is never touched here. Every row height in this panel is
 /// a fixed constant, so a block that grew its own row would move everything below it.
 fn stacked_baselines(within: Rect, title: f32, detail: Option<f32>) -> (f32, Option<f32>) {
-    let centred = within.text_baseline(title);
+    let centered = within.text_baseline(title);
     let Some(detail) = detail else {
-        return (centred, None);
+        return (centered, None);
     };
-    // Half the reading's own advance either side of the single-line centre, which is what puts
+    // Half the reading's own advance either side of the single-line center, which is what puts
     // the pair's ink where one line's ink would have been.
     let advance = TITLE_GAP + detail;
-    (centred - advance * 0.5, Some(centred + advance * 0.5))
+    (centered - advance * 0.5, Some(centered + advance * 0.5))
 }
 
 /// What one frame draws a row with, as opposed to what the row is.
@@ -2007,7 +2007,7 @@ fn draw_app_level(
         scene.text.push(text(
             subtitle,
             bounds,
-            // Centred in the same line the name is, so the two sit on one optical middle rather
+            // Centered in the same line the name is, so the two sit on one optical middle rather
             // than on one baseline — a 12px run sharing a 14px run's baseline reads as having
             // slipped.
             bounds.text_baseline(VALUE_SIZE),
@@ -2263,7 +2263,7 @@ fn draw_row(
     // only part of the target it covers would be telling the user the press lands somewhere
     // smaller than it does.
     let card = card_state(control).is_some();
-    // What the row's own marks centre in, which is the whole row except where it grows with a
+    // What the row's own marks center in, which is the whole row except where it grows with a
     // list underneath them.
     let band = layout.band(all, index);
     let body_hovered = card && highlighted(ControlTarget::Chevron(index));
@@ -2413,12 +2413,12 @@ fn draw_row(
         }
     }
 
-    // A card stacks its name over its state; everything else keeps one centred line. The two
+    // A card stacks its name over its state; everything else keeps one centered line. The two
     // are the same text drawn at two heights, so a card that lost its subtitle would still read
     // as a labelled row rather than as a hole.
     let text_x = glyph_bounds.x + glyph_bounds.width + TRACK_INSET * 0.5;
     let text_width = (bounds.x + bounds.width - TRACK_INSET - text_x).max(0.0);
-    // What every stack in this row centres in, and what one lone line centres in too.
+    // What every stack in this row centers in, and what one lone line centers in too.
     let band_bounds = Rect::new(text_x, bounds.y, text_width, band);
     if is_quick(Some(control)) || matches!(control.kind, ControlKind::Devices { .. }) {
         // Quick controls carry their meaning in the mark and track. Device lists are only their
@@ -2492,7 +2492,7 @@ fn draw_row(
         ));
     } else if let ControlKind::Info { detail, .. } = &control.kind {
         // A report's name and the reading under it are one block. Disconnected there is no
-        // address to read, and the interface name is then the whole block: it centres alone
+        // address to read, and the interface name is then the whole block: it centers alone
         // rather than holding the place the first of two lines had.
         let (name_baseline, detail_baseline) =
             stacked_baselines(band_bounds, LABEL_SIZE, detail.as_ref().map(|_| VALUE_SIZE));
@@ -2516,7 +2516,7 @@ fn draw_row(
         }
     } else if matches!(control.kind, ControlKind::Slider { .. }) {
         // A level's name sits above its own track rather than in the middle of the row: the
-        // track already occupies the lower band, and a centred name would be drawn across it.
+        // track already occupies the lower band, and a centered name would be drawn across it.
         scene.text.push(text(
             &control.label,
             band_bounds,
@@ -2526,8 +2526,8 @@ fn draw_row(
             TextAlignment::Start,
         ));
     } else {
-        // One line and nothing under it, so it centres alone — level with the control the row
-        // carries at its far end, which centres in the same band.
+        // One line and nothing under it, so it centers alone — level with the control the row
+        // carries at its far end, which centers in the same band.
         scene.text.push(text(
             &control.label,
             band_bounds,
@@ -2769,9 +2769,9 @@ fn draw_row(
                     (label_right - label_x).max(0.0),
                     DEVICE_HEIGHT,
                 );
-                // Two lines when the row has a state to report, one centred line when the name
+                // Two lines when the row has a state to report, one centered line when the name
                 // is the whole story — the same 48px card either way, as the reference sizes it.
-                // Either way the block centres: an entry that only knows its own name must not
+                // Either way the block centers: an entry that only knows its own name must not
                 // leave that name where the first of two lines was.
                 let (name_baseline, meta_baseline) = stacked_baselines(
                     label_area,
@@ -2843,7 +2843,7 @@ fn draw_row(
         // "Ethernet Connected / Connected" was.
         ControlKind::Info { .. } if card_state(control).is_some() => {}
         // The name and the address under it are drawn with the rest of the row's words, so the
-        // two centre as one block; only the trailing state is left to this arm.
+        // two center as one block; only the trailing state is left to this arm.
         ControlKind::Info { state, healthy, .. } => {
             // The report has no plate of its own, so [`REPORT_INSET`] is what holds its contents
             // off the row's edges — the same distance at both ends, so the mark and the state
@@ -3031,8 +3031,8 @@ mod tests {
         })
     }
 
-    /// The centre of one target's own rectangle, which is where a press aimed at it would land.
-    fn centre_of(layout: Layout, controls: &[Control], target: ControlTarget) -> Option<Rect> {
+    /// The center of one target's own rectangle, which is where a press aimed at it would land.
+    fn center_of(layout: Layout, controls: &[Control], target: ControlTarget) -> Option<Rect> {
         Some(match target {
             ControlTarget::Chevron(index) => layout.chevron(controls, index)?,
             ControlTarget::Track(index) => layout.track(controls, index),
@@ -4082,7 +4082,7 @@ mod tests {
             if !layout.is_visible(&controls, row) {
                 continue;
             }
-            let Some(bounds) = centre_of(layout, &controls, target) else {
+            let Some(bounds) = center_of(layout, &controls, target) else {
                 panic!("{target:?} has no rectangle of its own");
             };
             let hit = layout.target_at(
@@ -5065,7 +5065,7 @@ mod tests {
     }
 
     #[test]
-    fn an_info_row_is_taller_than_a_control_and_centres_in_all_of_it() {
+    fn an_info_row_is_taller_than_a_control_and_centers_in_all_of_it() {
         // It stacks a name over a reading where a control keeps one line, so the reference gives
         // it its own height rather than squeezing two lines into the space made for one.
         let controls = [info(), slider()];
@@ -5074,7 +5074,7 @@ mod tests {
         assert_eq!(layout.row_for(&controls, 0).height, INFO_HEIGHT);
         assert_eq!(layout.row_for(&controls, 1).height, ROW_HEIGHT);
 
-        // And its marks centre in the row they were given, not in the shorter one beside them.
+        // And its marks center in the row they were given, not in the shorter one beside them.
         for index in 0..controls.len() {
             let row = layout.row_for(&controls, index);
             let glyph = layout.glyph_for(&controls, index);
@@ -5084,7 +5084,7 @@ mod tests {
             );
         }
 
-        // A device list keeps its badge at the top: centred in the whole row it would sit
+        // A device list keeps its badge at the top: centered in the whole row it would sit
         // halfway down the entries with nothing beside it.
         let listed = remembered();
         let list_layout = Layout::anchored(600, 600, 300.0, &listed, 0);
@@ -5095,13 +5095,13 @@ mod tests {
 
     /// The ink one line of UI text of `size` covers.
     ///
-    /// Asked of the shell's own centring rule rather than restated: centred in a rect of no
+    /// Asked of the shell's own centering rule rather than restated: centered in a rect of no
     /// height, a line's baseline sits exactly half its ink below the middle.
     fn ink(size: f32) -> f32 {
         Rect::new(0.0, 0.0, 0.0, 0.0).text_baseline(size) * 2.0
     }
 
-    /// How far a block's ink sits from the middle of the band it was drawn in — zero is centred,
+    /// How far a block's ink sits from the middle of the band it was drawn in — zero is centered,
     /// and the sign says which way it is out.
     fn block_offset(band: Rect, title: f32, baselines: (f32, Option<f32>)) -> f32 {
         let (first, last) = baselines;
@@ -5121,7 +5121,7 @@ mod tests {
     }
 
     /// Half a pixel of slack, which is finer than anything the panel can draw a difference in.
-    const CENTRED: f32 = 0.5;
+    const CENTERED: f32 = 0.5;
 
     /// The wired adapter with its cable out: it knows its own name and has no address to put
     /// under it.
@@ -5137,7 +5137,7 @@ mod tests {
     }
 
     #[test]
-    fn a_report_centres_its_block_with_one_line_and_with_two() {
+    fn a_report_centers_its_block_with_one_line_and_with_two() {
         // The case the panel got wrong: connected, the Ethernet report stacks an interface name
         // over an address; unplugged there is no address at all, and the lone name used to keep
         // the place the upper of two lines had — sitting in the row's top half.
@@ -5154,8 +5154,8 @@ mod tests {
         let name = baseline_of(&with_address, "enp6s0");
         let address = baseline_of(&with_address, "192.168.1.12");
         assert!(
-            block_offset(paired_row, LABEL_SIZE, (name, Some(address))).abs() < CENTRED,
-            "the pair is off centre by {}",
+            block_offset(paired_row, LABEL_SIZE, (name, Some(address))).abs() < CENTERED,
+            "the pair is off center by {}",
             block_offset(paired_row, LABEL_SIZE, (name, Some(address)))
         );
 
@@ -5163,8 +5163,8 @@ mod tests {
         assert!(!drew(&without_address, "192.168.1.12"));
         let alone = baseline_of(&without_address, "enp6s0");
         assert!(
-            block_offset(lone_row, LABEL_SIZE, (alone, None)).abs() < CENTRED,
-            "the lone name is off centre by {}",
+            block_offset(lone_row, LABEL_SIZE, (alone, None)).abs() < CENTERED,
+            "the lone name is off center by {}",
             block_offset(lone_row, LABEL_SIZE, (alone, None))
         );
         // And it is not merely where the first of two lines was, which is what looked wrong.
@@ -5172,9 +5172,9 @@ mod tests {
     }
 
     #[test]
-    fn a_card_centres_its_name_over_its_state() {
+    fn a_card_centers_its_name_over_its_state() {
         // Every compact card is this shape: a title with one line under it saying what state the
-        // thing is in. The pair centres in the card's own height.
+        // thing is in. The pair centers in the card's own height.
         let controls = [heading(ControlKind::Switch {
             on: true,
             state: "Enabled".into(),
@@ -5185,13 +5185,13 @@ mod tests {
         assert_eq!(row.height, ROW_HEIGHT);
         let title = baseline_of(&scene, "Wireless");
         let state = baseline_of(&scene, "Enabled");
-        assert!(block_offset(row, CARD_TITLE_SIZE, (title, Some(state))).abs() < CENTRED);
+        assert!(block_offset(row, CARD_TITLE_SIZE, (title, Some(state))).abs() < CENTERED);
     }
 
     #[test]
-    fn the_user_card_centres_its_name_whether_or_not_it_knows_the_uptime() {
+    fn the_user_card_centers_its_name_whether_or_not_it_knows_the_uptime() {
         // The same rule at the top of the panel: a machine that cannot say how long it has been
-        // up leaves this card one line, and that line centres beside the picture.
+        // up leaves this card one line, and that line centers beside the picture.
         let controls = [info()];
         let panel = Layout::anchored(1920, 1080, 960.0, &controls, 0).panel;
         let card = Rect::new(
@@ -5208,19 +5208,19 @@ mod tests {
         });
         let name = baseline_of(&told, "dioby");
         let uptime = baseline_of(&told, "up 3 hours");
-        assert!(block_offset(card, USER_NAME_SIZE, (name, Some(uptime))).abs() < CENTRED);
+        assert!(block_offset(card, USER_NAME_SIZE, (name, Some(uptime))).abs() < CENTERED);
 
         let untold = compose(View {
             name: Some("dioby"),
             ..view(&controls)
         });
         let alone = baseline_of(&untold, "dioby");
-        assert!(block_offset(card, USER_NAME_SIZE, (alone, None)).abs() < CENTRED);
+        assert!(block_offset(card, USER_NAME_SIZE, (alone, None)).abs() < CENTERED);
         assert!(alone > name);
     }
 
     #[test]
-    fn a_device_entry_centres_its_block_with_and_without_a_meta_line() {
+    fn a_device_entry_centers_its_block_with_and_without_a_meta_line() {
         // An entry's meta line is optional, so the same two shapes appear here: a name over what
         // the device is doing, and a name that is the whole story.
         let listed = remembered();
@@ -5230,7 +5230,7 @@ mod tests {
         let name = baseline_of(&scene, "Headphones");
         let meta = baseline_of(&scene, "Paired · Disconnected");
         assert_eq!(entry.height, DEVICE_HEIGHT);
-        assert!(block_offset(entry, VALUE_SIZE, (name, Some(meta))).abs() < CENTRED);
+        assert!(block_offset(entry, VALUE_SIZE, (name, Some(meta))).abs() < CENTERED);
 
         let mut bare = remembered();
         let ControlKind::Devices { options } = &mut bare[0].kind else {
@@ -5242,11 +5242,11 @@ mod tests {
         let bare_scene = compose(view(&bare));
         let alone = baseline_of(&bare_scene, "Headphones");
         assert_eq!(bare_entry.height, DEVICE_HEIGHT);
-        assert!(block_offset(bare_entry, VALUE_SIZE, (alone, None)).abs() < CENTRED);
+        assert!(block_offset(bare_entry, VALUE_SIZE, (alone, None)).abs() < CENTERED);
     }
 
     #[test]
-    fn an_empty_card_centres_the_pair_it_draws() {
+    fn an_empty_card_centers_the_pair_it_draws() {
         let controls = [empty()];
         let row = Layout::anchored(1920, 1080, 960.0, &controls, 0).row_for(&controls, 0);
         let scene = compose(view(&controls));
@@ -5254,13 +5254,13 @@ mod tests {
         assert_eq!(row.height, EMPTY_HEIGHT);
         let title = baseline_of(&scene, "No devices found");
         let detail = baseline_of(&scene, "Turn on scanning to find devices nearby");
-        assert!(block_offset(row, LABEL_SIZE, (title, Some(detail))).abs() < CENTRED);
+        assert!(block_offset(row, LABEL_SIZE, (title, Some(detail))).abs() < CENTERED);
     }
 
     #[test]
     fn a_row_with_one_line_and_a_control_centers_that_line() {
         // A switch that is not a card says nothing under its name, so the name is the whole
-        // block — level with the toggle at the far end, which centres in the same band.
+        // block — level with the toggle at the far end, which centers in the same band.
         let controls = [scan_switch(false)];
         let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
         let row = layout.row_for(&controls, 0);
@@ -5269,10 +5269,10 @@ mod tests {
 
         assert_eq!(row.height, ROW_HEIGHT);
         let label = baseline_of(&scene, "Scan for devices");
-        assert!(block_offset(row, LABEL_SIZE, (label, None)).abs() < CENTRED);
+        assert!(block_offset(row, LABEL_SIZE, (label, None)).abs() < CENTERED);
         assert!(
-            ((switch.y + switch.height * 0.5) - (row.y + row.height * 0.5)).abs() < CENTRED,
-            "the control it stands beside centres in the same band"
+            ((switch.y + switch.height * 0.5) - (row.y + row.height * 0.5)).abs() < CENTERED,
+            "the control it stands beside centers in the same band"
         );
     }
 
@@ -5310,7 +5310,7 @@ mod tests {
         );
     }
 
-    /// A level is the one row that does not centre its name, and it must stay that way.
+    /// A level is the one row that does not center its name, and it must stay that way.
     #[test]
     fn a_levels_name_stays_above_its_own_track() {
         // A stream's level, which is named because it is one of several — the two quick levels
@@ -5327,9 +5327,9 @@ mod tests {
         let label = baseline_of(&scene, "Volume");
         assert!(
             label < track.y,
-            "a centred name would be drawn across the track"
+            "a centered name would be drawn across the track"
         );
-        assert!(block_offset(row, LABEL_SIZE, (label, None)) < -CENTRED);
+        assert!(block_offset(row, LABEL_SIZE, (label, None)) < -CENTERED);
     }
 
     #[test]
@@ -5466,9 +5466,9 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_hangs_under_the_bar_centred_on_its_module() {
+    fn the_panel_hangs_under_the_bar_centered_on_its_module() {
         // Never in the middle of the screen: the panel belongs to the bar module that opened
-        // it, so it hangs just under the bar, centred on that module's x.
+        // it, so it hangs just under the bar, centered on that module's x.
         let controls = [empty()];
         let layout = Layout::anchored(1920, 1080, 1700.0, &controls, 0);
         assert_eq!(layout.panel.y, BAR_BOTTOM_FALLBACK + PANEL_GAP);
@@ -5515,7 +5515,7 @@ mod tests {
     /// stretched to fill it, which would make the same card a different size on a machine with
     /// more hardware than on one with less.
     #[test]
-    fn the_buttons_are_square_evenly_spaced_and_centred_in_their_row() {
+    fn the_buttons_are_square_evenly_spaced_and_centered_in_their_row() {
         let controls = vec![quicks(4)];
         let layout =
             Layout::anchored_open(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, &controls, 0, None);
@@ -6425,7 +6425,7 @@ mod tests {
     #[test]
     fn a_device_pill_keeps_its_padding_whether_its_word_fits_or_is_cut_short() {
         // The padding is a property of the pill, not something a short word gets for free by being
-        // centred: laid out to the whole pill, a word that has to be cut ends on the pill's edge.
+        // centered: laid out to the whole pill, a word that has to be cut ends on the pill's edge.
         let controls = remembered();
         let layout = Layout::anchored(600, 600, 300.0, &controls, 0);
         let entry = layout.device(&controls, 0, 0);
@@ -6444,7 +6444,7 @@ mod tests {
                 pill::PADDING * 0.5
             );
             assert!(label.width < pill_bounds.width);
-            // Both pills stand at one height, centred in the entry rather than each on its own
+            // Both pills stand at one height, centered in the entry rather than each on its own
             // measure: two neighbouring targets at different heights read as two accidents.
             assert_eq!(pill_bounds.height, ACTION_HEIGHT);
             assert_eq!(
@@ -6922,9 +6922,9 @@ mod tests {
         }
     }
 
-    /// Every control a row carries centres against that row, whatever height it stands.
+    /// Every control a row carries centers against that row, whatever height it stands.
     #[test]
-    fn a_rows_controls_centre_against_the_row_and_not_against_a_usual_height() {
+    fn a_rows_controls_center_against_the_row_and_not_against_a_usual_height() {
         // A section headed by something taller than a card. No panel builds one today — the five
         // section heads are all cards — which is exactly why the two that measured off the
         // constant went unnoticed.
@@ -6945,8 +6945,8 @@ mod tests {
             row.height, ROW_HEIGHT,
             "the point of this row is that it is not the usual one"
         );
-        let centre = row.y + row.height * 0.5;
-        let off = |r: Rect| (r.y + r.height * 0.5) - centre;
+        let center = row.y + row.height * 0.5;
+        let off = |r: Rect| (r.y + r.height * 0.5) - center;
 
         let chevron = layout.chevron(&controls, 0).expect("a section head opens");
         assert!(
@@ -7330,7 +7330,7 @@ mod tests {
 
     #[test]
     fn an_application_level_stacks_a_name_line_over_a_track_line() {
-        // The shape the whole row is built on: two lines centred as one block, with the picture
+        // The shape the whole row is built on: two lines centered as one block, with the picture
         // and the mute standing against the pair rather than against either half.
         let rows = [app_row(
             "mpv",
@@ -7351,17 +7351,17 @@ mod tests {
         // The name is on the upper line and the track on the lower, in that order and clear of
         // each other.
         assert!(name.y + name.height <= track.y, "{name:?} {track:?}");
-        // The block is centred: the air above the name and under the knob are the same.
+        // The block is centered: the air above the name and under the knob are the same.
         let knob = layout.handle(&rows, 0, 60);
         let above = name.y - row.y;
         let below = row.y + row.height - (knob.y + knob.height);
         assert!((above - below).abs() < 1.0, "{above} vs {below}");
-        // Both outer columns centre against the whole row, which is the whole block.
+        // Both outer columns center against the whole row, which is the whole block.
         for column in [icon, mute] {
-            let centre = column.y + column.height * 0.5;
+            let center = column.y + column.height * 0.5;
             assert!(
-                (centre - (row.y + row.height * 0.5)).abs() < 0.01,
-                "{column:?} is not centred against the row"
+                (center - (row.y + row.height * 0.5)).abs() < 0.01,
+                "{column:?} is not centered against the row"
             );
         }
         // The words and the track share one leading edge: the track is the sibling below them.

@@ -486,7 +486,7 @@ pub(crate) struct ControlCenterFeature {
     theme: Theme,
     width: i32,
     height: i32,
-    /// The screen x the panel centres itself on: the middle of the bar module that opened it.
+    /// The screen x the panel centers itself on: the middle of the bar module that opened it.
     /// Zero when nothing said — the panel then sits at the left margin, as the reference's does.
     anchor_x: f32,
     /// Where the bar that opened this panel ends, which is what the panel hangs under.
@@ -1592,7 +1592,7 @@ impl ControlCenterFeature {
 
     /// Scrolls just far enough that one row is on the panel.
     ///
-    /// Just far enough, and only when it has to: a walk that recentred the list on every step
+    /// Just far enough, and only when it has to: a walk that recentered the list on every step
     /// would move everything the user is reading to keep one row still.
     fn reveal(&mut self, target: ControlTarget) {
         self.scroll = self.layout().reveal_target(&self.rows, target);
@@ -5446,7 +5446,7 @@ mod tests {
     }
 
     /// What the renderer answers with for the size this panel sets its fields in: the UI face's
-    /// own numbers at `FIELD_TEXT_SIZE`, which is what its baseline is centred from.
+    /// own numbers at `FIELD_TEXT_SIZE`, which is what its baseline is centered from.
     fn field_metrics() -> LineMetrics {
         LineMetrics {
             ascender: 13.0,
@@ -5458,7 +5458,7 @@ mod tests {
     #[test]
     fn the_field_is_measured_at_the_size_it_is_drawn_in() {
         // Line metrics describe exactly one size. Asked for at the shell's 16 while a prompt band
-        // is set at the panel's own reading size, the baseline they centre positions ink nobody
+        // is set at the panel's own reading size, the baseline they center positions ink nobody
         // is drawing, and the text sits below the middle of its band by the difference between
         // the two ascenders.
         let mut feature = open_on_the_network_list();

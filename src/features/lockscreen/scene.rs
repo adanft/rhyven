@@ -39,7 +39,7 @@ const MASK_DOT: &str = "\u{25cf}";
 /// four fifths of an em in the faces this stack resolves — because the two directions are not
 /// equally bad. Under-budgeting lets a dot past the padding and into the capsule's curve; the
 /// cost of over-budgeting is a few pixels of air at a row's ends that nobody can see, since the
-/// row is centred and every dot in it looks like every other.
+/// row is centered and every dot in it looks like every other.
 const MASK_DOT_WIDTH_RATIO: f32 = 0.9;
 /// The word said over the field while a password is with the checker.
 const CHECKING: &str = "Checking\u{2026}";
@@ -211,7 +211,7 @@ fn draw_field(scene: &mut OverlayScene, model: &Lockscreen, layout: &Layout, col
                 colors.text,
             ));
         }
-        // The mark and the words are one run rather than three, so the renderer centres what it
+        // The mark and the words are one run rather than three, so the renderer centers what it
         // actually shaped instead of a width this pure scene would have had to guess at. They
         // can share a run because the UI stack lists the symbol face second: the padlock is in
         // the private use area, no text face carries it, and the fallback that exists for
@@ -252,7 +252,7 @@ fn visible_dots(typed: usize, usable_width: f32, size: f32) -> usize {
 /// Three tones on one line. The mark takes the informational tone it wears on the bar, the name
 /// takes the accent the field's own edge and the portrait's ring wear, and the words between them
 /// stay the muted tone of a label. They are one run and the tints are byte ranges into it, so the
-/// line is shaped and centred once, as a whole, whatever it is coloured.
+/// line is shaped and centered once, as a whole, whatever it is coloured.
 ///
 /// A name long enough to overrun the field takes the ellipsis, because it is last and the
 /// overflow cuts from the end. That is the right half to lose: `Logged in as` is the same on
@@ -277,7 +277,7 @@ fn greeting(user: &str, bounds: Rect, baseline: f32, colors: Colors) -> OverlayT
     text
 }
 
-/// One line centred in the field, inside its padding, cut with an ellipsis rather than in half.
+/// One line centered in the field, inside its padding, cut with an ellipsis rather than in half.
 ///
 /// Every string the field draws goes through here, so none of them can be given the whole box by
 /// forgetting the air at its ends — and the longest of them is the one a PAM module wrote.
@@ -323,7 +323,7 @@ fn anchored(content: &str, anchor: TextAnchor, color: Color) -> OverlayText {
     }
 }
 
-/// One line centred in a box, in the UI face, clipped past its edges.
+/// One line centered in a box, in the UI face, clipped past its edges.
 fn centered(content: &str, within: Rect, baseline: f32, size: f32, color: Color) -> OverlayText {
     OverlayText {
         content: content.to_owned(),
@@ -454,8 +454,8 @@ mod tests {
         let scene = draw(&model(true, true));
         let layout = Layout::for_surface(WIDTH, HEIGHT);
 
-        // One run, not three: the renderer centres the mark and the words together because it
-        // shaped them together, which is the only way a pure scene can centre a group at all.
+        // One run, not three: the renderer centers the mark and the words together because it
+        // shaped them together, which is the only way a pure scene can center a group at all.
         let placeholder = text(
             &scene,
             &format!("{LOCK_GLYPH}{LOCK_GLYPH_GAP}Logged in as cachy"),

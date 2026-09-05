@@ -1300,7 +1300,7 @@ fn discover_entries_with<T>(
 /// Where an image sits on an output so that it covers it whole.
 ///
 /// The rule the previous daemon used by default, and so the one this shell has always shown:
-/// scale until neither edge falls short, centre it, and let the surface clip whatever hangs
+/// scale until neither edge falls short, center it, and let the surface clip whatever hangs
 /// over. Every other arrangement — fitting inside, stretching, tiling — is a different answer
 /// to the same question, and this is the one already in front of you.
 ///

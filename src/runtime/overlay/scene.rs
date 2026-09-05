@@ -18,9 +18,9 @@ pub(crate) struct OverlayText {
     /// run that is one colour, which is nearly all of them.
     ///
     /// A tint is a colour attribute and carries no metrics, so a tinted run shapes, measures and
-    /// centres exactly as the same words in one colour would. That is what makes it the answer
+    /// centers exactly as the same words in one colour would. That is what makes it the answer
     /// for a line that wants more than one tone: the alternative is one run per colour, and runs
-    /// placed beside each other can only be centred as a group by measuring them first, which a
+    /// placed beside each other can only be centered as a group by measuring them first, which a
     /// scene has no rasterizer to do.
     pub(crate) tints: Vec<Tint>,
 }

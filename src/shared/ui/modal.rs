@@ -1,11 +1,11 @@
-//! The shell's one modal: a scrim over the whole surface, and a dialog centred on it.
+//! The shell's one modal: a scrim over the whole surface, and a dialog centered on it.
 //!
 //! Geometry and the two surfaces under it. What a modal asks — a field, an error, a pair of
 //! answers — is the caller's, and it says so by handing over the height of each block it wants
 //! stacked. The heading is not: both questions this shell raises wrote the same one, and one of
 //! them carried a test named for agreeing with the other. That is a decision with two copies and
 //! no owner, so it lives here now, the way [`ANSWER_PILL`] already does and for the same reason. The reference this was adapted from has no modal component at
-//! all: the same scrim and the same centred box are hand-rolled in seven of its files, and its own
+//! all: the same scrim and the same centered box are hand-rolled in seven of its files, and its own
 //! two dialogs already disagree about how wide a dialog is. One place to ask means the next one
 //! cannot fork.
 //!
@@ -60,7 +60,7 @@ pub(crate) const HEADING_HEIGHT: f32 = TITLE_SIZE + TITLE_GAP + SUBTITLE_SIZE;
 /// The mark that abandons the question: the shell's one such shape, taken from where it is
 /// defined rather than restated.
 pub(crate) const CLOSE_GLYPH: &str = control::DISMISS_GLYPH;
-/// The band is taller than the mark beside it, so the mark centres in the band rather than the
+/// The band is taller than the mark beside it, so the mark centers in the band rather than the
 /// band growing around it. Held at compile time because every rule below assumes it.
 const _: () = assert!(HEADING_HEIGHT >= control::SIZE);
 
@@ -107,7 +107,7 @@ impl Heading {
         )
     }
 
-    /// The way out, centred in the band at its far edge.
+    /// The way out, centered in the band at its far edge.
     pub(crate) fn close(self) -> Rect {
         Rect::new(
             self.band.x + self.band.width - control::SIZE,
@@ -128,7 +128,7 @@ pub(crate) struct Modal {
 }
 
 impl Modal {
-    /// Centres a dialog holding `blocks`, clamped so it can never leave the screen.
+    /// Centers a dialog holding `blocks`, clamped so it can never leave the screen.
     ///
     /// The height follows the content rather than being fixed: a question with an error line to
     /// show is one line taller than the same question without one, and a fixed box would either
@@ -220,7 +220,7 @@ impl Modal {
     /// hairline exists on the anchored panels to part them from arbitrary wallpaper, and there is
     /// no wallpaper here. No shadow, because this shell draws none anywhere.
     ///
-    /// A sheet is a panel that happens to be centred, so it is filled with the role every panel in
+    /// A sheet is a panel that happens to be centered, so it is filled with the role every panel in
     /// this shell is filled with — the launcher's, the control center's, the notification center's.
     /// A field sunk into it is therefore filled by [`super::field::fill`]'s own rule — the panel
     /// well every other surface in this shell draws — rather than by a tone chosen to look right.
@@ -268,7 +268,7 @@ mod tests {
         assert_eq!(title.x + title.width + GAP, close.x);
         assert_eq!(subtitle.width, title.width);
 
-        // And the mark is the shell's one control shape, centred in the band beside them.
+        // And the mark is the shell's one control shape, centered in the band beside them.
         assert_eq!((close.width, close.height), (control::SIZE, control::SIZE));
         assert_eq!(close.y + close.height * 0.5, band.y + band.height * 0.5);
         assert_eq!(close.x + close.width, band.x + band.width);
@@ -292,7 +292,7 @@ mod tests {
     const WIDTH: f32 = 420.0;
 
     #[test]
-    fn a_dialog_is_centred_and_never_leaves_the_screen_at_any_size() {
+    fn a_dialog_is_centered_and_never_leaves_the_screen_at_any_size() {
         // Every size a Rhyven surface is ever given, from a phone-sized panel to a desk of them.
         for (width, height) in [
             (240, 180),
@@ -312,7 +312,7 @@ mod tests {
                 dialog.y + dialog.height <= height as f32,
                 "{width}x{height}"
             );
-            // Centred to within the half pixel an odd remainder costs.
+            // Centered to within the half pixel an odd remainder costs.
             let off_x = (dialog.x + dialog.width * 0.5) - width as f32 * 0.5;
             let off_y = (dialog.y + dialog.height * 0.5) - height as f32 * 0.5;
             assert!(off_x.abs() <= 0.5 && off_y.abs() <= 0.5, "{width}x{height}");

@@ -72,7 +72,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, editor: Editor<'_>) {
         .and_then(|map| map.caret_x(query.display_cursor()))
         .unwrap_or(0.0);
     let selection = query.display_selection();
-    // Scrolled just far enough to keep the caret in view, and no further: a field that recentred
+    // Scrolled just far enough to keep the caret in view, and no further: a field that recentered
     // on every keystroke would move the text the user is reading to keep the caret still.
     let scroll = (caret_x + CARET_WIDTH - viewport.clip_bounds.width).max(0.0);
 
@@ -406,7 +406,7 @@ mod tests {
     fn the_marks_a_masked_field_draws_sit_on_the_field_s_own_baseline() {
         // A mask is one more string set on the field's line, not a decoration placed against it:
         // masking is a change of what is shown and of nothing else, so a field cannot drift
-        // vertically the moment the eye is pressed. The mark's own ink is centred on that line by
+        // vertically the moment the eye is pressed. The mark's own ink is centered on that line by
         // the face — which is why this field is masked with a bullet and not with an asterisk,
         // whose ink is a superscript one sitting up at the cap height.
         let mut query = typed("hunter2");

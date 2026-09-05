@@ -1045,7 +1045,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
     fn text_line_metrics(&mut self) -> Option<TextLineMetricsFeedback> {
         let scale = self.surface_scale.factor();
         // Asked for at the size the feature draws its field in, not at one size for all of them:
-        // the metrics are what its baseline is centred from, and metrics of another size centre
+        // the metrics are what its baseline is centered from, and metrics of another size center
         // ink nobody is drawing.
         let size = self.feature.field_text_size();
         let renderer = self.renderer.as_mut()?;

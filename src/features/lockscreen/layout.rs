@@ -1,8 +1,8 @@
 //! Where everything on the lock screen sits, for one output's size.
 //!
-//! Four corners and a centre. The keyboard layout's name is top-left and the clock top-right
+//! Four corners and a center. The keyboard layout's name is top-left and the clock top-right
 //! with the date under it, so the readings stay out of the middle; the portrait, the field and
-//! the line under it stack in the centre as one block, centred on the output. Every output gets
+//! the line under it stack in the center as one block, centered on the output. Every output gets
 //! this same arrangement at its own size — the block is the same shape on each, and a reading in
 //! a corner is a reading in that output's corner.
 //!
@@ -141,7 +141,7 @@ impl Layout {
             alignment: TextAlignment::Start,
         };
 
-        // The centre block: portrait, gap, field, gap, message line. It is centred on the
+        // The center block: portrait, gap, field, gap, message line. It is centered on the
         // output but never rises into the band the corner readings occupy — on a short, narrow
         // output the date's box reaches the middle, and a portrait under it would sit on the
         // words. What the output can spare below that band is the block's room, and the portrait
@@ -218,22 +218,22 @@ mod tests {
     }
 
     #[test]
-    fn the_centre_block_is_centred_on_the_output() {
+    fn the_center_block_is_centered_on_the_output() {
         for (width, height) in SIZES {
             let layout = Layout::for_surface(width, height);
-            let centre = width as f32 * 0.5;
+            let center = width as f32 * 0.5;
             let mid = |rect: Rect| rect.x + rect.width * 0.5;
 
             assert!(
-                (mid(layout.avatar) - centre).abs() < 0.01,
+                (mid(layout.avatar) - center).abs() < 0.01,
                 "{width}x{height}"
             );
             assert!(
-                (mid(layout.field) - centre).abs() < 0.01,
+                (mid(layout.field) - center).abs() < 0.01,
                 "{width}x{height}"
             );
             assert!(
-                (mid(layout.message.bounds) - centre).abs() < 0.01,
+                (mid(layout.message.bounds) - center).abs() < 0.01,
                 "{width}x{height}"
             );
             assert_eq!(layout.message.alignment, TextAlignment::Center);

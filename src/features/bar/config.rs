@@ -142,7 +142,7 @@ pub(crate) struct BarConfig {
     pub(crate) left: Vec<Group>,
     /// What sits in the middle, the clock among it. Split at the clock when it is placed, so the
     /// entries before it and after it end up either side of its plate.
-    pub(crate) centre: Vec<Group>,
+    pub(crate) center: Vec<Group>,
     pub(crate) right: Vec<Group>,
 }
 
@@ -163,7 +163,7 @@ impl BarConfig {
                 fixed(ModuleId::Temperature),
                 Group::alone(Slot::Tray),
             ],
-            centre: vec![
+            center: vec![
                 fixed(ModuleId::ControlCenter),
                 Group::alone(Slot::Fixed(ModuleId::Clock)),
                 fixed(ModuleId::PowerProfile),
@@ -194,7 +194,7 @@ impl BarConfig {
     pub(crate) fn shows(&self, id: ModuleId) -> bool {
         self.left
             .iter()
-            .chain(&self.centre)
+            .chain(&self.center)
             .chain(&self.right)
             .flat_map(|group| group.slots.iter())
             .any(|slot| slot.holds(id))
@@ -245,14 +245,14 @@ impl BarConfig {
             }
             taken
         };
-        // The centre first: it is what the other two stop against, so it takes what it names
+        // The center first: it is what the other two stop against, so it takes what it names
         // before either cluster can claim it.
-        let centre = take(&self.centre);
+        let center = take(&self.center);
         let left = take(&self.left);
         let right = take(&self.right);
         Arranged {
             left,
-            centre,
+            center,
             right,
         }
     }
@@ -262,8 +262,8 @@ impl BarConfig {
 #[derive(Debug, Default)]
 pub(crate) struct Arranged {
     pub(crate) left: Vec<ModuleContent>,
-    /// Centred on the bar itself, not on the room its neighbours left over.
-    pub(crate) centre: Vec<ModuleContent>,
+    /// Centered on the bar itself, not on the room its neighbours left over.
+    pub(crate) center: Vec<ModuleContent>,
     pub(crate) right: Vec<ModuleContent>,
 }
 
@@ -272,7 +272,7 @@ impl Arranged {
     pub(crate) fn modules(&self) -> super::layout::BarModules<'_> {
         super::layout::BarModules {
             left: &self.left,
-            centre: &self.centre,
+            center: &self.center,
             right: &self.right,
         }
     }
@@ -573,7 +573,7 @@ fn apply(
             if std::mem::replace(&mut seen.2, true) {
                 complaints.push(format!("line {line}: `{key}` was already given"));
             }
-            lanes.centre = slots;
+            lanes.center = slots;
         }
         "bare" => {
             if std::mem::replace(&mut seen.3, true) {
@@ -844,9 +844,9 @@ mod tests {
         }
     }
 
-    /// The centre is a lane like the other two, and the clock is a name in it.
+    /// The center is a lane like the other two, and the clock is a name in it.
     #[test]
-    fn the_centre_keeps_the_order_it_was_written_in() {
+    fn the_center_keeps_the_order_it_was_written_in() {
         let (lanes, complaints) = parse(
             r#"
             [bar]
@@ -861,7 +861,7 @@ mod tests {
         let arranged = lanes.arrange(pool);
 
         assert_eq!(
-            ids(&arranged.centre),
+            ids(&arranged.center),
             vec![
                 ModuleId::Clock,
                 ModuleId::ControlCenter,
@@ -880,7 +880,7 @@ mod tests {
     fn the_clock_sits_in_whichever_lane_names_it() {
         for lane in ["left", "center", "right"] {
             // Every lane written, because a lane a file leaves out keeps this shell's own — and
-            // this shell's centre names the clock, which would take it before either cluster.
+            // this shell's center names the clock, which would take it before either cluster.
             let mut file = String::from("[bar]\n");
             for each in ["left", "center", "right"] {
                 let names = if each == lane { "\"clock\"" } else { "" };
@@ -891,9 +891,9 @@ mod tests {
 
             let arranged = lanes.arrange(pool());
             let (named, others) = match lane {
-                "left" => (&arranged.left, [&arranged.centre, &arranged.right]),
-                "center" => (&arranged.centre, [&arranged.left, &arranged.right]),
-                _ => (&arranged.right, [&arranged.left, &arranged.centre]),
+                "left" => (&arranged.left, [&arranged.center, &arranged.right]),
+                "center" => (&arranged.center, [&arranged.left, &arranged.right]),
+                _ => (&arranged.right, [&arranged.left, &arranged.center]),
             };
             assert_eq!(ids(named), vec![ModuleId::Clock], "{lane} names the clock");
             for other in others {
@@ -918,8 +918,8 @@ mod tests {
         pool.push(module(ModuleId::ControlCenter));
         let arranged = lanes.arrange(pool);
 
-        assert_eq!(ids(&arranged.centre), vec![ModuleId::ControlCenter]);
-        for lane in [&arranged.left, &arranged.centre, &arranged.right] {
+        assert_eq!(ids(&arranged.center), vec![ModuleId::ControlCenter]);
+        for lane in [&arranged.left, &arranged.center, &arranged.right] {
             assert!(!ids(lane).contains(&ModuleId::Clock));
         }
     }
@@ -1244,15 +1244,15 @@ mod tests {
             let (lanes, complaints) = parse(&format!("[bar]\n{key} = [\"clock\"]\n"));
             assert!(complaints.is_empty(), "{key}: {complaints:?}");
             assert_eq!(
-                lanes.centre,
+                lanes.center,
                 vec![Group::alone(Slot::Fixed(ModuleId::Clock))]
             );
         }
     }
 
-    /// The centre takes what it names before either cluster can claim it.
+    /// The center takes what it names before either cluster can claim it.
     #[test]
-    fn a_module_the_centre_names_is_not_also_drawn_in_a_cluster() {
+    fn a_module_the_center_names_is_not_also_drawn_in_a_cluster() {
         let (lanes, _) = parse(
             r#"
             [bar]
@@ -1261,7 +1261,7 @@ mod tests {
             "#,
         );
         let arranged = lanes.arrange(pool());
-        assert_eq!(ids(&arranged.centre), vec![ModuleId::Clock, ModuleId::Date]);
+        assert_eq!(ids(&arranged.center), vec![ModuleId::Clock, ModuleId::Date]);
         assert_eq!(ids(&arranged.right), vec![ModuleId::Sound]);
     }
 

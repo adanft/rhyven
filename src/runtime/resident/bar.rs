@@ -2006,7 +2006,7 @@ impl ResidentRuntime {
         for module in arranged
             .left
             .iter_mut()
-            .chain(arranged.centre.iter_mut())
+            .chain(arranged.center.iter_mut())
             .chain(arranged.right.iter_mut())
         {
             for reading in &mut module.readings {
@@ -2046,7 +2046,7 @@ impl ResidentRuntime {
         let style = value_measure_style(crate::shared::ui::FontWeight::Semibold);
         // Where this font inks its digits, once per style: the readings are digit-dominated, so
         // the digits' band is an anchor that is stable across every string actually drawn — and
-        // it is the same kind of centre the marks are composed to, which is what keeps a mark
+        // it is the same kind of center the marks are composed to, which is what keeps a mark
         // and the words beside it on one optical line. All ten digits, so one quirky glyph
         // cannot tilt the band.
         if self.bar_text_anchor.is_none()
@@ -2055,9 +2055,9 @@ impl ResidentRuntime {
                 .bars_mut()
                 .iter_mut()
                 .find_map(|bar| bar.surface.renderer.as_mut())
-            && let Ok(centre) = renderer.text_ink_centre("0123456789", style)
+            && let Ok(center) = renderer.text_ink_center("0123456789", style)
         {
-            self.bar_text_anchor = Some(centre / style.size);
+            self.bar_text_anchor = Some(center / style.size);
         }
         for module in modules.iter_mut() {
             for index in 0..module.readings.len() {
@@ -2136,7 +2136,7 @@ impl ResidentRuntime {
             .workspaces_for(&self.output_name(output_global), now);
         let mut arranged = self.bar_modules(workspaces);
         self.measure_bar_values(&mut arranged.left);
-        self.measure_bar_values(&mut arranged.centre);
+        self.measure_bar_values(&mut arranged.center);
         self.measure_bar_values(&mut arranged.right);
         let modules = arranged.modules();
         // Read before the surface is borrowed mutably, exactly as the display and the listener
