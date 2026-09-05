@@ -16,6 +16,10 @@
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 /// `G_BUS_TYPE_SESSION` and `G_BUS_TYPE_SYSTEM`.
 const SESSION_BUS: c_int = 2;
@@ -24,6 +28,11 @@ const SYSTEM_BUS: c_int = 1;
 const CALL_FLAGS_NONE: c_int = 0;
 /// `G_DBUS_SIGNAL_FLAGS_NONE`.
 const SIGNAL_FLAGS_NONE: c_int = 0;
+/// How long connection setup may wait before its cancellable is triggered.
+///
+/// Cancellation bounds the normal GLib setup path, but cannot eliminate every event-loop stall:
+/// the caller still waits synchronously for GLib to return after cancellation is observed.
+const CONNECTION_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long a property read may take before it is abandoned.
 ///
 /// Short on purpose. These calls run inside the one event loop this process has, so a daemon that
@@ -54,6 +63,8 @@ unsafe extern "C" {
         cancellable: *mut c_void,
         error: *mut *mut GError,
     ) -> *mut c_void;
+    fn g_cancellable_new() -> *mut c_void;
+    fn g_cancellable_cancel(cancellable: *mut c_void);
     fn g_dbus_connection_call_sync(
         connection: *mut c_void,
         bus_name: *const c_char,
@@ -144,6 +155,73 @@ pub(crate) struct Call<'a> {
     pub method: &'a str,
 }
 
+/// A temporary deadline that cancels an operation from a helper thread.
+///
+/// The operation itself remains on its caller thread. This is important for `g_bus_get_sync`,
+/// whose connection must inherit the caller's thread-default `GMainContext`.
+struct DeadlineCancellation {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DeadlineCancellation {
+    fn start(timeout: Duration, cancel: impl FnOnce() + Send + 'static) -> Option<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let timer_stop = Arc::clone(&stop);
+        let thread = thread::Builder::new()
+            .name("rhyven-dbus-deadline".into())
+            .spawn(move || {
+                let deadline = Instant::now()
+                    .checked_add(timeout)
+                    .unwrap_or_else(Instant::now);
+                loop {
+                    if timer_stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        if !timer_stop.swap(true, Ordering::AcqRel) {
+                            cancel();
+                        }
+                        return;
+                    }
+                    thread::park_timeout(remaining);
+                }
+            })
+            .ok()?;
+        Some(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for DeadlineCancellation {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Runs a caller-thread operation while a temporary helper can invoke its thread-safe cancel.
+fn run_with_deadline<T>(
+    timeout: Duration,
+    operation: impl FnOnce() -> T,
+    cancel: impl FnOnce() + Send + 'static,
+) -> Option<T> {
+    let mut deadline = DeadlineCancellation::start(timeout, cancel)?;
+    let result = operation();
+    deadline.stop();
+    Some(result)
+}
+
 /// A connection to the system bus.
 pub(crate) struct SystemBus {
     connection: *mut c_void,
@@ -169,12 +247,44 @@ impl SystemBus {
     }
 
     fn connect_to(bus_type: c_int) -> Option<Self> {
+        // SAFETY: GLib returns a new owned reference, or null on allocation failure.
+        let cancellable = unsafe { g_cancellable_new() };
+        if cancellable.is_null() {
+            return None;
+        }
+        let cancellable_address = cancellable as usize;
         let mut error: *mut GError = ptr::null_mut();
-        // SAFETY: a null cancellable is allowed; the error out-parameter is freed below.
-        let connection = unsafe { g_bus_get_sync(bus_type, ptr::null_mut(), &mut error) };
+        let connection = run_with_deadline(
+            CONNECTION_TIMEOUT,
+            || {
+                // SAFETY: this call stays on the caller thread, and `cancellable` remains owned
+                // and live until the deadline helper has stopped and joined below.
+                unsafe { g_bus_get_sync(bus_type, cancellable, &mut error) }
+            },
+            move || {
+                // SAFETY: `g_cancellable_cancel` is thread-safe. The caller retains the sole owned
+                // reference, and joins this helper before unreferring it.
+                unsafe { g_cancellable_cancel(cancellable_address as *mut c_void) }
+            },
+        );
+        let Some(connection) = connection else {
+            // The helper could not start; the caller still owns this cancellable reference.
+            // SAFETY: `cancellable` is the live reference returned above.
+            unsafe { g_object_unref(cancellable) };
+            return None;
+        };
+        // The helper has stopped and joined before this reference is released, so its borrowed
+        // pointer can no longer be used.
+        // SAFETY: `cancellable` is the live reference returned above.
+        unsafe { g_object_unref(cancellable) };
         if !error.is_null() {
             // SAFETY: GLib set this error and transferred ownership of it.
             unsafe { g_error_free(error) };
+            if !connection.is_null() {
+                // SAFETY: an errored setup must not leak a connection returned alongside it.
+                unsafe { g_object_unref(connection) };
+            }
+            return None;
         }
         if connection.is_null() {
             return None;
@@ -1115,6 +1225,61 @@ mod tests {
         // Zero is the whole list, which is what dropping the connection asks for.
         assert_eq!(subscriptions_since(&mut held, 0), vec![1, 2]);
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn a_deadline_cancels_a_fake_operation_without_a_bus() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+        use std::time::Duration;
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let operation_cancelled = Arc::clone(&cancelled);
+        let cancel = Arc::clone(&cancelled);
+        let completed = run_with_deadline(
+            Duration::ZERO,
+            move || {
+                while !operation_cancelled.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                true
+            },
+            move || cancel.store(true, Ordering::Release),
+        );
+
+        assert_eq!(completed, Some(true));
+    }
+
+    #[test]
+    fn an_immediate_success_stops_and_joins_the_deadline_helper() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let cleaned_up = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let probe = Dropped(Arc::clone(&cleaned_up));
+        let cancel_called = Arc::clone(&cancelled);
+        let result = run_with_deadline(
+            Duration::from_secs(60),
+            || 42,
+            move || {
+                cancel_called.store(true, Ordering::Release);
+                let _probe = probe;
+            },
+        );
+
+        assert_eq!(result, Some(42));
+        assert!(!cancelled.load(Ordering::Acquire));
+        assert!(cleaned_up.load(Ordering::Acquire));
     }
 
     #[test]
