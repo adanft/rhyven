@@ -213,8 +213,8 @@ impl Variant {
     /// and the two callers here are fed by processes that choose the length: a notification's
     /// image hint, capped at four megabytes, measured at a quarter of a second on the thread that
     /// also renders — and it is spent before the mailbox has decided whether to keep the message,
-    /// so refusing a flood costs the same as accepting it. A tray icon's pixmap has no cap below
-    /// GLib's own. Both are one copy now.
+    /// so refusing a flood costs the same as accepting it. Both are one copy now; the tray's
+    /// image-array reader checks its own dimensions and byte budget before asking for this copy.
     pub(crate) fn as_bytes(&self) -> Option<Vec<u8>> {
         if !self.is("ay") {
             return None;

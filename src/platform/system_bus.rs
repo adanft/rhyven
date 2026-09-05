@@ -146,6 +146,147 @@ pub(crate) struct Property<'a> {
     pub name: &'a str,
 }
 
+/// Application admission bounds, checked before copying an image-array payload.
+#[derive(Clone, Copy)]
+pub(crate) struct ImageArrayLimits {
+    pub candidates: usize,
+    pub dimension: i32,
+    pub bytes: usize,
+}
+
+fn decode_image_array(array: &Variant, limits: ImageArrayLimits) -> Vec<(i32, i32, Vec<u8>)> {
+    if !array.is("a(iiay)") {
+        return Vec::new();
+    }
+    let mut remaining = limits.bytes;
+    (0..array.count().min(limits.candidates))
+        .filter_map(|index| {
+            let entry = array.child(index)?;
+            let width = entry.child(0)?.as_i32()?;
+            let height = entry.child(1)?.as_i32()?;
+            if width <= 0 || height <= 0 || width > limits.dimension || height > limits.dimension {
+                return None;
+            }
+            let expected = usize::try_from(width)
+                .ok()?
+                .checked_mul(usize::try_from(height).ok()?)?
+                .checked_mul(4)?;
+            let bytes = entry.child(2)?;
+            // The tuple's checked type guarantees `ay`; count measures it without a byte copy.
+            if bytes.count() != expected || expected > remaining {
+                return None;
+            }
+            let pixels = bytes.as_bytes()?;
+            remaining -= expected;
+            Some((width, height, pixels))
+        })
+        .collect()
+}
+
+fn decode_string_array(array: &Variant, items: usize, bytes: usize) -> Vec<String> {
+    if !array.is("as") {
+        return Vec::new();
+    }
+    (0..array.count().min(items))
+        .filter_map(|index| array.child(index)?.as_string_within(bytes))
+        .collect()
+}
+
+#[cfg(test)]
+mod array_admission_tests {
+    use super::*;
+
+    const LIMITS: ImageArrayLimits = ImageArrayLimits {
+        candidates: 16,
+        dimension: 2,
+        bytes: 8,
+    };
+
+    fn images(text: &str, limits: ImageArrayLimits) -> Vec<(i32, i32, Vec<u8>)> {
+        decode_image_array(&Variant::parsed(text).expect("typed fixture"), limits)
+    }
+
+    #[test]
+    fn image_admission_bounds_count_and_cumulative_copies() {
+        let text = "@a(iiay) [(1,1,[255,1,2,3]), (1,1,[255,4,5,6]), (1,1,[255,7,8,9])]";
+        let copied = images(text, LIMITS);
+        assert_eq!(copied.len(), 2);
+        assert_eq!(
+            copied
+                .iter()
+                .map(|(_, _, bytes)| bytes.len())
+                .sum::<usize>(),
+            8
+        );
+        assert_eq!(
+            images(
+                text,
+                ImageArrayLimits {
+                    candidates: 1,
+                    ..LIMITS
+                }
+            ),
+            copied[..1]
+        );
+        assert!(images(text, ImageArrayLimits { bytes: 3, ..LIMITS }).is_empty());
+        assert_eq!(
+            images("@a(iiay) [(2,1,[255,1,2,3,255,4,5,6])]", LIMITS),
+            vec![(2, 1, vec![255, 1, 2, 3, 255, 4, 5, 6])]
+        );
+        assert!(
+            images(
+                text,
+                ImageArrayLimits {
+                    candidates: 0,
+                    ..LIMITS
+                }
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn invalid_or_over_budget_images_leave_room_for_a_later_fallback() {
+        let text = "@a(iiay) [(0,1,[]), (-1,1,[]), (2147483647,2147483647,[]),
+            (1,1,[0]), (1,1,[0,0,0,0,0]), (3,1,[0,0,0,0,0,0,0,0,0,0,0,0]),
+            (2,2,[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]), (1,1,[255,1,2,3])]";
+        assert_eq!(images(text, LIMITS), vec![(1, 1, vec![255, 1, 2, 3])]);
+        // Extreme dimensions and byte budgets must not wrap, even without the practical cap.
+        assert!(
+            images(
+                "@a(iiay) [(2147483647,2147483647,[])]",
+                ImageArrayLimits {
+                    dimension: i32::MAX,
+                    bytes: usize::MAX,
+                    ..LIMITS
+                }
+            )
+            .is_empty()
+        );
+        assert!(
+            images(
+                text,
+                ImageArrayLimits {
+                    candidates: 7,
+                    ..LIMITS
+                }
+            )
+            .is_empty()
+        );
+        assert!(images("'wrong type'", LIMITS).is_empty());
+        assert!(images("@a(iiay) []", LIMITS).is_empty());
+    }
+
+    #[test]
+    fn remote_watcher_strings_have_both_item_and_byte_admission() {
+        let array = Variant::parsed("['abcd', 'toolong', 'éé', 'last']").unwrap();
+        assert_eq!(decode_string_array(&array, 3, 4), ["abcd", "éé"]);
+        assert_eq!(decode_string_array(&array, 2, 4), ["abcd"]);
+        assert!(decode_string_array(&array, 0, 4).is_empty());
+        assert!(decode_string_array(&Variant::parsed("42").unwrap(), 64, 1024).is_empty());
+    }
+}
+
 /// Names one method on one object.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Call<'a> {
@@ -367,6 +508,10 @@ impl SystemBus {
         self.read(property)?.as_string()
     }
 
+    pub(crate) fn string_within(&self, property: Property<'_>, bytes: usize) -> Option<String> {
+        self.read(property)?.as_string_within(bytes)
+    }
+
     pub(crate) fn bool(&self, property: Property<'_>) -> Option<bool> {
         self.read(property)?.as_bool()
     }
@@ -380,42 +525,33 @@ impl SystemBus {
         self.read(property)?.as_byte_string()
     }
 
-    /// Every `(width, height, bytes)` triple of an image-array property.
+    /// Admissible `(width, height, bytes)` triples, bounded before copying from GLib.
     ///
     /// This is the shape the tray uses to publish an icon that has no name — a list of the same
     /// image at several sizes. Returned raw: choosing among them is a decision about what will be
     /// drawn, which belongs to whoever knows how large the slot is.
-    pub(crate) fn image_array(&self, property: Property<'_>) -> Vec<(i32, i32, Vec<u8>)> {
+    pub(crate) fn image_array(
+        &self,
+        property: Property<'_>,
+        limits: ImageArrayLimits,
+    ) -> Vec<(i32, i32, Vec<u8>)> {
         let Some(array) = self.read(property) else {
             return Vec::new();
         };
-        if !array.is("a(iiay)") {
-            return Vec::new();
-        }
-        (0..array.count())
-            .filter_map(|index| {
-                let entry = array.child(index)?;
-                Some((
-                    entry.child(0)?.as_i32()?,
-                    entry.child(1)?.as_i32()?,
-                    entry.child(2)?.as_bytes()?,
-                ))
-            })
-            .collect()
+        decode_image_array(&array, limits)
     }
 
-    /// Every entry of a string array property, which is how the tray's watcher publishes its
-    /// registered items.
-    pub(crate) fn string_array(&self, property: Property<'_>) -> Vec<String> {
+    /// A bounded prefix of a string array, refusing oversized strings before copying them.
+    pub(crate) fn string_array(
+        &self,
+        property: Property<'_>,
+        items: usize,
+        bytes: usize,
+    ) -> Vec<String> {
         let Some(array) = self.read(property) else {
             return Vec::new();
         };
-        if !array.is("as") {
-            return Vec::new();
-        }
-        (0..array.count())
-            .filter_map(|index| array.child(index)?.as_string())
-            .collect()
+        decode_string_array(&array, items, bytes)
     }
 
     /// Every entry of an object-path array property.
