@@ -98,6 +98,7 @@ const PR_SET_DUMPABLE: c_int = 4;
 const RLIMIT_CORE: c_int = 4;
 const WNOHANG: c_int = 1;
 const SIGKILL: c_int = 9;
+const PR_SET_PDEATHSIG: c_int = 1;
 const EINTR: i32 = 4;
 const EAGAIN: i32 = 11;
 
@@ -169,6 +170,8 @@ unsafe extern "C" {
     fn kill(process: c_int, signal: c_int) -> c_int;
     fn _exit(status: c_int) -> !;
     fn close(fd: c_int) -> c_int;
+    fn getpid() -> c_int;
+    fn getppid() -> c_int;
     fn prctl(option: c_int, argument: c_int) -> c_int;
     fn setrlimit(resource: c_int, limit: *const Rlimit) -> c_int;
     fn geteuid() -> u32;
@@ -521,6 +524,9 @@ impl Authenticator {
         let (reply_read, reply_write) = pipe()?;
         // Before the fork so both sides carry it: the parent holds the typed password too.
         harden();
+        // The checker must know the owner's PID even if the owner exits before the child gets to
+        // install its parent-death signal; reading getppid() only in the child would race reparenting.
+        let owner = unsafe { getpid() };
         // SAFETY: fork itself is a single call; what makes it sound is the caller's contract that
         // no thread exists yet, so the child has no lock left held by a thread it did not get.
         let child = unsafe { fork() };
@@ -530,7 +536,7 @@ impl Authenticator {
         if child == 0 {
             drop(request_write);
             drop(reply_read);
-            child_main(service, &user, &request_read, &reply_write);
+            child_main(service, &user, &request_read, &reply_write, owner);
         }
         drop(request_read);
         drop(reply_write);
@@ -656,8 +662,13 @@ fn reap(child: c_int, grace: Duration) {
         }
         std::thread::sleep(CHILD_WAIT_STEP);
     }
-    // SAFETY: still this process's unreaped child, so the pid cannot have been reused; a
-    // blocking wait after SIGKILL returns as soon as the kernel has torn it down.
+    // The checker owns any PAM grandchild. Its PDEATHSIG kills that process when this final
+    // signal kills the checker, without a handler or shared PID state in the checker. The
+    // checker PID is still our unreaped child, so it cannot have been reused here. The outer
+    // parent cannot waitpid a grandchild reparented after checker death; init or a subreaper owns
+    // that final zombie cleanup.
+    // SAFETY: still this process's unreaped child, so the pid cannot be reused; a blocking wait
+    // after SIGKILL returns as soon as the kernel has torn the checker down.
     unsafe {
         let _ = kill(child, SIGKILL);
         let mut status = 0;
@@ -757,6 +768,24 @@ fn read_exact(fd: RawFd, buffer: &mut [u8]) -> Option<()> {
 
 // ---- the child ----------------------------------------------------------------------------
 
+/// Arms a parent-death signal, then says whether the parent captured before the fork is still
+/// this process's parent. The order closes the race where the parent dies before this process
+/// gets scheduled: either the signal was armed while the parent was alive and will fire, or the
+/// changed parent PID says it is already gone and the child can leave without doing work.
+///
+/// A `prctl` that fails is not the parent's death and is not fatal here. The signal is a second
+/// line behind `reap`'s own SIGKILL, and one the kernel drops by itself the moment a PAM module
+/// changes this process's uid, so nothing may depend on its being armed. A checker that refused
+/// to start over it would not make `spawn` answer `None` — the fork has already succeeded — so
+/// the lock would go up with nobody to ask, which is the failure `spawn`'s `None` exists to
+/// prevent.
+fn arm_parent_death_signal(parent: c_int, signal: c_int) -> bool {
+    // SAFETY: prctl reads two scalar arguments and changes only this process's death notification.
+    let _ = unsafe { prctl(PR_SET_PDEATHSIG, signal) };
+    // SAFETY: getppid takes no arguments and returns this process's current parent PID.
+    unsafe { getppid() == parent }
+}
+
 /// What the conversation callback is handed: where the password is, and where to keep the last
 /// thing a module said was wrong.
 struct Conversation {
@@ -792,7 +821,13 @@ const MAX_INHERITED_FD: RawFd = 1024;
 
 /// The child's whole life: answer requests until the request pipe closes, then leave without
 /// running anything the parent set up.
-fn child_main(service: &CStr, user: &CStr, request: &OwnedFd, reply: &OwnedFd) -> ! {
+fn child_main(service: &CStr, user: &CStr, request: &OwnedFd, reply: &OwnedFd, owner: c_int) -> ! {
+    // A parent that is already gone has nobody to answer; leave before touching PAM.
+    if !arm_parent_death_signal(owner, SIGKILL) {
+        // SAFETY: _exit ends the child without atexit handlers or destructors, which belong to
+        // the parent.
+        unsafe { _exit(1) }
+    }
     shed_inherited(request.as_raw_fd(), reply.as_raw_fd());
     // A panic must not unwind into the parent's frames in a process that is not the parent.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -842,11 +877,18 @@ fn ask_contained(service: &CStr, user: &CStr, password: &[u8], reply: &OwnedFd) 
     let fd = reply.as_raw_fd();
     let failed = |message: &str| write_all(fd, &encode_reply(&Outcome::Failed(message.to_owned())));
     // SAFETY: the checker has no thread, so the grandchild inherits nothing half-held.
+    let checker = unsafe { getpid() };
     let grandchild = unsafe { fork() };
     if grandchild < 0 {
         return failed("cannot start an authentication checker").is_some();
     }
     if grandchild == 0 {
+        // A checker that is already gone has nobody to answer; leave before touching PAM.
+        if !arm_parent_death_signal(checker, SIGKILL) {
+            // SAFETY: _exit ends the child without atexit handlers or destructors, which belong
+            // to the checker.
+            unsafe { _exit(1) }
+        }
         // A panic here must become a nonzero exit, never the checker's own clean one below.
         let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             write_all(fd, &encode_reply(&authenticate(service, user, password))).is_some()
@@ -856,7 +898,8 @@ fn ask_contained(service: &CStr, user: &CStr, password: &[u8], reply: &OwnedFd) 
         unsafe { _exit(if written { 0 } else { 1 }) }
     }
     let mut status = 0;
-    // SAFETY: `grandchild` is this process's unreaped child.
+    // SAFETY: `grandchild` is this process's unreaped child. Its PDEATHSIG makes it terminate
+    // if the checker is killed before this wait completes.
     while unsafe { waitpid(grandchild, &mut status, 0) } < 0 {
         if errno() != EINTR {
             return failed("authentication checker crashed").is_some();
@@ -1291,5 +1334,154 @@ mod tests {
         }
         assert_eq!(answers, [first, second]);
         assert_eq!(authenticator.drain(), None);
+    }
+
+    unsafe extern "C" {
+        fn pause() -> c_int;
+    }
+
+    /// Waits for a child-held pipe end to close without an unbounded yield loop.
+    fn wait_for_pipe_eof(fd: RawFd, timeout: Duration) -> bool {
+        assert!(set_nonblocking(fd));
+        let deadline = Instant::now() + timeout;
+        loop {
+            let mut probe = [0_u8; 1];
+            // SAFETY: `probe` is writable for one byte and `fd` is this test's pipe end.
+            let received = unsafe { read(fd, probe.as_mut_ptr(), probe.len()) };
+            if received == 0 {
+                return true;
+            }
+            if received >= 0 || errno() != EAGAIN {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let millis = i32::try_from(remaining.as_millis())
+                .unwrap_or(i32::MAX)
+                .max(1);
+            let mut fds = [PollFd {
+                fd,
+                events: POLLIN,
+                revents: 0,
+            }];
+            // SAFETY: one PollFd, for its declared count, with a bounded timeout.
+            let result = unsafe { poll(fds.as_mut_ptr(), 1, millis) };
+            if result < 0 && errno() != EINTR {
+                return false;
+            }
+        }
+    }
+
+    /// Forks a checker and a grandchild using only async-signal-safe child operations. The pipe
+    /// remains open in the grandchild, so its EOF proves that PDEATHSIG terminated it.
+    fn spawn_synthetic_checker() -> (c_int, OwnedFd) {
+        let (grandchild_read, grandchild_write) = pipe().unwrap();
+        let checker = unsafe { fork() };
+        assert!(checker >= 0);
+        if checker == 0 {
+            // SAFETY: the child does not return to Rust after this close; every later operation is
+            // a direct process syscall followed by `_exit` or an intentional `pause`.
+            unsafe { close(grandchild_read.as_raw_fd()) };
+            let checker_pid = unsafe { getpid() };
+            let grandchild = unsafe { fork() };
+            if grandchild == 0 {
+                if !arm_parent_death_signal(checker_pid, SIGKILL) {
+                    // SAFETY: an unsupervised synthetic grandchild must not continue.
+                    unsafe { _exit(1) }
+                }
+                loop {
+                    // SAFETY: the fixture waits for PDEATHSIG.
+                    unsafe { pause() };
+                }
+            }
+            if grandchild < 0 {
+                // SAFETY: the synthetic checker cannot be supervised without its child.
+                unsafe { _exit(1) }
+            }
+            let pid = (grandchild as u32).to_ne_bytes();
+            // SAFETY: `pid` is a four-byte stack buffer and the pipe write is async-signal-safe.
+            if unsafe { write(grandchild_write.as_raw_fd(), pid.as_ptr(), pid.len()) } != 4_isize {
+                // SAFETY: a failed fixture setup must not leave a process behind.
+                unsafe { _exit(1) }
+            }
+            loop {
+                // SAFETY: the synthetic checker intentionally waits for reap to kill it.
+                unsafe { pause() };
+            }
+        }
+        drop(grandchild_write);
+        let mut pid = [0_u8; 4];
+        read_exact(grandchild_read.as_raw_fd(), &mut pid).unwrap();
+        (checker, grandchild_read)
+    }
+
+    #[test]
+    fn dropping_a_checker_terminates_its_hanging_synthetic_descendant() {
+        let (checker, grandchild_read) = spawn_synthetic_checker();
+        reap(checker, Duration::from_millis(10));
+        assert!(
+            wait_for_pipe_eof(grandchild_read.as_raw_fd(), Duration::from_secs(2)),
+            "the checker descendant outlived its owner"
+        );
+    }
+
+    #[test]
+    fn a_synthetic_descendant_dies_when_its_owner_exits() {
+        let (pid_read, pid_write) = pipe().unwrap();
+        let owner = unsafe { fork() };
+        assert!(owner >= 0);
+        if owner == 0 {
+            // SAFETY: the owner exits through `_exit`; no Rust code runs after this close.
+            unsafe { close(pid_read.as_raw_fd()) };
+            let owner_pid = unsafe { getpid() };
+            let descendant = unsafe { fork() };
+            if descendant == 0 {
+                if !arm_parent_death_signal(owner_pid, SIGKILL) {
+                    // SAFETY: the fixture cannot be supervised if its race check failed.
+                    unsafe { _exit(1) }
+                }
+                loop {
+                    // SAFETY: the fixture waits until the owner-death signal arrives.
+                    unsafe { pause() };
+                }
+            }
+            if descendant < 0 {
+                // SAFETY: the fixture cannot report a supervised descendant.
+                unsafe { _exit(1) }
+            }
+            let pid = (descendant as u32).to_ne_bytes();
+            // SAFETY: `pid` is a four-byte stack buffer and this write is async-signal-safe.
+            if unsafe { write(pid_write.as_raw_fd(), pid.as_ptr(), pid.len()) } != 4_isize {
+                // SAFETY: the fixture cannot report its descendant.
+                unsafe { _exit(1) }
+            }
+            // SAFETY: this owner intentionally exits without cleaning up its descendant.
+            unsafe { _exit(0) }
+        }
+        drop(pid_write);
+        let mut pid = [0_u8; 4];
+        read_exact(pid_read.as_raw_fd(), &mut pid).unwrap();
+        let mut status = 0;
+        // SAFETY: `owner` is the synthetic owner forked above.
+        assert_eq!(unsafe { waitpid(owner, &mut status, 0) }, owner);
+        assert!(
+            wait_for_pipe_eof(pid_read.as_raw_fd(), Duration::from_secs(2)),
+            "the owner-death signal did not terminate the descendant"
+        );
+    }
+
+    /// What decides whether a child goes on is whether its parent is still there, not whether
+    /// the kernel took the signal. Signal `0` clears the death signal, which for a process that
+    /// never armed one changes nothing; `65` is past `_NSIG`, so the kernel refuses it with
+    /// `EINVAL` and arms nothing either — and a refused arm is not the parent's death.
+    #[test]
+    fn a_child_goes_on_under_its_own_parent_and_leaves_under_another() {
+        // SAFETY: getppid takes no arguments and returns this process's current parent PID.
+        let parent = unsafe { getppid() };
+        assert!(arm_parent_death_signal(parent, 0));
+        assert!(arm_parent_death_signal(parent, 65));
+        assert!(!arm_parent_death_signal(parent.wrapping_add(1), 0));
     }
 }
