@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# control-centre-sweep.sh — drive the whole Rhyven control centre on a real
+# control-center-sweep.sh — drive the whole Rhyven control center on a real
 # screen, screenshot every step, and CHECK what it drew and what it changed.
 #
 # ---------------------------------------------------------------------------
@@ -8,7 +8,7 @@
 #
 #   Starts a second Hyprland *nested inside* the one you are already running,
 #   places that nested session on your 1920x1080 output at exactly that size,
-#   runs the Rhyven control centre inside it, and drives it with synthetic
+#   runs the Rhyven control center inside it, and drives it with synthetic
 #   pointer and keyboard input: hovering every kind of control, opening and
 #   closing every section, scrolling every scrollable list to its end and back,
 #   the Wi-Fi list and its rescan, the password modal, Bluetooth and its scan,
@@ -69,7 +69,7 @@
 #       window exists so it is never briefly tiled among your real windows.
 #       They are switched off again on the way out.
 #     * The nested session shares your D-Bus session bus, your system bus and
-#       your PipeWire sound server, because a control centre with no
+#       your PipeWire sound server, because a control center with no
 #       NetworkManager, no BlueZ and no audio would not be worth testing.
 #       Nothing it runs can take over a bus name you already own: the resident
 #       service queues for org.freedesktop.Notifications rather than replacing
@@ -83,7 +83,7 @@
 #
 # HOW TO READ THE OUTPUT
 #
-#   Everything lands in ./target/control-centre-sweep/<timestamp>/ :
+#   Everything lands in ./target/control-center-sweep/<timestamp>/ :
 #
 #     report.txt      the summary, also printed at the end
 #     NN-<step>.png   the screen right after step NN
@@ -132,7 +132,7 @@
 #
 # USAGE
 #
-#   ./scripts/control-centre-sweep.sh [--safe] [--live-ethernet] [--keep]
+#   ./scripts/control-center-sweep.sh [--safe] [--live-ethernet] [--keep]
 #
 # ---------------------------------------------------------------------------
 
@@ -170,7 +170,7 @@ while [ $# -gt 0 ]; do
             exit 0
             ;;
         *)
-            printf 'control-centre-sweep: unknown option %s\n\n' "$1" >&2
+            printf 'control-center-sweep: unknown option %s\n\n' "$1" >&2
             usage >&2
             exit 2
             ;;
@@ -179,7 +179,7 @@ while [ $# -gt 0 ]; do
 done
 
 REPO=$(cd -- "$(dirname -- "$0")/.." && pwd)
-OUT="$REPO/target/control-centre-sweep/$(date +%Y%m%d-%H%M%S)"
+OUT="$REPO/target/control-center-sweep/$(date +%Y%m%d-%H%M%S)"
 
 # ---------------------------------------------------------------------------
 # Preflight
@@ -521,7 +521,7 @@ REPORT="$OUT/report.txt"
 # XDG_CACHE_HOME / XDG_DATA_DIRS are left unset exactly as the real session
 # leaves them, so they resolve under it.
 #
-# Sharing HOME is safe here because the control centre never writes to it: the
+# Sharing HOME is safe here because the control center never writes to it: the
 # only writers under ~/.config/rhyven are the theme chooser and the wallpaper
 # picker (src/platform/preferences.rs), and this harness runs neither.
 # ---------------------------------------------------------------------------
@@ -2291,7 +2291,7 @@ render_check() {
     shot render-1-bar-only
 
     open_panel
-    shot render-2-control-centre
+    shot render-2-control-center
 
     # Wi-Fi has the richest section: an adapter report, a heading, a list with
     # icons and action pills.
@@ -2304,7 +2304,7 @@ render_check() {
     # The rescan control at rest, which no other frame catches: opening the
     # section starts a scan, and a running scan is the one state this control
     # fills in. Taken here rather than after the modal steps, because those
-    # leave the adapter off and a control centre with Wi-Fi off draws no
+    # leave the adapter off and a control center with Wi-Fi off draws no
     # "Available networks" heading to photograph. Waiting the burst out
     # (SCAN_BURST, 25s in runtime.rs) also settles the list the modal step
     # below then aims into.
@@ -2638,7 +2638,7 @@ restore_starting_state() {
 # ---------------------------------------------------------------------------
 
 {
-    printf 'Rhyven control centre sweep\n'
+    printf 'Rhyven control center sweep\n'
     printf '  when          %s\n' "$(date -Is)"
     printf '  commit        %s\n' "$(cd "$REPO" && git rev-parse --short HEAD 2>/dev/null || echo unknown)"
     printf '  screen        %s, 1920x1080, nested inside your session\n' "$TARGET_OUTPUT"
@@ -3802,7 +3802,7 @@ restore_starting_state
         python3 "$REPO/scripts/step-cost.py" "$COST_SAMPLES" "$COST_TIMELINE" 12
     fi
 
-    printf '\nKnown coverage gap: the control centre has no power-profile row. Power\n'
+    printf '\nKnown coverage gap: the control center has no power-profile row. Power\n'
     printf 'profiles are a bar module (src/bar/model.rs), not a panel control, so no\n'
     printf 'step here can reach them. The Ethernet connection-profile rows are what\n'
     printf 'this sweep covers instead.\n'

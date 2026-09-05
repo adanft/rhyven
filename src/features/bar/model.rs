@@ -108,7 +108,7 @@ pub(crate) enum ModuleId {
     /// the two clusters were measured against — which is why it could only ever be in the middle.
     /// Modules go where a lane names them, and the time is not the exception it looked like.
     Clock,
-    /// The button beside the clock that opens the control centre.
+    /// The button beside the clock that opens the control center.
     ControlCenter,
 }
 
@@ -214,7 +214,7 @@ pub(crate) const fn starts_island(id: ModuleId) -> bool {
 /// already a shape somebody else designed; a plate behind it frames their artwork in the shell's
 /// furniture.
 ///
-/// The power profile and the door into the control centre are the row's two marks drawn a size
+/// The power profile and the door into the control center are the row's two marks drawn a size
 /// up, and they are a pair in both of the decisions that makes — the slot they are given and the
 /// size they are set at. A plate under one of them and not the other was the only place they
 /// parted, and nothing said why. Neither is a reading: the profile is one glyph that is entirely

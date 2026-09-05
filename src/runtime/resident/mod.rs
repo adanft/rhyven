@@ -184,13 +184,13 @@ const TOAST_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
 /// The compositor has already moved this surface past the bar's reserved strip — it claims no
 /// zone of its own and respects the ones that exist — so the margin left to set is the seam, and
 /// nothing more. It was twenty-four, which put the center twenty-one pixels below the control
-/// centre opened from the same bar: that one covers the whole output and adds the seam to the end
+/// center opened from the same bar: that one covers the whole output and adds the seam to the end
 /// the bar told it, while this one had already been moved to that end and added a gap on top.
 const CENTER_MARGIN: i32 = 24;
 
 /// Where the center's right edge sits, as a margin from the output's own.
 ///
-/// The panel hangs under the module that opened it, the way the control centre's does — centred
+/// The panel hangs under the module that opened it, the way the control center's does — centred
 /// on it and clamped so the whole panel stays on the screen. Both are panels a bar module opens,
 /// and one of them snapping to a corner while the other follows its module was a difference
 /// nothing justified. It became visible when a lane could name `notifications` anywhere: the
@@ -442,7 +442,7 @@ enum PointerFocus {
     /// place.
     Toast(*mut wl_surface),
     Center,
-    /// The pairing question, which is its own surface and can be up alongside the centre.
+    /// The pairing question, which is its own surface and can be up alongside the center.
     Prompt,
     /// The bar's own surface, not its index. An index captured on enter goes stale the moment a
     /// bar is added or removed, and a stale one silently sends the press to the wrong place.
@@ -546,7 +546,7 @@ struct ResidentRuntime {
     /// other session integrations keep receiving events after notification admission is disabled.
     glib: GlibContext,
     notification_ipc: Option<NotificationIpc>,
-    /// The output whose bar opened the centre, so the panel appears on the screen that was
+    /// The output whose bar opened the center, so the panel appears on the screen that was
     /// pressed rather than on whichever one the compositor considers focused.
     ///
     /// None when nothing pressed it — the `rhyven notifications` command has no origin to
@@ -887,7 +887,7 @@ struct ResidentRuntime {
     /// The pairing agent this shell exports.
     ///
     /// Registered once, here, for as long as the shell runs. It used to live inside the control
-    /// centre, which meant BlueZ could only ask a question while that panel happened to be open
+    /// center, which meant BlueZ could only ask a question while that panel happened to be open
     /// — and a pairing somebody started from their phone had nowhere to ask at all.
     bluetooth_agent: Option<BluetoothAgent>,
     /// Authoritative logical distance from the notification history's leading edge.
@@ -933,7 +933,7 @@ struct ResidentRuntime {
     /// and copying five of those sixty times a second to be ready for a departure that may never
     /// come is paying continuously for something that happens once.
     departures: Departures,
-    /// When each card in the centre was last opened or closed, while it is still moving.
+    /// When each card in the center was last opened or closed, while it is still moving.
     ///
     /// Only the ones in flight. A card that has finished has nothing left to remember, and
     /// keeping every card anyone ever opened would be a set bounded by a session rather than by
@@ -944,7 +944,7 @@ struct ResidentRuntime {
     /// Kept apart from `center_openings` rather than shared with it: the two hosts name their
     /// cards by different identities, and a toast replaced by its sender must not inherit the
     /// movement of the message it replaced. Only the ones in flight, for the same reason the
-    /// centre keeps only those.
+    /// center keeps only those.
     toast_openings: MotionSet<LifecycleToken>,
     /// The one toast the user opened to read in full.
     ///
@@ -1016,7 +1016,7 @@ struct ResidentRuntime {
     pointer_axis: AxisStepAccumulator,
     keyboard: *mut wl_keyboard,
     keyboard_on_center: bool,
-    /// Whether the keyboard is on the pairing question rather than the centre. Tracked apart:
+    /// Whether the keyboard is on the pairing question rather than the center. Tracked apart:
     /// both can be up, and only one of them is being typed into.
     keyboard_on_prompt: bool,
     /// Absent when xkb is unavailable: keys are then ignored rather than guessed.
@@ -1865,7 +1865,7 @@ impl ResidentRuntime {
     /// Drops measurements for text nothing is showing any more.
     ///
     /// Here rather than inside the measuring passes, because the two passes see different halves
-    /// of the truth: the centre asks about history and the column asks about active records, and
+    /// of the truth: the center asks about history and the column asks about active records, and
     /// a transient notification is only ever in the second. A sweep run from either one alone
     /// would throw away everything the other had just measured, which is a cache that empties
     /// itself every frame.
@@ -2107,7 +2107,7 @@ impl ResidentRuntime {
         self.departures.remaining(self.now())
     }
 
-    /// How far each card in the centre has opened, index-parallel to the history.
+    /// How far each card in the center has opened, index-parallel to the history.
     fn center_openings(&mut self) -> Vec<f32> {
         let now = self.now();
         // A card that has finished is dropped, and so is one history has evicted: what is left
@@ -3330,7 +3330,7 @@ impl ResidentRuntime {
 
     /// Drops an expansion whose toast is no longer in the column, and any movement left with it.
     ///
-    /// Mirrors how the centre prunes its open set against live history. A toast that expired, was
+    /// Mirrors how the center prunes its open set against live history. A toast that expired, was
     /// replaced, dismissed, or pushed out by the capacity is not one anybody is still reading, and
     /// an expansion that outlived its card would hold that card's countdown for good.
     fn prune_toast_expansion(&mut self) {
@@ -3630,7 +3630,7 @@ impl ResidentRuntime {
     ///
     /// The seam and nothing else. The compositor has already moved this surface past the bar's
     /// reserved strip, so anything added here is added twice — which is how it came to sit
-    /// twenty-one pixels below the control centre opened from the same bar.
+    /// twenty-one pixels below the control center opened from the same bar.
     ///
     /// An owner beside [`Self::center_margin_from_the_far_edge`], for the same reason: the two
     /// are the whole placement and the Wayland call that takes them cannot be reached by a test.
@@ -3790,7 +3790,7 @@ impl ResidentRuntime {
         self.set_center_focus(successor);
     }
 
-    /// Every card in the centre, in the order they are drawn.
+    /// Every card in the center, in the order they are drawn.
     ///
     /// Identities rather than records: navigation only needs to know what comes after what, and
     /// building records means measuring every body against the font.
@@ -4621,12 +4621,12 @@ impl ResidentRuntime {
     /// Which surface owns input right now, or none.
     ///
     /// A pairing question outranks the panel it opens over. That is not a preference: the control
-    /// centre is a separate process on the same layer and it is a modal, so it holds a focus grab
+    /// center is a separate process on the same layer and it is a modal, so it holds a focus grab
     /// of its own — and a grab routes every press to what it names and nothing to anyone else. A
     /// question drawn over that reads as being underneath, because its input is.
     ///
-    /// The notification centre keeps it otherwise, which is the rule this started as: a press
-    /// anywhere else dismisses the centre instead of reaching whatever is beneath it.
+    /// The notification center keeps it otherwise, which is the rule this started as: a press
+    /// anywhere else dismisses the center instead of reaching whatever is beneath it.
     fn focus_grab_surface(&self) -> *mut wl_surface {
         if !self.prompt.surface.is_null() && self.pairing.pending().is_some() {
             return self.prompt.surface;
@@ -5014,7 +5014,7 @@ impl ResidentRuntime {
         let records = records.as_slice();
         let stack = ToastStack::new(self.state.visible_capacity());
         // Scratch for the bodies' link ranges; the scene borrows it for this frame, like the
-        // centre's counted title.
+        // center's counted title.
         let mut tint_scratch = Vec::new();
         let composed = stack.scene(
             records,
@@ -5104,7 +5104,7 @@ impl ResidentRuntime {
     fn render_center(&mut self) {
         let now = self.now();
         // The same recovery the bar has. A frame callback the compositor never answers left
-        // `frame_ready` false for good, and the centre — which stays open until somebody closes
+        // `frame_ready` false for good, and the center — which stays open until somebody closes
         // it — showed its last frame for as long as that was. The bar's recovery was written for
         // exactly this and applied to the bar alone.
         let synthetic = self.uses_synthetic_proxies();
@@ -5599,7 +5599,7 @@ impl ResidentRuntime {
                 && layout.band().contains(x, y)
         });
         let shape = cursor_shape_for_prompt_hover(hovered, typing_band);
-        // Sent on change rather than on every motion, which is the rule the centre's hover keeps:
+        // Sent on change rather than on every motion, which is the rule the center's hover keeps:
         // a cursor request per pointer event is a request per pixel crossed.
         if std::mem::replace(&mut self.prompt_cursor, shape) != shape {
             self.apply_cursor_shape(shape);
@@ -5715,7 +5715,7 @@ impl ResidentRuntime {
 
     /// Brings the pairing surface up while a question is open, and takes it down when none is.
     ///
-    /// Modelled on the centre's own resolution, and separate from it on purpose: the two can be
+    /// Modelled on the center's own resolution, and separate from it on purpose: the two can be
     /// up at once, and a question that closed because somebody opened their notifications would
     /// be a device refused for a reason that has nothing to do with it.
     fn resolve_prompt(&mut self) {
@@ -5800,7 +5800,7 @@ impl ResidentRuntime {
         self.sync_focus_grab();
     }
 
-    /// Which output the question opens on: the same one the centre would use.
+    /// Which output the question opens on: the same one the center would use.
     fn prompt_output(&self) -> Option<(u32, i32)> {
         // No origin: a pairing question is raised by the machine, not pressed into being.
         let target = match resolve_target(&self.outputs, self.hypr_json.as_deref(), None) {
@@ -5848,7 +5848,7 @@ impl ResidentRuntime {
         self.center_openings = HashMap::new();
         let synthetic = self.uses_synthetic_proxies();
         // Only when the pointer was on the panel that is going. `resolve_presentation` runs
-        // every turn of the loop and tears this down whenever the centre is not open — which is
+        // every turn of the loop and tears this down whenever the center is not open — which is
         // nearly always — so clearing the accumulator here cleared it a hundred times a second,
         // and what it cleared was travel the bar had gathered under a finger.
         //
@@ -6390,7 +6390,7 @@ struct Measured<'a> {
     arrivals: &'a [f32],
     /// How far each card has opened. Empty where nothing is opening.
     openings: &'a [f32],
-    /// The one toast the user opened, if the column has one. Nothing for the centre, which names
+    /// The one toast the user opened, if the column has one. Nothing for the center, which names
     /// its open cards by identity instead, and nothing on the paths that only measure.
     expanded: Option<LifecycleToken>,
     /// When this frame is, for the cards whose position is a function of it rather than of the
@@ -6591,7 +6591,7 @@ fn toast_card(record: &NotificationRecord) -> CardRecord<'_> {
         image: record.image.as_ref(),
         // A toast takes no keyboard focus: it is not a list, and nothing can be aimed at it.
         focused: false,
-        // Its cross puts the toast away. The record stays, in the centre, to come back to.
+        // Its cross puts the toast away. The record stays, in the center, to come back to.
         deletes: false,
         desktop_entry: record.desktop_entry.as_str(),
         summary: record.summary.as_str(),
@@ -6658,7 +6658,7 @@ fn card_records<'a>(
             icon_name: entry.app_icon.as_str(),
             image: entry.image.as_ref(),
             focused: focused == Some(entry.id),
-            // In the centre there is nothing to close — the record itself is what goes.
+            // In the center there is nothing to close — the record itself is what goes.
             deletes: true,
             desktop_entry: entry.desktop_entry.as_str(),
             summary: entry.summary.as_str(),
@@ -6668,11 +6668,11 @@ fn card_records<'a>(
             links: entry.body_links.as_slice(),
             urgency: entry.urgency,
             actionable: actionable.contains(&entry.id),
-            // Never in the centre: a record being read in the panel is not on its way anywhere,
+            // Never in the center: a record being read in the panel is not on its way anywhere,
             // so no history card ever wears a countdown bar.
             expiry_fraction: None,
             expanded: expanded.contains(&entry.id),
-            // Nothing in the centre arrives: it is a list somebody opened, and every card in it
+            // Nothing in the center arrives: it is a list somebody opened, and every card in it
             // was already there.
             arrival: 1.0,
             departure: 0.0,
@@ -7270,7 +7270,7 @@ unsafe extern "C" fn output_description(_: *mut c_void, _: *mut wl_output, _: *c
 /// Which of this shell's surfaces a layer event is about.
 ///
 /// A value rather than a chain of `else if`, because the chain had a hole in it: toasts, the
-/// centre and the bars were each named and the pairing question was not, so a configure meant for
+/// center and the bars were each named and the pairing question was not, so a configure meant for
 /// it fell through to nothing. Nothing is a legitimate answer here — a layer this shell no longer
 /// owns still sends its last events — which is exactly why a missing arm looked like one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7593,11 +7593,11 @@ unsafe extern "C" fn focus_grab_cleared(data: *mut c_void, _: *mut hyprland_focu
     };
     // Whose grab this was, before letting go of it. The proxy is inert once cleared, so holding
     // it would leave `sync_focus_grab` believing input is still ours to hand out.
-    let was_centre = app.focus_grabbed == app.center.surface;
+    let was_center = app.focus_grabbed == app.center.surface;
     app.release_focus_grab();
-    // Only the centre's own grab dismisses the centre. A question holds one too and covers the
+    // Only the center's own grab dismisses the center. A question holds one too and covers the
     // whole output, so nothing about that one being cleared says a press landed outside a panel.
-    if was_centre && app.state.center_open() {
+    if was_center && app.state.center_open() {
         app.close_center_presentation();
         app.try_render();
         return;
@@ -7808,7 +7808,7 @@ mod tests {
     /// What a bar tells the overlays it opens is that bar's own end, not a number.
     ///
     /// The panel and the menu are separate processes and cannot look the bar up. The control
-    /// centre used to hold the height itself — forty-two, written in its own file — and the tray
+    /// center used to hold the height itself — forty-two, written in its own file — and the tray
     /// menu anchored to the icon's edge rather than the bar's, which is the same edge only while
     /// the bar keeps nothing below its row.
     #[test]
@@ -7822,7 +7822,7 @@ mod tests {
         let bare = ends(&runtime);
         assert!(
             runtime
-                .control_centre_argv("/w", Some(1620), None)
+                .control_center_argv("/w", Some(1620), None)
                 .contains(&bare),
             "the panel is told this bar's own end"
         );
@@ -7841,7 +7841,7 @@ mod tests {
         assert_ne!(taller, bare, "a bar held further in ends further down");
         assert!(
             runtime
-                .control_centre_argv("/w", Some(1620), None)
+                .control_center_argv("/w", Some(1620), None)
                 .contains(&taller)
         );
         assert!(
@@ -7876,7 +7876,7 @@ mod tests {
         // The layer surface: already at the bar's end, so it adds the seam to nothing.
         let center = bar_bottom as f32 + runtime.center_margin_from_the_bar() as f32;
 
-        // The control centre's overlay: the whole output, so it adds the seam to the end it was
+        // The control center's overlay: the whole output, so it adds the seam to the end it was
         // told.
         let panel = controlcenter::scene::Layout::anchored_open(
             1920,
@@ -7890,7 +7890,7 @@ mod tests {
 
         assert_eq!(
             panel.panel.y, center,
-            "the control centre and the center opened from one bar"
+            "the control center and the center opened from one bar"
         );
         // The tray menu is the third and its scene is private to its own feature, which is right:
         // widening a module so a test elsewhere can see it is a worse trade than pinning each
@@ -8175,7 +8175,7 @@ mod tests {
         )
     }
 
-    /// The center hangs under the module that opened it, the way the control centre's does.
+    /// The center hangs under the module that opened it, the way the control center's does.
     ///
     /// Both are panels a bar module opens. One snapping to a corner while the other followed its
     /// module was a difference nothing justified, and it became wrong rather than merely odd when
@@ -8296,7 +8296,7 @@ mod tests {
     /// The panel is clamped to the bar it opens against.
     ///
     /// A module at either end would otherwise hang half the panel past the bar, which is the same
-    /// clamp the control centre keeps and for the same reason.
+    /// clamp the control center keeps and for the same reason.
     #[test]
     fn the_center_is_clamped_to_the_bar_it_opens_against() {
         let output = 1920.0;
@@ -9379,9 +9379,9 @@ mod tests {
         // Distinct addresses: every dangling pointer is the same one, and a fixture's toast
         // already holds it.
         let prompt = 0x3000 as *mut wl_callback;
-        let centre = 0x4000 as *mut wl_callback;
+        let center = 0x4000 as *mut wl_callback;
         runtime.prompt.frame = prompt;
-        runtime.center.frame = centre;
+        runtime.center.frame = center;
 
         // The question was missing from this chain. The handler destroys the callback whether or
         // not anybody claims it, so an unclaimed one stayed on its surface as a pointer to freed
@@ -9392,7 +9392,7 @@ mod tests {
             "claimed and still holding the freed pointer"
         );
 
-        assert!(runtime.retire_frame(centre));
+        assert!(runtime.retire_frame(center));
         assert!(runtime.center.frame.is_null());
         // And one nobody asked for is nobody's, which is what an unclaimed callback has to stay.
         assert!(!runtime.retire_frame(0x5000 as *mut wl_callback));
@@ -9475,7 +9475,7 @@ mod tests {
 
     /// The question asks the seat for as much as the panel it opens over does.
     ///
-    /// The control centre is a separate process and a modal: it asks for exclusive keyboard
+    /// The control center is a separate process and a modal: it asks for exclusive keyboard
     /// interactivity. A compositor keeps its exclusive layer surfaces in its input manager and
     /// hands the pointer to one while any exists, so a question asking for less than that is a
     /// question the seat never offers a press to — however far above the panel it is drawn. It
@@ -9485,13 +9485,13 @@ mod tests {
     fn a_pairing_question_asks_the_seat_for_as_much_as_the_panel_it_opens_over() {
         const {
             assert!(PROMPT_KEYBOARD_MODE == KEYBOARD_EXCLUSIVE);
-            // Strictly more than the notification centre, which is content to be typed into when
+            // Strictly more than the notification center, which is content to be typed into when
             // somebody points at it and must not take the seat off whatever is already up.
             assert!(PROMPT_KEYBOARD_MODE != KEYBOARD_ON_DEMAND);
             assert!(PROMPT_KEYBOARD_MODE != KEYBOARD_NONE);
         }
         // And it asks for it whatever the compositor's layer-shell version is. On-demand arrived
-        // in version four, so the centre has to fall back to asking for nothing on an older one —
+        // in version four, so the center has to fall back to asking for nothing on an older one —
         // exclusive has been there since the first, and a question falling back to nothing is a
         // question that cannot be typed into.
         let mut runtime = runtime_with_notification();
@@ -9531,7 +9531,7 @@ mod tests {
     /// Tearing down a panel that is not there does nothing, and touches nothing.
     ///
     /// `resolve_presentation` runs on every turn of the loop, and it tears the notification
-    /// centre down whenever the centre is not open — which is nearly always. That teardown ran
+    /// center down whenever the center is not open — which is nearly always. That teardown ran
     /// its whole body each time, and part of its body was clearing the scroll accumulator.
     ///
     /// So every turn of the loop threw away travel gathered on the bar. A wheel never noticed:
@@ -9542,7 +9542,7 @@ mod tests {
     #[test]
     fn tearing_down_a_panel_that_is_not_there_keeps_what_the_bar_was_gathering() {
         let mut runtime = runtime_with_notification();
-        assert!(runtime.center.surface.is_null(), "no centre is open here");
+        assert!(runtime.center.surface.is_null(), "no center is open here");
 
         // Half a step of finger, gathered on the bar.
         runtime
@@ -9551,7 +9551,7 @@ mod tests {
         runtime.pointer_axis.accumulate(10 * 256);
         assert_eq!(runtime.pointer_axis.frame(Duration::from_millis(0)), 0);
 
-        // A turn of the loop, which tears down a centre that was never up.
+        // A turn of the loop, which tears down a center that was never up.
         runtime.destroy_center();
 
         // The other half arrives and the two make a step, as they would have without the turn.
@@ -9565,7 +9565,7 @@ mod tests {
 
     /// Input follows the question, because the panel it opens over holds a grab of its own.
     ///
-    /// The control centre is a separate process on the same layer, and it is a modal: it takes
+    /// The control center is a separate process on the same layer, and it is a modal: it takes
     /// the compositor's focus grab, which routes every press to it and nothing to anyone else.
     /// A question drawn over that is a question that cannot be pressed — it looked like it was
     /// underneath, which is what was reported, and it was the input that was underneath.
@@ -9575,7 +9575,7 @@ mod tests {
         runtime.center.surface = 0x2000 as *mut wl_surface;
         runtime.prompt.surface = 0x1000 as *mut wl_surface;
 
-        // With nothing asked, the notification centre owns input exactly as it always has.
+        // With nothing asked, the notification center owns input exactly as it always has.
         assert_eq!(runtime.focus_grab_surface(), runtime.center.surface);
 
         // A device waiting on an answer outranks a panel somebody opened.
@@ -9597,22 +9597,22 @@ mod tests {
         // Distinct addresses, because every dangling pointer is the same one and a fixture's
         // toast already holds it.
         let prompt = 0x1000 as *mut zwlr_layer_surface_v1;
-        let centre = 0x2000 as *mut zwlr_layer_surface_v1;
+        let center = 0x2000 as *mut zwlr_layer_surface_v1;
         runtime.prompt.layer = prompt;
 
-        // The one the chain used to drop. Toasts, the centre and the bars were each named in it
+        // The one the chain used to drop. Toasts, the center and the bars were each named in it
         // and the question was not, so a configure meant for it fell through to nothing — and
         // nothing is a legitimate answer here, which is why the hole looked like one.
         assert_eq!(layer_owner(&runtime, prompt), LayerOwner::Prompt);
 
-        // The centre, on the same footing.
+        // The center, on the same footing.
         runtime.prompt.layer = std::ptr::null_mut();
-        runtime.center.layer = centre;
-        assert_eq!(layer_owner(&runtime, centre), LayerOwner::Center);
+        runtime.center.layer = center;
+        assert_eq!(layer_owner(&runtime, center), LayerOwner::Center);
 
         // And a layer nobody owns is still nobody's, which is the answer a hole imitates.
         runtime.center.layer = std::ptr::null_mut();
-        assert_eq!(layer_owner(&runtime, centre), LayerOwner::None);
+        assert_eq!(layer_owner(&runtime, center), LayerOwner::None);
     }
 
     fn asking(runtime: &mut ResidentRuntime, prompt: PairingPrompt) {
@@ -10327,7 +10327,7 @@ mod tests {
 
     /// A closed panel is not a panel with a smaller list; it is one that measured nothing.
     #[test]
-    fn closing_the_centre_releases_what_it_measured() {
+    fn closing_the_center_releases_what_it_measured() {
         let mut runtime = runtime_with_notification();
         runtime.center_body_lines = vec![3; 500];
         runtime.center_action_widths = vec![vec![40.0]; 500];
@@ -10544,7 +10544,7 @@ mod tests {
     fn measured_text_is_swept_against_everything_that_still_shows_it() {
         let mut runtime = runtime_with_notification();
         // A transient notification is presented and never retained, so its body is in the column
-        // and never in history. That is the half a sweep run from the centre alone would lose.
+        // and never in history. That is the half a sweep run from the center alone would lose.
         let transient = NotificationRequest {
             body: "transient body".into(),
             transient: true,
@@ -10580,7 +10580,7 @@ mod tests {
         assert_eq!(
             runtime.measured.bodies.get("body").copied(),
             Some(2),
-            "a body the centre still lists keeps its shape"
+            "a body the center still lists keeps its shape"
         );
         assert_eq!(
             runtime.measured.bodies.get("transient body").copied(),
@@ -11086,7 +11086,7 @@ mod tests {
     /// The panel belongs to the screen somebody pressed, not to the one a compositor calls
     /// focused — those are the same monitor only by coincidence.
     #[test]
-    fn a_pressed_bar_decides_which_screen_the_centre_opens_on() {
+    fn a_pressed_bar_decides_which_screen_the_center_opens_on() {
         // Hyprland says DP-1 is focused. The press came from the other monitor's bar.
         assert_eq!(
             resolve_target(
@@ -12832,7 +12832,7 @@ mod tests {
         let paused = toast_records(&runtime.state, runtime.departures.leaving(), measured);
         assert!(paused[0].expiry_fraction.is_some());
 
-        // The centre reads the very same state and never wears one: a record being read in the
+        // The center reads the very same state and never wears one: a record being read in the
         // panel is not on its way anywhere.
         assert!(
             center_records(&runtime)

@@ -1,4 +1,4 @@
-//! What the control centre shows and what a press on it means.
+//! What the control center shows and what a press on it means.
 //!
 //! The panel is a set of quick controls, not a settings application. Every row here answers a
 //! question the user asks often — how loud, how bright, is the radio on — and each maps to one

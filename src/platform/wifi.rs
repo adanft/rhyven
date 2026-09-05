@@ -373,7 +373,7 @@ pub(crate) enum JoinOutcome {
 /// for each other again.
 ///
 /// Waited on rather than spawned and forgotten: a join that started is not a join that happened.
-/// The wait costs the event loop nothing — every caller is on the control centre's worker thread.
+/// The wait costs the event loop nothing — every caller is on the control center's worker thread.
 ///
 /// The SSID is passed as its own argument to a process, never interpolated into a shell — a
 /// network name is chosen by whoever runs the access point, and treating one as text to be parsed
@@ -649,7 +649,7 @@ fn access_point_for(bus: &SystemBus, device: &str, ssid: &str) -> Option<String>
 ///
 /// Waited on rather than started and forgotten: a join that began is not a join that happened,
 /// and the difference is exactly what somebody who has just typed a passphrase needs told. The
-/// wait costs the event loop nothing — every caller is on the control centre's worker thread.
+/// wait costs the event loop nothing — every caller is on the control center's worker thread.
 #[cfg(not(test))]
 fn settle(bus: &SystemBus, device: &str, active: &str, deadline: Instant) -> JoinOutcome {
     loop {

@@ -21,9 +21,9 @@ pub(crate) fn power_profile(profile: PowerProfile) -> ModuleContent {
 mod tests {
     use super::*;
 
-    /// The bar sits a hand's width above the control centre and they draw the same level.
+    /// The bar sits a hand's width above the control center and they draw the same level.
     #[test]
-    fn the_bar_and_the_control_centre_wear_the_same_stance() {
+    fn the_bar_and_the_control_center_wear_the_same_stance() {
         use crate::features::controlcenter::model::power_profile_glyph;
         // Two features name these marks, because tying an overlay's drawing to the resident
         // service's would be worse than keeping them in step here — which is exactly the

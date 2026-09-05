@@ -266,7 +266,7 @@ impl ToastStack {
     /// column, and everything downstream of this function — the scene, the hit test, the input
     /// region — takes its cards from here, so a card that is not placed is not drawn, not pressed
     /// and not hovered either. What the user loses is the oldest toast in a column that was
-    /// already overfull; it is still in the centre, and the ones above it are whole.
+    /// already overfull; it is still in the center, and the ones above it are whole.
     pub(crate) fn cards(self, records: &[CardRecord<'_>]) -> Vec<Card> {
         let bottom = column_bottom(self.visible);
         records

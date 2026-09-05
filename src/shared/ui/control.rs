@@ -1,6 +1,6 @@
 //! The shell's one glyph control: a mark on a circle that answers a press.
 //!
-//! A toast is put away with one, the control centre rescans with one, and the wireless question is
+//! A toast is put away with one, the control center rescans with one, and the wireless question is
 //! abandoned with one. Three surfaces used to answer separately what such a control measures, which
 //! mark it wears and which tones it is drawn in — from the same palette slots, with a comment on
 //! each copy saying it matched the others. The modal's copy had already drifted: its mark was set at

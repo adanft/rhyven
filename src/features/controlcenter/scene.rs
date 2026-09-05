@@ -1,4 +1,4 @@
-//! Pure geometry and drawing for the control centre.
+//! Pure geometry and drawing for the control center.
 
 use super::model::{self, Control, ControlId, ControlKind, DeviceOption, RowAction, Section};
 use super::prompt::{self, PromptView};
@@ -5258,7 +5258,7 @@ mod tests {
     }
 
     #[test]
-    fn a_row_with_one_line_and_a_control_centres_that_line() {
+    fn a_row_with_one_line_and_a_control_centers_that_line() {
         // A switch that is not a card says nothing under its name, so the name is the whole
         // block — level with the toggle at the far end, which centres in the same band.
         let controls = [scan_switch(false)];

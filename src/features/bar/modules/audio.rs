@@ -21,7 +21,7 @@ pub(crate) fn sound(endpoint: Endpoint) -> ModuleContent {
             ModuleTint::Muted,
         );
     }
-    // The shell's one ramp, shared with the control centre rather than restated here — the two
+    // The shell's one ramp, shared with the control center rather than restated here — the two
     // stated it separately and had already drifted a third of the range apart.
     let glyph = volume::ramp(endpoint.volume);
     ModuleContent::valued(
@@ -76,7 +76,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bar_and_the_control_centre_wear_the_same_speaker() {
+    fn the_bar_and_the_control_center_wear_the_same_speaker() {
         use crate::features::controlcenter::model::volume_glyph;
         // From one upward: at nothing the two part on purpose, the panel calling it silence and
         // the bar keeping the ramp because it writes the number beside it.

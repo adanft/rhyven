@@ -71,7 +71,7 @@ pub(crate) struct GlibPoll {
     /// The context this transaction holds, released on drop unless completed.
     ///
     /// Its own reference, not a pointer borrowed from the [`GlibContext`] it came from. A caller
-    /// may keep a transaction in a field beside the context — the control centre does, so a cycle
+    /// may keep a transaction in a field beside the context — the control center does, so a cycle
     /// that breaks out of its loop between preparing and completing takes both down together —
     /// and fields drop in declaration order, which would otherwise release a freed context.
     context: *mut c_void,
@@ -322,7 +322,7 @@ mod tests {
 
     #[test]
     fn a_poll_plan_outlives_the_context_it_was_prepared_from() {
-        // A caller may hold a plan in a field beside the context — the control centre does, and a
+        // A caller may hold a plan in a field beside the context — the control center does, and a
         // cycle that breaks out of its loop between preparing and completing takes both down
         // together. Fields drop in declaration order, so the context goes first and the release
         // in the plan's own drop would name freed memory.

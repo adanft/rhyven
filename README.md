@@ -16,7 +16,7 @@ covered.
 
 ## What it does
 
-A status bar, notifications, a launcher, a control centre, a lock screen, a
+A status bar, notifications, a launcher, a control center, a lock screen, a
 wallpaper gallery, screenshots, a power menu and a tray. The pieces a desktop
 actually needs, and nothing else.
 
@@ -120,7 +120,7 @@ hl.bind(main_mod .. " + X", hl.dsp.exec_cmd(rhyven .. " powermenu"))
 hl.bind("Print",            hl.dsp.exec_cmd(rhyven .. " screenshot"))
 ```
 
-That is all. The control centre, the notification centre and tray menus are a
+That is all. The control center, the notification center and tray menus are a
 click away on the bar, and the lock screen comes up on its own after a while
 idle, before the machine sleeps, and whenever the power menu asks for it.
 
@@ -161,8 +161,8 @@ your own in it.
 | | How it opens |
 | --- | --- |
 | **Status bar** | Always on. Three lanes, 18 modules, one bar per output |
-| **Notification server** | Toasts arrive on their own; the centre opens from the bar's bell |
-| **Control centre** | The bar — `control-center`, or `wifi` / `bluetooth` / `sound` / `microphone` / `backlight` straight onto their own card |
+| **Notification server** | Toasts arrive on their own; the center opens from the bar's bell |
+| **Control center** | The bar — `control-center`, or `wifi` / `bluetooth` / `sound` / `microphone` / `backlight` straight onto their own card |
 | **Tray** | The bar. A StatusNotifier watcher and host, plus a BlueZ pairing agent |
 | **Lock screen** | On its own: idle, before suspend, or any logind lock request |
 | **Application launcher** | `rhyven launcher` |

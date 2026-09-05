@@ -480,7 +480,7 @@ impl NotificationState {
 
     /// Drops every stored path that no longer names a file.
     ///
-    /// Bounded and deliberate: run when history is restored and when the centre opens, not on
+    /// Bounded and deliberate: run when history is restored and when the center opens, not on
     /// every paint. A file deleted while the panel is already up keeps its button until one of
     /// those, and pressing it says so rather than doing nothing.
     pub(crate) fn prune_missing_files(&mut self) {

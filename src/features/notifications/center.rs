@@ -14,10 +14,10 @@ use crate::shared::ui::{
 };
 use crate::theme::Palette;
 
-/// Every colour the centre's own chrome draws — its panel, header, and do-not-disturb switch.
+/// Every colour the center's own chrome draws — its panel, header, and do-not-disturb switch.
 ///
 /// The cards inside it carry their own [`CardColors`], because a card looks the same wherever it
-/// is hosted and the panel around it is the centre's alone.
+/// is hosted and the panel around it is the center's alone.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CenterColors {
     pub panel_background: Color,
@@ -27,11 +27,11 @@ pub(crate) struct CenterColors {
     pub dnd_active_ink: Color,
 }
 
-/// Both colour sets the centre needs: its own chrome, and the cards it hosts.
+/// Both colour sets the center needs: its own chrome, and the cards it hosts.
 ///
 /// Bundled because a caller always has both and passing them separately made this an
 /// eight-argument call. They stay distinct types because a card looks the same wherever it is
-/// hosted, while the panel around it is the centre's alone.
+/// hosted, while the panel around it is the center's alone.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CenterPalette {
     pub chrome: CenterColors,
@@ -42,7 +42,7 @@ impl CenterPalette {
     pub(crate) const fn resolve(palette: &Palette) -> Self {
         Self {
             chrome: CenterColors::resolve(palette),
-            // History entries sit on the centre's own surface, a rung above the popups' floor.
+            // History entries sit on the center's own surface, a rung above the popups' floor.
             cards: CardColors::resolve_for(palette, true),
         }
     }
@@ -61,7 +61,7 @@ impl CenterColors {
 }
 
 pub(crate) const PANEL_WIDTH: u32 = 412;
-/// The reference sizes the centre at min(720, 75% of the screen); a fixed-size layer surface
+/// The reference sizes the center at min(720, 75% of the screen); a fixed-size layer surface
 /// cannot follow the screen, so this takes the 720 every display this shell targets can hold.
 pub(crate) const PANEL_HEIGHT: u32 = 720;
 
@@ -341,7 +341,7 @@ impl CenterLayout {
         let mut clipped_text = Vec::new();
         let mut icon_glyphs = Vec::with_capacity(rows.len() * 2);
         let mut clipped_icon_glyphs = Vec::new();
-        // The count rides the title: how much the centre holds, without opening anything.
+        // The count rides the title: how much the center holds, without opening anything.
         // Written into caller-owned scratch, exactly as the bar writes its pill labels.
         *title_scratch = if records.is_empty() {
             TITLE_LABEL.to_owned()
@@ -589,11 +589,11 @@ mod tests {
         entries
             .iter()
             .map(|entry| CardRecord {
-                // A record in the centre is thrown out, not put away.
+                // A record in the center is thrown out, not put away.
                 deletes: true,
                 focused: false,
                 allows_expansion: true,
-                // Never set in the centre: a record being read is not on its way anywhere.
+                // Never set in the center: a record being read is not on its way anywhere.
                 expiry_fraction: None,
                 app_name: "Example App",
                 age: "2m",
@@ -619,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn the_centre_offers_to_throw_a_record_out_rather_than_to_close_it() {
+    fn the_center_offers_to_throw_a_record_out_rather_than_to_close_it() {
         // The two are different acts and the mark has to say which. A cross puts a toast away
         // and leaves the record here to come back to; here there is nothing to close, so a cross
         // would be offering to shut something that is not open.
@@ -1275,7 +1275,7 @@ mod tests {
     }
 
     #[test]
-    fn an_opening_card_in_the_centre_is_revealed_through_its_band() {
+    fn an_opening_card_in_the_center_is_revealed_through_its_band() {
         // The card is shared, so it must animate the same way whoever draws it: the body is
         // shaped once at the height it is opening toward and uncovered through the band. Where
         // the viewport also cuts the row, both bounds hold — the band says how much of the body

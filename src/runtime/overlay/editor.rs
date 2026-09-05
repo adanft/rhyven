@@ -1,7 +1,7 @@
 //! One single-line text field, drawn the same way wherever it appears.
 //!
 //! Four panels offer one: the launcher, the theme and wallpaper pickers, and the control
-//! centre's two prompts. Each had drawn its own, and a field that is a separate drawing on
+//! center's two prompts. Each had drawn its own, and a field that is a separate drawing on
 //! every panel is a field that behaves differently on every panel — which is how one of them
 //! ended up marking its caret with a character wedged into the text and showing no selection at
 //! all, while the others measured the glyphs and drew both.

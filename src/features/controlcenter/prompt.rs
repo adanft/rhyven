@@ -1,6 +1,6 @@
 //! The wireless password question, drawn as a modal over the whole screen.
 //!
-//! It used to be a row wedged into the control centre's list, which asked the user to type a secret
+//! It used to be a row wedged into the control center's list, which asked the user to type a secret
 //! into something that looked exactly like the switches around it and scrolled away with them.
 //! Entering a password is a modal act: everything else stops until it is answered, and the surface
 //! says so by hushing the panel behind a scrim and putting the question in the middle of the
@@ -24,7 +24,7 @@ use crate::theme::{Metrics, Palette, Theme};
 
 const METRICS: Metrics = Theme::DEFAULT.metrics;
 
-/// The widest the dialog is drawn: the control centre's own panel width, taken from it rather than
+/// The widest the dialog is drawn: the control center's own panel width, taken from it rather than
 /// restated. The question is the same measure as the panel it came out of, so it does not read as a
 /// second program's window opening over the first.
 const MAX_WIDTH: f32 = scene::PANEL_WIDTH;
@@ -1240,7 +1240,7 @@ mod tests {
     #[test]
     fn the_sheet_is_filled_as_the_panel_it_is() {
         // Not a tone picked to look right over the scrim: the role the launcher's panel, this
-        // panel and the notification centre are all filled with. A question that invented its own
+        // panel and the notification center are all filled with. A question that invented its own
         // ground is a question that stops matching the shell the moment a theme moves.
         let control = secret("hunter2", false);
         let layout = layout_of(&control);

@@ -2,7 +2,7 @@
 """Samples the kernel's accounting for one program's processes, at a cadence.
 
 Used by both sweeps and owned by neither. `resource-sweep.sh` runs it around one
-surface at a time; `control-centre-sweep.sh` runs it once for a whole session and
+surface at a time; `control-center-sweep.sh` runs it once for a whole session and
 slices the result by step afterwards. Every row carries the wall clock as well as
 the offset, because the second of those has to line up with timestamps a shell
 took, and a shell has no access to the monotonic clock this process reads.

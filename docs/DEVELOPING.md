@@ -189,7 +189,7 @@ apart.
 
 Owns one Wayland display and registry, one GLib main context, one `SystemBus`,
 the Hyprland IPC event stream and snapshot worker, `NotificationState` and its
-store worker, the toast column, the notification centre, the pairing surface
+store worker, the toast column, the notification center, the pairing surface
 and BlueZ agent, one `LayerSurface` per output for the bar, wallpaper surfaces,
 the tray watcher and host, an `IconWorker` and `IconCache`, the audio /
 backlight / services workers, three `PacedTimer`s, logind and the idle
@@ -225,7 +225,7 @@ a `ControlServer`.
 **It shares no runtime state with the resident.** Separate process, separate
 bus connection. Two consequences you will meet:
 
-- The control centre registers its **own** NetworkManager secret agent — it
+- The control center registers its **own** NetworkManager secret agent — it
   exists to answer a passphrase prompt only that panel can put on screen.
 - The bar passes `bar_bottom` and `anchor_x` on the **command line**
   (`cli::Command::ControlCenter`). A panel cannot look up the bar's height, and
@@ -304,7 +304,7 @@ child's ready pipe, and the theme directory watch.
 **The timeout is the interesting part.** `bounded_timeout(plan.timeout())`
 (`mod.rs:1890`) folds `-1` (infinite) against every soft deadline the runtime
 holds: motion remaining, frame-recovery remaining, toast arrival, departure,
-countdown and opening, centre opening, `prompt_deadline`, `link_wakeup`,
+countdown and opening, center opening, `prompt_deadline`, `link_wakeup`,
 `lock_wakeup`, theme and wallpaper settle, wallpaper crossfade, seven
 `ServiceRetry::remaining` calls, `timerless_expiry_remaining`, and the two
 `PacedTimer::remaining`s.
@@ -772,7 +772,7 @@ None of `scripts/` is wired into the build.
 
 | Script | Lines | |
 | --- | --- | --- |
-| `control-centre-sweep.sh` | 3,817 | Drives the whole control centre on a real screen, screenshots every step, and asserts on pixels and palette rather than frame-diffing |
+| `control-center-sweep.sh` | 3,817 | Drives the whole control center on a real screen, screenshots every step, and asserts on pixels and palette rather than frame-diffing |
 | `resource-sweep.sh` | 675 | Per-surface cost measurement |
 | `sample-proc.py` | 135 | Samples `/proc` accounting at a cadence; shared by both sweeps |
 | `step-cost.py` | 135 | Slices a sampler CSV by a sweep's timeline TSV |

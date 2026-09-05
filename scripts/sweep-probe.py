@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pixel and palette probing for control-centre-sweep.sh.
+"""Pixel and palette probing for control-center-sweep.sh.
 
 The sweep harness used to report only whether two frames differed. That cannot
 tell a working control from a broken one. This helper is what lets it assert

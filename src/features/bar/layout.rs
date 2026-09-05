@@ -1379,7 +1379,7 @@ fn label(
 
 #[cfg(test)]
 mod tests {
-    /// The bar and the control centre draw a stance in the same hue.
+    /// The bar and the control center draw a stance in the same hue.
     ///
     /// The two draw it differently — the bar tints a glyph, the panel fills a plate behind one —
     /// so what they can share is the palette role underneath, and this is what stops a retune
@@ -1773,7 +1773,7 @@ mod tests {
     /// Every mark the bar can put on the row, with the size and the slot it gets.
     fn every_mark_the_bar_draws() -> Vec<(&'static str, &'static str, f32, f32)> {
         let mut marks = vec![(
-            "the control-centre button",
+            "the control-center button",
             crate::features::bar::modules::control_center().glyph,
             FLANK_GLYPH_SIZE,
             FLANK_SLOT_WIDTH,
@@ -2169,7 +2169,7 @@ mod tests {
     ///
     /// They took their limit from that plate, and a module beside it sits outside it — so the row
     /// was allowed one pill too many and it landed under the button that opens the control
-    /// centre.
+    /// center.
     ///
     /// Swept rather than asserted at one width, because at most widths the overlap is not
     /// reachable: the row has to end within a pill of the flank for the extra room to matter, and
@@ -2199,7 +2199,7 @@ mod tests {
                 let end = pill.bounds.x + pill.bounds.width;
                 assert!(
                     end <= flank.bounds.x,
-                    "at {width} wide a pill runs under the button that opens the control centre"
+                    "at {width} wide a pill runs under the button that opens the control center"
                 );
             }
         }
@@ -3203,7 +3203,7 @@ mod tests {
     ///
     /// Three decisions about the same pair — the slot each is given, the size each is set at, and
     /// whether anything is drawn under it. They agreed on the first two and parted on the third,
-    /// with nothing anywhere saying why: the door into the control centre sat on a plate and the
+    /// with nothing anywhere saying why: the door into the control center sat on a plate and the
     /// power profile beside it did not.
     ///
     /// Neither is a reading. The profile is one glyph that is entirely its own state, the door is

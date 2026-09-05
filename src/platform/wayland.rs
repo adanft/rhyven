@@ -797,7 +797,7 @@ mod protocol_values {
     use super::*;
 
     /// The layer enum is ordered, and this shell's stacking depends on the order rather than on
-    /// the numbers. A toast outranks the centre because `overlay` is above `top`.
+    /// the numbers. A toast outranks the center because `overlay` is above `top`.
     #[test]
     fn the_four_layers_are_ordered_the_way_the_protocol_orders_them() {
         let levels = [LAYER_BACKGROUND, LAYER_BOTTOM, LAYER_TOP, LAYER_OVERLAY];

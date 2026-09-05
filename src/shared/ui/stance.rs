@@ -1,6 +1,6 @@
 //! The hue a machine's stance wears, decided once for every surface that draws one.
 //!
-//! Two surfaces show the power profile: the bar tints its glyph, and the control centre fills a
+//! Two surfaces show the power profile: the bar tints its glyph, and the control center fills a
 //! button behind one. They speak different vocabularies — the bar picks a named tint and resolves
 //! it while laying out, the panel asks the palette for a colour and paints a plate — so what they
 //! can share is not the drawing but the one decision underneath both: which role of the palette

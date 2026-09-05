@@ -1,6 +1,6 @@
 //! What this shell draws for a piece of system state, decided once for every surface that draws it.
 //!
-//! The bar and the control centre report the same radios, the same power profile and the same
+//! The bar and the control center report the same radios, the same power profile and the same
 //! microphone, and each had picked its own codepoint for each of them — eleven of them, three under
 //! different names for the same glyph. `GLYPH_WIFI_ENABLED` and `GLYPH_WIFI_IDLE` were one
 //! codepoint; so were `GLYPH_MICROPHONE` and `GLYPH_INPUT`, and their muted pair.
@@ -32,7 +32,7 @@ pub(crate) const POWER_SAVER: &str = "\u{f1906}";
 pub(crate) const BALANCED: &str = "\u{f0680}";
 pub(crate) const PERFORMANCE: &str = "\u{f1807}";
 
-/// The capture device. Named for what it is rather than for its role, because the control centre
+/// The capture device. Named for what it is rather than for its role, because the control center
 /// has an output device beside it and "input" alone does not say which of the two.
 pub(crate) const MICROPHONE: &str = "\u{ed03}";
 /// The capture device, muted.

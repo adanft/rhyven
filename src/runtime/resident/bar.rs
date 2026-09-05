@@ -1450,7 +1450,7 @@ impl ResidentRuntime {
         else {
             return;
         };
-        // This executable itself rather than a name, exactly as the control centre and the lock
+        // This executable itself rather than a name, exactly as the control center and the lock
         // are: a shell started from a build directory has to open its own menu, not whichever
         // older copy happens to be installed on `PATH`. Through `/proc/self/exe` rather than
         // `current_exe()`, which reads the same link as a path and answers `(deleted)` once an
@@ -1542,19 +1542,19 @@ impl ResidentRuntime {
             ModuleId::PowerProfile => self.cycle_power_profile(),
             // The whole panel, which is what this module has always meant: it names no one
             // control, so it opens all of them.
-            ModuleId::ControlCenter => self.open_control_centre(anchor_x, None),
-            // Everything the control centre can actually change opens it on its own card. A
+            ModuleId::ControlCenter => self.open_control_center(anchor_x, None),
+            // Everything the control center can actually change opens it on its own card. A
             // module that shows a level the user can adjust and then does nothing when pressed is
             // the shell knowing where to send them and refusing to; one that opened the whole
             // panel made them find, among a dozen cards, the one they had just pressed.
-            ModuleId::Wifi => self.open_control_centre(anchor_x, Some(Quick::Wifi)),
-            ModuleId::Bluetooth => self.open_control_centre(anchor_x, Some(Quick::Bluetooth)),
-            ModuleId::Sound => self.open_control_centre(anchor_x, Some(Quick::Sound)),
-            ModuleId::Microphone => self.open_control_centre(anchor_x, Some(Quick::Microphone)),
+            ModuleId::Wifi => self.open_control_center(anchor_x, Some(Quick::Wifi)),
+            ModuleId::Bluetooth => self.open_control_center(anchor_x, Some(Quick::Bluetooth)),
+            ModuleId::Sound => self.open_control_center(anchor_x, Some(Quick::Sound)),
+            ModuleId::Microphone => self.open_control_center(anchor_x, Some(Quick::Microphone)),
             // The backlight opens on its own level. It used to open nothing, on the reasoning
             // that the wheel was all its module promised and a whole panel would out-promise it —
             // which was true of the whole panel and is not true of one card.
-            ModuleId::Backlight => self.open_control_centre(anchor_x, Some(Quick::Brightness)),
+            ModuleId::Backlight => self.open_control_center(anchor_x, Some(Quick::Brightness)),
             // Readings with nothing behind them. Throughput, load, and the date are facts rather
             // than settings, and a panel opened from one would have nothing in it about the thing
             // that was pressed.
@@ -1604,14 +1604,14 @@ impl ResidentRuntime {
     /// build directory has to open its own panel, not whichever older copy happens to be
     /// installed. Reached through `/proc/self/exe`, which keeps working after an upgrade has
     /// replaced the file on disk — see `LockChild::spawn` for why `current_exe()` does not.
-    fn open_control_centre(&mut self, anchor_x: Option<i32>, quick: Option<Quick>) {
+    fn open_control_center(&mut self, anchor_x: Option<i32>, quick: Option<Quick>) {
         let executable = "/proc/self/exe";
         // Where the pressed module sits goes along, the same way the tray menu's anchor does:
         // the overlay is its own process, and its arguments are the only way across. The card
         // travels the same way, and it is also what the running panel is known by, so pressing
         // one module twice closes it and a different one replaces it in one press.
-        let argv = self.control_centre_argv(executable, anchor_x, quick);
-        self.launch(&argv, "bar.controlcentre");
+        let argv = self.control_center_argv(executable, anchor_x, quick);
+        self.launch(&argv, "bar.controlcenter");
     }
 
     /// Launches one of the overlays a press opens, and says so when it cannot.
@@ -1624,13 +1624,13 @@ impl ResidentRuntime {
     /// cannot be reached by a test, and the numbers these carry are this bar's own. A panel told
     /// a height somebody wrote down instead of the one this bar actually reserves opens inside
     /// it, and nothing reports that.
-    pub(super) fn control_centre_argv(
+    pub(super) fn control_center_argv(
         &self,
         executable: &str,
         anchor_x: Option<i32>,
         quick: Option<Quick>,
     ) -> Vec<String> {
-        control_centre_argv(executable, anchor_x, self.bar_reserved_height(), quick)
+        control_center_argv(executable, anchor_x, self.bar_reserved_height(), quick)
     }
 
     pub(super) fn tray_menu_argv(
@@ -1988,7 +1988,7 @@ impl ResidentRuntime {
             IndicatorState::resolve(self.state.dnd_enabled(), !self.state.history().is_empty())
         });
         pool.extend(bar_modules::right_edge(self.bars.date(), indicator));
-        // The door into the control centre, and the stance the whole machine has taken. Neither
+        // The door into the control center, and the stance the whole machine has taken. Neither
         // is a reading, which is why they used to sit apart beside the clock — but a lane can name
         // them now, so they join the pool like everything else and the file decides where.
         pool.push(bar_modules::control_center());
@@ -2298,7 +2298,7 @@ impl ResidentRuntime {
     }
 }
 
-/// What the bar tells the control centre, which is where the pressed module sits and where the
+/// What the bar tells the control center, which is where the pressed module sits and where the
 /// bar itself ends.
 ///
 /// The bar's own end goes because the panel cannot work it out: that process held the number as a
@@ -2308,7 +2308,7 @@ impl ResidentRuntime {
 ///
 /// The end rides with the anchor rather than alone. Both are about where the press came from, and
 /// a panel opened by the command has neither.
-fn control_centre_argv(
+fn control_center_argv(
     executable: &str,
     anchor_x: Option<i32>,
     bar_bottom: i32,
@@ -2329,15 +2329,15 @@ fn control_centre_argv(
 
 #[cfg(test)]
 mod tests {
-    /// The bar tells the control centre where it ends, and the panel is parsed back out of it.
+    /// The bar tells the control center where it ends, and the panel is parsed back out of it.
     ///
     /// Held against the parser rather than against a string, because the two are the contract:
     /// an argument list nobody can read back is the same as not sending it.
     #[test]
-    fn the_bar_tells_the_control_centre_where_it_ends() {
+    fn the_bar_tells_the_control_center_where_it_ends() {
         use crate::cli::{Command, parse};
 
-        let argv = control_centre_argv("/w", Some(1620), 54, Some(Quick::Brightness));
+        let argv = control_center_argv("/w", Some(1620), 54, Some(Quick::Brightness));
         assert_eq!(
             parse(argv[1..].to_vec()),
             Ok(Command::ControlCenter {
@@ -2348,7 +2348,7 @@ mod tests {
         );
 
         // A taller bar sends a different end, which is the whole point of sending it at all.
-        let taller = control_centre_argv("/w", Some(1620), 96, None);
+        let taller = control_center_argv("/w", Some(1620), 96, None);
         assert_eq!(
             parse(taller[1..].to_vec()),
             Ok(Command::ControlCenter {
@@ -2359,7 +2359,7 @@ mod tests {
         );
 
         // Nothing pressed it: no anchor and no end, because neither is about a bar.
-        let bare = control_centre_argv("/w", None, 54, Some(Quick::Wifi));
+        let bare = control_center_argv("/w", None, 54, Some(Quick::Wifi));
         assert_eq!(
             parse(bare[1..].to_vec()),
             Ok(Command::ControlCenter {

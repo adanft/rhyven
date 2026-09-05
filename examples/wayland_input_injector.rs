@@ -1,6 +1,6 @@
 //! Injects pointer and keyboard input into a Wayland compositor that is not this one.
 //!
-//! The control-centre sweep (`scripts/control-centre-sweep.sh`) drives the shell inside a nested
+//! The control-center sweep (`scripts/control-center-sweep.sh`) drives the shell inside a nested
 //! Hyprland. Nothing on this machine can do that: `wlrctl`, `ydotool`, `wtype` and `dotool` are
 //! not installed, and `hyprctl dispatch` can move a cursor but cannot press a button. So the
 //! harness carries its own injector, and this is it.

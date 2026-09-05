@@ -11,7 +11,7 @@
 //! anything narrower would make some devices unpairable rather than simply less convenient.
 //!
 //! Registering it makes BlueZ route every pairing question here, so it is registered only while
-//! the control centre is open — which is the only time there is somewhere to draw one.
+//! the control center is open — which is the only time there is somewhere to draw one.
 
 use super::gvariant::Variant;
 use crate::features::pairing::link::{PairingAnswer, PairingPrompt, PairingRequest};

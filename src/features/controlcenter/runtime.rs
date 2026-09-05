@@ -1,4 +1,4 @@
-//! The control centre as an overlay feature: reads on open, writes on press.
+//! The control center as an overlay feature: reads on open, writes on press.
 
 use super::model;
 use super::model::{
@@ -366,7 +366,7 @@ pub(crate) struct ControlCenterFeature {
     open_section: Option<Section>,
     /// Which card this panel was opened on, when it was opened on one.
     ///
-    /// `None` is the whole panel, opened from the control centre module, and nothing about it
+    /// `None` is the whole panel, opened from the control center module, and nothing about it
     /// changes. `Some` is the compact panel a level or a radio module opens: that one card
     /// showing, already unfolded, with the rest of them a strip of marks above it.
     compact: Option<Quick>,
@@ -2224,7 +2224,7 @@ impl OverlayFeature for ControlCenterFeature {
             // Both single-field questions. The plain-WPA one used to fall past every arm here to
             // the catch-all at the bottom, so a field whose whole purpose is typing took no
             // typing at all — and Escape reached the panel-dismiss arm below, closing the whole
-            // control centre instead of the question it was aimed at.
+            // control center instead of the question it was aimed at.
             SessionInputEvent::Key { ref input, .. }
                 if self.pending_secret.is_some() || self.pending_wifi_password.is_some() =>
             {
@@ -4834,7 +4834,7 @@ mod tests {
 
     #[test]
     fn escape_cancels_the_question_and_leaves_the_panel_open() {
-        // It used to reach the panel's own dismiss arm and close the whole control centre, which
+        // It used to reach the panel's own dismiss arm and close the whole control center, which
         // answers a question nobody asked by throwing away the one they did.
         let mut feature = open_on_the_network_list();
         feature.perform(ControlIntent::JoinNetwork {
@@ -5068,7 +5068,7 @@ mod tests {
         assert!(feature.prompt_error.is_none());
         // The key goes with the question, as it does at every other exit.
         assert!(feature.typed.text().is_empty());
-        // The panel behind is still open: closing a question is not closing the control centre.
+        // The panel behind is still open: closing a question is not closing the control center.
         assert!(feature.rows.iter().any(|row| row.id == ControlId::Wireless));
     }
 
@@ -5405,7 +5405,7 @@ mod tests {
         assert!(feature.pending_wifi_password.is_none());
         assert!(feature.typed.text().is_empty());
         assert!(feature.prompt.is_none());
-        // The panel is still open: abandoning a question is not abandoning the control centre.
+        // The panel is still open: abandoning a question is not abandoning the control center.
         assert!(feature.rows.iter().any(|row| row.id == ControlId::Wireless));
 
         // And a press inside the dialog that is on nothing in particular changes nothing at all.

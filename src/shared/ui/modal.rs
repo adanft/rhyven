@@ -221,7 +221,7 @@ impl Modal {
     /// no wallpaper here. No shadow, because this shell draws none anywhere.
     ///
     /// A sheet is a panel that happens to be centred, so it is filled with the role every panel in
-    /// this shell is filled with — the launcher's, the control centre's, the notification centre's.
+    /// this shell is filled with — the launcher's, the control center's, the notification center's.
     /// A field sunk into it is therefore filled by [`super::field::fill`]'s own rule — the panel
     /// well every other surface in this shell draws — rather than by a tone chosen to look right.
     pub(crate) fn dialog_shape(self, palette: &Palette) -> RoundedRect {

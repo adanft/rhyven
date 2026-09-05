@@ -145,7 +145,7 @@ mod tests {
         assert_eq!(PILL.budgeted(""), PADDING);
         assert_eq!(PILL.budgeted("Connect"), 7.0 * CHAR_BUDGET + PADDING);
         // A long word is wider than a short one rather than clipped into the same box — the fault
-        // the control centre's fixed 64px word slot had.
+        // the control center's fixed 64px word slot had.
         assert!(PILL.budgeted("Disconnect") > PILL.budgeted("Connect"));
     }
 

@@ -1,7 +1,7 @@
 # Using Rhyven
 
 Rhyven is a Wayland shell client: a status bar, a notification server, a
-launcher, a control centre, a lock screen and the overlays around them. It runs
+launcher, a control center, a lock screen and the overlays around them. It runs
 inside a compositor somebody else wrote, and it starts when you start it.
 
 This page is for running and configuring it. For changing its source, see
@@ -150,7 +150,7 @@ hl.bind("Print", hl.dsp.exec_cmd("rhyven screenshot"))
 hl.bind("SUPER + X", hl.dsp.exec_cmd("rhyven powermenu"))
 ```
 
-The rest need no binding. The control centre, the notification centre and tray
+The rest need no binding. The control center, the notification center and tray
 menus open from the bar, and the lock screen arrives on its own — every one of
 them still has a command, listed below, if you want a key for it anyway.
 
@@ -166,7 +166,7 @@ rhyven screenshot            Screenshot options
 rhyven wallpaper             Wallpaper gallery
 rhyven powermenu             Session and power actions
 rhyven lock                  Cover the session until the password opens it
-rhyven notifications         Open the resident notification centre
+rhyven notifications         Open the resident notification center
 rhyven theme                 The theme chooser
 rhyven theme list            List theme keys, one per line
 rhyven theme NAME            Select a theme
@@ -268,7 +268,7 @@ over, and what is centred is the whole lane rather than one plate inside it.
 | `window-title` | The focused window's name |
 | `notifications` | The bell, and whether do-not-disturb is on |
 | `tray` | StatusNotifier items other applications published |
-| `control-center` | A mark that opens the control centre |
+| `control-center` | A mark that opens the control center |
 | `power-profile` | The active power profile |
 
 Three of them are shaped differently from the rest, and it is worth knowing
@@ -447,12 +447,12 @@ module:
 | Module | Opens |
 | --- | --- |
 | `control-center` | The whole panel. It names no one control, so it opens all of them |
-| `wifi` | The control centre on its Wi-Fi card |
+| `wifi` | The control center on its Wi-Fi card |
 | `bluetooth` | on its Bluetooth card |
 | `sound` | on its output card |
 | `microphone` | on its input card |
 | `backlight` | on its brightness card |
-| `notifications` | The notification centre |
+| `notifications` | The notification center |
 | `tray` | Sends the press back to the application that published the item |
 | `power-profile` | Nothing — it steps to the next profile in place. A three-state switch opens nothing |
 | `processor`, `ram`, `temperature`, `throughput`, `date`, `clock`, `battery`, `window-title` | Nothing. These are facts rather than settings, and a panel opened from one would have nothing in it about the thing you pressed |
@@ -471,9 +471,9 @@ module:
 **Wheel** over `sound`, `microphone` and `backlight` moves that level one step
 per notch.
 
-Every surface a bar module opens — the control centre, the tray menu, the
-notification centre — hangs the same hairline under the bar's own end, and the
-bar is what tells them where that end is. A notification centre opened by
+Every surface a bar module opens — the control center, the tray menu, the
+notification center — hangs the same hairline under the bar's own end, and the
+bar is what tells them where that end is. A notification center opened by
 pressing the bell hangs under that module and is clamped to its screen. One
 opened by `rhyven notifications` has no module behind it and keeps the corner,
 as the toast column always does.
@@ -591,7 +591,7 @@ discarded, and the cache is capped at 16 MiB.
 ## Notifications
 
 The resident service is a freedesktop `org.freedesktop.Notifications` server:
-toasts with expansion and departure animation, a notification centre,
+toasts with expansion and departure animation, a notification center,
 do-not-disturb, body markup with link extraction, and actions.
 
 Toasts appear on every monitor. A queued notification's expiry does not start
@@ -600,7 +600,7 @@ hover on its buttons.
 
 History is bounded and persists under `$XDG_STATE_HOME/rhyven/notifications`.
 
-Open the centre with `rhyven notifications`, or by pressing the `notifications`
+Open the center with `rhyven notifications`, or by pressing the `notifications`
 module. Right-press that module to toggle do-not-disturb.
 
 Inline reply is not implemented. `GetCapabilities` advertises only what is

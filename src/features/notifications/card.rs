@@ -246,7 +246,7 @@ pub(crate) const VISIBLE_ACTIONS: usize =
 /// Every colour a notification card draws, resolved from one palette.
 ///
 /// A struct rather than module constants because the palette is chosen at run time now. Shared by
-/// the toast stack and the centre, so a card cannot look different depending on which host drew
+/// the toast stack and the center, so a card cannot look different depending on which host drew
 /// it — the same rule the shared card already enforces for its layout.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CardColors {
@@ -264,7 +264,7 @@ pub(crate) struct CardColors {
     /// answers a press — and giving the labelled ones their own tone made the row of commands read
     /// as a different material from the controls above it.
     ///
-    /// The shell's, not the card's: the control centre's own circles and the modal's close resolve
+    /// The shell's, not the card's: the control center's own circles and the modal's close resolve
     /// from this same definition, so a control cannot look like a near miss of itself depending on
     /// which surface drew it.
     pub control: ControlColors,
@@ -294,7 +294,7 @@ impl CardColors {
     }
 
     /// Resolved for one host: a popup floats on the deepest tone, a history entry sits on the
-    /// centre's own surface — the reference draws exactly this split.
+    /// center's own surface — the reference draws exactly this split.
     pub(crate) const fn resolve_for(palette: &Palette, history: bool) -> Self {
         Self {
             card_background: if history {
@@ -391,7 +391,7 @@ pub(crate) struct CardRecord<'a> {
     pub body_lines: u16,
     /// Whether this host offers expansion for long bodies.
     ///
-    /// Both hosts do, and each bounds it its own way: the centre scrolls, so an open card only
+    /// Both hosts do, and each bounds it its own way: the center scrolls, so an open card only
     /// has to fit the panel, while the toast column keeps one card open at a time and grows its
     /// surface by exactly that card. Kept separate from [`Self::body_lines`] so hosts preserve
     /// measured content geometry while choosing which presentation capabilities they offer.
@@ -400,20 +400,20 @@ pub(crate) struct CardRecord<'a> {
     /// nothing for a card with no bar to draw.
     ///
     /// The host owns it, not the card: only the host has a clock, and only the toast counts —
-    /// the centre always passes nothing, because a record being read in the panel is not on its
+    /// the center always passes nothing, because a record being read in the panel is not on its
     /// way anywhere. Pure decoration: it moves no layout and answers no press, so a card with a
     /// bar is pressed exactly like a card without one.
     pub expiry_fraction: Option<f32>,
     /// Whether this is the card the keyboard is on.
     ///
-    /// The host owns it, not the card: the centre remembers which record has the keyboard across
+    /// The host owns it, not the card: the center remembers which record has the keyboard across
     /// repaints, and a toast takes no focus at all.
     pub focused: bool,
     /// Whether pressing this card's dismiss control deletes the record rather than ending the
     /// presentation of it.
     ///
     /// The two are different acts, and the mark says which: a cross puts a toast away and leaves
-    /// the record in the centre to come back to, a bin throws it out. Drawn the same, the centre
+    /// the record in the center to come back to, a bin throws it out. Drawn the same, the center
     /// would be offering to close something that is not open.
     pub deletes: bool,
     /// How far this card has left, from fully present at zero to gone at one.
@@ -438,7 +438,7 @@ pub(crate) struct CardRecord<'a> {
     /// Whether the user asked to see the whole body.
     ///
     /// The host owns this, not the card: each remembers which of its own cards are open across
-    /// repaints. The centre may hold any number of them; the toast column holds at most one, and
+    /// repaints. The center may hold any number of them; the toast column holds at most one, and
     /// a card on its way out holds none — a card the user is watching leave is not one they are
     /// still reading.
     pub expanded: bool,
@@ -1753,7 +1753,7 @@ mod tests {
 
     #[test]
     fn a_card_with_no_countdown_draws_no_bar_and_a_spent_one_draws_none_either() {
-        // The centre always passes nothing, so this is also what every history card draws.
+        // The center always passes nothing, so this is also what every history card draws.
         assert_eq!(countdown_bar(&record(&[], &[])), None);
 
         let mut subject = record(&[], &[]);
@@ -2823,7 +2823,7 @@ mod tests {
     }
 
     #[test]
-    fn scaling_preserves_header_control_centres_and_gap() {
+    fn scaling_preserves_header_control_centers_and_gap() {
         let subject = sized(BODY_LINES + 1);
         let card = Card::new(37.0, 83.0, &subject);
         let expand = card.expand.expect("a long center card can expand");

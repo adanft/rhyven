@@ -11,7 +11,7 @@
 #   Then it says what each surface costs against a baseline of the shell
 #   sitting there doing nothing.
 #
-#   It measures rather than screenshots. `control-centre-sweep.sh` is the one
+#   It measures rather than screenshots. `control-center-sweep.sh` is the one
 #   that looks at pixels; this one looks at /proc, and the two share nothing
 #   but the harness that makes a nested session.
 #
@@ -60,7 +60,7 @@
 #   Scanning.       A Wi-Fi or Bluetooth sweep starts when its section opens,
 #                   and opening a section means pressing a row. Where that row
 #                   is depends on which rows are above it, which is a layout
-#                   `control-centre-sweep.sh` already models in detail. Copying
+#                   `control-center-sweep.sh` already models in detail. Copying
 #                   that model here would be two descriptions of one layout,
 #                   and the copy would be the one that goes stale. Measuring
 #                   interactions belongs in the script that already drives them.
@@ -71,7 +71,7 @@
 #                   is stopped. `smoke.sh` solves this by giving each scenario
 #                   a private session bus; doing that here would cut the shell
 #                   off from the system services every other number depends on.
-#                   Opening the centre is measured; filling it is not.
+#                   Opening the center is measured; filling it is not.
 #
 # ---------------------------------------------------------------------------
 # REQUIREMENTS
@@ -304,7 +304,7 @@ PULSE_ADDRESS="unix:$XDG_RUNTIME_DIR/pulse/native"
 #
 # What that cost was a day of measurements. `AudioEvents::start` falls back to watching a helper
 # process and returns successfully, so the nested shell ran degraded and looked identical to a
-# healthy one. That fallback costs three times the wakeups: the control centre measured 29 per
+# healthy one. That fallback costs three times the wakeups: the control center measured 29 per
 # second here against 12 in an ordinary session, and the difference was read as the panel's.
 PIPEWIRE_DIR="$XDG_RUNTIME_DIR"
 nested() {
@@ -324,7 +324,7 @@ print("%dx%d" % (monitors[0]["width"], monitors[0]["height"])) if monitors else 
 printf '  nested session       %s at %s\n' "$NESTED_DISPLAY" "$NESTED_MODE"
 nested hyprctl dismissnotify >/dev/null 2>&1
 
-# The sampler lives in scripts/sample-proc.py, because the control centre sweep
+# The sampler lives in scripts/sample-proc.py, because the control center sweep
 # reads the same numbers and two copies of an accounting reader is one copy that
 # goes quietly wrong.
 
@@ -625,9 +625,9 @@ warm_up
 # service and every worker they own, with nothing open on top.
 measure idle
 
-measure notification-centre "$RHYVEN_BIN" notifications
+measure notification-center "$RHYVEN_BIN" notifications
 measure launcher "$RHYVEN_BIN" launcher
-measure control-centre "$RHYVEN_BIN" controlcenter
+measure control-center "$RHYVEN_BIN" controlcenter
 measure screenshot "$RHYVEN_BIN" screenshot
 measure wallpaper "$RHYVEN_BIN" wallpaper
 measure power-menu "$RHYVEN_BIN" powermenu

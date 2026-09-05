@@ -4,7 +4,7 @@
 //! known. What lives here is everything that decides those two: how tall a field is, how it is
 //! rounded, what size it is set in, what it keeps at either end, and which tone it is filled with.
 //! Four surfaces used to answer those questions separately from the same numbers, and the control
-//! centre's answers had drifted far enough that its prompt was visibly a different control.
+//! center's answers had drifted far enough that its prompt was visibly a different control.
 //!
 //! Sourced from [`crate::theme`] rather than from literals, for the reason the launcher's own
 //! theme module gives: the ladder is the shell's vocabulary, and a field that named its own

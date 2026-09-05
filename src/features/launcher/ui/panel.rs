@@ -81,7 +81,7 @@ impl Panel {
     ///
     /// The panel decides how wide it is and where it sits; everything else about it — its height,
     /// its rounding, the slot for the magnifier — is the shared field's, so the launcher and the
-    /// control centre cannot drift into two different controls again.
+    /// control center cannot drift into two different controls again.
     pub(crate) fn search_input(self, output_width: i32, output_height: i32) -> Field {
         let panel = self.bounds(output_width, output_height);
         let (columns, _) = self.grid_dimensions(output_width, output_height);

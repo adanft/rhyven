@@ -1,4 +1,4 @@
-//! The door into the control centre.
+//! The door into the control center.
 use super::super::model::{ModuleContent, ModuleId, ModuleTint};
 
 /// The mark the shell is known by, which is what a button that opens the shell's own panel
@@ -6,7 +6,7 @@ use super::super::model::{ModuleContent, ModuleId, ModuleTint};
 /// where it goes.
 const GLYPH_CONTROL_CENTER: &str = "󰜬";
 
-/// The button that opens the control centre, floating beside the clock.
+/// The button that opens the control center, floating beside the clock.
 ///
 /// Accent-tinted because it is the one module that exists to be pressed rather than read: every
 /// reading elsewhere wears ink, and the one control wears the color controls wear.

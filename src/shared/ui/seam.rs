@@ -1,11 +1,11 @@
 //! How far under the bar the surfaces it opens hang.
 //!
 //! One number, because two panels opened from the same bar sitting at two heights is something a
-//! person sees immediately and cannot name. They were twenty-one pixels apart: the control centre
+//! person sees immediately and cannot name. They were twenty-one pixels apart: the control center
 //! hung three below the bar's own end, and the notification center kept a margin of twenty-four
 //! on top of the strip the compositor had already moved it past.
 //!
-//! Here rather than with either of them. The control centre is a feature in its own process and
+//! Here rather than with either of them. The control center is a feature in its own process and
 //! the center belongs to the resident service; neither owns a measurement the other has to match,
 //! and a copy in each is exactly the arrangement that drifted.
 //!

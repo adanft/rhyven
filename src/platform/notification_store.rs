@@ -2198,7 +2198,7 @@ mod tests {
     fn an_unchanged_save_plans_no_invalidation_so_the_directory_is_never_emptied() {
         // The window this closes: invalidating every retained ID before publishing the history
         // left the images directory holding nothing at all part-way through every save, and a
-        // restart in there came back with a notification centre full of missing pictures.
+        // restart in there came back with a notification center full of missing pictures.
         let root = temporary_root("image-no-empty-window");
         let store = StoreRoot::open_at(explicit(&root)).expect("the store opens");
         let snapshot = three_pictures();

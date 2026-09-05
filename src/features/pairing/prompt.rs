@@ -19,7 +19,7 @@ use crate::theme::Palette;
 
 /// How wide the dialog is drawn.
 ///
-/// The measure the control centre's own question is drawn at, taken from it rather than restated.
+/// The measure the control center's own question is drawn at, taken from it rather than restated.
 /// Two questions this shell asks are one width, or one of them reads as a second program's window
 /// opening over the first — and a number copied here would agree until somebody changed the other.
 ///

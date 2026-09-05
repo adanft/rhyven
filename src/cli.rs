@@ -36,7 +36,7 @@ pub(crate) enum Command {
         /// under a height written down in another process.
         bar_bottom: Option<i32>,
         /// Which fixed card to open on, showing that one expanded above a strip of the rest.
-        /// Absent opens the whole panel, which is what the control centre module itself does.
+        /// Absent opens the whole panel, which is what the control center module itself does.
         quick: Option<Quick>,
     },
     ThemeSelector,
@@ -229,7 +229,7 @@ mod tests {
     /// One argument decides by shape, not by position: a number is where the panel hangs, a word
     /// is which card it opens on, and neither can be read as the other.
     #[test]
-    fn a_lone_control_centre_argument_is_read_as_what_it_looks_like() {
+    fn a_lone_control_center_argument_is_read_as_what_it_looks_like() {
         assert_eq!(
             parse(["controlcenter".into(), "wifi".into()]),
             Ok(Command::ControlCenter {
@@ -284,7 +284,7 @@ mod tests {
     /// A bar's end is a number and a card never is, which is the same rule the single argument
     /// already turns on — so `controlcenter 1620 wifi` still means the card and not an end.
     #[test]
-    fn a_second_control_centre_argument_is_read_as_what_it_looks_like() {
+    fn a_second_control_center_argument_is_read_as_what_it_looks_like() {
         assert_eq!(
             parse(["controlcenter".into(), "1620".into(), "wifi".into()]),
             Ok(Command::ControlCenter {

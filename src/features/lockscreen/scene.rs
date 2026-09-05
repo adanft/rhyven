@@ -23,7 +23,7 @@ use crate::theme::{Metrics, Palette, Theme};
 
 const METRICS: Metrics = Theme::DEFAULT.metrics;
 
-/// The ring around the portrait, in the accent. The same edge the control centre draws around
+/// The ring around the portrait, in the accent. The same edge the control center draws around
 /// the same picture, at the width that fits a portrait this much larger.
 const AVATAR_RING: f32 = 3.0;
 /// The mark at the head of the empty field: the padlock the power menu draws on its lock tile.

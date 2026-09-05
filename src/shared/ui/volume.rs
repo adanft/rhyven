@@ -1,7 +1,7 @@
 //! The shell's one speaker mark: which of three glyphs a level that is coming out wears.
 //!
 //! Two surfaces answered this separately and had drifted. The bar stepped through three speakers
-//! in thirds; the control centre used two of the same three, at forty. So between thirty-four and
+//! in thirds; the control center used two of the same three, at forty. So between thirty-four and
 //! sixty-six one level wore one wave on the bar and either none or two on the panel — the same
 //! machine, the same moment, two answers a hand's width apart on one screen.
 //!

@@ -51,7 +51,7 @@ const LEADING_SLOT: f32 = 16.0;
 const ICON_FALLBACK: &str = "\u{f0eb}";
 /// How far the menu sits from the bar that opened it.
 ///
-/// The same hairline the control centre and the notification center keep, from the same owner.
+/// The same hairline the control center and the notification center keep, from the same owner.
 /// It was six here and its own — the distance to the pressed icon's own edge, which is what this
 /// was anchored to before the bar started saying where it ends. Anchored to the bar and still
 /// keeping six, the menu opened three pixels below the two panels that open from the same bar.

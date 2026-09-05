@@ -116,7 +116,7 @@ pub(crate) trait OverlayFeature: 'static {
     /// catches the outside click, and also means another overlay opening takes it down. A menu
     /// must survive that: it takes no grab, keeps its whole surface as input so an outside
     /// press still reaches it to dismiss, and simply loses the keyboard while something else
-    /// holds it — the reference's own words for its control centre: a menu, not a modal.
+    /// holds it — the reference's own words for its control center: a menu, not a modal.
     fn is_modal(&self) -> bool {
         true
     }
