@@ -1237,10 +1237,11 @@ mod tests {
         }
     }
 
-    /// The middle answers to one name. A file that still spells it the other way is told
-    /// which line to look at, rather than losing that lane without a word.
+    /// The middle answers to one name. A file that calls it anything else is told which
+    /// line to look at, and that lane keeps this shell's own order rather than emptying
+    /// without a word — which is what a file written against an older spelling now meets.
     #[test]
-    fn the_middle_is_named_center_and_the_older_spelling_is_refused() {
+    fn the_middle_is_named_center_and_any_other_name_is_refused() {
         let (lanes, complaints) = parse("[bar]\ncenter = [\"clock\"]\n");
         assert!(complaints.is_empty(), "{complaints:?}");
         assert_eq!(
@@ -1248,8 +1249,8 @@ mod tests {
             vec![Group::alone(Slot::Fixed(ModuleId::Clock))]
         );
 
-        let (refused, complaints) = parse("[bar]\ncentre = [\"clock\"]\n");
-        assert_eq!(complaints, ["line 2: `centre` is not a lane of this bar"]);
+        let (refused, complaints) = parse("[bar]\nmiddle = [\"clock\"]\n");
+        assert_eq!(complaints, ["line 2: `middle` is not a lane of this bar"]);
         assert_eq!(refused.center, parse("[bar]\n").0.center);
     }
 
