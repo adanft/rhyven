@@ -26,6 +26,10 @@ const SESSION_BUS: c_int = 2;
 const SYSTEM_BUS: c_int = 1;
 /// `G_DBUS_CALL_FLAGS_NONE`.
 const CALL_FLAGS_NONE: c_int = 0;
+/// GDBusConnectionFlags: authenticate as a client, then perform the bus Hello handshake.
+/// https://docs.gtk.org/gio/flags.DBusConnectionFlags.html
+const AUTHENTICATION_CLIENT: c_int = 1;
+const MESSAGE_BUS_CONNECTION: c_int = 8;
 /// `G_DBUS_SIGNAL_FLAGS_NONE`.
 const SIGNAL_FLAGS_NONE: c_int = 0;
 /// How long connection setup may wait before its cancellable is triggered.
@@ -63,6 +67,19 @@ unsafe extern "C" {
         cancellable: *mut c_void,
         error: *mut *mut GError,
     ) -> *mut c_void;
+    fn g_dbus_address_get_for_bus_sync(
+        bus_type: c_int,
+        cancellable: *mut c_void,
+        error: *mut *mut GError,
+    ) -> *mut c_char;
+    fn g_dbus_connection_new_for_address_sync(
+        address: *const c_char,
+        flags: c_int,
+        observer: *mut c_void,
+        cancellable: *mut c_void,
+        error: *mut *mut GError,
+    ) -> *mut c_void;
+    fn g_free(memory: *mut c_void);
     fn g_cancellable_new() -> *mut c_void;
     fn g_cancellable_cancel(cancellable: *mut c_void);
     fn g_dbus_connection_call_sync(
@@ -388,6 +405,43 @@ impl SystemBus {
     }
 
     fn connect_to(bus_type: c_int) -> Option<Self> {
+        Self::connect_using(|cancellable, error| {
+            // SAFETY: connect_using retains the cancellable and supplies an empty error slot.
+            unsafe { g_bus_get_sync(bus_type, cancellable, error) }
+        })
+    }
+
+    /// A worker-owned session connection, independent of retained shared singleton references.
+    /// GIO prescribes address lookup plus these flags for private bus connections:
+    /// https://docs.gtk.org/gio/func.bus_get_sync.html
+    pub(crate) fn connect_session_private() -> Option<Self> {
+        Self::connect_using(|cancellable, error| {
+            // SAFETY: the cancellable is live and error starts empty. The address is owned.
+            let address =
+                unsafe { g_dbus_address_get_for_bus_sync(SESSION_BUS, cancellable, error) };
+            if address.is_null() {
+                return ptr::null_mut();
+            }
+            // SAFETY: address is NUL-terminated and live until after this synchronous call;
+            // successful lookup leaves error empty. No custom authentication observer is needed.
+            let connection = unsafe {
+                g_dbus_connection_new_for_address_sync(
+                    address,
+                    AUTHENTICATION_CLIENT | MESSAGE_BUS_CONNECTION,
+                    ptr::null_mut(),
+                    cancellable,
+                    error,
+                )
+            };
+            // SAFETY: address was allocated by GIO and is no longer borrowed by the constructor.
+            unsafe { g_free(address.cast()) };
+            connection
+        })
+    }
+
+    fn connect_using(
+        connect: impl FnOnce(*mut c_void, *mut *mut GError) -> *mut c_void,
+    ) -> Option<Self> {
         // SAFETY: GLib returns a new owned reference, or null on allocation failure.
         let cancellable = unsafe { g_cancellable_new() };
         if cancellable.is_null() {
@@ -398,9 +452,8 @@ impl SystemBus {
         let connection = run_with_deadline(
             CONNECTION_TIMEOUT,
             || {
-                // SAFETY: this call stays on the caller thread, and `cancellable` remains owned
-                // and live until the deadline helper has stopped and joined below.
-                unsafe { g_bus_get_sync(bus_type, cancellable, &mut error) }
+                // Address lookup and authentication share one deadline, on the caller thread.
+                connect(cancellable, &mut error)
             },
             move || {
                 // SAFETY: `g_cancellable_cancel` is thread-safe. The caller retains the sole owned

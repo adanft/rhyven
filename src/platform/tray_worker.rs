@@ -109,24 +109,18 @@ fn run(
         if cancelled.load(Ordering::Acquire) {
             break;
         }
-        // Connected on demand rather than once at the start. A thread that started before the
-        // session bus was up used to answer "session bus unavailable" to every request for the
-        // rest of the session, and the runtime discarded each answer without a word — a tray
-        // that was empty forever because of a race at login. Each request that finds no
-        // connection tries again; the runtime's own backoff paces how often it asks.
-        if reader.is_none() && bus.is_none() {
-            bus = SystemBus::connect_session();
-        }
         let items = if let Some(reader) = reader.as_ref() {
             reader(&request)
         } else {
-            match bus.as_ref() {
-                Some(bus) => Ok(match request.local_entries {
-                    Some(entries) => tray::read_entries(bus, &entries),
+            read_connected_snapshot(
+                &mut bus,
+                SystemBus::connect_session_private,
+                SystemBus::is_closed,
+                |bus| match request.local_entries.as_deref() {
+                    Some(entries) => tray::read_entries(bus, entries),
                     None => tray::read(bus),
-                }),
-                None => Err("session bus unavailable".into()),
-            }
+                },
+            )
         };
         if cancelled.load(Ordering::Acquire) {
             break;
@@ -143,11 +137,148 @@ fn run(
     }
 }
 
+/// One attempt per demand; signals and the resident's slow reconciliation schedule the next one.
+/// Connection creation, reads and release all stay on the snapshot worker thread.
+fn read_connected_snapshot<B>(
+    bus: &mut Option<B>,
+    connect: impl FnOnce() -> Option<B>,
+    is_closed: impl Fn(&B) -> bool,
+    read: impl FnOnce(&B) -> Vec<TrayItem>,
+) -> Result<Vec<TrayItem>, String> {
+    if bus.as_ref().is_some_and(&is_closed) {
+        *bus = None;
+    }
+    if bus.is_none() {
+        *bus = connect();
+    }
+    let connection = bus.as_ref().ok_or("session bus unavailable")?;
+    // A newly acquired connection can already be closed. Do not retry within this demand.
+    let items = if is_closed(connection) {
+        Vec::new()
+    } else {
+        read(connection)
+    };
+    // Property absence remains ordinary, but losing the transport must not publish an empty
+    // or partially read tray as authoritative. The next demand gets a fresh private connection.
+    if is_closed(connection) {
+        *bus = None;
+        Err("session bus closed during tray snapshot".into())
+    } else {
+        Ok(items)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::platform::wake::probe::{is_woken, woken_within};
     use std::time::Duration;
+
+    #[test]
+    fn a_closed_connection_is_replaced_before_reading() {
+        let mut bus = Some(true);
+        let items = read_connected_snapshot(
+            &mut bus,
+            || Some(false),
+            |closed| *closed,
+            |closed| {
+                assert!(!closed, "a closed transport must never be read");
+                Vec::new()
+            },
+        );
+        assert_eq!(items, Ok(Vec::new()));
+        assert_eq!(bus, Some(false));
+    }
+
+    #[test]
+    fn closure_during_a_read_is_not_an_empty_snapshot_and_retries_on_next_demand() {
+        use std::cell::Cell;
+        let mut bus = Some(Cell::new(false));
+        let items = read_connected_snapshot(
+            &mut bus,
+            || panic!("healthy connection must be reused"),
+            Cell::get,
+            |closed| {
+                closed.set(true);
+                Vec::new()
+            },
+        );
+        assert_eq!(items, Err("session bus closed during tray snapshot".into()));
+        assert!(bus.is_none());
+        assert_eq!(
+            read_connected_snapshot(
+                &mut bus,
+                || Some(Cell::new(false)),
+                Cell::get,
+                |_| Vec::new()
+            ),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn unavailable_connections_retry_only_once_per_demand() {
+        use std::cell::Cell;
+        let attempts = Cell::new(0);
+        let mut bus = Some(true);
+        for expected in 1..=2 {
+            assert!(
+                read_connected_snapshot(
+                    &mut bus,
+                    || {
+                        attempts.set(attempts.get() + 1);
+                        None
+                    },
+                    |closed| *closed,
+                    |_| panic!("failed connections cannot be read"),
+                )
+                .is_err()
+            );
+            assert!(bus.is_none());
+            assert_eq!(attempts.get(), expected);
+        }
+        assert_eq!(
+            read_connected_snapshot(&mut bus, || Some(false), |closed| *closed, |_| Vec::new()),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn healthy_empty_snapshots_reuse_the_connection() {
+        let mut bus = None;
+        assert_eq!(
+            read_connected_snapshot(&mut bus, || Some(false), |closed| *closed, |_| Vec::new()),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            read_connected_snapshot(
+                &mut bus,
+                || panic!("no reconnect while healthy"),
+                |closed| *closed,
+                |_| Vec::new(),
+            ),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_connection_that_closes_during_setup_is_released_without_read_or_retry() {
+        use std::rc::Rc;
+        let retained = Rc::new(());
+        let mut bus = None;
+        assert!(
+            read_connected_snapshot(
+                &mut bus,
+                || Some(Rc::clone(&retained)),
+                |_| true,
+                |_| panic!("closed setup must not read"),
+            )
+            .is_err()
+        );
+        assert!(bus.is_none());
+        assert_eq!(Rc::strong_count(&retained), 1);
+    }
+
     fn worker_with(reader: SnapshotReader) -> TrayWorker {
         let wake = Arc::new(WakeChannel::new().expect("wake channel"));
         let cancelled = Arc::new(AtomicBool::new(false));
