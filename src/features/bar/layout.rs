@@ -218,6 +218,22 @@ const READING_CLIP_SLACK: f32 = 2.0;
 /// a per-character budget places the row deterministically without a text measurement pass that
 /// a pure layout has no rasterizer to run.
 const MODULE_VALUE_CHAR_WIDTH: f32 = 7.5;
+/// The narrowest a window title's words are drawn, in logical pixels.
+///
+/// The title is the one module whose length is somebody else's prose, so it is the one module
+/// the row squeezes rather than drops: it takes every pixel its lane has left and the renderer
+/// ellipsizes what does not fit. The floor is where squeezing stops being worth it — about
+/// sixteen characters at the row's own budget, enough for an application's name and the start of
+/// what it is showing. Under that the module is dropped like any other, because a mark beside a
+/// lone ellipsis names no window.
+const MIN_TITLE_WIDTH: f32 = MODULE_VALUE_CHAR_WIDTH * 16.0;
+/// A hair shaved off the room a squeezed module is given, in logical pixels.
+///
+/// The row sizes a module against the room it has left and then asks whether it fits. A module
+/// sized to exactly that room answers in floating point, where the same arithmetic run twice can
+/// differ by an ulp — and the answer decides whether the title is drawn at all. A hundredth of a
+/// pixel makes it arithmetic rather than luck, and nothing on this row is drawn that finely.
+const SQUEEZE_SLACK: f32 = 0.01;
 /// A small badge dot, not sized to match anything else — it only ever needs to read as "there is
 /// something," never to be legible on its own.
 const MODULE_BADGE_SIZE: f32 = 6.0;
@@ -598,13 +614,18 @@ impl BarLayout {
             let mut x = right - padding;
             let mut placed_here = 0;
             let mut neighbour: Option<&ModuleContent> = None;
-            for module in run.iter().rev() {
+            for (index, module) in run.iter().enumerate().rev() {
                 if let Some(neighbour) = neighbour {
                     x -= self.spacing().gap_between(module, neighbour);
                 }
-                let width = self
-                    .spacing()
-                    .module_width_within(module, x - limit - padding);
+                // Placed from this end: everything left of this module is still waiting for room.
+                let reserved = self.spacing().reserved_for(
+                    &run[..index],
+                    index.checked_sub(1).map(|before| (&run[before], module)),
+                );
+                let width =
+                    self.spacing()
+                        .module_width_within(module, x - limit - padding, reserved);
                 if x - width < limit + padding && !placed.is_empty() {
                     break;
                 }
@@ -645,15 +666,19 @@ impl BarLayout {
             let mut x = left + padding;
             let mut placed_here = 0;
             let mut neighbour: Option<&ModuleContent> = None;
-            for module in run {
+            for (index, module) in run.iter().enumerate() {
                 if let Some(neighbour) = neighbour {
                     x += self.spacing().gap_between(neighbour, module);
                 }
-                // Only the pills answer to the room; everything else is dropped whole by the
-                // check below rather than squeezed into what is left.
-                let width = self
-                    .spacing()
-                    .module_width_within(module, limit - padding - x);
+                // Only the pills and the title answer to the room; everything else is dropped
+                // whole below. What the title may take is bounded by the modules after it.
+                let reserved = self.spacing().reserved_for(
+                    &run[index + 1..],
+                    run.get(index + 1).map(|after| (module, after)),
+                );
+                let width =
+                    self.spacing()
+                        .module_width_within(module, limit - padding - x, reserved);
                 if x + width > limit - padding {
                     break;
                 }
@@ -1111,6 +1136,10 @@ fn draw_module<'a>(
     }
 
     let mut x = bounds.x + MODULE_PADDING_X + slot;
+    // Where the readings must end, which is the module's own edge. Every module but one was
+    // placed at exactly the width its readings measure, so this changes nothing for them; the
+    // title is the one the row squeezes, and its words are cut against this box.
+    let edge = bounds.x + bounds.width - MODULE_PADDING_X;
     for (index, reading) in placed.module.readings.iter().enumerate() {
         // The gap belongs to the mark, not to the run of readings: it is what holds a mark and
         // the reading it belongs to apart. Two readings running on are two words, and what goes
@@ -1120,13 +1149,23 @@ fn draw_module<'a>(
         if index == 0 && drawn {
             x += spacing.reading;
         }
-        let width = reading_width(reading);
+        let measured = reading_width(reading);
+        let room = (edge - x).max(0.0);
+        let width = measured.min(room);
+        // The insurance rides in the paint box alone; the row reserved exactly `width`. A
+        // reading the row squeezed gets none of it: it is being cut on purpose, so it has
+        // nothing to lose to an output's rounding, and two pixels past its box would be ink
+        // outside the plate rather than inside the padding.
+        let box_width = if measured > room {
+            room
+        } else {
+            measured + READING_CLIP_SLACK
+        };
         text.push(label(
             &reading.text,
             (x, baseline_y),
             bar_text_style(LABEL_SIZE, tint_color(reading.tint, colors), reading.weight),
-            // The insurance rides in the paint box alone; the row reserved exactly `width`.
-            width + READING_CLIP_SLACK,
+            box_width,
             TextAlignment::Start,
             factor,
         ));
@@ -1226,20 +1265,53 @@ impl Spacing {
 
     /// What a module measures with all the room it wants, which is every module but one.
     fn module_width(self, module: &ModuleContent) -> f32 {
-        self.module_width_within(module, f32::INFINITY)
+        self.module_width_within(module, f32::INFINITY, 0.0)
     }
 
     /// What a module measures inside the room it is actually given.
     ///
-    /// Only the workspaces answer to it: a lane too narrow for every pill shows fewer rather than
-    /// none, which is the behaviour the pills have always had and the reason this parameter
-    /// exists. Every other module is as wide as its own content and ignores the room entirely —
-    /// a module the row cannot fit is dropped by the row, not squeezed.
-    fn module_width_within(self, module: &ModuleContent, room: f32) -> f32 {
-        if module.id == ModuleId::Workspaces {
-            return self.pill_span(&module.pills, room);
+    /// Two modules answer to it, for two different reasons. A lane too narrow for every pill
+    /// shows fewer rather than none, which is the behaviour the pills have always had and the
+    /// reason this parameter exists. The window's title answers because its length is prose a
+    /// third party writes: it asks for its whole reading, takes whatever of that the lane has
+    /// left, and never goes under [`Self::min_title_width`] — the ellipsis is the renderer's,
+    /// cut against the box the row hands it rather than against a count of characters.
+    ///
+    /// Every other module is as wide as its own content and ignores the room entirely: a module
+    /// the row cannot fit is dropped by the row, not squeezed.
+    /// `reserved` is what the modules sharing this plate still need. Only the title subtracts
+    /// it, and it has to: a run is placed from one end, so a title taking every pixel left would
+    /// have the lane dropping whoever it went before. The pills' answer stays as it was.
+    fn module_width_within(self, module: &ModuleContent, room: f32, reserved: f32) -> f32 {
+        match module.id {
+            ModuleId::Workspaces => self.pill_span(&module.pills, room),
+            ModuleId::WindowTitle => self
+                .intrinsic_width(module)
+                .min((room - reserved - SQUEEZE_SLACK).max(self.min_title_width(module))),
+            _ => self.intrinsic_width(module),
         }
-        self.intrinsic_width(module)
+    }
+
+    /// What the modules of a run still to be placed measure, plus the gap joining them to the
+    /// one being placed — `join` is that pair, in the run's own left-to-right order.
+    fn reserved_for(
+        self,
+        pending: &[ModuleContent],
+        join: Option<(&ModuleContent, &ModuleContent)>,
+    ) -> f32 {
+        let Some((left, right)) = join else {
+            return 0.0;
+        };
+        self.row_width(pending) + self.gap_between(left, right)
+    }
+
+    /// The narrowest the title module is drawn: its mark, the gap after it, and
+    /// [`MIN_TITLE_WIDTH`] of words.
+    ///
+    /// Built from the same parts [`Self::intrinsic_width`] is, and out of the same functions, so
+    /// a floor and a full width cannot end up disagreeing about what a module is made of.
+    fn min_title_width(self, module: &ModuleContent) -> f32 {
+        MODULE_PADDING_X * 2.0 + glyph_slot_width(module) + self.reading + MIN_TITLE_WIDTH
     }
 
     /// What the pills that fit in `room` measure, their own gaps included.
@@ -3251,6 +3323,138 @@ mod tests {
             assert_eq!(glyph_size(&module), LABEL_SIZE);
             assert!(module.plated, "{id:?} is a reading and reads on a plate");
         }
+    }
+
+    /// A title nothing has measured, long enough that a narrow lane cannot hold all of it.
+    fn a_long_title() -> Vec<ModuleContent> {
+        flat(vec![
+            crate::features::bar::modules::window_title(&"a long window title ".repeat(5))
+                .expect("a named window"),
+        ])
+    }
+
+    /// The title is measured against the room, not against a count of characters.
+    ///
+    /// It is the one module on the row whose length somebody else writes, so it is the one the
+    /// row squeezes: a wide bar draws all of it, a narrow one draws what it can, and neither
+    /// loses it. What the words end against is a box, which is where the ellipsis comes from.
+    #[test]
+    fn the_title_takes_the_room_its_lane_has_and_no_more() {
+        let row = a_long_title();
+        let wide = BarLayout::new(2560.0).right_row(right(&row));
+        let narrow = BarLayout::new(900.0).right_row(right(&row));
+
+        assert_eq!(wide.len(), 1, "a wide lane keeps the title");
+        assert_eq!(narrow.len(), 1, "and so does a narrow one");
+        assert_eq!(
+            wide[0].bounds.width,
+            Spacing::STANDARD.intrinsic_width(&row[0]),
+            "asked for its whole reading and got it"
+        );
+        assert!(
+            narrow[0].bounds.width < wide[0].bounds.width,
+            "the narrow lane gave back what it had to"
+        );
+        assert!(
+            narrow[0].bounds.width >= Spacing::STANDARD.min_title_width(&row[0]),
+            "and never went under the floor"
+        );
+        // Squeezed against its lane's own limit and no further: what it gave back is exactly
+        // what the lane did not have.
+        let limit = BarLayout::new(900.0).center_left(right(&row))
+            + Spacing::STANDARD.plate
+            + Spacing::STANDARD.padding_solo();
+        assert!(
+            narrow[0].bounds.x >= limit,
+            "and stopped at the center's edge"
+        );
+    }
+
+    /// A title takes the room its lane has left, never the room its plate mates stand in: a run
+    /// is placed from one end, so a greedy title there drops them whenever a name grows. Both
+    /// ends, because one lane passing is not evidence about the other.
+    #[test]
+    fn a_squeezed_title_leaves_its_plate_mates_their_room() {
+        let mate = crate::features::bar::modules::network_throughput(
+            crate::platform::network::Throughput {
+                transmitted: 152,
+                received: 208,
+            },
+        );
+        let mate_width = Spacing::STANDARD.intrinsic_width(&mate);
+        let title = a_long_title().remove(0);
+        let intrinsic = Spacing::STANDARD.intrinsic_width(&title);
+        let layout = BarLayout::new(900.0);
+        let ends = flat(vec![mate.clone(), title.clone()]);
+        let starts = flat(vec![title, mate]);
+
+        for (lane, placed) in [
+            ("right", layout.right_row(right(&ends))),
+            ("left", layout.left_row(on_the_left(&starts))),
+        ] {
+            let width = |id| {
+                let found = placed.iter().find(|module| module.module.id == id)?;
+                Some(found.bounds.width)
+            };
+            assert_eq!(
+                width(ModuleId::NetworkThroughput),
+                Some(mate_width),
+                "{lane}: the plate mate still measures its own reading"
+            );
+            let title_width =
+                width(ModuleId::WindowTitle).unwrap_or_else(|| panic!("{lane}: the title is kept"));
+            assert!(
+                title_width < intrinsic,
+                "{lane}: and the title is the one that gave room back"
+            );
+        }
+    }
+
+    /// Under the floor the title is dropped like any other module, rather than drawn as a mark
+    /// beside an ellipsis that names nothing.
+    #[test]
+    fn a_lane_with_no_room_for_words_drops_the_title() {
+        let mut row = a_long_title();
+        row.extend(flat(vec![crate::features::bar::modules::clock("14:32")]));
+        let placed = BarLayout::new(320.0).right_row(right(&row));
+
+        assert!(
+            placed
+                .iter()
+                .all(|module| module.module.id != ModuleId::WindowTitle),
+            "a sliver of a title is not a title"
+        );
+        assert!(
+            placed
+                .iter()
+                .any(|module| module.module.id == ModuleId::Clock),
+            "and the module beside it is still drawn"
+        );
+    }
+
+    /// What is painted agrees with what was placed: a squeezed title's words are cut against the
+    /// module's own edge, with none of the insurance a reading that fits carries past it.
+    #[test]
+    fn a_squeezed_title_is_cut_against_its_own_box() {
+        let row = a_long_title();
+        let layout = BarLayout::new(900.0);
+        let placed = layout.right_row(right(&row));
+        let module = &placed[0];
+        let mut labels = Vec::new();
+        let scene = layout.scene(right(&row), None, 1.0, &mut labels, COLORS);
+
+        let title = scene
+            .text
+            .iter()
+            .find(|text| text.content.starts_with("a long window title"))
+            .expect("the title is drawn");
+        let constraint = title.constraint.expect("cut against a box");
+        assert_eq!(
+            constraint.maximum_width,
+            module.bounds.x + module.bounds.width - MODULE_PADDING_X - title.baseline.0,
+            "the words end exactly where the module's own padding does"
+        );
+        assert_eq!(constraint.overflow, TextOverflow::EndEllipsis);
     }
 
     /// A ground costs the bar no room at all.

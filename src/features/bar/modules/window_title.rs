@@ -8,10 +8,13 @@ const GLYPH_WINDOW: &str = "\u{f0c24}";
 
 /// The longest title the row will carry, in characters.
 ///
-/// The one reading a third party writes: a browser happily titles a window with two hundred
-/// characters, and a lane is not the place to print them. Cut with an ellipsis rather than
-/// refused — the head of a title is where applications put the part that changes.
-const TITLE_LIMIT: usize = 60;
+/// A bound on somebody else's prose, not the width of the module. How far the words actually
+/// reach is the room its lane has left, and the row squeezes the title to exactly that — this is
+/// only what keeps a browser that titles a window with two thousand characters from being
+/// measured, cached, and handed whole to the one lane that squeezes nothing. Cut with an
+/// ellipsis rather than refused, because the head of a title is where applications put the part
+/// that changes.
+const TITLE_LIMIT: usize = 120;
 
 /// The focused window's title, or nothing while focus rests on no window.
 ///
