@@ -1537,7 +1537,6 @@ mod tests {
         (0..count)
             .map(|index| Workspace {
                 id: index as i32 + 1,
-                name: format!("{}", index + 1),
                 output: "DP-1".into(),
                 focused: index == focused,
                 growth: f32::from(u8::from(index == focused)),
@@ -1604,7 +1603,6 @@ mod tests {
     fn active_workspace(output: &str, output_focused: bool, windows: u32) -> Workspace {
         Workspace {
             id: 1,
-            name: "1".into(),
             output: output.into(),
             focused: true,
             growth: 1.0,
@@ -3737,27 +3735,12 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_shows_its_numeric_id_even_when_renamed() {
-        let row = bell(IndicatorState::Empty);
-        let layout = BarLayout::new(1920.0);
-        let mut list = workspaces(1, 0);
-        list[0].name = "web".into();
-        let held = pills(&list);
-        let mut labels = Vec::new();
-
-        let scene = layout.scene(bar(&held, &row), None, 1.0, &mut labels, COLORS);
-
-        assert_eq!(scene.text[0].content, "1");
-    }
-
-    #[test]
     fn active_is_its_own_hue_and_empty_dims_occupieds() {
         let row = bell(IndicatorState::Empty);
         let layout = BarLayout::new(1920.0);
         let list = vec![
             Workspace {
                 id: 1,
-                name: "1".into(),
                 output: "DP-1".into(),
                 focused: true,
                 growth: 1.0,
@@ -3767,7 +3750,6 @@ mod tests {
             },
             Workspace {
                 id: 2,
-                name: "2".into(),
                 output: "DP-1".into(),
                 focused: false,
                 growth: 0.0,
@@ -3777,7 +3759,6 @@ mod tests {
             },
             Workspace {
                 id: 3,
-                name: "3".into(),
                 output: "DP-1".into(),
                 focused: false,
                 growth: 0.0,

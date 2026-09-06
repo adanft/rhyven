@@ -1,12 +1,9 @@
 //! Value types for what a status bar displays.
 
-/// One workspace as the bar knows it. Identity is the compositor's id, which is also the only
-/// thing ever drawn — the name is kept only because it is otherwise-authoritative compositor
-/// truth that costs nothing to retain, not because anything reads it today.
+/// One workspace as the bar knows it. The compositor's numeric id is its identity and label.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Workspace {
     pub id: i32,
-    pub name: String,
     /// The output this workspace belongs to. A workspace is only ever drawn on its own bar.
     pub output: String,
     /// Whether this is the active workspace on its output. This controls the wider pill geometry.

@@ -1943,6 +1943,10 @@ impl ResidentRuntime {
         &self,
         workspaces: Vec<crate::features::bar::model::Workspace>,
     ) -> crate::features::bar::config::Arranged {
+        #[cfg(test)]
+        self.bar_render_probe
+            .preparations
+            .set(self.bar_render_probe.preparations.get() + 1);
         let mut pool = vec![
             bar_modules::processor(self.stats.cpu()),
             bar_modules::ram(self.stats.memory()),
@@ -2032,9 +2036,13 @@ impl ResidentRuntime {
     ///
     /// Shaping is renderer-independent — the same string in the same style measures the same
     /// everywhere — so whichever bar has a live renderer speaks for all of them. With no live
-    /// renderer nothing is measured, and the layout's per-character budget stands until one
-    /// appears, which is at worst the frame before this one is seen.
+    /// renderer nothing is measured. A render pass prepares its renderer before measuring, so
+    /// the first frame and subsequent hit testing share measured geometry too.
     fn measure_bar_values(&mut self, modules: &mut [ModuleContent]) {
+        #[cfg(test)]
+        {
+            self.bar_render_probe.measurements += 1;
+        }
         // Throughput readings mint new strings indefinitely; the cache must not grow with them.
         // Starting over is the cheap answer: only the strings actually on screen are remeasured,
         // one shaping pass each.
@@ -2131,6 +2139,46 @@ impl ResidentRuntime {
             return;
         };
         let output_global = bar.output_global;
+        let data = (self as *mut Self).cast();
+        let listener = &self.frame_listener;
+        let display = self.display;
+        let synthetic = self.uses_synthetic_proxies();
+        let Some(bar) = self.bars.bars_mut().get_mut(index) else {
+            return;
+        };
+        // SAFETY: callbacks are owned by this surface, or are marked test placeholders.
+        unsafe { bar.surface.recover_stale_frame(now, synthetic) };
+        #[cfg(test)]
+        let prepared = if let Some(prepare) = self.bar_render_probe.prepare {
+            self.bar_render_probe.before_frame = Some((
+                self.bar_render_probe.preparations.get(),
+                self.bar_render_probe.measurements,
+            ));
+            prepare(&mut bar.surface, now)
+        } else {
+            // SAFETY: tests without a hook only exercise surfaces that cannot render.
+            unsafe { prepare_frame(&mut bar.surface, display, listener, data, now) }
+        };
+        #[cfg(not(test))]
+        let prepared = unsafe { prepare_frame(&mut bar.surface, display, listener, data, now) };
+        // SAFETY: the display owns this surface and the runtime outlives its frame listener.
+        let (width, height) = match prepared {
+            FramePrep::Skip => return,
+            FramePrep::RendererLost => {
+                let global = bar.output_global;
+                self.log.error(
+                    "bar.render",
+                    "a status bar lost its renderer and was removed",
+                );
+                self.retire_bar_after_failure(global);
+                return;
+            }
+            FramePrep::Ready { width, height } => (width, height),
+        };
+        let factor = bar.surface.scale.factor();
+        let logical_width = bar.surface.width as f32;
+        // Release the surface borrow before measuring: this frame's new renderer must be
+        // available to populate the shared widths and text anchor, including on the first frame.
         let workspaces = self
             .bars
             .workspaces_for(&self.output_name(output_global), now);
@@ -2139,41 +2187,15 @@ impl ResidentRuntime {
         self.measure_bar_values(&mut arranged.center);
         self.measure_bar_values(&mut arranged.right);
         let modules = arranged.modules();
-        // Read before the surface is borrowed mutably, exactly as the display and the listener
-        // below are, and through the one method every other path reads it through.
         let colors = self.bar_colors();
-        let shape = self.bar_config.shape;
-        let text_anchor = self.bar_text_anchor;
-
-        let data = (self as *mut Self).cast();
-        let listener = &self.frame_listener;
-        let display = self.display;
-        let Some(bar) = self.bars.bars_mut().get_mut(index) else {
-            return;
-        };
-        // SAFETY: production callbacks are live and owned by this layer surface.
-        unsafe { bar.surface.recover_stale_frame(now, false) };
-        // SAFETY: the display owns this surface and the runtime outlives its frame listener.
-        let (width, height) =
-            match unsafe { prepare_frame(&mut bar.surface, display, listener, data, now) } {
-                FramePrep::Skip => return,
-                FramePrep::RendererLost => {
-                    let global = bar.output_global;
-                    self.log.error(
-                        "bar.render",
-                        "a status bar lost its renderer and was removed",
-                    );
-                    self.retire_bar_after_failure(global);
-                    return;
-                }
-                FramePrep::Ready { width, height } => (width, height),
-            };
-        let factor = bar.surface.scale.factor();
-        let layout =
-            BarLayout::sized(bar.surface.width as f32, shape).with_text_anchor(text_anchor);
+        let layout = self.bar_layout(logical_width);
         let hover = self.bars.hover_for(output_global);
         let mut labels = Vec::new();
         let composed = layout.scene(modules, hover, factor, &mut labels, colors);
+        #[cfg(test)]
+        if synthetic {
+            return;
+        }
         // Named icons go through the same cache and decode worker every other icon in the shell
         // uses, so a tray icon is not a second icon pipeline. Resolved before the render list is
         // built, because requesting a decode needs the cache mutably and drawing only needs it
@@ -2328,7 +2350,130 @@ fn control_center_argv(
 }
 
 #[cfg(test)]
+#[derive(Default)]
+pub(super) struct BarRenderProbe {
+    preparations: std::cell::Cell<usize>,
+    measurements: usize,
+    prepare: Option<fn(&mut LayerSurface, Duration) -> FramePrep>,
+    before_frame: Option<(usize, usize)>,
+}
+
+#[cfg(test)]
 mod tests {
+    use crate::platform::wayland::wl_callback;
+    fn render_test_runtime() -> ResidentRuntime {
+        let mut runtime =
+            ResidentRuntime::new_with_notification_dbus(|_| Err("synthetic test".into())).unwrap();
+        runtime.synthetic_proxies = true;
+        runtime.bars.push(Bar {
+            output_global: 7,
+            surface: LayerSurface {
+                surface: std::ptr::NonNull::<wl_surface>::dangling().as_ptr(),
+                configured: true,
+                width: 1920,
+                height: 42,
+                ..LayerSurface::default()
+            },
+        });
+        runtime
+    }
+
+    #[test]
+    fn skipped_bar_frames_do_not_prepare_modules() {
+        let mut counts = Vec::new();
+        for case in [
+            "clean",
+            "unconfigured",
+            "zero-width",
+            "zero-height",
+            "blocked",
+        ] {
+            let mut runtime = render_test_runtime();
+            let surface = &mut runtime.bars.bars_mut()[0].surface;
+            if case != "clean" {
+                surface.pacing.mark_dirty();
+            }
+            match case {
+                "unconfigured" => surface.configured = false,
+                "zero-width" => surface.width = 0,
+                "zero-height" => surface.height = 0,
+                "blocked" => {
+                    surface.pacing.mark_frame_submitted();
+                    surface.frame = std::ptr::NonNull::<wl_callback>::dangling().as_ptr();
+                    // Explicit future timestamp keeps this bounded workload non-starved.
+                    surface.frame_submitted_at = Some(Duration::MAX);
+                }
+                _ => {}
+            }
+            for _ in 0..64 {
+                runtime.render_bar(0);
+            }
+            let prepared = runtime.bar_render_probe.preparations.get();
+            let measured = runtime.bar_render_probe.measurements;
+            eprintln!("{case}: attempts=64 preparations={prepared} measurement_passes={measured}");
+            counts.push((case, prepared, measured));
+            assert_eq!(
+                runtime.bars.bars()[0].surface.pacing.is_dirty(),
+                case != "clean"
+            );
+        }
+        assert!(
+            counts
+                .iter()
+                .all(|(_, prepared, measured)| (*prepared, *measured) == (0, 0)),
+            "{counts:?}"
+        );
+    }
+
+    #[test]
+    fn eligible_bar_prepares_frame_before_module_measurement() {
+        for starved in [false, true] {
+            let mut runtime = render_test_runtime();
+            let surface = &mut runtime.bars.bars_mut()[0].surface;
+            surface.pacing.mark_dirty();
+            if starved {
+                surface.pacing.mark_frame_submitted();
+                surface.frame = std::ptr::NonNull::<wl_callback>::dangling().as_ptr();
+                surface.frame_submitted_at = Some(Duration::ZERO);
+                runtime.started = Instant::now() - Duration::from_secs(1);
+            }
+            runtime.bar_render_probe.prepare = Some(|surface, now| {
+                assert!(
+                    surface.can_render(),
+                    "stale recovery must precede preparation"
+                );
+                assert!(surface.frame.is_null());
+                surface.pacing.mark_frame_submitted();
+                surface.frame_submitted_at = Some(now);
+                FramePrep::Ready {
+                    width: 1920,
+                    height: 42,
+                }
+            });
+            runtime.render_bar(0);
+            assert_eq!(runtime.bar_render_probe.before_frame, Some((0, 0)));
+            assert_eq!(runtime.bar_render_probe.preparations.get(), 1);
+            assert_eq!(runtime.bar_render_probe.measurements, 3);
+            // The synthetic seam stops before GPU submission; only a successful draw clears dirt.
+            assert!(runtime.bars.bars()[0].surface.pacing.is_dirty());
+        }
+    }
+
+    #[test]
+    fn bar_renderer_failure_retires_output_without_module_preparation() {
+        let mut runtime = render_test_runtime();
+        runtime.bars.bars_mut()[0].surface.pacing.mark_dirty();
+        runtime.bar_render_probe.prepare = Some(|surface, _| {
+            assert!(surface.can_render());
+            FramePrep::RendererLost
+        });
+        runtime.render_bar(0);
+        assert!(runtime.bars.bars().is_empty());
+        assert!(runtime.bar_retries.contains_key(&7));
+        assert_eq!(runtime.bar_render_probe.preparations.get(), 0);
+        assert_eq!(runtime.bar_render_probe.measurements, 0);
+    }
+
     /// The bar tells the control center where it ends, and the panel is parsed back out of it.
     ///
     /// Held against the parser rather than against a string, because the two are the contract:

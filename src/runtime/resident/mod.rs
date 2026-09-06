@@ -1034,6 +1034,8 @@ struct ResidentRuntime {
     #[cfg(test)]
     synthetic_proxies: bool,
     #[cfg(test)]
+    bar_render_probe: bar::BarRenderProbe,
+    #[cfg(test)]
     bar_buffer_scale_requests: Vec<(*mut wl_surface, i32)>,
 }
 
@@ -1368,6 +1370,8 @@ impl ResidentRuntime {
             },
             #[cfg(test)]
             synthetic_proxies: false,
+            #[cfg(test)]
+            bar_render_probe: bar::BarRenderProbe::default(),
             #[cfg(test)]
             bar_buffer_scale_requests: Vec::new(),
         })
@@ -8589,7 +8593,6 @@ mod tests {
         // The workspaces this bar's own output has, carried in like any other content.
         let arranged = runtime.bar_modules(vec![crate::features::bar::model::Workspace {
             id: 1,
-            name: "1".into(),
             output: "DP-1".into(),
             focused: true,
             growth: 1.0,

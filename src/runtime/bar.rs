@@ -321,7 +321,7 @@ impl Bars {
         let active = parse_active_workspaces(monitors);
         let next: Vec<_> = parse_workspaces(workspaces)
             .into_iter()
-            .map(|(id, name, output, windows)| Workspace {
+            .map(|(id, _name, output, windows)| Workspace {
                 focused: active
                     .iter()
                     .any(|(monitor, active_id)| *monitor == output && *active_id == id),
@@ -330,7 +330,6 @@ impl Bars {
                 // only place that knows when focus last moved.
                 growth: 0.0,
                 id,
-                name,
                 output,
                 windows,
                 urgent: false,
@@ -700,6 +699,83 @@ mod tests {
         {"id": 2, "name": "two", "monitor": "DP-1"}]"#;
     const MONITORS: &str = r#"[{"name": "DP-1", "activeWorkspace": {"id": 2}},
         {"name": "HDMI-A-1", "activeWorkspace": {"id": 5}}]"#;
+
+    #[test]
+    fn workspace_rename_does_not_change_visual_state() {
+        use crate::features::bar::layout::{BarColors, BarLayout, BarModules};
+        use crate::features::bar::model::ModuleContent;
+        use crate::theme::Theme;
+
+        let mut bars = Bars::default();
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
+        let before = bars.workspaces_for("DP-1", Duration::ZERO);
+        let renamed = WORKSPACES.replace("\"two\"", "\"web\"");
+
+        assert!(!bars.adopt_workspaces(&renamed, MONITORS, Some("DP-1"), Duration::ZERO));
+        assert_eq!(bars.workspaces_for("DP-1", Duration::ZERO), before);
+        let held = [ModuleContent::workspaces(
+            bars.workspaces_for("DP-1", Duration::ZERO),
+        )];
+        let modules = BarModules {
+            left: &held,
+            ..Default::default()
+        };
+        let mut labels = Vec::new();
+        let scene = BarLayout::new(1920.0).scene(
+            modules,
+            None,
+            1.0,
+            &mut labels,
+            BarColors::resolve(&Theme::DEFAULT.palette, false),
+        );
+        assert_eq!(
+            scene
+                .text
+                .iter()
+                .map(|text| text.content)
+                .collect::<Vec<_>>(),
+            ["1", "2"]
+        );
+    }
+
+    #[test]
+    fn workspace_adoption_preserves_validation_and_visible_changes() {
+        for invalid in [
+            r#"[{"id":1,"monitor":"DP-1"}]"#,
+            r#"[{"id":0,"name":"web","monitor":"DP-1"}]"#,
+            r#"[{"id":-1,"name":"special","monitor":"DP-1"}]"#,
+        ] {
+            let mut bars = Bars::default();
+            assert!(!bars.adopt_workspaces(invalid, MONITORS, Some("DP-1"), Duration::ZERO));
+        }
+        for (snapshot, monitors, focused) in [
+            (
+                WORKSPACES.replace("\"id\": 1", "\"id\": 3"),
+                MONITORS,
+                Some("DP-1"),
+            ),
+            (
+                WORKSPACES.replacen("DP-1", "HDMI-A-1", 1),
+                MONITORS,
+                Some("DP-1"),
+            ),
+            (
+                WORKSPACES.replace("\"id\": 1", "\"windows\": 2, \"id\": 1"),
+                MONITORS,
+                Some("DP-1"),
+            ),
+            (
+                WORKSPACES.into(),
+                r#"[{"name":"DP-1","activeWorkspace":{"id":1}}]"#,
+                Some("DP-1"),
+            ),
+            (WORKSPACES.into(), MONITORS, Some("HDMI-A-1")),
+        ] {
+            let mut bars = Bars::default();
+            bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
+            assert!(bars.adopt_workspaces(&snapshot, monitors, focused, Duration::ZERO));
+        }
+    }
 
     #[test]
     fn each_bar_gets_its_own_output_in_id_order() {
