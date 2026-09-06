@@ -1,7 +1,7 @@
 use super::super::cairo::{Context, ImageSurface};
 use super::IconPixels;
 use std::ffi::{c_char, c_int, c_uchar, c_void};
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -589,7 +589,11 @@ fn path_without_directory_symlinks(path: &Path) -> bool {
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
-    let metadata = fs::metadata(path)
+    let mut file = super::super::secure_dir::open_read_no_symlinks(path)
+        .map_err(|error| format!("cannot open icon {}: {error}", path.display()))?;
+    // Inspect the descriptor, not a pathname that may have been replaced since admission.
+    let metadata = file
+        .metadata()
         .map_err(|error| format!("cannot inspect icon {}: {error}", path.display()))?;
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
         return Err("icon file exceeds the file limit or is not regular".into());
@@ -600,8 +604,6 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
     bytes
         .try_reserve_exact(capacity)
         .map_err(|_| "cannot allocate icon input buffer")?;
-    let mut file = File::open(path)
-        .map_err(|error| format!("cannot open icon {}: {error}", path.display()))?;
     file.by_ref()
         .take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -1950,6 +1952,95 @@ fn linear_to_srgb(component: f64) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
+
+    struct InputDirectory(PathBuf);
+
+    impl InputDirectory {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("rhyven-icon-input-{label}-{}", std::process::id()));
+            fs::create_dir(&path).expect("isolated input directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for InputDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn bounded_input_rejects_leaf_symlink_replacement() {
+        let root = InputDirectory::new("leaf");
+        let path = root.0.join("icon");
+        let target = root.0.join("target");
+        fs::write(&path, b"admitted").unwrap();
+        fs::write(&target, b"replacement").unwrap();
+        assert!(regular_icon_file(&path));
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(read_bounded(&path).is_err());
+    }
+
+    #[test]
+    fn bounded_input_rejects_ancestor_symlink_replacement() {
+        let root = InputDirectory::new("ancestor");
+        let directory = root.0.join("icons");
+        let moved = root.0.join("moved");
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("icon");
+        fs::write(&path, b"admitted").unwrap();
+        assert!(regular_icon_file(&path));
+        fs::rename(&directory, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &directory).unwrap();
+        assert!(read_bounded(&path).is_err());
+    }
+
+    #[test]
+    fn bounded_input_reads_regular_files_and_enforces_size() {
+        let root = InputDirectory::new("regular");
+        let path = root.0.join("icon");
+        fs::write(&path, b"image bytes").unwrap();
+        assert_eq!(read_bounded(&path).unwrap(), b"image bytes");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_FILE_BYTES).unwrap();
+        assert_eq!(read_bounded(&path).unwrap().len() as u64, MAX_FILE_BYTES);
+        file.set_len(MAX_FILE_BYTES + 1).unwrap();
+        assert!(read_bounded(&path).is_err());
+        assert!(read_bounded(&root.0).is_err());
+    }
+
+    #[test]
+    fn bounded_input_fifo_replacement_opens_without_a_writer_and_is_rejected() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        unsafe extern "C" {
+            fn mkfifo(path: *const c_char, mode: std::ffi::c_uint) -> c_int;
+        }
+        let root = InputDirectory::new("fifo");
+        let path = root.0.join("icon");
+        fs::write(&path, b"admitted").unwrap();
+        assert!(regular_icon_file(&path));
+        fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is NUL-terminated and lives through this call; mode is a valid mode_t.
+        assert_eq!(unsafe { mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // Exercise the actual open even though a pathname precheck could reject this FIFO.
+            let file = super::super::super::secure_dir::open_read_no_symlinks(&path).unwrap();
+            assert!(file.metadata().unwrap().file_type().is_fifo());
+            let result = read_bounded(&path);
+            sender.send(result).unwrap();
+        });
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("opening a substituted FIFO must not wait for a writer");
+        worker.join().unwrap();
+        assert!(result.unwrap_err().contains("not regular"));
+    }
 
     /// The first bytes a real encoder wrote for a 37 by 19 image.
     const PNG_HEAD: [u8; 48] = [

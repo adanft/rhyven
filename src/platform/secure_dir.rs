@@ -11,12 +11,13 @@ use std::ffi::{CString, c_char, c_int, c_long, c_uint};
 use std::fs::{File, Metadata};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const AT_FDCWD: c_int = -100;
 
-use super::descriptor::{CLOEXEC, CREAT, DIRECTORY, EXCL, RDONLY, RDWR, WRONLY};
+use super::descriptor::{CLOEXEC, CREAT, DIRECTORY, EXCL, NONBLOCK, RDONLY, RDWR, WRONLY};
 
 const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
 const RESOLVE_NO_SYMLINKS: u64 = 0x04;
@@ -125,6 +126,20 @@ pub(crate) fn open_child(
         mode,
         RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
     )
+}
+
+/// Opens an input without following any symlink or waiting for a FIFO writer.
+/// The caller must validate the opened object's type before reading it.
+pub(super) fn open_read_no_symlinks(path: &std::path::Path) -> io::Result<File> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    openat2(
+        AT_FDCWD,
+        &path,
+        RDONLY | NONBLOCK | CLOEXEC,
+        0,
+        RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
+    )
+    .map(File::from)
 }
 
 /// Opens a child directory, creating it with mode `0700` when absent.
