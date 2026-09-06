@@ -102,15 +102,10 @@ impl SessionPump {
         // SAFETY: fds is a valid mutable pollfd array for this blocking call.
         let result = unsafe { poll(fds.as_mut_ptr(), fds.len(), -1) };
         if result < 0 {
-            // SAFETY: prepare_read succeeded above.
-            unsafe { wl_display_cancel_read(display) };
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                return Ok(PumpReady {
-                    timer: false,
-                    sources: Vec::new(),
-                });
-            }
-            return Err("unable to poll Wayland and session file descriptors".into());
+            return poll_failed(std::io::Error::last_os_error(), sources.len(), || {
+                // SAFETY: prepare_read succeeded above; this path never reads events.
+                unsafe { wl_display_cancel_read(display) };
+            });
         }
         if fds[0].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
             // SAFETY: prepare_read succeeded above.
@@ -145,9 +140,57 @@ impl SessionPump {
     }
 }
 
+/// Capture the poll error before cancellation, which may itself change errno.
+fn poll_failed(
+    error: std::io::Error,
+    source_count: usize,
+    cancel_read: impl FnOnce(),
+) -> Result<PumpReady, String> {
+    cancel_read();
+    if error.kind() == std::io::ErrorKind::Interrupted {
+        return Ok(PumpReady {
+            timer: false,
+            // Every successful turn retains the caller's source ordering, even with no readiness.
+            sources: vec![0; source_count],
+        });
+    }
+    Err("unable to poll Wayland and session file descriptors".into())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::MAX_EXTRA_SOURCES;
+    use super::*;
+
+    #[test]
+    fn interrupted_poll_cancels_read_and_preserves_booked_sources() {
+        for count in [0, 2, MAX_EXTRA_SOURCES] {
+            let mut cancellations = 0;
+            let ready = poll_failed(
+                std::io::Error::from(std::io::ErrorKind::Interrupted),
+                count,
+                || {
+                    cancellations += 1;
+                },
+            )
+            .expect("interruption is an idle turn");
+            assert_eq!(cancellations, 1);
+            assert!(!ready.timer);
+            assert_eq!(ready.sources.len(), count);
+            for index in 0..count {
+                assert_eq!(ready.sources[index], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_poll_cancels_read_before_returning_error() {
+        let mut cancellations = 0;
+        let result = poll_failed(std::io::Error::from(std::io::ErrorKind::Other), 2, || {
+            cancellations += 1;
+        });
+        assert!(result.is_err());
+        assert_eq!(cancellations, 1);
+    }
 
     #[test]
     fn extra_source_budget_includes_runtime_control() {
