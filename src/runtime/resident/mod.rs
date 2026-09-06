@@ -7370,6 +7370,15 @@ unsafe extern "C" fn layer_closed(data: *mut c_void, layer: *mut zwlr_layer_surf
             app.destroy_toast(global);
             return;
         }
+        // A background shares this listener, but its closure is local to that output too.
+        if let Some(global) = app
+            .wallpapers
+            .find_layer(layer)
+            .map(|wallpaper| wallpaper.output_global)
+        {
+            app.destroy_wallpaper(global);
+            return;
+        }
         app.presentation_disabled = true;
     }
 }
@@ -11295,6 +11304,60 @@ mod tests {
         assert!(!runtime.presentation_disabled);
         assert_presentation_torn_down(&runtime);
         assert_notification_runtime_remains_alive(&mut runtime);
+    }
+
+    #[test]
+    fn layer_closed_retires_only_its_wallpaper_and_recreates_unconfigured() {
+        let mut runtime = runtime_with_notification();
+        arm_center_surface(&mut runtime);
+        let center_layer = runtime.center.layer;
+        let mut proxies = [0_u8; 2];
+        runtime.outputs = outputs();
+        for (output, proxy) in runtime.outputs.iter_mut().zip(proxies.iter_mut()) {
+            output.proxy = (proxy as *mut u8).cast();
+        }
+        runtime.display = std::ptr::NonNull::dangling().as_ptr();
+        runtime.layer_shell = std::ptr::NonNull::dangling().as_ptr();
+        runtime.resolve_wallpapers();
+        let first = runtime.wallpapers.at_mut(0).expect("first wallpaper");
+        first.surface.configured = true;
+        let frame = std::ptr::NonNull::dangling().as_ptr();
+        first.surface.frame = frame;
+        let layer = first.surface.layer;
+        let other_layer = runtime
+            .wallpapers
+            .at_mut(1)
+            .expect("second wallpaper")
+            .surface
+            .layer;
+
+        // SAFETY: this exclusively borrowed fixture uses only synthetic proxies.
+        unsafe { layer_closed((&mut runtime as *mut ResidentRuntime).cast(), layer) };
+
+        assert!(!runtime.presentation_disabled);
+        assert!(!runtime.wallpapers.has_output(1));
+        assert!(!runtime.wallpapers.retire_frame(frame));
+        assert!(runtime.wallpapers.find_layer_ref(other_layer));
+        assert_eq!(runtime.center.layer, center_layer);
+        assert!(runtime.center.configured);
+        assert_toast_presentation_intact(&runtime);
+        assert_notification_runtime_remains_alive(&mut runtime);
+
+        // The existing resolver may create a replacement, but never reuse configured/frame state.
+        runtime.resolve_wallpapers();
+        assert_eq!(runtime.wallpapers.len(), 2);
+        let replacement = runtime
+            .wallpapers
+            .find_layer(layer)
+            .expect("replacement wallpaper");
+        assert!(!replacement.surface.configured);
+        assert!(replacement.surface.frame.is_null());
+        assert!(replacement.surface.renderer.is_none());
+        runtime.outputs.retain(|output| output.global != 1);
+        runtime.resolve_wallpapers();
+        assert!(!runtime.wallpapers.has_output(1));
+        assert!(runtime.wallpapers.find_layer_ref(other_layer));
+        runtime.display = ptr::null_mut();
     }
 
     #[test]

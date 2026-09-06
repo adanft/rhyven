@@ -691,7 +691,7 @@ impl ResidentRuntime {
         }
     }
 
-    fn destroy_wallpaper(&mut self, output_global: u32) {
+    pub(super) fn destroy_wallpaper(&mut self, output_global: u32) {
         let synthetic = self.uses_synthetic_proxies();
         if let Some(mut surface) = self.wallpapers.take_output(output_global) {
             // SAFETY: the background surface owns every proxy it destroys here.
