@@ -21,6 +21,12 @@ fn main() {
     };
 
     match command {
+        cli::Command::AuthAgent => {
+            if let Err(error) = runtime::auth_agent::run() {
+                eprintln!("rhyven: {error}");
+                std::process::exit(1);
+            }
+        }
         cli::Command::Service => {
             if let Err(error) = features::notifications::service::run() {
                 eprintln!("rhyven: {error}");

@@ -1,3 +1,4 @@
+pub(crate) mod auth_agent;
 pub(crate) mod bar;
 pub(crate) mod icon_cache;
 pub(crate) mod input_timing;

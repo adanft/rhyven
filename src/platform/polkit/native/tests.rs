@@ -1,0 +1,270 @@
+//! Native object and async-finish seams only: never register or initiate an authentication helper.
+use super::*;
+use crate::platform::wake::WakeChannel;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU8, AtomicU64},
+    mpsc,
+};
+
+unsafe extern "C" {
+    fn polkit_unix_user_new(uid: c_int) -> Ptr;
+    fn g_cancellable_new() -> Ptr;
+    fn g_cancellable_cancel(cancellable: Ptr);
+    fn g_signal_emit_by_name(instance: Ptr, signal: *const c_char, ...);
+}
+
+fn shared() -> Shared {
+    Shared {
+        wake: WakeChannel::new().unwrap(),
+        input: WakeChannel::new().unwrap(),
+        stop: AtomicBool::new(false),
+        finished: AtomicBool::new(false),
+        cancel: AtomicU64::new(0),
+        acknowledged: AtomicU64::new(0),
+        status: AtomicU8::new(Status::Starting as u8),
+    }
+}
+
+#[test]
+fn authority_notification_closes_admission_and_publishes_loss_without_registration() {
+    let shared = shared();
+    let (sender, _events) = mpsc::sync_channel(1);
+    let owner = Owner {
+        shared: &shared,
+        sender,
+        next_request: Cell::new(0),
+        busy: Cell::new(false),
+        incoming: RefCell::new(None),
+        pending_tasks: Cell::new(0),
+        closing: Cell::new(false),
+    };
+    // SAFETY: actual callback data stays alive; the unused native arguments are null.
+    unsafe {
+        authority_changed(
+            ptr::null_mut(),
+            ptr::null_mut(),
+            (&owner as *const Owner<'_>).cast_mut().cast(),
+        )
+    };
+    assert!(owner.closing.get());
+    assert_eq!(
+        Status::decode(shared.status.load(Ordering::Acquire)),
+        Status::AuthorityLost
+    );
+    assert!(owner.incoming.borrow().is_none());
+}
+
+#[derive(Default)]
+struct Results {
+    calls: Cell<usize>,
+    accepted: Cell<usize>,
+}
+unsafe extern "C" fn ready(source: Ptr, result: Ptr, data: Ptr) {
+    // SAFETY: Results is kept alive until the private context drained all tasks.
+    let results = unsafe { &*data.cast::<Results>() };
+    let mut error = ptr::null_mut();
+    // SAFETY: this callback receives precisely the source/result of our listener's GTask.
+    let succeeded = unsafe { finish(source, result, &mut error) } != 0;
+    free_error(error);
+    results.calls.set(results.calls.get() + 1);
+    results
+        .accepted
+        .set(results.accepted.get() + usize::from(succeeded));
+}
+
+#[test]
+fn native_listener_finishes_busy_and_cancelled_requests_exactly_once_without_registration() {
+    let context = GlibContext::new().unwrap();
+    context.with_thread_default(|| {
+        let shared = shared();
+        let (sender, _events) = mpsc::sync_channel(16);
+        let owner = Owner {
+            shared: &shared,
+            sender,
+            next_request: Cell::new(0),
+            busy: Cell::new(false),
+            incoming: RefCell::new(None),
+            pending_tasks: Cell::new(0),
+            closing: Cell::new(false),
+        };
+        let results = Results::default();
+        // SAFETY: only local native allocations; no session initiate, authority, or bus calls.
+        let listener = Object(unsafe { g_object_new(listener_type(), ptr::null::<c_char>()) });
+        let identity = Object(unsafe { polkit_unix_user_new(0) });
+        let cancellable = Object(unsafe { g_cancellable_new() });
+        let mut list = List {
+            data: identity.0,
+            next: ptr::null_mut(),
+            prev: ptr::null_mut(),
+        };
+        unsafe {
+            g_object_set_data(
+                listener.0,
+                OWNER_KEY.as_ptr(),
+                (&owner as *const Owner<'_>).cast_mut().cast(),
+            )
+        };
+        for _ in 0..2 {
+            unsafe {
+                initiate(
+                    listener.0,
+                    c"org.example.test".as_ptr(),
+                    c"Test".as_ptr(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    c"synthetic-cookie".as_ptr(),
+                    &mut list,
+                    cancellable.0,
+                    Some(ready),
+                    (&results as *const Results).cast_mut().cast(),
+                )
+            };
+        }
+        assert_eq!(owner.pending_tasks.get(), 2);
+        let request = owner.incoming.borrow_mut().take().unwrap();
+        assert!(request.session.is_none());
+        unsafe { g_cancellable_cancel(cancellable.0) };
+        request.task.complete(Outcome::Cancelled);
+        for _ in 0..8 {
+            context.iterate();
+        }
+        assert_eq!(owner.pending_tasks.get(), 0);
+        assert_eq!(results.calls.get(), 2);
+        assert_eq!(results.accepted.get(), 0);
+        for _ in 0..8 {
+            context.iterate();
+        }
+        assert_eq!(results.calls.get(), 2);
+        unsafe { g_object_set_data(listener.0, OWNER_KEY.as_ptr(), ptr::null_mut()) };
+    });
+}
+
+#[test]
+fn real_native_signals_keep_terminal_state_when_event_queue_is_full() {
+    let shared = shared();
+    let (sender, events) = mpsc::sync_channel(1);
+    let id = SessionId {
+        request: RequestId(1),
+        generation: 1,
+    };
+    let mut signals = Box::new(Signals {
+        id,
+        sender,
+        shared: &shared,
+        count: Rc::new(Cell::new(0)),
+        next_prompt: Cell::new(0),
+        prompt: Cell::new(None),
+        completed: Cell::new(None),
+        invalid: Cell::new(false),
+    });
+    // SAFETY: create a session only; never invoke initiate, so it cannot start a helper.
+    let identity = Object(unsafe { polkit_unix_user_new(0) });
+    let object =
+        Object(unsafe { polkit_agent_session_new(identity.0, c"synthetic-cookie".as_ptr()) });
+    connect_session(object.0, &mut signals);
+    let original = std::ffi::CString::new("Actual prompt").unwrap();
+    unsafe {
+        g_signal_emit_by_name(object.0, c"request".as_ptr(), original.as_ptr(), 1 as c_int);
+        g_signal_emit_by_name(object.0, c"show-info".as_ptr(), c"Queue is full".as_ptr());
+        g_signal_emit_by_name(object.0, c"completed".as_ptr(), 0 as c_int);
+    }
+    drop(original);
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        Event::Prompt { echo: true, text, .. } if text.as_str() == "Actual prompt"
+    ));
+    assert!(signals.invalid.get());
+    assert_eq!(signals.completed.get(), Some(false));
+    drop(object); // Native object is always destroyed before its callback storage.
+}
+
+#[test]
+fn native_string_admission_refuses_invalid_utf8_and_oversize() {
+    assert_eq!(unsafe { bounded(c"abcd".as_ptr(), 3, str::to_owned) }, None);
+    assert_eq!(
+        unsafe { bounded(c"abcd".as_ptr(), 4, str::to_owned) }.as_deref(),
+        Some("abcd")
+    );
+    let invalid = [0xff_u8, 0];
+    assert_eq!(
+        unsafe { bounded(invalid.as_ptr().cast(), 4, str::to_owned) },
+        None
+    );
+    assert_eq!(unsafe { bounded(ptr::null(), 0, str::to_owned) }, None);
+    assert_eq!(
+        unsafe { bounded(c"".as_ptr(), 0, str::to_owned) }.as_deref(),
+        Some("")
+    );
+    let owned = {
+        let original = std::ffi::CString::new("owned notice").unwrap();
+        // SAFETY: original remains live throughout the closure.
+        unsafe { bounded(original.as_ptr(), TEXT_LIMIT, Text::new) }
+            .flatten()
+            .unwrap()
+    };
+    assert_eq!(owned.as_str(), "owned notice");
+}
+
+#[test]
+fn installed_headers_prove_listener_offsets_and_function_signatures() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let flags = Command::new("pkg-config")
+        .args(["--cflags", "polkit-agent-1"])
+        .output()
+        .unwrap();
+    assert!(flags.status.success());
+    let base = query(unsafe { g_object_get_type() });
+    let listener = query(unsafe { polkit_agent_listener_get_type() });
+    let source = format!(
+        r#"
+#define POLKIT_AGENT_I_KNOW_API_IS_SUBJECT_TO_CHANGE
+#include <polkitagent/polkitagent.h>
+#include <stddef.h>
+_Static_assert(sizeof(GTypeQuery) == {}, "GTypeQuery size");
+_Static_assert(sizeof(GList) == {}, "GList size");
+_Static_assert(sizeof(PolkitAgentListenerClass) == {}, "listener class size");
+_Static_assert(sizeof(PolkitAgentListener) == {}, "listener instance size");
+_Static_assert(offsetof(PolkitAgentListenerClass, initiate_authentication) == {}, "initiate offset");
+_Static_assert(offsetof(PolkitAgentListenerClass, initiate_authentication_finish) == {}, "finish offset");
+typedef void (*Initiate)(PolkitAgentListener*, const gchar*, const gchar*, const gchar*, PolkitDetails*, const gchar*, GList*, GCancellable*, GAsyncReadyCallback, gpointer);
+_Static_assert(_Generic(((PolkitAgentListenerClass*)0)->initiate_authentication, Initiate: 1, default: 0), "initiate signature");
+typedef gpointer (*Register)(PolkitAgentListener*, PolkitAgentRegisterFlags, PolkitSubject*, const gchar*, GCancellable*, GError**);
+_Static_assert(_Generic(&polkit_agent_listener_register, Register: 1, default: 0), "register signature");
+typedef void (*Respond)(PolkitAgentSession*, const gchar*);
+_Static_assert(_Generic(&polkit_agent_session_response, Respond: 1, default: 0), "response signature");
+typedef GTask *(*TaskNew)(gpointer, GCancellable*, GAsyncReadyCallback, gpointer);
+_Static_assert(_Generic(&g_task_new, TaskNew: 1, default: 0), "task signature");
+"#,
+        size_of::<TypeQuery>(),
+        size_of::<List>(),
+        listener.class_size,
+        listener.instance_size,
+        base.class_size,
+        base.class_size as usize + size_of::<Option<Initiate>>()
+    );
+    // Syntax-only compilation writes no executable and cannot contact any authority.
+    let mut child = Command::new("cc")
+        .args(["-std=c11", "-Werror", "-fsyntax-only", "-x", "c", "-"])
+        .args(
+            std::str::from_utf8(&flags.stdout)
+                .unwrap()
+                .split_whitespace(),
+        )
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(source.as_bytes())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}

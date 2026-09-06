@@ -1,0 +1,1285 @@
+//! Independent long-lived authentication client. No overlay control slot or resident state.
+#[cfg(test)]
+mod fake_conversation;
+mod wayland;
+
+use super::{
+    layer_surface::{FramePrep, LayerSurface, prepare_frame},
+    overlay::pump::{PumpSource, SessionPump},
+    surface_scale::SurfaceScale,
+};
+use crate::features::authentication::{
+    Conversation, Identity, Phase, PromptId, Request, layout::Layout,
+};
+use crate::platform::{
+    polkit::{Agent, Command, Event, Response, Status},
+    preferences,
+    timer::POLLIN,
+    wayland::*,
+    xkb::{KeyAction, KeyRepeat, Keyboard},
+};
+use crate::render::{RenderScene, Renderer};
+use crate::shared::ui::{
+    CornerRadii, FontStack, Rect, RoundedRect, Text, TextAlignment, TextConstraint, TextOverflow,
+    TextStyle,
+};
+use crate::theme::Theme;
+use std::{
+    ffi::c_void,
+    ptr,
+    time::{Duration, Instant},
+};
+
+const STARTUP_LIMIT: Duration = Duration::from_secs(5);
+const SHUTDOWN_LIMIT: Duration = Duration::from_millis(500);
+
+/// Presentation and initial focus are independent obligations, not an entry timeout.
+#[derive(Default)]
+enum RequestTiming {
+    #[default]
+    Idle,
+    Opening {
+        presentation: Option<Instant>,
+        focus: Option<Instant>,
+    },
+    Cancelling(Instant),
+}
+impl RequestTiming {
+    fn open(now: Instant) -> Self {
+        Self::Opening {
+            presentation: Some(now + STARTUP_LIMIT),
+            focus: Some(now + STARTUP_LIMIT),
+        }
+    }
+    fn presented(&mut self) {
+        if let Self::Opening { presentation, .. } = self {
+            *presentation = None;
+        }
+    }
+    fn focused(&mut self) {
+        if let Self::Opening { focus, .. } = self {
+            *focus = None;
+        }
+    }
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Idle => None,
+            Self::Opening {
+                presentation,
+                focus,
+            } => presentation.iter().chain(focus).copied().min(),
+            Self::Cancelling(deadline) => Some(*deadline),
+        }
+    }
+}
+
+fn usable_surface_size(surface: &LayerSurface) -> bool {
+    surface.physical_size().is_some_and(|(width, height)| {
+        (1..=16384).contains(&width)
+            && (1..=16384).contains(&height)
+            && i64::from(width) * i64::from(height) <= 64 * 1024 * 1024
+    })
+}
+
+/// One-shot process containment, not a render timer. No State or native pointer is captured.
+struct ExitDeadline(std::sync::mpsc::SyncSender<()>);
+impl ExitDeadline {
+    fn start(limit: Duration) -> Self {
+        let (stop, stopped) = std::sync::mpsc::sync_channel(1);
+        if std::thread::Builder::new()
+            .name("rhyven-auth-deadline".into())
+            .spawn(move || {
+                if matches!(
+                    stopped.recv_timeout(limit),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    crate::platform::polkit::lifecycle_timeout_exit();
+                }
+            })
+            .is_err()
+        {
+            crate::platform::polkit::lifecycle_timeout_exit();
+        }
+        Self(stop)
+    }
+}
+impl Drop for ExitDeadline {
+    fn drop(&mut self) {
+        let _ = self.0.try_send(());
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Identity,
+    Response,
+    Cancel,
+    Continue,
+}
+
+struct Dialog {
+    model: Conversation,
+    response: Option<(PromptId, Response)>,
+    focus: Focus,
+    scroll: usize,
+    focused_once: bool,
+    focused: bool,
+}
+impl Dialog {
+    fn new(request: Request, uid: u32) -> Self {
+        Self {
+            model: Conversation::new(request, Identity(uid)),
+            response: None,
+            focus: Focus::Response,
+            scroll: 0,
+            focused_once: false,
+            focused: false,
+        }
+    }
+    fn lose_focus(&mut self) -> bool {
+        let cancel = self.focused_once && self.focused;
+        self.focused = false;
+        if cancel {
+            self.response = None;
+        }
+        cancel
+    }
+    fn tab(&mut self, backwards: bool) {
+        let order = if self.model.request().identities().len() > 1 {
+            &[
+                Focus::Identity,
+                Focus::Response,
+                Focus::Cancel,
+                Focus::Continue,
+            ][..]
+        } else {
+            &[Focus::Response, Focus::Cancel, Focus::Continue][..]
+        };
+        let index = order
+            .iter()
+            .position(|focus| *focus == self.focus)
+            .unwrap_or(0);
+        self.focus = order[(index + if backwards { order.len() - 1 } else { 1 }) % order.len()];
+    }
+}
+
+struct Output {
+    name: u32,
+    raw: *mut wl_output,
+    scale: i32,
+}
+struct State {
+    display: *mut wl_display,
+    registry: *mut wl_registry,
+    compositor: *mut wl_compositor,
+    compositor_name: Option<u32>,
+    shell: *mut zwlr_layer_shell_v1,
+    shell_name: Option<u32>,
+    shell_version: u32,
+    seat: *mut wl_seat,
+    seat_name: Option<u32>,
+    keyboard: *mut wl_keyboard,
+    pointer: *mut wl_pointer,
+    cursor_manager: *mut wp_cursor_shape_manager_v1,
+    cursor_name: Option<u32>,
+    cursor_device: *mut wp_cursor_shape_device_v1,
+    xkb: Option<Keyboard>,
+    repeat_info: Option<KeyRepeat>,
+    repeat: Option<(u32, Instant)>,
+    outputs: Vec<Output>,
+    selected_output: u32,
+    surface: LayerSurface,
+    pointer_position: Option<(i32, i32)>,
+    sync: *mut wl_callback,
+    sync_done: bool,
+    failure: Option<&'static str>,
+    local_teardown: bool,
+    agent: Option<Agent>,
+    dialog: Option<Dialog>,
+    theme: Theme,
+    timing: RequestTiming,
+    uid: u32,
+}
+
+/// Sanitize only this command's child environment, without a bypass marker or global mutation.
+pub(crate) fn run() -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os("POLKIT_DEBUG").is_some() || std::env::var_os("G_DBUS_DEBUG").is_some() {
+        let executable =
+            std::env::current_exe().map_err(|_| "cannot locate auth-agent executable")?;
+        let mut child = clean_command(&executable);
+        let _error = child.exec();
+        return Err("cannot restart auth-agent with a safe diagnostics environment".into());
+    }
+    let startup_deadline = ExitDeadline::start(Duration::from_secs(15));
+    let mut state = Box::new(State::new(
+        preferences::current_theme(),
+        crate::platform::polkit::current_uid(),
+    ));
+    let result = state.run_session(startup_deadline);
+    let shutdown_deadline = ExitDeadline::start(Duration::from_secs(2));
+    if result.is_err() {
+        state.local_teardown = true;
+    }
+    state.cancel();
+    state.close_surface();
+    let cleaned = state
+        .agent
+        .as_ref()
+        .is_none_or(|agent| agent.shutdown(SHUTDOWN_LIMIT));
+    drop(state);
+    drop(shutdown_deadline);
+    if !cleaned {
+        Err("authentication backend cleanup timed out; exiting this process".into())
+    } else {
+        result
+    }
+}
+
+fn clean_command(executable: &std::path::Path) -> std::process::Command {
+    let mut command = std::process::Command::new(executable);
+    command.arg("auth-agent");
+    crate::platform::polkit::sanitize_command(&mut command);
+    command
+}
+
+impl State {
+    fn new(theme: Theme, uid: u32) -> Self {
+        Self {
+            display: ptr::null_mut(),
+            registry: ptr::null_mut(),
+            compositor: ptr::null_mut(),
+            compositor_name: None,
+            shell: ptr::null_mut(),
+            shell_name: None,
+            shell_version: 0,
+            seat: ptr::null_mut(),
+            seat_name: None,
+            keyboard: ptr::null_mut(),
+            pointer: ptr::null_mut(),
+            cursor_manager: ptr::null_mut(),
+            cursor_name: None,
+            cursor_device: ptr::null_mut(),
+            xkb: None,
+            repeat_info: None,
+            repeat: None,
+            outputs: Vec::new(),
+            selected_output: 0,
+            surface: LayerSurface::default(),
+            pointer_position: None,
+            sync: ptr::null_mut(),
+            sync_done: false,
+            failure: None,
+            local_teardown: false,
+            agent: None,
+            dialog: None,
+            theme,
+            timing: RequestTiming::Idle,
+            uid,
+        }
+    }
+    fn data(&mut self) -> *mut c_void {
+        (self as *mut Self).cast()
+    }
+    fn run_session(&mut self, startup_deadline: ExitDeadline) -> Result<(), String> {
+        let pump = SessionPump::new()?;
+        let deadline = Instant::now() + STARTUP_LIMIT;
+        // SAFETY: this thread exclusively owns display/proxies; self is boxed for listener lifetime.
+        unsafe {
+            self.display = wl_display_connect(ptr::null());
+            if self.display.is_null() {
+                return Err("auth-agent cannot connect to Wayland".into());
+            }
+            self.registry = display_get_registry(self.display);
+            if self.registry.is_null() {
+                return Err("cannot allocate authentication registry".into());
+            }
+            add_listener(self.registry.cast(), &wayland::REGISTRY, self.data())?;
+        }
+        for _ in 0..2 {
+            self.sync_done = false;
+            unsafe {
+                self.sync = display_sync(self.display);
+                if self.sync.is_null() {
+                    return Err("cannot allocate authentication startup barrier".into());
+                }
+                add_listener(self.sync.cast(), &wayland::SYNC, self.data())?;
+            }
+            loop {
+                if self.sync_done {
+                    break;
+                }
+                self.check()?;
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or("auth-agent Wayland startup timed out")?;
+                pump.arm_after(remaining)?;
+                unsafe {
+                    pump.wait(self.display, &[])?;
+                }
+            }
+        }
+        self.check()?;
+        if self.compositor.is_null() || self.shell.is_null() {
+            return Err("auth-agent requires wl_compositor v3 and zwlr_layer_shell_v1".into());
+        }
+        if self.keyboard.is_null() || self.outputs.is_empty() {
+            return Err("auth-agent requires an output and keyboard seat".into());
+        }
+        // Probe EGL before native registration, without creating or mapping an idle surface.
+        drop(unsafe { Renderer::new(self.display, ptr::null_mut()) }?);
+        self.agent = Some(Agent::start().map_err(str::to_owned)?);
+        let deadline = Instant::now() + STARTUP_LIMIT;
+        loop {
+            self.check()?;
+            let agent = self
+                .agent
+                .as_ref()
+                .ok_or("authentication backend missing")?;
+            match agent.status() {
+                Status::Ready => break,
+                Status::Starting => {},
+                Status::AuthorityLost => return Err("authentication authority was lost during registration".into()),
+                _ => return Err("authentication agent registration failed; another agent may already own the session".into()),
+            }
+            pump.arm_after(
+                deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or("authentication agent registration timed out")?,
+            )?;
+            let fd = agent.fd();
+            unsafe {
+                pump.wait(self.display, &[PumpSource { fd, events: POLLIN }])?;
+            }
+            if let Some(agent) = &self.agent {
+                agent.drain_wake();
+            }
+        }
+        drop(startup_deadline);
+        loop {
+            self.check()?;
+            let status = self.agent.as_ref().map(Agent::status);
+            if status != Some(Status::Ready) {
+                return Err(match status {
+                    Some(Status::AuthorityLost) => {
+                        "authentication authority lost; start a fresh auth-agent"
+                    }
+                    Some(Status::Overloaded) => "authentication event budget exceeded",
+                    _ => "authentication backend stopped",
+                }
+                .into());
+            }
+            self.backend_events()?;
+            self.check()?;
+            let now = Instant::now();
+            self.advance_timing(now)?;
+            if let Some((key, due)) = self.repeat
+                && now >= due
+            {
+                let repeatable = self.press(key);
+                self.repeat = self.repeat_info.filter(|_| repeatable).map(|info| {
+                    (
+                        key,
+                        now + Duration::from_secs_f64(
+                            1.0 / f64::from(info.rate_per_second.clamp(1, 120)),
+                        ),
+                    )
+                });
+            }
+            self.draw()?;
+            if let Some(deadline) = self
+                .timing
+                .deadline()
+                .into_iter()
+                .chain(self.repeat.map(|(_, due)| due))
+                .min()
+            {
+                pump.arm_after(deadline.saturating_duration_since(Instant::now()))?;
+            } else {
+                pump.disarm();
+            }
+            let agent = self
+                .agent
+                .as_ref()
+                .ok_or("authentication backend missing")?;
+            unsafe {
+                pump.wait(
+                    self.display,
+                    &[PumpSource {
+                        fd: agent.fd(),
+                        events: POLLIN,
+                    }],
+                )?;
+            }
+            if let Some(agent) = &self.agent {
+                agent.drain_wake();
+            }
+        }
+    }
+    fn check(&self) -> Result<(), String> {
+        self.failure.map_or(Ok(()), |error| Err(error.into()))
+    }
+    fn fail(&mut self, error: &'static str) {
+        self.failure.get_or_insert(error);
+        self.cancel();
+    }
+    fn cancel(&mut self) {
+        self.cancel_at(Instant::now());
+    }
+    fn cancel_at(&mut self, now: Instant) {
+        self.repeat = None;
+        if let Some(dialog) = &mut self.dialog {
+            if let Some((_, response)) = &mut dialog.response {
+                response.clear();
+            }
+            dialog.response = None;
+            dialog.focused = false;
+            if let Some(id) = dialog.model.cancel() {
+                self.timing = RequestTiming::Cancelling(now + STARTUP_LIMIT);
+                if let Some(agent) = &self.agent {
+                    agent.cancel(id);
+                }
+            }
+            self.surface.pacing.mark_dirty();
+        }
+        if let Some(xkb) = &mut self.xkb {
+            xkb.reset_composition();
+        }
+    }
+    fn advance_timing(&mut self, now: Instant) -> Result<(), String> {
+        match self.timing {
+            RequestTiming::Opening {
+                presentation: Some(deadline),
+                ..
+            } if now >= deadline => {
+                return Err("authentication presentation deadline expired".into());
+            }
+            RequestTiming::Opening {
+                focus: Some(deadline),
+                ..
+            } if now >= deadline => self.cancel_at(now),
+            RequestTiming::Cancelling(deadline) if now >= deadline => {
+                return Err("authentication cancellation deadline expired".into());
+            }
+            _ => {}
+        }
+        if matches!(self.timing, RequestTiming::Cancelling(_)) {
+            self.close_surface();
+        }
+        Ok(())
+    }
+    fn enter_focus(&mut self, now: Instant) {
+        if self.advance_timing(now).is_err() {
+            self.fail("authentication readiness deadline expired");
+            return;
+        }
+        if let Some(dialog) = &mut self.dialog
+            && !matches!(dialog.model.phase(), Phase::Cancelling | Phase::Finished(_))
+        {
+            dialog.focused = true;
+            dialog.focused_once = true;
+            self.timing.focused();
+        }
+    }
+    fn backend_events(&mut self) -> Result<(), String> {
+        self.backend_events_with(Self::open_surface)
+    }
+    /// Only surface allocation varies; admission, commands and terminal cleanup stay here.
+    fn backend_events_with(
+        &mut self,
+        mut open_surface: impl FnMut(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if let Some((id, outcome)) = self.agent.as_ref().and_then(Agent::terminal) {
+            if let Some(dialog) = &mut self.dialog
+                && !dialog.model.finish(id, outcome)
+            {
+                return Err("stale authentication terminal result".into());
+            }
+            self.repeat = None;
+            self.dialog = None;
+            self.timing = RequestTiming::Idle;
+            if let Some(xkb) = &mut self.xkb {
+                xkb.reset_composition();
+            }
+            self.close_surface();
+            if let Some(agent) = &self.agent {
+                while agent.event().is_some() {}
+                agent.acknowledge(id);
+            }
+            return Ok(());
+        }
+        for _ in 0..16 {
+            let Some(event) = self.agent.as_ref().and_then(Agent::event) else {
+                break;
+            };
+            match event {
+                Event::Request(request) => {
+                    if self.dialog.is_some() {
+                        return Err("overlapping authentication request".into());
+                    }
+                    let dialog = Dialog::new(request, self.uid);
+                    let command = Command::Select {
+                        session: dialog.model.session(),
+                        identity: dialog.model.selected(),
+                    };
+                    self.dialog = Some(dialog);
+                    open_surface(self)?;
+                    if self
+                        .agent
+                        .as_ref()
+                        .is_none_or(|agent| agent.command(command).is_err())
+                    {
+                        self.cancel();
+                    }
+                }
+                Event::Prompt { id, text, echo } => {
+                    if let Some(dialog) = &mut self.dialog
+                        && dialog.model.prompt(id, text, echo)
+                    {
+                        self.repeat = None;
+                        dialog.response = Some((
+                            id,
+                            Response::new(echo)
+                                .ok_or("cannot protect authentication input memory")?,
+                        ));
+                        dialog.focus = Focus::Response;
+                        dialog.scroll = usize::MAX;
+                        if let Some(xkb) = &mut self.xkb {
+                            xkb.reset_composition();
+                        }
+                    }
+                }
+                Event::Notice {
+                    session,
+                    error,
+                    text,
+                } => {
+                    if let Some(dialog) = &mut self.dialog {
+                        dialog.model.inform(session, error, text);
+                    }
+                }
+            }
+            self.surface.pacing.mark_dirty();
+        }
+        Ok(())
+    }
+    fn open_surface(&mut self) -> Result<(), String> {
+        let output = self
+            .outputs
+            .iter()
+            .min_by_key(|output| output.name)
+            .ok_or("no authentication output")?;
+        self.selected_output = output.name;
+        let (raw, scale) = (output.raw, output.scale);
+        self.surface.scale = SurfaceScale::Integer(scale);
+        // SAFETY: globals are live, and this new surface has no role or attached buffer yet.
+        unsafe {
+            self.surface.surface = compositor_create_surface(self.compositor);
+            if self.surface.surface.is_null() {
+                return Err("cannot create authentication surface".into());
+            }
+            add_listener(self.surface.surface.cast(), &wayland::SURFACE, self.data())?;
+            self.surface.layer = layer_shell_get_surface(
+                self.shell,
+                self.surface.surface,
+                raw,
+                LAYER_OVERLAY,
+                self.shell_version,
+            );
+            if self.surface.surface.is_null() || self.surface.layer.is_null() {
+                return Err("cannot create authentication surface".into());
+            }
+            add_listener(self.surface.layer.cast(), &wayland::LAYER, self.data())?;
+            layer_set_size(self.surface.layer, 0, 0);
+            layer_set_anchor(
+                self.surface.layer,
+                ANCHOR_TOP | ANCHOR_BOTTOM | ANCHOR_LEFT | ANCHOR_RIGHT,
+            );
+            layer_set_exclusive_zone(self.surface.layer, -1);
+            layer_set_keyboard_interactivity(self.surface.layer, KEYBOARD_EXCLUSIVE);
+            surface_set_buffer_scale(self.surface.surface, scale);
+            // Default input region covers the entire backdrop, including transparent pixels.
+            surface_commit(self.surface.surface);
+        }
+        self.timing = RequestTiming::open(Instant::now());
+        Ok(())
+    }
+    fn close_surface(&mut self) {
+        self.pointer_position = None;
+        // SAFETY: destroy rendering resources before their Wayland surface. After global or
+        // connection loss send no destructor requests; disconnect will remove server resources.
+        unsafe {
+            if self.local_teardown {
+                self.surface.renderer.take();
+                proxy_destroy(self.surface.frame.cast());
+                proxy_destroy(self.surface.layer.cast());
+                proxy_destroy(self.surface.surface.cast());
+                self.surface = LayerSurface::default();
+            } else {
+                self.surface.destroy(false);
+            }
+        }
+    }
+    fn action(&mut self, action: KeyAction) {
+        self.repeat = None;
+        if let Some(xkb) = &mut self.xkb {
+            xkb.reset_composition();
+        }
+        if action == KeyAction::Dismiss {
+            self.cancel();
+            return;
+        }
+        let Some(mut dialog) = self.dialog.take() else {
+            return;
+        };
+        match action {
+            KeyAction::Tab => dialog.tab(false),
+            KeyAction::Backtab => dialog.tab(true),
+            KeyAction::Up | KeyAction::Down if dialog.focus == Focus::Identity => {
+                let choices = dialog.model.request().identities();
+                let index = choices
+                    .iter()
+                    .position(|id| *id == dialog.model.selected())
+                    .unwrap_or(0);
+                let next = if action == KeyAction::Up {
+                    (index + choices.len() - 1) % choices.len()
+                } else {
+                    (index + 1) % choices.len()
+                };
+                let identity = choices[next];
+                let mut proposed = dialog.model.clone();
+                if let Some(session) = proposed.select(identity)
+                    && self.agent.as_ref().is_some_and(|agent| {
+                        agent.command(Command::Select { session, identity }).is_ok()
+                    })
+                {
+                    dialog.model = proposed;
+                    dialog.response = None;
+                    if let Some(xkb) = &mut self.xkb {
+                        xkb.reset_composition();
+                    }
+                }
+            }
+            KeyAction::Up => dialog.scroll = dialog.scroll.saturating_sub(1),
+            KeyAction::Down => dialog.scroll = dialog.scroll.saturating_add(1).min(12288),
+            KeyAction::Backspace { .. } if dialog.focus == Focus::Response => {
+                if let Some((_, response)) = &mut dialog.response {
+                    response.backspace();
+                }
+            }
+            KeyAction::Activate if dialog.focus == Focus::Cancel => {
+                self.dialog = Some(dialog);
+                self.cancel();
+                return;
+            }
+            KeyAction::Activate if matches!(dialog.focus, Focus::Response | Focus::Continue) => {
+                if let Some((prompt, response)) = dialog.response.take()
+                    && let Some(agent) = &self.agent
+                {
+                    match agent.command(Command::Respond { prompt, response }) {
+                        Ok(()) => {
+                            dialog.model.submitted(prompt);
+                        }
+                        Err(Command::Respond { prompt, response }) => {
+                            dialog.response = Some((prompt, response))
+                        }
+                        Err(Command::Select { .. }) => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.dialog = Some(dialog);
+        self.surface.pacing.mark_dirty();
+    }
+    fn click(&mut self, x: i32, y: i32) {
+        let Some(layout) = Layout::new(self.surface.width, self.surface.height) else {
+            return;
+        };
+        let Some(dialog) = &mut self.dialog else {
+            return;
+        };
+        let inside = |r: Rect| {
+            x as f32 >= r.x
+                && (x as f32) < r.x + r.width
+                && y as f32 >= r.y
+                && (y as f32) < r.y + r.height
+        };
+        if inside(layout.cancel) {
+            dialog.focus = Focus::Cancel;
+            self.action(KeyAction::Activate);
+        } else if inside(layout.proceed) {
+            dialog.focus = Focus::Continue;
+            self.action(KeyAction::Activate);
+        } else if inside(layout.identity) && dialog.model.request().identities().len() > 1 {
+            dialog.focus = Focus::Identity;
+            self.action(KeyAction::Down);
+        } else if inside(layout.response) {
+            dialog.focus = Focus::Response;
+        }
+        self.surface.pacing.mark_dirty();
+    }
+    fn press(&mut self, key: u32) -> bool {
+        if self.failure.is_some()
+            || !self.surface.configured
+            || self.surface.renderer.is_none()
+            || !self.dialog.as_ref().is_some_and(|dialog| dialog.focused)
+        {
+            return false;
+        }
+        let Some(mut xkb) = self.xkb.take() else {
+            return false;
+        };
+        let mut inserted = false;
+        let action = xkb.private_input(key, |text| inserted = self.insert_text(text));
+        self.xkb = Some(xkb);
+        if let Some(action) = action {
+            self.action(action);
+        }
+        self.surface.pacing.mark_dirty();
+        inserted
+            || matches!(
+                action,
+                Some(KeyAction::Backspace { .. } | KeyAction::Up | KeyAction::Down)
+            )
+    }
+    /// Consumes a borrowed input-library fragment without an ordinary response string.
+    fn insert_text(&mut self, text: &str) -> bool {
+        self.dialog.as_mut().is_some_and(|dialog| {
+            dialog.focus == Focus::Response
+                && dialog
+                    .response
+                    .as_mut()
+                    .is_some_and(|(_, response)| response.insert(text))
+        })
+    }
+    fn draw(&mut self) -> Result<(), String> {
+        if self.dialog.is_none() || !self.surface.can_render() {
+            return Ok(());
+        }
+        let data = self.data();
+        // SAFETY: LayerSurface owns configure/frame eligibility and all callback resources.
+        let prepared = unsafe {
+            prepare_frame(
+                &mut self.surface,
+                self.display,
+                &wayland::FRAME,
+                data,
+                Duration::ZERO,
+            )
+        };
+        let FramePrep::Ready { width, height } = prepared else {
+            return if matches!(prepared, FramePrep::RendererLost) {
+                Err("authentication renderer unavailable".into())
+            } else {
+                Ok(())
+            };
+        };
+        let layout = Layout::new(self.surface.width, self.surface.height)
+            .ok_or("authentication output is smaller than 220 by 224 logical pixels")?;
+        let dialog = self
+            .dialog
+            .as_mut()
+            .ok_or("authentication dialog missing")?;
+        let palette = self.theme.palette;
+        let scale = self.surface.scale.factor();
+        let mut shapes = vec![
+            RoundedRect::new(
+                Rect::new(
+                    0.0,
+                    0.0,
+                    self.surface.width as f32,
+                    self.surface.height as f32,
+                ),
+                CornerRadii::all(0.0),
+                palette.scrim,
+            ),
+            RoundedRect::new(layout.card, CornerRadii::all(16.0), palette.background),
+        ];
+        for (bounds, focus) in [
+            (layout.identity, Focus::Identity),
+            (layout.response, Focus::Response),
+            (layout.cancel, Focus::Cancel),
+            (layout.proceed, Focus::Continue),
+        ] {
+            shapes.push(RoundedRect::new(
+                bounds,
+                CornerRadii::all(8.0),
+                if dialog.focus == focus {
+                    palette.surface_hover
+                } else {
+                    palette.surface
+                },
+            ));
+        }
+        let shapes: Vec<_> = shapes
+            .into_iter()
+            .map(|shape| shape.scaled(scale))
+            .collect();
+        let identity = format!(
+            "Unix user {}{}",
+            dialog.model.selected().0,
+            if dialog.model.request().identities().len() > 1 {
+                "  ◀ / ▶  (Up/Down)"
+            } else {
+                ""
+            }
+        );
+        let renderer = self
+            .surface
+            .renderer
+            .as_mut()
+            .ok_or("authentication renderer missing")?;
+        let mut wrapped = |text: &str| -> Result<Vec<String>, String> {
+            let request = Text {
+                content: text,
+                baseline: (0.0, 0.0),
+                style: TextStyle::new(FontStack::UI, 14.0 * scale, palette.text),
+                constraint: Some(TextConstraint {
+                    maximum_width: layout.body.width * scale,
+                    maximum_lines: 4097,
+                    alignment: TextAlignment::Start,
+                    overflow: TextOverflow::EndEllipsis,
+                }),
+                tints: &[],
+            };
+            renderer
+                .wrapped_line_ranges(request)?
+                .into_iter()
+                .map(|range| {
+                    text.get(range)
+                        .map(str::to_owned)
+                        .ok_or("invalid authentication text range".into())
+                })
+                .collect()
+        };
+        let mut paragraphs = wrapped(dialog.model.request().message.as_str())?;
+        paragraphs.extend(wrapped(dialog.model.request().action.as_str())?);
+        match dialog.model.phase() {
+            Phase::Prompt { text, .. } => paragraphs.extend(wrapped(text.as_str())?),
+            Phase::Waiting => paragraphs.push("Waiting for authentication…".into()),
+            Phase::Submitted => paragraphs.push("Checking response…".into()),
+            Phase::Cancelling => paragraphs.push("Cancelling authentication…".into()),
+            Phase::Finished(_) => {}
+        }
+        if let Some((error, notice)) = dialog.model.notice() {
+            if error {
+                paragraphs.push("Authentication error:".into());
+            }
+            paragraphs.extend(wrapped(notice.as_str())?);
+        }
+        let visible = (layout.body.height / 18.0).floor().max(1.0) as usize;
+        dialog.scroll = dialog.scroll.min(paragraphs.len().saturating_sub(visible));
+        let mask = "•".repeat(
+            dialog
+                .response
+                .as_ref()
+                .map_or(0, |(_, response)| response.characters().min(64)),
+        );
+        let response = dialog
+            .response
+            .as_ref()
+            .map_or("", |(_, response)| response.echo_text().unwrap_or(&mask));
+        let make_text = |content, x: f32, y: f32, w: f32| Text {
+            content,
+            baseline: (x * scale, y * scale),
+            style: TextStyle::new(FontStack::UI, 14.0 * scale, palette.text),
+            constraint: Some(TextConstraint {
+                maximum_width: w * scale,
+                maximum_lines: 1,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::EndEllipsis,
+            }),
+            tints: &[],
+        };
+        let mut text = vec![
+            make_text(
+                "⛨ Authentication Required",
+                layout.card.x + 12.0,
+                layout.card.y + 28.0,
+                layout.card.width - 24.0,
+            ),
+            make_text(
+                &identity,
+                layout.identity.x + 6.0,
+                layout.identity.y + 19.0,
+                layout.identity.width - 12.0,
+            ),
+            make_text(
+                response,
+                layout.response.x + 8.0,
+                layout.response.y + 24.0,
+                layout.response.width - 16.0,
+            ),
+            make_text(
+                "Cancel",
+                layout.cancel.x + 12.0,
+                layout.cancel.y + 24.0,
+                layout.cancel.width - 24.0,
+            ),
+            make_text(
+                "Continue",
+                layout.proceed.x + 12.0,
+                layout.proceed.y + 24.0,
+                layout.proceed.width - 24.0,
+            ),
+        ];
+        for (row, line) in paragraphs
+            .iter()
+            .skip(dialog.scroll)
+            .take(visible)
+            .enumerate()
+        {
+            text.push(make_text(
+                line,
+                layout.body.x,
+                layout.body.y + 14.0 + row as f32 * 18.0,
+                layout.body.width,
+            ));
+        }
+        // SAFETY: surface is configured, one callback is pending, and all primitives are physical.
+        unsafe {
+            renderer.render_transient(
+                self.surface.surface,
+                width,
+                height,
+                RenderScene {
+                    shapes: &shapes,
+                    text: &text,
+                    icon_glyphs: &[],
+                    confined_text: &[],
+                    icons: &[],
+                    images: &[],
+                    overlays: &[],
+                    editor_clip: None,
+                    underlays: &[],
+                    clipped_text: &[],
+                    scissored_text: &[],
+                    editor_overlays: &[],
+                },
+            )
+        }?;
+        self.surface.pacing.mark_render_succeeded();
+        self.timing.presented();
+        Ok(())
+    }
+}
+impl Drop for State {
+    fn drop(&mut self) {
+        self.cancel();
+        self.close_surface();
+        // SAFETY: no callbacks dispatch during teardown; local proxies precede display disconnect.
+        unsafe {
+            proxy_destroy(self.sync.cast());
+            proxy_destroy(self.keyboard.cast());
+            proxy_destroy(self.cursor_device.cast());
+            proxy_destroy(self.pointer.cast());
+            for output in &self.outputs {
+                proxy_destroy(output.raw.cast());
+            }
+            proxy_destroy(self.seat.cast());
+            proxy_destroy(self.cursor_manager.cast());
+            proxy_destroy(self.shell.cast());
+            proxy_destroy(self.compositor.cast());
+            proxy_destroy(self.registry.cast());
+            if !self.display.is_null() {
+                wl_display_disconnect(self.display);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::authentication::{RequestId, Text as Message};
+    pub(super) fn dialog() -> Dialog {
+        Dialog::new(
+            Request::new(
+                RequestId(1),
+                Message::new("action").unwrap(),
+                Message::new("message").unwrap(),
+                vec![Identity(0)],
+            )
+            .unwrap(),
+            1000,
+        )
+    }
+    #[test]
+    fn presentation_and_initial_focus_deadlines_are_independent() {
+        let now = Instant::now();
+        for focus_first in [false, true] {
+            let mut state = State::new(Theme::DEFAULT, 1000);
+            state.dialog = Some(dialog());
+            state.timing = RequestTiming::open(now);
+            if focus_first {
+                state.enter_focus(now);
+            } else {
+                state.timing.presented();
+            }
+            assert_eq!(state.timing.deadline(), Some(now + STARTUP_LIMIT));
+            state
+                .advance_timing(now + STARTUP_LIMIT - Duration::from_nanos(1))
+                .unwrap();
+            if focus_first {
+                state.timing.presented();
+            } else {
+                state.enter_focus(now + STARTUP_LIMIT - Duration::from_nanos(1));
+            }
+            assert_eq!(state.timing.deadline(), None);
+            state.advance_timing(now + STARTUP_LIMIT * 100).unwrap();
+            assert_ne!(
+                state.dialog.as_ref().unwrap().model.phase(),
+                &Phase::Cancelling
+            );
+        }
+        let mut state = State::new(Theme::DEFAULT, 1000);
+        state.dialog = Some(dialog());
+        state.timing = RequestTiming::open(now);
+        state.enter_focus(now);
+        assert!(
+            state.advance_timing(now + STARTUP_LIMIT).is_err(),
+            "focus does not excuse a missing first frame"
+        );
+    }
+
+    #[test]
+    fn missing_initial_focus_cancels_then_waits_for_terminal_without_reopening() {
+        let now = Instant::now();
+        let fixture = crate::platform::polkit::test_agent();
+        let mut state = State::new(Theme::DEFAULT, 1000);
+        state.agent = Some(fixture.agent);
+        state.dialog = Some(dialog());
+        let prompt = PromptId {
+            session: state.dialog.as_ref().unwrap().model.session(),
+            generation: 1,
+        };
+        state.timing = RequestTiming::open(now);
+        state.timing.presented();
+        state.repeat = Some((30, now));
+        let response = Response::new(false).unwrap();
+        state.dialog.as_mut().unwrap().response = Some((prompt, response));
+        state
+            .advance_timing(now + STARTUP_LIMIT - Duration::from_nanos(1))
+            .unwrap();
+        assert!(state.dialog.as_ref().unwrap().response.is_some());
+        state.enter_focus(now + STARTUP_LIMIT);
+        assert!(state.failure.is_none());
+        assert_eq!(
+            state.dialog.as_ref().unwrap().model.phase(),
+            &Phase::Cancelling
+        );
+        assert!(state.repeat.is_none());
+        assert!(state.dialog.as_ref().unwrap().response.is_none());
+        state.enter_focus(now + STARTUP_LIMIT + Duration::from_secs(1));
+        assert!(!state.dialog.as_ref().unwrap().focused);
+        fixture
+            .events
+            .try_send(Event::Prompt {
+                id: prompt,
+                text: Message::new("late").unwrap(),
+                echo: true,
+            })
+            .ok()
+            .unwrap();
+        state.backend_events().unwrap();
+        assert!(state.dialog.as_ref().unwrap().response.is_none());
+        state
+            .advance_timing(now + STARTUP_LIMIT * 2 - Duration::from_nanos(1))
+            .unwrap();
+        assert!(state.advance_timing(now + STARTUP_LIMIT * 2).is_err());
+        fixture
+            .terminal
+            .try_send((
+                prompt.session.request,
+                crate::features::authentication::Outcome::Cancelled,
+            ))
+            .unwrap();
+        state.backend_events().unwrap();
+        assert!(state.dialog.is_none());
+        assert_eq!(state.timing.deadline(), None);
+        state.advance_timing(now + STARTUP_LIMIT * 3).unwrap();
+    }
+    #[test]
+    fn initial_unfocused_state_is_not_a_focus_loss_and_real_leave_clears_input() {
+        let mut d = dialog();
+        assert!(!d.lose_focus());
+        d.focused = true;
+        d.focused_once = true;
+        assert!(d.lose_focus());
+        assert!(!d.lose_focus());
+    }
+    #[test]
+    fn single_identity_is_shown_but_not_a_keyboard_picker() {
+        let mut d = dialog();
+        assert_eq!(d.model.selected(), Identity(0));
+        for _ in 0..8 {
+            d.tab(false);
+            assert!(d.focus != Focus::Identity);
+        }
+    }
+
+    #[test]
+    fn clean_reexec_has_no_bypass_marker_or_inherited_diagnostic_overrides() {
+        let command = clean_command(std::path::Path::new("/not-executed"));
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["auth-agent"]);
+        for key in ["POLKIT_DEBUG", "G_DBUS_DEBUG"] {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(name, value)| name == key && value.is_none())
+            );
+        }
+    }
+
+    #[test]
+    fn selected_output_and_required_global_removal_cancel_without_native_dispatch() {
+        for name in [1, 2, 3, 42] {
+            let mut state = State::new(Theme::DEFAULT, 1000);
+            state.compositor_name = Some(1);
+            state.shell_name = Some(2);
+            state.seat_name = Some(3);
+            state.selected_output = 42;
+            state.dialog = Some(dialog());
+            // The callback only consumes the registry name; no proxy is dereferenced or marshalled.
+            unsafe {
+                (wayland::REGISTRY.global_remove)(state.data(), ptr::null_mut(), name);
+            }
+            assert!(state.failure.is_some());
+            assert!(state.local_teardown);
+            assert_eq!(
+                state.dialog.as_ref().unwrap().model.phase(),
+                &Phase::Cancelling
+            );
+        }
+    }
+
+    #[test]
+    fn response_submission_and_terminal_use_real_channel_admission_without_native_registration() {
+        let fixture = crate::platform::polkit::test_agent();
+        let mut state = State::new(Theme::DEFAULT, 1000);
+        state.agent = Some(fixture.agent);
+        state.dialog = Some(dialog());
+        let prompt = PromptId {
+            session: state.dialog.as_ref().unwrap().model.session(),
+            generation: 1,
+        };
+        fixture
+            .events
+            .try_send(Event::Prompt {
+                id: prompt,
+                text: Message::new("Password:").unwrap(),
+                echo: false,
+            })
+            .ok()
+            .unwrap();
+        state.backend_events().unwrap();
+        state
+            .dialog
+            .as_mut()
+            .unwrap()
+            .response
+            .as_mut()
+            .unwrap()
+            .1
+            .insert("fixture");
+        // Fill the real command queue: the production action must retain input and its prompt.
+        state
+            .agent
+            .as_ref()
+            .unwrap()
+            .command(Command::Select {
+                session: prompt.session,
+                identity: Identity(0),
+            })
+            .ok()
+            .unwrap();
+        state.action(KeyAction::Activate);
+        assert!(matches!(
+            state.dialog.as_ref().unwrap().model.phase(),
+            Phase::Prompt { .. }
+        ));
+        assert!(state.dialog.as_ref().unwrap().response.is_some());
+        fixture.commands.try_recv().ok().unwrap();
+        state.action(KeyAction::Activate);
+        assert_eq!(
+            state.dialog.as_ref().unwrap().model.phase(),
+            &Phase::Submitted
+        );
+        assert!(state.dialog.as_ref().unwrap().response.is_none());
+        state.action(KeyAction::Activate);
+        assert!(
+            matches!(fixture.commands.try_recv().unwrap(),Command::Respond {prompt:id,..} if id==prompt)
+        );
+        assert!(fixture.commands.try_recv().is_err());
+        fixture
+            .events
+            .try_send(Event::Prompt {
+                id: PromptId {
+                    generation: 2,
+                    ..prompt
+                },
+                text: Message::new("late").unwrap(),
+                echo: true,
+            })
+            .ok()
+            .unwrap();
+        fixture
+            .terminal
+            .try_send((
+                prompt.session.request,
+                crate::features::authentication::Outcome::Cancelled,
+            ))
+            .unwrap();
+        state.backend_events().unwrap();
+        assert!(state.dialog.is_none());
+        assert!(state.agent.as_ref().unwrap().event().is_none());
+    }
+
+    #[test]
+    fn outside_click_is_inert_and_inside_cancel_clears_protected_input() {
+        let mut state = State::new(Theme::DEFAULT, 1000);
+        state.surface.width = 640;
+        state.surface.height = 480;
+        state.dialog = Some(dialog());
+        state.click(0, 0);
+        assert_eq!(
+            state.dialog.as_ref().unwrap().model.phase(),
+            &Phase::Waiting
+        );
+        let l = Layout::new(640, 480).unwrap();
+        state.click((l.cancel.x + 5.0) as i32, (l.cancel.y + 5.0) as i32);
+        assert_eq!(
+            state.dialog.as_ref().unwrap().model.phase(),
+            &Phase::Cancelling
+        );
+        assert!(state.dialog.as_ref().unwrap().response.is_none());
+    }
+
+    #[test]
+    fn configure_and_frame_gates_reject_early_or_duplicate_frames() {
+        let mut surface = LayerSurface {
+            surface: std::ptr::NonNull::<wl_surface>::dangling().as_ptr(),
+            width: 640,
+            height: 480,
+            ..LayerSurface::default()
+        };
+        surface.pacing.mark_dirty();
+        assert!(!surface.can_render());
+        surface.configured = true;
+        assert!(surface.can_render());
+        surface.pacing.mark_frame_submitted();
+        assert!(!surface.can_render());
+        let callback = std::ptr::NonNull::<wl_callback>::dangling().as_ptr();
+        surface.frame = callback;
+        assert!(surface.retire_frame(callback));
+        surface.pacing.mark_dirty();
+        assert!(surface.can_render());
+        surface.pacing.mark_render_succeeded();
+        assert!(
+            !surface.can_render(),
+            "a quiet dialog must not render on every callback"
+        );
+        // No native call is made with these eligibility-only placeholders.
+    }
+}

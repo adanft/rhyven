@@ -1005,7 +1005,7 @@ pub unsafe fn compositor_create_surface(compositor: *mut wl_compositor) -> *mut 
             compositor.cast(),
             0,
             &raw const wl_surface_interface,
-            1,
+            wl_proxy_get_version(compositor.cast()),
             &mut [wl_argument { o: ptr::null_mut() }],
         )
         .cast()
@@ -1353,7 +1353,7 @@ pub unsafe fn seat_get_pointer(seat: *mut wl_seat) -> *mut wl_pointer {
             seat.cast(),
             0,
             &raw const wl_pointer_interface,
-            5,
+            wl_proxy_get_version(seat.cast()),
             &mut [wl_argument { o: ptr::null_mut() }],
         )
         .cast()
@@ -1365,7 +1365,7 @@ pub unsafe fn seat_get_keyboard(seat: *mut wl_seat) -> *mut wl_keyboard {
             seat.cast(),
             1,
             &raw const wl_keyboard_interface,
-            5,
+            wl_proxy_get_version(seat.cast()),
             &mut [wl_argument { o: ptr::null_mut() }],
         )
         .cast()

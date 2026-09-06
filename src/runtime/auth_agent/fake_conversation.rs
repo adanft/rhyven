@@ -1,0 +1,299 @@
+//! Bounded synthetic conversation, not a compositor or native authentication test.
+//! Never calls run/run_session, Agent::start, draw, or any Wayland constructor.
+use super::*;
+use crate::features::authentication::{Outcome, RequestId, SessionId, Text as Message};
+use std::sync::mpsc::{Receiver, SyncSender};
+
+struct Harness {
+    state: State,
+    commands: Receiver<Command>,
+    events: SyncSender<Event>,
+    terminal: SyncSender<(RequestId, Outcome)>,
+    now: Instant,
+    pending: Option<RequestId>,
+    openings: usize,
+    turns: usize,
+}
+
+impl Harness {
+    fn new() -> Self {
+        // This constructor allocates channels/eventfds only, never a native owner thread.
+        let fixture = crate::platform::polkit::test_agent();
+        let mut state = State::new(Theme::DEFAULT, 1000);
+        state.agent = Some(fixture.agent);
+        Self {
+            state,
+            commands: fixture.commands,
+            events: fixture.events,
+            terminal: fixture.terminal,
+            now: Instant::now(),
+            pending: None,
+            openings: 0,
+            turns: 0,
+        }
+    }
+
+    fn agent(&self) -> &Agent {
+        self.state.agent.as_ref().unwrap()
+    }
+
+    fn turn(&mut self) {
+        self.turns += 1;
+        assert!(
+            self.turns <= 32,
+            "fake conversation exceeded its turn budget"
+        );
+        let now = self.now;
+        let openings = &mut self.openings;
+        self.state
+            .backend_events_with(|state| {
+                *openings += 1;
+                // Substitute allocation/configure only. Every native handle stays null; teardown
+                // follows the real null-safe path. No fake pointer ever reaches an FFI call.
+                assert!(state.display.is_null() && state.surface.surface.is_null());
+                assert!(!state.surface.configured);
+                state.surface.width = 640;
+                state.surface.height = 480;
+                state.surface.configured = true;
+                state.timing = RequestTiming::open(now);
+                Ok(())
+            })
+            .unwrap();
+        self.state.advance_timing(self.now).unwrap();
+        self.state.check().unwrap();
+        assert!(self.state.display.is_null());
+        assert!(self.state.surface.renderer.is_none());
+    }
+
+    fn offer(&mut self, id: u64) -> bool {
+        // Fake the backend's admission fence; inspect the REAL UI acknowledgement atomic.
+        // This does not claim to execute native::run's own admission branch.
+        if self
+            .pending
+            .is_some_and(|old| !self.agent().acknowledged_for_test(old))
+        {
+            return false;
+        }
+        let id = RequestId(id);
+        self.events
+            .try_send(Event::Request(
+                Request::new(
+                    id,
+                    Message::new("org.rhyven.fake-test").unwrap(),
+                    Message::new("Fake/Test authentication fixture; no privileged operation")
+                        .unwrap(),
+                    vec![Identity(1000), Identity(1001)],
+                )
+                .unwrap(),
+            ))
+            .ok()
+            .unwrap();
+        self.pending = Some(id);
+        self.turn();
+        true
+    }
+
+    fn selected(&self, generation: u64, identity: u32) -> SessionId {
+        let Command::Select {
+            session,
+            identity: selected,
+        } = self.commands.try_recv().unwrap()
+        else {
+            panic!("fake backend expected identity selection");
+        };
+        assert_eq!(session.request, self.pending.unwrap());
+        assert_eq!(session.generation, generation);
+        assert_eq!(selected, Identity(identity));
+        session
+    }
+
+    fn present_and_focus(&mut self) {
+        assert!(self.state.surface.configured);
+        // Substitute successful first-frame presentation, NOT draw/prepare_frame or GLES.
+        self.state.surface.pacing.mark_render_succeeded();
+        self.state.timing.presented();
+        self.state.enter_focus(self.now);
+        assert!(self.state.timing.deadline().is_none());
+    }
+
+    fn prompt(&mut self, session: SessionId, generation: u64, echo: bool) -> PromptId {
+        let id = PromptId {
+            session,
+            generation,
+        };
+        self.events
+            .try_send(Event::Prompt {
+                id,
+                text: Message::new("Fake/Test response:").unwrap(),
+                echo,
+            })
+            .ok()
+            .unwrap();
+        self.turn();
+        id
+    }
+
+    fn submit(&mut self, expected: PromptId, echo: bool) {
+        assert!(self.state.insert_text("fixture"));
+        let response = &self
+            .state
+            .dialog
+            .as_ref()
+            .unwrap()
+            .response
+            .as_ref()
+            .unwrap()
+            .1;
+        assert_eq!(response.echo_text(), echo.then_some("fixture"));
+        self.state.action(KeyAction::Activate);
+        assert_eq!(
+            self.state.dialog.as_ref().unwrap().model.phase(),
+            &Phase::Submitted
+        );
+        assert!(self.state.dialog.as_ref().unwrap().response.is_none());
+        let Command::Respond { prompt, response } = self.commands.try_recv().unwrap() else {
+            panic!("fake backend expected one response");
+        };
+        assert_eq!(prompt, expected);
+        assert_eq!(response.characters(), 7);
+        assert_eq!(response.echo_text(), echo.then_some("fixture"));
+        drop(response); // Actual protected mapping destruction, not a fake secret implementation.
+        self.state.action(KeyAction::Activate);
+        assert!(
+            self.commands.try_recv().is_err(),
+            "response was submitted twice"
+        );
+    }
+
+    fn complete(&mut self, outcome: Outcome) {
+        let id = self.pending.unwrap();
+        assert!(!self.agent().acknowledged_for_test(id));
+        self.terminal.try_send((id, outcome)).unwrap();
+        assert!(
+            !self.offer(id.0 + 1),
+            "terminal send alone must not release admission"
+        );
+        self.turn();
+        assert!(self.agent().acknowledged_for_test(id));
+        assert!(self.state.dialog.is_none());
+        assert!(!self.state.surface.configured);
+        assert!(self.state.repeat.is_none());
+        assert!(self.state.timing.deadline().is_none());
+        assert!(
+            self.commands.try_recv().is_err(),
+            "terminal must not retry or issue an operation"
+        );
+    }
+
+    fn finish(self, openings: usize) {
+        assert_eq!(self.openings, openings);
+        assert!(self.state.dialog.is_none());
+        assert!(self.agent().event().is_none());
+        assert!(self.agent().terminal().is_none());
+        assert!(self.commands.try_recv().is_err());
+        assert_eq!(self.agent().status(), Status::Ready);
+        // Dropping State only closes empty native handles and drops channel ownership.
+    }
+}
+
+#[test]
+fn multiprompt_identity_restart_cancel_acknowledge_and_next_request() {
+    let mut h = Harness::new();
+    assert!(h.offer(1));
+    let first = h.selected(1, 1000);
+    h.present_and_focus();
+    let hidden = h.prompt(first, 1, false);
+    h.submit(hidden, false);
+    let public = h.prompt(first, 2, true);
+    h.submit(public, true);
+
+    h.prompt(first, 3, false);
+    assert!(h.state.insert_text("fixture"));
+    h.state.dialog.as_mut().unwrap().focus = Focus::Identity;
+    h.state.action(KeyAction::Down);
+    let replacement = h.selected(2, 1001);
+    assert!(h.state.dialog.as_ref().unwrap().response.is_none());
+    h.prompt(first, 4, true); // Late prompt from the replaced identity must be inert.
+    assert!(h.state.dialog.as_ref().unwrap().response.is_none());
+    let replacement_prompt = h.prompt(replacement, 1, false);
+    assert_eq!(
+        h.state
+            .dialog
+            .as_ref()
+            .unwrap()
+            .response
+            .as_ref()
+            .unwrap()
+            .0,
+        replacement_prompt
+    );
+    assert!(h.state.insert_text("fixture"));
+    h.state.repeat = Some((30, h.now));
+    h.state.action(KeyAction::Dismiss);
+    assert!(h.agent().cancelled_for_test(RequestId(1)));
+    h.turn();
+    assert!(!h.state.surface.configured);
+    assert!(h.state.repeat.is_none());
+    assert!(h.state.dialog.as_ref().unwrap().response.is_none());
+    assert!(!h.state.insert_text("fixture"));
+    let deadline = h.state.timing.deadline();
+    h.state.action(KeyAction::Dismiss);
+    assert_eq!(h.state.timing.deadline(), deadline);
+    h.prompt(replacement, 2, true);
+    assert!(h.state.dialog.as_ref().unwrap().response.is_none());
+    // Terminal has priority over stale queued request events and discards them before ack.
+    h.events
+        .try_send(Event::Notice {
+            session: replacement,
+            error: false,
+            text: Message::new("Fake/Test late notice").unwrap(),
+        })
+        .ok()
+        .unwrap();
+    h.complete(Outcome::Cancelled);
+    assert!(h.offer(2));
+    let next = h.selected(1, 1000);
+    h.present_and_focus();
+    let prompt = h.prompt(next, 1, false);
+    h.submit(prompt, false);
+    h.complete(Outcome::Rejected);
+    h.finish(2);
+}
+
+#[test]
+fn authenticated_and_rejected_are_terminal_not_privileged_operation_results() {
+    let mut h = Harness::new();
+    for (index, outcome) in [Outcome::Authenticated, Outcome::Rejected]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(h.offer(index as u64 + 1));
+        let session = h.selected(1, 1000);
+        h.present_and_focus();
+        let prompt = h.prompt(session, 1, false);
+        h.submit(prompt, false);
+        // Both outcomes take the same production cleanup/ack path. Neither issues a command,
+        // retries a session, leaves a success surface, or executes a privileged operation.
+        h.complete(outcome);
+    }
+    h.finish(2);
+}
+
+#[test]
+fn synthetic_focus_timeout_clears_request_then_admits_following_request() {
+    let mut h = Harness::new();
+    assert!(h.offer(1));
+    let session = h.selected(1, 1000);
+    h.state.timing.presented(); // Frame but no focus: do not call present_and_focus.
+    h.prompt(session, 1, false);
+    h.now += STARTUP_LIMIT;
+    h.turn();
+    assert!(h.agent().cancelled_for_test(RequestId(1)));
+    assert!(h.state.dialog.as_ref().unwrap().response.is_none());
+    h.complete(Outcome::Cancelled);
+    assert!(h.offer(2));
+    h.selected(1, 1000);
+    h.present_and_focus();
+    h.complete(Outcome::Authenticated);
+    h.finish(2);
+}

@@ -52,7 +52,7 @@ Rhyven runs on Hyprland. Install it and the libraries Rhyven draws with:
 
 ```sh
 sudo pacman -S hyprland wayland libglvnd pango cairo libxkbcommon glib2 \
-               librsvg libpng libjpeg-turbo libwebp libwireplumber pam \
+               librsvg libpng libjpeg-turbo libwebp libwireplumber pam polkit \
                pipewire wireplumber grim slurp wl-clipboard
 ```
 
@@ -68,9 +68,15 @@ Two files: the program, and the small file the lock screen needs to check your
 password. Run the same three lines again to upgrade.
 
 `pipewire` and `wireplumber` are what the volume controls talk to, and
-`grim slurp wl-clipboard` are only used by screenshots. Anything else missing
-costs you one feature and never the whole shell — the list is in
+`grim slurp wl-clipboard` are only used by screenshots. Optional runtime services
+can degrade individual features — the list is in
 [docs/USAGE.md](docs/USAGE.md#requirements).
+
+Linked shared libraries, including `polkit-agent-1` and `polkit-gobject-1`, are
+required to load every command in the binary. `rhyven auth-agent` itself is an
+optional, separately started process; nothing starts it automatically. See the
+[authentication agent contract](docs/authentication-backend.md) for controls,
+limitations, and the remaining live-session validation boundary.
 
 ---
 

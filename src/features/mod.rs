@@ -11,6 +11,7 @@
 //! Named for the behaviour, never the technology: the pairing dialog is `pairing`, not
 //! "bluetooth" — the protocol underneath is `platform`'s concern.
 
+pub(crate) mod authentication;
 pub(crate) mod bar;
 pub(crate) mod notifications;
 pub(crate) mod pairing;

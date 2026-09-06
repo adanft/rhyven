@@ -476,7 +476,7 @@ changed is not a late answer, it is a wrong one.
 
 ### `#[link]` blocks
 
-27 of them, in 11 files. Each is a bare `#[link(name = "...")] unsafe extern
+Each is a bare `#[link(name = "...")] unsafe extern
 "C" { ... }`, one per library, grouped at the top of the module.
 
 | Library | Owner |
@@ -487,6 +487,7 @@ changed is not a late answer, it is a wrong one.
 | `cairo` | `platform/cairo.rs:29` |
 | `xkbcommon` | `platform/xkb.rs:82` |
 | `pam` | `platform/pam.rs:149` |
+| `polkit-agent-1`, `polkit-gobject-1` | `platform/polkit/ffi.rs`; [backend contract](authentication-backend.md) |
 | `c` (timerfd, poll) | `platform/timer.rs:46` |
 | `wireplumber-0.5` | `platform/wireplumber.rs:103` |
 | `png16`, `rsvg-2`, `turbojpeg`, `webp` | `platform/icon/decode.rs:66, 94, 109, 140` |

@@ -270,6 +270,85 @@ pub struct Keyboard {
 }
 
 impl Keyboard {
+    /// Delivers authentication text through a temporary borrow, never a String or repeat cache.
+    /// The consumer must reject the whole fragment if it cannot admit it.
+    pub(crate) fn private_input(
+        &mut self,
+        evdev_key: u32,
+        mut consume: impl FnMut(&str),
+    ) -> Option<KeyAction> {
+        if self.state.is_null() {
+            return None;
+        }
+        let key = evdev_key.checked_add(XKB_EVDEV_OFFSET)?;
+        // SAFETY: live state and a checked evdev-to-XKB conversion.
+        let sym = unsafe { xkb_state_key_get_one_sym(self.state, key) };
+        let action = match sym {
+            XKB_KEY_ESCAPE => Some(KeyAction::Dismiss),
+            XKB_KEY_RETURN | XKB_KEY_KP_ENTER => Some(KeyAction::Activate),
+            XKB_KEY_TAB if self.shift_active() => Some(KeyAction::Backtab),
+            XKB_KEY_TAB => Some(KeyAction::Tab),
+            XKB_KEY_ISO_LEFT_TAB => Some(KeyAction::Backtab),
+            XKB_KEY_UP => Some(KeyAction::Up),
+            XKB_KEY_DOWN => Some(KeyAction::Down),
+            XKB_KEY_BACKSPACE => Some(KeyAction::Backspace { by_word: false }),
+            _ => None,
+        };
+        if action.is_some() {
+            self.reset_composition();
+            return action;
+        }
+        // No clipboard or Control shortcuts enter the protected text path.
+        if self.control_active() {
+            self.reset_composition();
+            return None;
+        }
+        let mut buffer = PrivateText([0; COMPOSE_TEXT_LIMIT + 1]);
+        let mut composed = false;
+        if !self.compose_state.is_null() {
+            // SAFETY: this Keyboard exclusively owns its compose state.
+            unsafe { xkb_compose_state_feed(self.compose_state, sym) };
+            match unsafe { xkb_compose_state_get_status(self.compose_state) } {
+                XKB_COMPOSE_COMPOSING => return None,
+                XKB_COMPOSE_CANCELLED => {
+                    self.reset_composition();
+                    return None;
+                }
+                XKB_COMPOSE_COMPOSED => composed = true,
+                _ => {}
+            }
+        }
+        // SAFETY: the fixed writable buffer is passed with its exact capacity. XKB reports
+        // required size on overflow; only complete, valid UTF-8 is delivered below.
+        let written = unsafe {
+            if composed {
+                xkb_compose_state_get_utf8(
+                    self.compose_state,
+                    buffer.0.as_mut_ptr().cast(),
+                    buffer.0.len(),
+                )
+            } else {
+                xkb_state_key_get_utf8(
+                    self.state,
+                    key,
+                    buffer.0.as_mut_ptr().cast(),
+                    buffer.0.len(),
+                )
+            }
+        };
+        if composed {
+            self.reset_composition();
+        }
+        if let Ok(length) = usize::try_from(written)
+            && length > 0
+            && length < buffer.0.len()
+            && let Ok(text) = std::str::from_utf8(&buffer.0[..length])
+        {
+            consume(text);
+        }
+        None
+    }
+
     pub fn new() -> Result<Self, String> {
         // SAFETY: xkbcommon creates an independent context with no caller-owned pointers.
         let context = unsafe { xkb_context_new(XKB_CONTEXT_NO_FLAGS) };
@@ -617,6 +696,13 @@ impl Drop for Keyboard {
     }
 }
 
+struct PrivateText([u8; COMPOSE_TEXT_LIMIT + 1]);
+impl Drop for PrivateText {
+    fn drop(&mut self) {
+        super::secret::wipe(self.0.as_mut_ptr(), self.0.len());
+    }
+}
+
 fn compose_locale() -> CString {
     ["LC_ALL", "LC_CTYPE", "LANG"]
         .into_iter()
@@ -737,6 +823,26 @@ mod tests {
         let keyboard = Keyboard::new().expect("xkbcommon starts");
         assert_eq!(keyboard.layout_name(), None);
         assert!(!keyboard.caps_lock_active());
+    }
+
+    #[test]
+    fn authentication_input_delivers_borrowed_text_and_actions_without_string_events() {
+        let mut keyboard = keyboard_with_named_layout("Private input fixture");
+        let mut characters = Vec::new();
+        assert_eq!(
+            keyboard.private_input(24 - XKB_EVDEV_OFFSET, |text| characters
+                .extend(text.chars())),
+            None
+        );
+        assert_eq!(characters, ['q']);
+        for key in [36, 104] {
+            assert_eq!(
+                keyboard.private_input(key - XKB_EVDEV_OFFSET, |_| panic!(
+                    "Return must not be text"
+                )),
+                Some(KeyAction::Activate)
+            );
+        }
     }
 
     #[test]

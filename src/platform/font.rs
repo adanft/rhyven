@@ -464,6 +464,44 @@ impl FontRasterizer {
         })
     }
 
+    /// Actual UTF-8 byte ranges for Pango's wrapped lines, without retaining the native layout.
+    pub(crate) fn wrapped_line_ranges(
+        &mut self,
+        request: TextRunRequest<'_>,
+    ) -> Result<Vec<std::ops::Range<usize>>, String> {
+        let text = request.content;
+        let layout = self.create_layout(request)?;
+        let iter = LayoutIterOwner::new(layout.raw)?;
+        let mut ranges = Vec::new();
+        loop {
+            // SAFETY: iter and its layout remain live; Pango owns the borrowed current line.
+            let line = unsafe { pango_layout_iter_get_line_readonly(iter.raw) };
+            if line.is_null() {
+                break;
+            }
+            let start = usize::try_from(unsafe { pango_layout_line_get_start_index(line) })
+                .map_err(|_| "invalid wrapped line start")?;
+            let length = usize::try_from(unsafe { pango_layout_line_get_length(line) })
+                .map_err(|_| "invalid wrapped line length")?;
+            let end = start
+                .checked_add(length)
+                .filter(|end| *end <= text.len())
+                .ok_or("invalid wrapped line range")?;
+            if !text.is_char_boundary(start)
+                || !text.is_char_boundary(end)
+                || ranges.len() > text.len()
+            {
+                return Err("invalid wrapped line boundaries".into());
+            }
+            ranges.push(start..end);
+            // SAFETY: advancing this owned iterator neither frees the layout nor its text.
+            if unsafe { pango_layout_iter_next_line(iter.raw) } == 0 {
+                break;
+            }
+        }
+        Ok(ranges)
+    }
+
     /// How many lines the run wraps onto, never more than its own line budget.
     ///
     /// The budget is what makes this answerable: asking an unbounded layout how tall a hostile
@@ -1150,6 +1188,32 @@ const fn cairo_format(format: TextPixelFormat) -> c_int {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn authentication_wrapping_preserves_actual_pango_utf8_line_ranges() {
+        use super::*;
+        let input = "A long Unicode message: 界 é 🔒 repeated without losing its end.".repeat(12);
+        let mut fonts = FontRasterizer::new().unwrap();
+        let ranges = fonts
+            .wrapped_line_ranges(TextRunRequest {
+                content: &input,
+                font_stack: FontStack::UI,
+                pixel_size: 14,
+                maximum_width: Some(120),
+                maximum_lines: 4097,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::EndEllipsis,
+                weight: FontWeight::Medium,
+                color: Color::TRANSPARENT,
+                tints: &[],
+            })
+            .unwrap();
+        assert!(ranges.len() > 1);
+        let rebuilt: String = ranges
+            .into_iter()
+            .map(|range| input.get(range).unwrap())
+            .collect();
+        assert_eq!(rebuilt, input);
+    }
     use super::{
         FontRasterizer, PANGO_ANALYSIS_FLAG_IS_ELLIPSIS, PANGO_ANALYSIS_FLAG_NEED_HYPHEN,
         TextPixelFormat, TextRunRequest, analysis_run_is_visible, convert_argb32_rows_to_rgba,

@@ -254,6 +254,14 @@ struct TextRunTexture {
     native_color: bool,
 }
 
+fn retire_text_runs(runs: &mut HashMap<TextRunKey, TextRunTexture>, mut delete: impl FnMut(u32)) {
+    for (_, texture) in runs.drain() {
+        if texture.texture != 0 {
+            delete(texture.texture);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct IconTextureKey {
     bitmap: IconBitmapKey,
@@ -392,6 +400,25 @@ pub struct RenderScene<'a> {
 }
 
 impl Renderer {
+    /// Authentication's echo-on text must not survive in the renderer's run cache.
+    ///
+    /// # Safety
+    /// Same live-surface/thread requirements as render. On error the caller must drop this
+    /// renderer before accepting another input; the EGL context may not be current.
+    pub(crate) unsafe fn render_transient(
+        &mut self,
+        surface: *mut wl_surface,
+        width: i32,
+        height: i32,
+        scene: RenderScene<'_>,
+    ) -> Result<(), String> {
+        // SAFETY: forwarded caller contract. Successful rendering leaves our context current.
+        unsafe {
+            self.render(surface, width, height, scene)?;
+            self.clear_text_run_textures();
+        }
+        Ok(())
+    }
     /// Creates EGL state for a live Wayland display.
     ///
     /// # Safety
@@ -696,6 +723,21 @@ impl Renderer {
         )
     }
 
+    /// Measures complete wrapped-line ranges without rasterizing an oversized paragraph bitmap.
+    pub(crate) fn wrapped_line_ranges(
+        &mut self,
+        text: Text<'_>,
+    ) -> Result<Vec<Range<usize>>, String> {
+        if self.fonts.is_none() {
+            self.fonts = Some(FontRasterizer::new()?);
+        }
+        let fonts = self.fonts.as_mut().ok_or("font rasterizer unavailable")?;
+        fonts.wrapped_line_ranges(text_run_request(
+            text,
+            text.style.size.round().max(1.0) as u32,
+        )?)
+    }
+
     /// Shapes a constrained display run into visible multiline hit and range geometry.
     pub fn constrained_text_geometry(
         &mut self,
@@ -839,13 +881,10 @@ impl Renderer {
     }
 
     unsafe fn clear_text_run_textures(&mut self) {
-        for texture in self.text_runs.values() {
-            if texture.texture != 0 {
-                // SAFETY: The EGL context is current for this render call and owns these textures.
-                unsafe { glDeleteTextures(1, &texture.texture) };
-            }
-        }
-        self.text_runs.clear();
+        retire_text_runs(&mut self.text_runs, |texture| {
+            // SAFETY: the caller has made this renderer's context current.
+            unsafe { glDeleteTextures(1, &texture) };
+        });
     }
 
     unsafe fn draw_rounded_rect(
@@ -2412,6 +2451,35 @@ const fn should_evict_text_run_cache(entry_count: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn authentication_cache_retirement_removes_text_keys_and_deletes_each_texture() {
+        use super::*;
+        let text = Text {
+            content: "public echo fixture",
+            baseline: (0.0, 0.0),
+            style: TextStyle::new(FontStack::UI, 14.0, Color::TRANSPARENT),
+            constraint: None,
+            tints: &[],
+        };
+        let mut runs = HashMap::new();
+        runs.insert(
+            TextRunKey::new(text, 14).unwrap(),
+            TextRunTexture {
+                texture: 7,
+                width: 1,
+                height: 1,
+                offset_x: 0,
+                offset_y: 0,
+                native_color: false,
+            },
+        );
+        let mut deleted = Vec::new();
+        retire_text_runs(&mut runs, |texture| deleted.push(texture));
+        assert!(runs.is_empty());
+        assert_eq!(deleted, [7]);
+        retire_text_runs(&mut runs, |texture| deleted.push(texture));
+        assert_eq!(deleted, [7]);
+    }
 
     /// Anything named in both stages carries its own precision in both.
     ///

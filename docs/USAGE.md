@@ -55,10 +55,18 @@ System libraries, all reached through hand-written FFI:
 ```sh
 pkg-config --modversion wayland-client wayland-egl egl glesv2 pango pangocairo \
   cairo xkbcommon glib-2.0 gio-2.0 gobject-2.0 librsvg-2.0 libpng libturbojpeg \
-  libwebp wireplumber-0.5 pam
+  libwebp wireplumber-0.5 pam polkit-agent-1 polkit-gobject-1
 ```
 
 Fontconfig and FreeType are reached underneath Pango rather than declared.
+
+The libraries above are eagerly linked, including both polkit libraries. Missing
+DSOs prevent the binary from loading for any command; they are not feature-local
+runtime service failures. The optional `rhyven auth-agent` command runs independently
+from the resident service and existing overlays. It is not installed as an autostart
+service and does not change policy or the lock's PAM stack. See
+[Native authentication agent](authentication-backend.md) for input controls, supported
+display limits, and unverified live-authentication behavior.
 
 **Optional at runtime.** Each of these degrades exactly one feature and nothing
 else:

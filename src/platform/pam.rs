@@ -29,17 +29,14 @@
 //! hands the password to a prompt asking for something else.
 
 use super::descriptor::{CLOEXEC, set_nonblocking};
+use super::secret::wipe;
+pub(crate) use super::secret::{PASSWORD_LIMIT, Secret};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::{Duration, Instant};
-
-/// The most bytes a password may hold. Past this a keystroke is refused rather than stored, so
-/// neither pipe frame nor either copy can grow beyond what the buffers below were sized for.
-pub(crate) const PASSWORD_LIMIT: usize = 1024;
 
 /// The most bytes of a PAM message the child relays. A module that talks more than this is cut,
 /// not trusted to size a frame.
@@ -50,11 +47,6 @@ const REQUEST_HEADER: usize = 4;
 /// One reply frame: an outcome byte, a little-endian length, and at most [`MESSAGE_LIMIT`] bytes.
 const REPLY_HEADER: usize = 5;
 const REPLY_LIMIT: usize = REPLY_HEADER + MESSAGE_LIMIT;
-
-/// The page the secret lives on. The kernel maps whole pages whatever length is asked for, and
-/// nothing this shell runs on has a page smaller than this, so the mapping is one page anywhere
-/// and the limit above fits on it with room.
-const SECRET_PAGE: usize = 4096;
 
 /// Where the distribution would install this shell's own PAM service.
 const SERVICE_FILE: &str = "/etc/pam.d/rhyven";
@@ -87,13 +79,6 @@ const PAM_ERROR_MSG: c_int = 3;
 const PAM_TEXT_INFO: c_int = 4;
 
 // Kernel ABI, the same numbers `mman-common.h`, `prctl.h`, `resource.h` and `waitflags.h` give.
-const PROT_READ: c_int = 0x1;
-const PROT_WRITE: c_int = 0x2;
-const MAP_PRIVATE: c_int = 0x02;
-const MAP_ANONYMOUS: c_int = 0x20;
-const MAP_FAILED: *mut c_void = (-1_isize) as *mut c_void;
-const MADV_DONTDUMP: c_int = 16;
-const MADV_WIPEONFORK: c_int = 18;
 const PR_SET_DUMPABLE: c_int = 4;
 const RLIMIT_CORE: c_int = 4;
 const WNOHANG: c_int = 1;
@@ -182,17 +167,6 @@ unsafe extern "C" {
         length: usize,
         result: *mut *mut Passwd,
     ) -> c_int;
-    fn mmap(
-        address: *mut c_void,
-        length: usize,
-        protection: c_int,
-        flags: c_int,
-        fd: c_int,
-        offset: isize,
-    ) -> *mut c_void;
-    fn munmap(address: *mut c_void, length: usize) -> c_int;
-    fn mlock(address: *const c_void, length: usize) -> c_int;
-    fn madvise(address: *mut c_void, length: usize, advice: c_int) -> c_int;
     fn calloc(count: usize, size: usize) -> *mut c_void;
     fn free(pointer: *mut c_void);
 }
@@ -237,135 +211,6 @@ impl ServiceName {
     pub(crate) fn fell_back(self) -> bool {
         self == Self::Login
     }
-}
-
-/// One password, on one locked page, zeroed before the page goes back.
-///
-/// Not `Clone`, not `Send`, and readable only by the authenticator that frames it for the child:
-/// every copy that exists is one this module made, and this module knows where each of them is.
-/// `mlock` keeps the page out of swap, `MADV_DONTDUMP` out of a core file, and `MADV_WIPEONFORK`
-/// out of any child this process forks after the secret exists — the checker is forked before
-/// one does, which is why it is fed through a pipe and not through inheritance.
-pub(crate) struct Secret {
-    page: *mut u8,
-    len: usize,
-    locked: bool,
-}
-
-impl Secret {
-    /// A page with nothing on it, or `None` when the kernel will not map one.
-    pub(crate) fn new() -> Option<Self> {
-        // SAFETY: an anonymous private mapping takes no pointer in and returns either a fresh
-        // page this process owns or MAP_FAILED, which is checked before the page is used.
-        let page = unsafe {
-            mmap(
-                ptr::null_mut(),
-                SECRET_PAGE,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if page == MAP_FAILED || page.is_null() {
-            return None;
-        }
-        // SAFETY: `page` is a mapping of SECRET_PAGE bytes this process owns. A refused lock
-        // (EPERM under a tight RLIMIT_MEMLOCK, ENOMEM at the ceiling) leaves the page usable and
-        // is remembered; a refused advice on a kernel too old to know it changes nothing.
-        let locked = unsafe {
-            let locked = mlock(page, SECRET_PAGE) == 0;
-            let _ = madvise(page, SECRET_PAGE, MADV_DONTDUMP);
-            let _ = madvise(page, SECRET_PAGE, MADV_WIPEONFORK);
-            locked
-        };
-        Some(Self {
-            page: page.cast(),
-            len: 0,
-            locked,
-        })
-    }
-
-    /// Whether the page is pinned out of swap. Informational: a lock that could not pin still
-    /// works, and the caller may want to say so.
-    pub(crate) fn is_locked(&self) -> bool {
-        self.locked
-    }
-
-    /// Appends one character, or refuses it when it would not fit.
-    pub(crate) fn push_char(&mut self, character: char) -> bool {
-        let mut encoded = [0_u8; 4];
-        let bytes = character.encode_utf8(&mut encoded).as_bytes();
-        if self.len + bytes.len() > PASSWORD_LIMIT {
-            return false;
-        }
-        for (offset, byte) in bytes.iter().enumerate() {
-            // SAFETY: `len + offset` is below PASSWORD_LIMIT, which is below the page's length.
-            unsafe { self.page.add(self.len + offset).write_volatile(*byte) };
-        }
-        self.len += bytes.len();
-        true
-    }
-
-    /// Removes the last character, zeroing the bytes it occupied.
-    pub(crate) fn pop_char(&mut self) {
-        if self.len == 0 {
-            return;
-        }
-        let bytes = self.as_bytes();
-        let mut start = bytes.len() - 1;
-        while start > 0 && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
-            start -= 1;
-        }
-        for offset in start..self.len {
-            // SAFETY: `offset` is below `len`, which never exceeds the page.
-            unsafe { self.page.add(offset).write_volatile(0) };
-        }
-        self.len = start;
-    }
-
-    /// Zeroes everything typed so far.
-    pub(crate) fn clear(&mut self) {
-        wipe(self.page, self.len);
-        self.len = 0;
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
-    #[allow(
-        dead_code,
-        reason = "the companion `len` requires; read by the model's own tests"
-    )]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// The bytes as typed. Read by the authenticator to frame a request, and by nothing else.
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        // SAFETY: the first `len` bytes of the page were written by push_char and the page lives
-        // as long as this value does.
-        unsafe { std::slice::from_raw_parts(self.page, self.len) }
-    }
-}
-
-impl Drop for Secret {
-    fn drop(&mut self) {
-        wipe(self.page, self.len);
-        // SAFETY: `page` came from mmap with exactly SECRET_PAGE bytes and nothing refers to it
-        // after this, the slice `as_bytes` hands out being bounded by `&self`.
-        let _ = unsafe { munmap(self.page.cast(), SECRET_PAGE) };
-    }
-}
-
-/// Zeroes `len` bytes in a way the optimiser cannot decide were never read again.
-fn wipe(start: *mut u8, len: usize) {
-    for offset in 0..len {
-        // SAFETY: every caller passes a pointer and a length inside a buffer it owns.
-        unsafe { start.add(offset).write_volatile(0) };
-    }
-    compiler_fence(Ordering::SeqCst);
 }
 
 /// What the child said about one password.
@@ -1426,12 +1271,9 @@ mod tests {
         for character in "correct horse".chars() {
             secret.push_char(character);
         }
-        let typed = secret.len();
         secret.clear();
         assert!(secret.is_empty());
-        // SAFETY: the page is still mapped and `typed` bytes of it were written above.
-        let page = unsafe { std::slice::from_raw_parts(secret.page, typed) };
-        assert!(page.iter().all(|byte| *byte == 0));
+        assert!(secret.allocation_is_zeroed());
     }
 
     /// The real child, asked through a service no `/etc/pam.d` names. Linux-PAM answers an
