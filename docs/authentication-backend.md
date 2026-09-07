@@ -13,18 +13,39 @@ agent startup is not optional dynamic-loader dependency resolution.
 
 ## Interaction and display support
 
-- The panel uses the selected theme, a generic shield/title, the supplied message,
-  numeric selected Unix identity, actual prompt/echo mode, notices, and Cancel/Continue.
-  The action ID is included in the scrollable explanation, without markup or vendor icons.
-- Tab/Shift+Tab move focus. Up/Down on the identity selector cycle only offered users;
-  it is not a focus stop for a single identity. Elsewhere Up/Down and the wheel scroll
-  Pango-wrapped explanation/prompt lines. Clicking the identity cycles choices.
+- Polkit-local text is 16 logical pixels, measured and painted with the same font,
+  weight and integer scale. Shared modal typography is unchanged. The order is:
+  padlock/Authentication, an optional multi-account chooser, supplied
+  message and always-visible primary-accent action ID, information/current prompt,
+  the 42-pixel response capsule, the latest error, and trailing Cancel/Authenticate pills.
+  There is no disclosure button. The message is preserved, not rewritten into an app name.
+- Application and vendor data are absent from the current request model. Their rows
+  are omitted, without placeholders, inferred names, NSS lookups or policy enumeration.
+  A single offered account has no visible numeric row. Multiple accounts retain a
+  compact primary-accent numeric selector; Up/Down or clicking cycles offered values.
+- Tab/Shift+Tab skip absent, disabled and non-scrolling controls. Message/details,
+  information/prompt and errors scroll independently: focus an overflowing region and
+  use Up/Down, or wheel over it. A right-edge scroll indicator marks each overflow;
+  Up/Down outside a region or account chooser scrolls the message/details region.
+- Only trimmed, case-insensitive `Password` and `Password:` hidden prompts are omitted.
+  Echo-enabled, localized, OTP/PIN and other prompts remain intact beside the field.
+  Information and processing text are centered above input in the informational tone;
+  errors wrap below it in the danger tone. The backend retains only its latest notice.
+  There is no trusted expiry field, so no lockout claim or invented countdown is shown.
 - Enter submits once after queue admission. Backspace removes whole characters.
   Physical-key repeat uses one-shot deadlines, not cached credential text. Clipboard,
   paste, cut, selection export, and general TextEditor state are not used.
 - Hover is independent of keyboard focus and uses the last presented card geometry.
-  Cancel, Continue, the multi-identity selector and the editable response field provide
-  feedback. A waiting/submitted field and Continue are inert without a current response.
+  Cancel, Authenticate, the multi-identity selector and the editable response field provide
+  feedback. Authenticate submits a current response or manually retries a session that
+  failed before any response was delivered; it remains visible but inert while preparing,
+  waiting or checking.
+  Empty current responses remain submittable. Both buttons use the same `ControlColors`
+  hover pair as Wi-Fi/Bluetooth: `secondary/on_accent`. Keyboard focus uses that same
+  fill/text pair, without decorative button underlines. Disabled Authenticate stays muted.
+  Normal Cancel uses `surface_raised/text`; enabled Authenticate uses `primary/on_accent`.
+  During Checking only, Cancel ignores hover/focus highlighting: its fill stays
+  `surface_raised` and its label uses `primary`. It remains actionable throughout.
   Cursor-shape uses the existing default, pointing-hand and text (I-beam) shapes; only
   the current pointer-enter serial is retained, cleared on leave, cancellation, pointer
   loss and teardown. A new prompt clears the old hover and hit layout until presentation.
@@ -37,9 +58,51 @@ agent startup is not optional dynamic-loader dependency resolution.
   shared field viewport; long input remains ellipsized, not horizontally scrollable.
   The renderer asks the existing Pango cursor-position owner for only the tail stop;
   it does not build the launcher's full visual-navigation map for each blink.
+  Nonempty hidden masks are vertically centered by their actual constrained glyph ink,
+  including any ellipsis; horizontal start alignment is retained. Empty and echo-enabled
+  fields keep normal line metrics, and the caret keeps its clipped line-metric height.
 - Escape/Cancel clear input and remove the surface on the next event-loop turn while
-  native cancellation finishes. Terminal completion clears queued stale events before
-  acknowledgement. There is no success toast or automatic failed-session retry.
+   native cancellation finishes. Success and cancellation close normally. A failed session
+   clears protected input, stops repeat/caret timing and shows `Authentication failed`
+   together with the latest backend notice. The card and outer request remain present.
+   After failure of a session that actually received a user response, one fresh session is
+   prepared automatically for the same identity/cookie and next generation. No response is
+   replayed or submitted automatically. Only the matching actual native prompt creates a
+   fresh empty protected field, restores input focus and starts the caret. Failure text stays
+   visible until the next admitted user submission, identity change or cancellation.
+   A fresh session failing before any response cannot trigger another automatic preparation:
+   its actual backend message remains visible and Authenticate offers a controlled manual
+   retry. Cancel stays available. No prompt is fabricated and there is no success toast.
+
+### A failed attempt is not a completed outer request
+
+The public `PolkitAgentSession::completed(FALSE)` signal does not distinguish rejected
+credentials from helper spawn/read/EOF/protocol failures. The upstream implementation
+maps all of these to the same boolean (`io_watch_have_data`, `complete_session` and
+`polkit_agent_session_initiate` in
+[polkitagentsession.c](https://github.com/polkit-org/polkit/blob/master/src/polkitagent/polkitagentsession.c)).
+Consequently the agent does not claim "wrong password" or classify the cause from localized
+text. Preparation eligibility is instead a session-local fact: a protected response was
+delivered through the native response call. It is recorded after the call returns, including
+synchronous failure signals, and starts false in every new session. The UI's queue-admission
+state alone cannot grant this eligibility.
+The listener's outer callback is independent: upstream
+[polkitagentlistener.c](https://github.com/polkit-org/polkit/blob/master/src/polkitagent/polkitagentlistener.c)
+keeps the cookie/cancellable pending until `auth_cb` finishes the listener request.
+Rhyven therefore retires a failed session outside its callback, publishes a generation-bound
+`AttemptFailed`, and retains the original task, cookie, cancellable and offered identities.
+The outer task completes once on success, cancellation, authority loss or fatal closure,
+never just because a session returned false. Cancellation is checked before attempt failure
+and before starting a session, including cancellation signals emitted by session cleanup.
+
+PAM/polkit enforce account policies. Their actual notices are displayed without invented
+attempt counts, lockout expiry, countdowns or automatic loops. Rhyven's request-wide event
+budget is not reset on retry; exhaustion reports an authentication-service event limit,
+not an account lock. A genuine terminal service/resource failure retains an accurately
+disabled card until dismissal, with no retry capability after task completion. Authority
+or connection loss remains fatal and cannot restart a session.
+
+### Surface and input lifecycle
 - One full-output backdrop absorbs outside clicks without dismissal or click-through.
   Only that output is covered. Each new request creates a layer role with a null output,
   exactly as the launcher does. Hyprland selects the focused monitor at role creation;
@@ -54,9 +117,14 @@ agent startup is not optional dynamic-loader dependency resolution.
 - Required: `wl_compositor` version 3, layer-shell, a keyboard seat and an output.
   Globals bind at the supported/advertised minimum. Integer scaling supports 1–8;
   buffers are bounded to 16384 per dimension and 64 Mi pixels. Fractional scaling is
-  not implemented here. Layout requires at least 220 by 224 logical pixels; smaller
-  outputs are refused rather than hiding the controls. The panel clamps to 480 pixels.
-   Cursor-shape support is optional; without it pointer appearance is compositor-dependent,
+  not implemented here. Height is the sum of measured visible blocks, shared padding
+  and gaps only between present blocks; absent information, prompt and error text add
+  no empty bands. Width is capped at 480 logical pixels. Long content uses the available
+  whole text rows, retaining at least one line per nonempty scroll region. There is no
+  fixed 360-pixel minimum height: actual text metrics, button widths and essential visible
+  geometry determine whether the output fits. Insufficient room is refused, not hidden.
+  Notice changes are laid out afresh; hit targets follow the last presented geometry.
+  Cursor-shape support is optional; without it pointer appearance is compositor-dependent,
   while keyboard operation remains available.
 - Initial absence of keyboard focus is tolerated for five seconds from opening the
   surface. If a first frame was drawn but focus never arrived, that request is cancelled,
@@ -93,10 +161,20 @@ layer-shell focus, without Hyprland's dismiss-on-grab mechanism.
    a `String`/TextEditor. Hidden responses expose no echo text. A successful queue send
    transfers the response owner; only then call `Conversation::submitted`. A refused
    send returns ownership. Replace/wipe input on identity change, cancel, or terminal.
-6. On terminal, discard stale events/input for that request before acknowledging its
-   ID. No new request is admitted until acknowledgement. Helper authentication success
+6. On `AttemptFailed`, clear protected input without terminal acknowledgement. When the
+   native event confirms prior response delivery, enter `Preparing` and admit one existing
+   `Command::Select` for the next generation without a button press. Full queues preserve
+   that pending preparation; native command consumption wakes the UI to retry admission,
+   never a timer or spin loop. The native loop drains already queued commands with a
+   nonblocking GLib dispatch between them so coalesced eventfd wakes cannot strand a command.
+   Otherwise retain controlled manual retry. Failure text survives generation/prompt changes.
+   No prompt/response is fabricated, and no old response is attached to a fresh session.
+7. On terminal, retain only matching public notices, discard stale prompts/input and
+   finish the model. For an ended failure, defer UI acknowledgement until dismissal;
+   the native GTask has already completed and no response or identity change is accepted.
+   No new request is admitted until acknowledgement. Helper authentication success
    is **not** evidence that the privileged operation succeeded.
-7. Use a bounded `shutdown(Duration)` outside live rendering. `false` means cleanup is
+8. Use a bounded `shutdown(Duration)` outside live rendering. `false` means cleanup is
    still in progress. Drop never joins. The worker owns all callback data and native
    objects even after the caller leaves; the dedicated process must exit on a terminal
    backend failure or shutdown timeout rather than start another worker.
@@ -106,8 +184,8 @@ request has separate presentation and initial-focus obligations, both due five s
 after opening. Missing configure/first render is fatal even if focus arrived. Initial
 focus timeout after presentation cancels only the request. Cancellation has its own
 five-second terminal wait, never extended by duplicate cancellation or late enter.
-Late prompts cannot restore input while cancelling. Terminal cleanup discards queued
-events and acknowledges the request before admission resumes; only non-secret request
+Late prompts cannot restore input while cancelling or after completion. Terminal cleanup
+discards queued prompts; failed cards defer acknowledgement until dismissal. Only non-secret request
 metadata remains in the dialog during the cancellation wait. Once both first frame and
 initial focus have arrived, there is no password-entry timeout. Existing one-shot pump
 arming selects the next startup/focus/cancellation, physical-key repeat or caret deadline.
@@ -281,13 +359,16 @@ Run the non-GUI fixture directly:
 timeout 120s cargo test --quiet runtime::auth_agent::fake_conversation -- --test-threads=1
 ```
 
-The four tests in `src/runtime/auth_agent/fake_conversation.rs` cover:
+The seven tests in `src/runtime/auth_agent/fake_conversation.rs` cover:
 
 - Request event admission and initial identity selection, synthetic configure/presentation
   and focus, hidden then echo-on prompts, one-use submission, identity-generation restart,
   stale-prompt rejection, cancellation, terminal acknowledgement and the next request.
-- Both authenticated and rejected terminals clear the dialog and acknowledge the request
-  without emitting another command, retrying, or leaving a success surface. Neither result
+- Authenticated terminals close immediately; failed attempts keep the outer request
+  pending. Failure after a delivered response automatically admits one next-generation
+  session, whose real prompt alone enables fresh empty input with the error still visible.
+  Cancellation works after failure, during preparation and after response.
+  Neither path retries a completed task or leaves a success surface. Neither result
   is interpreted as privileged-operation success; the fixture performs no such operation.
 - Initial-focus timeout after synthetic presentation clears input, waits for cancellation
   completion and allows the following request after the actual acknowledgement is observed.
@@ -308,7 +389,13 @@ session initiation or PAM in this path, and no production `--demo` route. Every 
 uses nonblocking channel operations, injected time and at most 32 event turns. Tests end
 only after the expected number of openings, an empty dialog and queues, a cleared deadline,
 and a ready fake backend. The command timeout bounds the entire test process independently.
-These four tests are included by the existing `runtime::auth_agent` allowlist prefix.
+These seven tests are included by the existing `runtime::auth_agent` allowlist prefix.
+
+Local native tests exercise `advance_attempt` and `select_with` using real GTasks,
+cancellables and PolkitAgentSession objects with synthetic signals. Only the initiate
+call is substituted, so no helper starts. They verify task retention across failure,
+next-generation selection, synchronous response-completion eligibility, duplicate refusal, request-wide event budgets,
+cancellation precedence, authority loss and exactly-once outer completion.
 
 `interaction_tests.rs` adds deterministic caret deadlines/reset, frame-blocked redraw,
 presented-layout hover, pointer-enter/leave serial invalidation, absent cursor-shape,

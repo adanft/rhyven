@@ -17,6 +17,10 @@ use std::time::Duration;
 
 pub(crate) enum Event {
     Request(Request),
+    AttemptFailed {
+        session: SessionId,
+        response_submitted: bool,
+    },
     Prompt {
         id: PromptId,
         text: Text,

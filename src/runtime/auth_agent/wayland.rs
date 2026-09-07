@@ -204,9 +204,8 @@ unsafe extern "C" fn configure(
         unsafe {
             s.surface.configure(serial, w, h);
         }
-        if Layout::new(s.surface.width, s.surface.height).is_none()
-            || !usable_surface_size(&s.surface)
-        {
+        // Physical eligibility stays here; draw validates the actual measured content height.
+        if Layout::column_width(s.surface.width) <= 0.0 || !usable_surface_size(&s.surface) {
             s.fail("authentication output is too small");
         }
     }
@@ -459,11 +458,12 @@ unsafe extern "C" fn axis(data: *mut c_void, _: *mut wl_pointer, _: u32, axis: u
     let s = unsafe { state(data) };
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL && value != 0 {
         if let Some(dialog) = &mut s.dialog {
-            dialog.scroll = if value > 0 {
-                dialog.scroll.saturating_add(3).min(12288)
-            } else {
-                dialog.scroll.saturating_sub(3)
-            };
+            let control = s
+                .pointer_position
+                .and_then(|(x, y)| dialog.control_at(x, y));
+            if let Some(control @ (Focus::Body | Focus::Above | Focus::Error)) = control {
+                dialog.scroll_text(control, value > 0, 3);
+            }
         }
         s.surface.pacing.mark_dirty();
     }

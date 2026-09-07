@@ -3,6 +3,7 @@
 mod fake_conversation;
 #[cfg(test)]
 mod interaction_tests;
+mod presentation;
 mod wayland;
 
 use super::{
@@ -24,11 +25,13 @@ use crate::platform::{
 };
 use crate::render::{RenderScene, Renderer};
 use crate::shared::ui::{
-    CornerRadii, FontStack, FontWeight, Rect, RoundedRect, Text, TextAlignment, TextConstraint,
-    TextOverflow, TextStyle,
-    field::{self, Field, FieldLead},
+    CornerRadii, FontStack, Rect, RoundedRect, Text, TextAlignment, TextConstraint, TextOverflow,
+    TextStyle,
+    field::{Field, FieldLead},
     modal, pill,
 };
+#[cfg(test)]
+use crate::shared::ui::{FontWeight, field};
 use crate::theme::Theme;
 use std::{
     ffi::c_void,
@@ -120,6 +123,9 @@ struct Dialog {
     response: Option<(PromptId, Response)>,
     focus: Focus,
     scroll: usize,
+    above_scroll: usize,
+    error_scroll: usize,
+    scroll_limits: [usize; 3],
     layout: Option<Layout>,
     focused_once: bool,
     focused: bool,
@@ -137,6 +143,19 @@ fn response_text(response: Option<&Response>) -> std::borrow::Cow<'_, str> {
 }
 
 impl Dialog {
+    fn can_authenticate(&self) -> bool {
+        self.response.is_some() || self.model.phase() == &Phase::AttemptFailed
+    }
+
+    fn button_highlighted(&self, control: Focus) -> bool {
+        self.hovered == Some(control) || self.focus == control
+    }
+
+    fn identities_enabled(&self) -> bool {
+        self.model.request().identities().len() > 1
+            && !matches!(self.model.phase(), Phase::Cancelling | Phase::Finished(_))
+    }
+
     fn shapes(&self, layout: Layout, palette: &crate::theme::Palette) -> Vec<RoundedRect> {
         let mut shapes = vec![
             RoundedRect::new(
@@ -149,21 +168,21 @@ impl Dialog {
                 .rounded_rect(palette),
             pill::capsule(
                 layout.cancel,
-                if self.hovered == Some(Focus::Cancel) || self.focus == Focus::Cancel {
-                    palette.surface_hover
-                } else {
-                    palette.surface
-                },
+                presentation::cancel_colors(
+                    self.model.phase() == &Phase::Submitted,
+                    self.button_highlighted(Focus::Cancel),
+                    palette,
+                )
+                .0,
             ),
             pill::capsule(
                 layout.proceed,
-                if self.response.is_some() && self.hovered == Some(Focus::Continue) {
-                    palette.secondary
-                } else if self.response.is_some() {
-                    palette.primary
-                } else {
-                    palette.background
-                },
+                presentation::continue_colors(
+                    self.can_authenticate(),
+                    self.button_highlighted(Focus::Continue),
+                    palette,
+                )
+                .0,
             ),
         ];
         if self.hovered == Some(Focus::Response) {
@@ -179,21 +198,39 @@ impl Dialog {
                 },
             ));
         }
-        if self.focus == Focus::Continue {
-            // Underline keyboard focus without changing the primary answer's contrast pair.
+        for (index, bounds, offset) in [
+            (0, layout.body, self.scroll),
+            (1, layout.above, self.above_scroll),
+            (2, layout.error, self.error_scroll),
+        ] {
+            let limit = self.scroll_limits[index];
+            if limit > 0 {
+                let thumb = (bounds.height * 0.25).max(4.0);
+                let top =
+                    bounds.y + (bounds.height - thumb) * offset.min(limit) as f32 / limit as f32;
+                shapes.push(RoundedRect::new(
+                    Rect::new(bounds.x + bounds.width + 4.0, top, 2.0, thumb),
+                    CornerRadii::all(1.0),
+                    palette.text_muted,
+                ));
+            }
+        }
+        let focused = match self.focus {
+            Focus::Body => Some((layout.body, palette.text)),
+            Focus::Above => Some((layout.above, palette.info)),
+            Focus::Error => Some((layout.error, palette.danger)),
+            _ => None,
+        };
+        if let Some((bounds, color)) = focused {
             shapes.push(RoundedRect::new(
                 Rect::new(
-                    layout.proceed.x + 16.0,
-                    layout.proceed.y + layout.proceed.height - 5.0,
-                    (layout.proceed.width - 32.0).max(0.0),
+                    bounds.x + 16.0,
+                    bounds.y + bounds.height - 2.0,
+                    (bounds.width - 32.0).max(0.0),
                     2.0,
                 ),
                 CornerRadii::all(1.0),
-                if self.response.is_some() {
-                    palette.on_accent
-                } else {
-                    palette.text_muted
-                },
+                color,
             ));
         }
         shapes
@@ -205,6 +242,9 @@ impl Dialog {
             response: None,
             focus: Focus::Response,
             scroll: 0,
+            above_scroll: 0,
+            error_scroll: 0,
+            scroll_limits: [0; 3],
             layout: None,
             focused_once: false,
             focused: false,
@@ -212,7 +252,8 @@ impl Dialog {
         }
     }
     fn lose_focus(&mut self) -> bool {
-        let cancel = self.focused_once && self.focused;
+        let cancel =
+            self.focused_once && self.focused && !matches!(self.model.phase(), Phase::Finished(_));
         self.focused = false;
         self.hovered = None;
         if cancel {
@@ -221,33 +262,58 @@ impl Dialog {
         cancel
     }
     fn tab(&mut self, backwards: bool) {
-        let order = if self.model.request().identities().len() > 1 {
-            &[
-                Focus::Identity,
-                Focus::Response,
-                Focus::Cancel,
-                Focus::Continue,
-            ][..]
-        } else {
-            &[Focus::Response, Focus::Cancel, Focus::Continue][..]
-        };
+        let order: Vec<_> = [
+            (Focus::Identity, self.identities_enabled()),
+            (Focus::Body, self.scroll_limits[0] > 0),
+            (Focus::Above, self.scroll_limits[1] > 0),
+            (Focus::Response, self.response.is_some()),
+            (Focus::Error, self.scroll_limits[2] > 0),
+            (Focus::Cancel, true),
+            (Focus::Continue, self.can_authenticate()),
+        ]
+        .into_iter()
+        .filter_map(|(control, enabled)| enabled.then_some(control))
+        .collect();
         let index = order
             .iter()
             .position(|focus| *focus == self.focus)
-            .unwrap_or(0);
+            .unwrap_or(if backwards { 0 } else { order.len() - 1 });
         self.focus = order[(index + if backwards { order.len() - 1 } else { 1 }) % order.len()];
     }
 
     fn control_at(&self, x: i32, y: i32) -> Option<Focus> {
-        if matches!(self.model.phase(), Phase::Cancelling | Phase::Finished(_)) {
+        if matches!(self.model.phase(), Phase::Cancelling) {
             return None;
         }
-        self.layout?.control_at(
-            x,
-            y,
-            self.response.is_some(),
-            self.model.request().identities().len() > 1,
-        )
+        let layout = self.layout?;
+        if self.model.phase() == &Phase::AttemptFailed
+            && layout.proceed.contains(x as f32, y as f32)
+        {
+            return Some(Focus::Continue);
+        }
+        for (index, bounds, control) in [
+            (0, layout.body, Focus::Body),
+            (1, layout.above, Focus::Above),
+            (2, layout.error, Focus::Error),
+        ] {
+            if self.scroll_limits[index] > 0 && bounds.contains(x as f32, y as f32) {
+                return Some(control);
+            }
+        }
+        layout.control_at(x, y, self.response.is_some(), self.identities_enabled())
+    }
+
+    fn scroll_text(&mut self, control: Focus, down: bool, amount: usize) {
+        let offset = match control {
+            Focus::Above => &mut self.above_scroll,
+            Focus::Error => &mut self.error_scroll,
+            _ => &mut self.scroll,
+        };
+        *offset = if down {
+            offset.saturating_add(amount)
+        } else {
+            offset.saturating_sub(amount)
+        };
     }
 }
 
@@ -652,6 +718,17 @@ impl State {
         self.repeat = None;
         self.caret.focus_lost();
         self.clear_pointer();
+        if let Some(dialog) = &self.dialog
+            && matches!(dialog.model.phase(), Phase::Finished(_))
+        {
+            let id = dialog.model.request().id;
+            self.dialog = None;
+            self.timing = RequestTiming::Idle;
+            self.close_surface();
+            if let Some(agent) = &self.agent {
+                agent.acknowledge(id);
+            }
+        }
         if let Some(dialog) = &mut self.dialog {
             if let Some((_, response)) = &mut dialog.response {
                 response.clear();
@@ -698,7 +775,7 @@ impl State {
             return;
         }
         if let Some(dialog) = &mut self.dialog
-            && !matches!(dialog.model.phase(), Phase::Cancelling | Phase::Finished(_))
+            && !matches!(dialog.model.phase(), Phase::Cancelling)
         {
             dialog.focused = true;
             dialog.focused_once = true;
@@ -721,17 +798,59 @@ impl State {
         mut open_surface: impl FnMut(&mut Self) -> Result<(), String>,
     ) -> Result<(), String> {
         if let Some((id, outcome)) = self.agent.as_ref().and_then(Agent::terminal) {
+            let was_cancelling = self
+                .dialog
+                .as_ref()
+                .is_some_and(|dialog| matches!(dialog.model.phase(), Phase::Cancelling));
+            // The terminal slot has priority, but public notices sent before completion still
+            // belong to this result. Never replay queued prompts or admit another request here.
+            if let Some(agent) = &self.agent {
+                while let Some(event) = agent.event() {
+                    if let Event::Notice {
+                        session,
+                        error: true,
+                        text,
+                    } = event
+                        && session.request == id
+                        && !text.as_str().is_empty()
+                        && let Some(dialog) = &mut self.dialog
+                    {
+                        dialog.model.inform(session, true, text);
+                    }
+                }
+            }
             if let Some(dialog) = &mut self.dialog
                 && !dialog.model.finish(id, outcome)
             {
                 return Err("stale authentication terminal result".into());
             }
             self.repeat = None;
-            self.dialog = None;
-            self.timing = RequestTiming::Idle;
+            self.caret.focus_lost();
             if let Some(xkb) = &mut self.xkb {
                 xkb.reset_composition();
             }
+            if !was_cancelling
+                && matches!(
+                    outcome,
+                    crate::features::authentication::Outcome::Failed
+                        | crate::features::authentication::Outcome::ResourceLimit
+                )
+                && let Some(dialog) = &mut self.dialog
+            {
+                if let Some((_, response)) = &mut dialog.response {
+                    response.clear();
+                }
+                dialog.response = None;
+                dialog.focus = Focus::Cancel;
+                dialog.hovered = None;
+                dialog.layout = None;
+                dialog.above_scroll = 0;
+                dialog.error_scroll = 0;
+                self.surface.pacing.mark_dirty();
+                return Ok(());
+            }
+            self.dialog = None;
+            self.timing = RequestTiming::Idle;
             self.close_surface();
             if let Some(agent) = &self.agent {
                 while agent.event().is_some() {}
@@ -744,6 +863,31 @@ impl State {
                 break;
             };
             match event {
+                Event::AttemptFailed {
+                    session,
+                    response_submitted,
+                } => {
+                    if let Some(dialog) = &mut self.dialog
+                        && dialog.model.attempt_failed(session)
+                    {
+                        if let Some((_, response)) = &mut dialog.response {
+                            response.clear();
+                        }
+                        dialog.response = None;
+                        dialog.focus = Focus::Continue;
+                        dialog.hovered = None;
+                        dialog.layout = None;
+                        dialog.error_scroll = 0;
+                        if response_submitted {
+                            dialog.model.prepare();
+                        }
+                        self.repeat = None;
+                        self.caret.focus_lost();
+                        if let Some(xkb) = &mut self.xkb {
+                            xkb.reset_composition();
+                        }
+                    }
+                }
                 Event::Request(request) => {
                     if self.dialog.is_some() {
                         return Err("overlapping authentication request".into());
@@ -777,7 +921,7 @@ impl State {
                         dialog.hovered = None;
                         // A new question must not inherit an old actionable hit region.
                         dialog.layout = None;
-                        dialog.scroll = usize::MAX;
+                        dialog.above_scroll = usize::MAX;
                         if let Some(xkb) = &mut self.xkb {
                             xkb.reset_composition();
                         }
@@ -788,16 +932,47 @@ impl State {
                     error,
                     text,
                 } => {
-                    if let Some(dialog) = &mut self.dialog {
-                        dialog.model.inform(session, error, text);
+                    if let Some(dialog) = &mut self.dialog
+                        && dialog.model.inform(session, error, text)
+                    {
+                        dialog.above_scroll = 0;
+                        dialog.error_scroll = 0;
                     }
                 }
             }
             self.surface.pacing.mark_dirty();
             self.sync_caret(Instant::now(), true);
         }
+        self.prepare_next_prompt();
         Ok(())
     }
+
+    /// One admission attempt per event-loop wake; native command consumption wakes a full queue.
+    fn prepare_next_prompt(&mut self) {
+        let Some(dialog) = &mut self.dialog else {
+            return;
+        };
+        if dialog.model.phase() != &Phase::Preparing {
+            return;
+        }
+        let mut proposed = dialog.model.clone();
+        if let Some(session) = proposed.retry()
+            && self.agent.as_ref().is_some_and(|agent| {
+                agent.status() == Status::Ready
+                    && agent
+                        .command(Command::Select {
+                            session,
+                            identity: proposed.selected(),
+                        })
+                        .is_ok()
+            })
+        {
+            dialog.model = proposed;
+            dialog.hovered = None;
+            dialog.layout = None;
+        }
+    }
+
     fn open_surface(&mut self) -> Result<(), String> {
         self.begin_output_selection()?;
         // SAFETY: globals are live, and this new surface has no role or attached buffer yet.
@@ -897,8 +1072,8 @@ impl State {
                     }
                 }
             }
-            KeyAction::Up => dialog.scroll = dialog.scroll.saturating_sub(1),
-            KeyAction::Down => dialog.scroll = dialog.scroll.saturating_add(1),
+            KeyAction::Up => dialog.scroll_text(dialog.focus, false, 1),
+            KeyAction::Down => dialog.scroll_text(dialog.focus, true, 1),
             KeyAction::Backspace { .. } if dialog.focus == Focus::Response => {
                 if let Some((_, response)) = &mut dialog.response {
                     response.backspace();
@@ -908,6 +1083,27 @@ impl State {
                 self.dialog = Some(dialog);
                 self.cancel_at(now);
                 return;
+            }
+            KeyAction::Activate
+                if dialog.focus == Focus::Continue
+                    && dialog.model.phase() == &Phase::AttemptFailed =>
+            {
+                let mut proposed = dialog.model.clone();
+                if let Some(session) = proposed.retry()
+                    && self.agent.as_ref().is_some_and(|agent| {
+                        agent.status() == Status::Ready
+                            && agent
+                                .command(Command::Select {
+                                    session,
+                                    identity: proposed.selected(),
+                                })
+                                .is_ok()
+                    })
+                {
+                    dialog.model = proposed;
+                    dialog.hovered = None;
+                    dialog.layout = None;
+                }
             }
             KeyAction::Activate if matches!(dialog.focus, Focus::Response | Focus::Continue) => {
                 if let Some((prompt, response)) = dialog.response.take()
@@ -944,6 +1140,7 @@ impl State {
             Focus::Cancel | Focus::Continue => self.action(KeyAction::Activate),
             Focus::Identity => self.action(KeyAction::Down),
             Focus::Response => self.sync_caret(Instant::now(), true),
+            Focus::Body | Focus::Above | Focus::Error => {}
         }
         if changed {
             self.surface.pacing.mark_dirty();
@@ -1014,44 +1211,38 @@ impl State {
                 Ok(())
             };
         };
-        let initial = Layout::new(self.surface.width, self.surface.height)
-            .ok_or("authentication output is smaller than 220 by 224 logical pixels")?;
+        let column_width = Layout::column_width(self.surface.width);
+        if column_width <= 0.0 {
+            return Err("authentication output has no room for readable controls".into());
+        }
         let dialog = self
             .dialog
             .as_mut()
             .ok_or("authentication dialog missing")?;
         let palette = self.theme.palette;
         let scale = self.surface.scale.factor();
-        let identity = format!(
-            "Unix user {}{}",
-            dialog.model.selected().0,
-            if dialog.model.request().identities().len() > 1 {
-                "  (Up/Down to change)"
-            } else {
-                ""
-            }
-        );
+        let identities = dialog.model.request().identities().len() > 1;
+        let identity = if identities {
+            format!("{}  ↑↓", dialog.model.selected().0)
+        } else {
+            String::new()
+        };
         let renderer = self
             .surface
             .renderer
             .as_mut()
             .ok_or("authentication renderer missing")?;
-        let body_style = TextStyle::new(
-            FontStack::UI,
-            self.theme.metrics.typography.body * scale,
-            palette.text,
-        )
-        .with_weight(FontWeight::Regular);
+        let body_style = presentation::style(scale, palette.text);
         let metrics = renderer.line_metrics(body_style)?;
         let mut ascender = metrics.ascender / scale;
         let mut descender = -metrics.descender / scale;
-        let mut wrapped = |text: &str| -> Result<Vec<String>, String> {
+        let wrapped = |text: &str| -> Result<Vec<String>, String> {
             let request = Text {
                 content: text,
                 baseline: (0.0, 0.0),
                 style: body_style,
                 constraint: Some(TextConstraint {
-                    maximum_width: initial.body.width * scale,
+                    maximum_width: column_width * scale,
                     maximum_lines: 4097,
                     alignment: TextAlignment::Start,
                     overflow: TextOverflow::EndEllipsis,
@@ -1076,47 +1267,50 @@ impl State {
                 })
                 .collect()
         };
-        let mut paragraphs = wrapped(dialog.model.request().message.as_str())?;
-        let message_end = paragraphs.len();
-        paragraphs.extend(wrapped(dialog.model.request().action.as_str())?);
-        if let Some((error, notice)) = dialog.model.notice() {
-            if error {
-                paragraphs.push("Authentication error:".into());
-            }
-            paragraphs.extend(wrapped(notice.as_str())?);
-        }
-        let prompt_start = paragraphs.len();
-        match dialog.model.phase() {
-            Phase::Prompt { text, .. } => paragraphs.extend(wrapped(text.as_str())?),
-            Phase::Waiting => paragraphs.push("Waiting for authentication…".into()),
-            Phase::Submitted => paragraphs.push("Checking response…".into()),
-            Phase::Cancelling => paragraphs.push("Cancelling authentication…".into()),
-            Phase::Finished(_) => {}
-        }
+        let presentation::PublicLines {
+            body: paragraphs,
+            above,
+            error: errors,
+            message_end,
+            prompt_start,
+        } = presentation::public_lines(&dialog.model, wrapped)?;
         let line_height = (ascender + descender).ceil().max(18.0);
-        let button_style =
-            TextStyle::new(FontStack::UI, modal::ANSWER_TEXT_SIZE * scale, palette.text);
-        let buttons = ["Cancel", "Continue"].map(|label| {
+        let button_style = presentation::style(scale, palette.text);
+        let buttons = ["Cancel", "Authenticate"].map(|label| {
             renderer
                 .text_width(label, button_style)
                 .map(|width| modal::ANSWER_PILL.around(width / scale))
         });
         let [cancel_width, continue_width] = buttons;
-        let layout = Layout::measured(
+        let layout = Layout::content(
             self.surface.width,
             self.surface.height,
-            paragraphs.len() as f32 * line_height,
+            line_height,
             [cancel_width?, continue_width?],
+            identities,
+            [paragraphs.len(), above.len(), errors.len()],
         )
-        .ok_or("authentication layout unavailable")?;
+        .ok_or("authentication output cannot fit the measured 16px text and controls")?;
         let rows = (layout.body.height / line_height).floor().max(1.0) as usize;
-        let scrolling = paragraphs.len() > rows;
-        let visible = if scrolling && rows > 1 {
-            rows - 1
-        } else {
-            rows
-        };
-        dialog.scroll = dialog.scroll.min(paragraphs.len().saturating_sub(visible));
+        let visible = rows;
+        let above_rows = (layout.above.height / line_height).floor().max(1.0) as usize;
+        let error_rows = (layout.error.height / line_height).floor().max(1.0) as usize;
+        dialog.scroll_limits = [
+            paragraphs.len().saturating_sub(visible),
+            above.len().saturating_sub(above_rows),
+            errors.len().saturating_sub(error_rows),
+        ];
+        dialog.scroll = dialog.scroll.min(dialog.scroll_limits[0]);
+        dialog.above_scroll = dialog.above_scroll.min(dialog.scroll_limits[1]);
+        dialog.error_scroll = dialog.error_scroll.min(dialog.scroll_limits[2]);
+        if matches!(dialog.focus, Focus::Body) && dialog.scroll_limits[0] == 0
+            || matches!(dialog.focus, Focus::Above) && dialog.scroll_limits[1] == 0
+            || matches!(dialog.focus, Focus::Error) && dialog.scroll_limits[2] == 0
+            || dialog.focus == Focus::Response && dialog.response.is_none()
+            || dialog.focus == Focus::Continue && !dialog.can_authenticate()
+        {
+            dialog.focus = Focus::Cancel;
+        }
         let mut shapes = dialog.shapes(layout, &palette);
         shapes.insert(
             0,
@@ -1137,18 +1331,14 @@ impl State {
             .collect();
         let response = response_text(dialog.response.as_ref().map(|(_, response)| response));
         let response_metrics = renderer
-            .line_metrics(TextStyle::new(
-                FontStack::UI,
-                field::TEXT_SIZE * scale,
-                palette.text,
-            ))?
+            .line_metrics(presentation::style(scale, palette.text))?
             .scaled(1.0 / scale)
             .ok_or("invalid authentication field metrics")?;
         let response_viewport = layout.response_viewport(response_metrics);
         let make_text = |content, x: f32, y: f32, w: f32| Text {
             content,
             baseline: (x * scale, y * scale),
-            style: TextStyle::new(FontStack::UI, 14.0 * scale, palette.text),
+            style: presentation::style(scale, palette.text),
             constraint: Some(TextConstraint {
                 maximum_width: w * scale,
                 maximum_lines: 1,
@@ -1161,13 +1351,13 @@ impl State {
             make_text(
                 "Authentication",
                 layout.heading.x + 28.0,
-                layout.heading.text_baseline(modal::TITLE_SIZE),
+                layout.heading.y + ascender,
                 layout.heading.width - 28.0,
             ),
             make_text(
                 &identity,
                 layout.identity.x,
-                layout.identity.text_baseline(modal::SUBTITLE_SIZE),
+                layout.identity.y + ascender,
                 layout.identity.width,
             ),
             make_text(
@@ -1179,20 +1369,29 @@ impl State {
             make_text(
                 "Cancel",
                 modal::ANSWER_PILL.label_box(layout.cancel).x,
-                layout.cancel.text_baseline(modal::ANSWER_TEXT_SIZE),
+                layout.cancel.y + (layout.cancel.height - line_height) * 0.5 + ascender,
                 modal::ANSWER_PILL.label_box(layout.cancel).width,
             ),
             make_text(
-                "Continue",
+                "Authenticate",
                 modal::ANSWER_PILL.label_box(layout.proceed).x,
-                layout.proceed.text_baseline(modal::ANSWER_TEXT_SIZE),
+                layout.proceed.y + (layout.proceed.height - line_height) * 0.5 + ascender,
                 modal::ANSWER_PILL.label_box(layout.proceed).width,
             ),
         ];
-        text[0].style.size = modal::TITLE_SIZE * scale;
-        text[1].style = body_style;
-        text[1].style.size = modal::SUBTITLE_SIZE * scale;
-        text[2].style.size = field::TEXT_SIZE * scale;
+        text[1].style.color = palette.primary;
+        let hidden = dialog
+            .response
+            .as_ref()
+            .is_some_and(|(_, response)| response.echo_text().is_none());
+        let ink = if hidden && !response.is_empty() {
+            Some(renderer.constrained_ink_center(text[2])? / scale)
+        } else {
+            None
+        };
+        text[2].baseline.1 =
+            presentation::response_baseline(layout.response, response_viewport.baseline_y, ink)
+                * scale;
         let mut carets = Vec::new();
         if self.caret.caret_is_visible() {
             // Shape exactly the public display run, including its ellipsis. Hidden bytes never
@@ -1202,24 +1401,29 @@ impl State {
             carets.push(RoundedRect::new(caret, CornerRadii::all(0.0), palette.text).scaled(scale));
         }
         for run in &mut text[3..] {
-            run.style.size = modal::ANSWER_TEXT_SIZE * scale;
             if let Some(constraint) = &mut run.constraint {
                 constraint.alignment = TextAlignment::Center;
             }
         }
-        text[4].style.color = if dialog.response.is_some() {
-            palette.on_accent
-        } else {
-            palette.text_muted
-        };
+        text[4].style.color = presentation::continue_colors(
+            dialog.can_authenticate(),
+            dialog.button_highlighted(Focus::Continue),
+            &palette,
+        )
+        .1;
+        text[3].style.color = presentation::cancel_colors(
+            dialog.model.phase() == &Phase::Submitted,
+            dialog.button_highlighted(Focus::Cancel),
+            &palette,
+        )
+        .1;
         // The same padlock glyph as the lock screen and power menu, through the UI symbol fallback.
         let mut lock = make_text(
             "\u{f456}",
             layout.heading.x,
-            layout.heading.glyph_baseline(modal::TITLE_SIZE),
+            layout.heading.y + ascender,
             22.0,
         );
-        lock.style.size = modal::TITLE_SIZE * scale;
         lock.style.color = palette.primary;
         text.push(lock);
         for (row, line) in paragraphs
@@ -1235,28 +1439,37 @@ impl State {
                 layout.body.width,
             );
             run.style = body_style;
-            if row + dialog.scroll >= message_end && row + dialog.scroll < prompt_start {
-                run.style.color = palette.text_muted;
+            if row + dialog.scroll >= message_end {
+                run.style.color = palette.primary;
             }
             text.push(run);
         }
-        if scrolling {
-            // Reserve a readable hint instead of ellipsizing it inside the heading.
-            let mut hint = make_text(
-                "↑↓ Scroll",
-                layout.body.x,
-                layout.body.y + rows as f32 * line_height - descender,
-                layout.body.width,
-            );
-            hint.style = TextStyle::new(
-                FontStack::UI,
-                modal::SUBTITLE_SIZE * scale,
-                palette.text_muted,
-            );
-            if rows > 1 {
-                text.push(hint);
-            } else {
-                text[0].content = "Authentication ↑↓";
+        for (lines, offset, rows, bounds, error) in [
+            (&above, dialog.above_scroll, above_rows, layout.above, false),
+            (&errors, dialog.error_scroll, error_rows, layout.error, true),
+        ] {
+            for (row, line) in lines.iter().skip(offset).take(rows).enumerate() {
+                let mut run = make_text(
+                    line,
+                    bounds.x,
+                    bounds.y + ascender + row as f32 * line_height,
+                    bounds.width,
+                );
+                run.style.color = if error {
+                    palette.danger
+                } else if row + offset < prompt_start {
+                    palette.info
+                } else {
+                    palette.text
+                };
+                if let Some(constraint) = &mut run.constraint {
+                    constraint.alignment = if error || row + offset >= prompt_start {
+                        TextAlignment::Start
+                    } else {
+                        TextAlignment::Center
+                    };
+                }
+                text.push(run);
             }
         }
         let clip = Rect::new(
@@ -1445,7 +1658,7 @@ mod tests {
         assert!(!d.lose_focus());
     }
     #[test]
-    fn single_identity_is_shown_but_not_a_keyboard_picker() {
+    fn single_identity_is_not_a_keyboard_picker() {
         let mut d = dialog();
         assert_eq!(d.model.selected(), Identity(0));
         for _ in 0..8 {
@@ -1477,7 +1690,7 @@ mod tests {
     fn long_public_text_wraps_with_pango_and_scrolling_can_reach_every_section() {
         use crate::platform::font::{FontRasterizer, TextRunRequest};
         let mut font = FontRasterizer::new().unwrap();
-        for (width, height) in [(220, 224), (320, 240), (1920, 1080)] {
+        for (width, height) in [(320, 360), (640, 480), (1920, 1080)] {
             let initial = Layout::new(width, height).unwrap();
             let public = format!(
                 "{}END",
@@ -1486,12 +1699,12 @@ mod tests {
             let request = TextRunRequest {
                 content: &public,
                 font_stack: FontStack::UI,
-                pixel_size: 14,
+                pixel_size: presentation::TEXT_SIZE as u32,
                 maximum_width: Some(initial.body.width as i32),
                 maximum_lines: 4097,
                 alignment: TextAlignment::Start,
                 overflow: TextOverflow::EndEllipsis,
-                weight: FontWeight::Regular,
+                weight: FontWeight::Medium,
                 color: Theme::DEFAULT.palette.text,
                 tints: &[],
             };
@@ -1510,13 +1723,8 @@ mod tests {
                 .map(|span| span.bottom - span.top)
                 .fold(18.0_f32, f32::max)
                 .ceil();
-            let layout = Layout::measured(
-                width,
-                height,
-                lines.len() as f32 * line_height,
-                [74.0, 92.0],
-            )
-            .unwrap();
+            let layout =
+                Layout::with_metrics(width, height, line_height, [74.0, 92.0], true).unwrap();
             assert!(layout.body.height >= line_height);
             assert!(layout.body.y + layout.body.height <= layout.response.y);
             assert!(layout.response.y + layout.response.height <= layout.cancel.y);
@@ -1558,7 +1766,7 @@ mod tests {
         d.focus = Focus::Continue;
         assert_eq!(
             d.shapes(layout, &palette).last().unwrap().fill,
-            palette.on_accent
+            crate::shared::ui::ControlColors::resolve(&palette).hover
         );
     }
 
@@ -1575,8 +1783,9 @@ mod tests {
             .unwrap(),
             1000,
         );
-        let layout = Layout::measured(640, 480, 180.0, [80.0, 100.0]).unwrap();
+        let layout = Layout::with_metrics(640, 480, 20.0, [80.0, 100.0], true).unwrap();
         d.layout = Some(layout);
+        d.focus = Focus::Cancel;
         d.tab(true);
         assert!(d.focus == Focus::Identity);
         assert!(

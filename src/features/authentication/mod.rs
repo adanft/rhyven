@@ -82,9 +82,9 @@ impl Request {
 pub(crate) enum Outcome {
     /// The helper authenticated the selected identity; this does not prove operation success.
     Authenticated,
-    Rejected,
     Cancelled,
     Failed,
+    ResourceLimit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +96,8 @@ pub(crate) enum Phase {
         echo: bool,
     },
     Submitted,
+    AttemptFailed,
+    Preparing,
     Cancelling,
     Finished(Outcome),
 }
@@ -109,6 +111,7 @@ pub(crate) struct Conversation {
     last_prompt: u64,
     phase: Phase,
     notice: Option<(bool, Text)>,
+    failure: Option<Text>,
 }
 
 impl Conversation {
@@ -131,6 +134,7 @@ impl Conversation {
             last_prompt: 0,
             phase: Phase::Waiting,
             notice: None,
+            failure: None,
         }
     }
     pub(crate) fn request(&self) -> &Request {
@@ -149,6 +153,45 @@ impl Conversation {
         self.notice.as_ref().map(|(error, text)| (*error, text))
     }
 
+    pub(crate) fn attempt_failed(&mut self, session: SessionId) -> bool {
+        if session != self.session
+            || !matches!(
+                self.phase,
+                Phase::Waiting | Phase::Prompt { .. } | Phase::Submitted
+            )
+        {
+            return false;
+        }
+        self.phase = Phase::AttemptFailed;
+        self.failure = self
+            .notice
+            .as_ref()
+            .map(|(_, text)| text.clone())
+            .or_else(|| Text::new("Authentication failed"));
+        true
+    }
+
+    pub(crate) fn failure(&self) -> Option<&Text> {
+        self.failure.as_ref()
+    }
+
+    pub(crate) fn prepare(&mut self) {
+        if self.phase == Phase::AttemptFailed {
+            self.phase = Phase::Preparing;
+        }
+    }
+
+    /// Commit this proposed transition only after the fresh-session command is admitted.
+    pub(crate) fn retry(&mut self) -> Option<SessionId> {
+        if !matches!(self.phase, Phase::AttemptFailed | Phase::Preparing) {
+            return None;
+        }
+        self.session.generation = self.session.generation.checked_add(1)?;
+        self.last_prompt = 0;
+        self.phase = Phase::Waiting;
+        Some(self.session)
+    }
+
     /// Return the next session command. The adapter cancels and cleans the previous session first.
     pub(crate) fn select(&mut self, identity: Identity) -> Option<SessionId> {
         if !self.request.identities.contains(&identity)
@@ -161,6 +204,7 @@ impl Conversation {
         self.selected = identity;
         self.last_prompt = 0;
         self.notice = None;
+        self.failure = None;
         self.phase = Phase::Waiting;
         Some(self.session)
     }
@@ -183,6 +227,8 @@ impl Conversation {
             return false;
         }
         self.phase = Phase::Submitted;
+        self.failure = None;
+        self.notice = None;
         true
     }
 
@@ -200,6 +246,7 @@ impl Conversation {
         }
         self.phase = Phase::Cancelling;
         self.notice = None;
+        self.failure = None;
         Some(self.request.id)
     }
 
@@ -209,7 +256,23 @@ impl Conversation {
             return false;
         }
         self.phase = Phase::Finished(outcome);
-        self.notice = None;
+        self.failure = None;
+        if outcome == Outcome::ResourceLimit {
+            self.notice = Text::new(
+                "Authentication service event limit reached. This request cannot continue.",
+            )
+            .map(|text| (true, text));
+        } else if outcome == Outcome::Failed {
+            if !self
+                .notice
+                .as_ref()
+                .is_some_and(|(error, text)| *error && !text.as_str().is_empty())
+            {
+                self.notice = Text::new("Authentication failed").map(|text| (true, text));
+            }
+        } else {
+            self.notice = None;
+        }
         true
     }
 }
@@ -217,6 +280,38 @@ impl Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manual_retry_keeps_identity_and_request_but_invalidates_old_session_events() {
+        let mut model = conversation(1000);
+        let first = model.session();
+        assert_eq!(model.retry(), None);
+        assert!(model.attempt_failed(first));
+        assert!(!model.attempt_failed(first));
+        let next = model.retry().unwrap();
+        assert_eq!(next.request, first.request);
+        assert_eq!(next.generation, first.generation + 1);
+        assert_eq!(model.selected(), Identity(1000));
+        assert_eq!(model.retry(), None);
+        assert!(!model.attempt_failed(first));
+        assert!(!model.inform(first, true, text("late")));
+        assert!(model.attempt_failed(next));
+        assert_eq!(model.cancel(), Some(first.request));
+        assert_eq!(model.cancel(), None);
+        assert_eq!(model.retry(), None);
+        assert!(!model.attempt_failed(next));
+    }
+
+    #[test]
+    fn event_budget_terminal_is_not_an_account_lock_or_retryable_attempt() {
+        let mut model = conversation(1000);
+        let id = model.request().id;
+        assert!(model.finish(id, Outcome::ResourceLimit));
+        assert_eq!(model.retry(), None);
+        assert_eq!(
+            model.notice().unwrap().1.as_str(),
+            "Authentication service event limit reached. This request cannot continue."
+        );
+    }
     fn text(s: &str) -> Text {
         Text::new(s).unwrap()
     }

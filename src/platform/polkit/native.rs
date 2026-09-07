@@ -36,8 +36,8 @@ impl Task {
         // SAFETY: a live GTask receives exactly one result. Error text is fixed, never a cookie.
         unsafe {
             match outcome {
-                Outcome::Authenticated | Outcome::Rejected => g_task_return_boolean(self.0.0, 1),
-                Outcome::Cancelled | Outcome::Failed => {
+                Outcome::Authenticated => g_task_return_boolean(self.0.0, 1),
+                Outcome::Cancelled | Outcome::Failed | Outcome::ResourceLimit => {
                     let code = if outcome == Outcome::Cancelled { 1 } else { 0 };
                     let error = g_error_new_literal(
                         polkit_error_quark(),
@@ -84,6 +84,7 @@ struct Signals {
     prompt: Cell<Option<PromptId>>,
     completed: Cell<Option<bool>>,
     invalid: Cell<bool>,
+    response_submitted: Cell<bool>,
 }
 impl Signals {
     fn publish(&self, event: Event) {
@@ -466,7 +467,25 @@ fn connect_session(session: Ptr, signals: &mut Signals) {
 }
 
 fn select(active: &mut Active, id: SessionId, identity: Identity, owner: &Owner<'_>) -> bool {
-    if id.request != active.request.id || active.generation.checked_add(1) != Some(id.generation) {
+    select_with(active, id, identity, owner, |raw| {
+        // SAFETY: the session and its connected callback storage are owned by active.
+        unsafe { polkit_agent_session_initiate(raw) };
+    })
+}
+
+/// Only initiation is substituted by local native-object tests; ownership and IDs are real.
+fn select_with(
+    active: &mut Active,
+    id: SessionId,
+    identity: Identity,
+    owner: &Owner<'_>,
+    initiate: impl FnOnce(Ptr),
+) -> bool {
+    if request_cancelled(active, owner)
+        || active.event_count.get() >= EVENT_LIMIT
+        || id.request != active.request.id
+        || active.generation.checked_add(1) != Some(id.generation)
+    {
         return false;
     }
     let Some((_, offered)) = active.identities.iter().find(|(uid, _)| *uid == identity) else {
@@ -496,17 +515,75 @@ fn select(active: &mut Active, id: SessionId, identity: Identity, owner: &Owner<
             prompt: Cell::new(None),
             completed: Cell::new(None),
             invalid: Cell::new(false),
+            response_submitted: Cell::new(false),
         }),
     };
     connect_session(raw, &mut session.signals);
     active.generation = id.generation;
     active.session = Some(session);
-    // SAFETY: callbacks are connected and their storage is now owned by active.
-    unsafe { polkit_agent_session_initiate(raw) };
+    if request_cancelled(active, owner) {
+        return false;
+    }
+    initiate(raw);
     true
 }
 
+fn request_cancelled(active: &Active, owner: &Owner<'_>) -> bool {
+    owner.closing.get()
+        || owner.shared.stop.load(Ordering::Acquire)
+        || owner.shared.cancel.load(Ordering::Acquire) == active.request.id.0
+        || active.cancellable.as_ref().is_some_and(|c| {
+            // SAFETY: the worker owns this retained native cancellable.
+            (unsafe { g_cancellable_is_cancelled(c.0) }) != 0
+        })
+}
+
+/// Called outside signal dispatch. A failed session is retired, not the outer request.
+fn advance_attempt(active: &mut Active, owner: &Owner<'_>) -> Option<Outcome> {
+    if request_cancelled(active, owner) {
+        return Some(Outcome::Cancelled);
+    }
+    if active.session.is_none() && active.event_count.get() >= EVENT_LIMIT {
+        return Some(Outcome::ResourceLimit);
+    }
+    let session = active.session.as_ref()?;
+    if session.signals.invalid.get() {
+        return Some(if active.event_count.get() >= EVENT_LIMIT {
+            Outcome::ResourceLimit
+        } else {
+            Outcome::Failed
+        });
+    }
+    match session.signals.completed.get()? {
+        true => Some(Outcome::Authenticated),
+        false => {
+            session.signals.publish(Event::AttemptFailed {
+                session: session.signals.id,
+                response_submitted: session.signals.response_submitted.get(),
+            });
+            let failed_delivery =
+                session.signals.invalid.get() || session.signals.count.get() >= EVENT_LIMIT;
+            // Final unref happens after the callback returned. Task/cookie/cancellable/identities
+            // and the request-wide event counter stay owned until a genuine outer terminal.
+            drop(active.session.take());
+            failed_delivery.then_some(Outcome::ResourceLimit)
+        }
+    }
+}
+
 fn respond(active: &mut Active, prompt: PromptId, response: Response) {
+    respond_with(active, prompt, response, |raw, value| {
+        // SAFETY: validated one-use native prompt and bounded protected response borrow.
+        unsafe { polkit_agent_session_response(raw, value) };
+    });
+}
+
+fn respond_with(
+    active: &mut Active,
+    prompt: PromptId,
+    response: Response,
+    send: impl FnOnce(Ptr, *const c_char),
+) {
     let Some(session) = &active.session else {
         return;
     };
@@ -517,8 +594,9 @@ fn respond(active: &mut Active, prompt: PromptId, response: Response) {
         return;
     };
     session.signals.prompt.set(None);
-    // SAFETY: matching one-use prompt and a bounded NUL-terminated borrow; no response clone.
-    unsafe { polkit_agent_session_response(session.object.0, value.as_ptr()) };
+    send(session.object.0, value.as_ptr());
+    // Completion may have been emitted synchronously; the owner examines it only after return.
+    session.signals.response_submitted.set(true);
     // Response is wiped on drop, including stale/refused commands.
 }
 
@@ -659,38 +737,28 @@ pub(super) fn run(
                 owner.busy.set(false);
             }
             let mut outcome = None;
+            let mut consumed_command = false;
             if let Some(request) = &mut active {
-                let cancelled = shared.cancel.load(Ordering::Acquire) == request.request.id.0
-                    || request
-                        .cancellable
-                        .as_ref()
-                        .is_some_and(|c| unsafe { g_cancellable_is_cancelled(c.0) } != 0);
-                if cancelled || owner.closing.get() {
-                    outcome = Some(Outcome::Cancelled);
-                } else if let Some(session) = &request.session {
-                    if session.signals.invalid.get() {
-                        outcome = Some(Outcome::Failed);
-                    } else if let Some(success) = session.signals.completed.get() {
-                        outcome = Some(if success {
-                            Outcome::Authenticated
-                        } else {
-                            Outcome::Rejected
-                        });
-                    }
-                }
+                outcome = advance_attempt(request, &owner);
                 if outcome.is_none()
                     && let Ok(command) = commands.try_recv()
                 {
+                    consumed_command = true;
                     match command {
                         Command::Select { session, identity } => {
                             select(request, session, identity, &owner);
                         }
                         Command::Respond { prompt, response } => respond(request, prompt, response),
                     }
+                    // A pending UI preparation retries queue admission only on event-loop wakes.
+                    shared.wake.signal();
                 }
             } else {
                 // Drop stale protected input even while no request exists.
-                let _ = commands.try_recv();
+                consumed_command = commands.try_recv().is_ok();
+                if consumed_command {
+                    shared.wake.signal();
+                }
             }
             if let Some(outcome) = outcome
                 && let Some(mut request) = active.take()
@@ -721,6 +789,12 @@ pub(super) fn run(
                 continue;
             }
             // SAFETY: private thread-default context, with input eventfd attached for cancellation.
+            if consumed_command {
+                // Drain already queued work without losing coalesced eventfd wakes. Each extra
+                // turn consumes a command and gives GLib one nonblocking dispatch, never a spin.
+                context.iterate();
+                continue;
+            }
             unsafe { g_main_context_iteration(context.as_ptr(), 1) };
         }
         // Complete GTasks before unregistering; their native finish callback still uses Owner.

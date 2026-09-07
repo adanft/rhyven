@@ -13,6 +13,7 @@ struct Harness {
     pending: Option<RequestId>,
     openings: usize,
     turns: usize,
+    delivered_session: Option<SessionId>,
 }
 
 impl Harness {
@@ -30,6 +31,7 @@ impl Harness {
             pending: None,
             openings: 0,
             turns: 0,
+            delivered_session: None,
         }
     }
 
@@ -156,6 +158,7 @@ impl Harness {
             panic!("fake backend expected one response");
         };
         assert_eq!(prompt, expected);
+        self.delivered_session = Some(prompt.session);
         assert_eq!(response.characters(), 7);
         assert_eq!(response.echo_text(), echo.then_some("fixture"));
         drop(response); // Actual protected mapping destruction, not a fake secret implementation.
@@ -164,6 +167,49 @@ impl Harness {
             self.commands.try_recv().is_err(),
             "response was submitted twice"
         );
+    }
+
+    fn fail_attempt(&mut self, session: SessionId) -> Option<SessionId> {
+        let response_submitted = self.delivered_session == Some(session);
+        let identity = self.state.dialog.as_ref().unwrap().model.selected().0;
+        self.events
+            .try_send(Event::Notice {
+                session,
+                error: true,
+                text: Message::new("Actual backend failure").unwrap(),
+            })
+            .ok()
+            .unwrap();
+        self.events
+            .try_send(Event::AttemptFailed {
+                session,
+                response_submitted,
+            })
+            .ok()
+            .unwrap();
+        self.turn();
+        let dialog = self.state.dialog.as_ref().unwrap();
+        assert_eq!(
+            dialog.model.phase(),
+            if response_submitted {
+                &Phase::Waiting
+            } else {
+                &Phase::AttemptFailed
+            }
+        );
+        assert_eq!(
+            dialog.model.notice().unwrap().1.as_str(),
+            "Actual backend failure"
+        );
+        assert!(dialog.response.is_none());
+        assert!(self.state.caret.next_deadline().is_none());
+        assert!(!self.agent().acknowledged_for_test(session.request));
+        let next = response_submitted.then(|| self.selected(session.generation + 1, identity));
+        assert!(
+            self.commands.try_recv().is_err(),
+            "no response or second preparation is automatic"
+        );
+        next
     }
 
     fn complete(&mut self, outcome: Outcome) {
@@ -175,6 +221,17 @@ impl Harness {
             "terminal send alone must not release admission"
         );
         self.turn();
+        if matches!(outcome, Outcome::Failed | Outcome::ResourceLimit) {
+            let dialog = self
+                .state
+                .dialog
+                .as_ref()
+                .expect("terminal failure remains visible");
+            assert_eq!(dialog.model.phase(), &Phase::Finished(outcome));
+            assert!(dialog.response.is_none());
+            assert!(!self.agent().acknowledged_for_test(id));
+            self.state.action(KeyAction::Dismiss);
+        }
         assert!(self.agent().acknowledged_for_test(id));
         assert!(self.state.dialog.is_none());
         assert!(!self.state.surface.configured);
@@ -197,6 +254,110 @@ impl Harness {
         assert_eq!(self.agent().status(), Status::Ready);
         // Dropping State only closes empty native handles and drops channel ownership.
     }
+}
+
+#[test]
+fn failed_human_response_prepares_prompt_automatically_and_preserves_error_until_submission() {
+    let mut h = Harness::new();
+    assert!(h.offer(1));
+    let first = h.selected(1, 1000);
+    h.present_and_focus();
+    let prompt = h.prompt(first, 1, false);
+    h.submit(prompt, false);
+    let second = h.fail_attempt(first).unwrap();
+    assert!(!h.offer(2), "pending failed request still owns admission");
+    assert_eq!(second.request, first.request);
+    assert!(h.commands.try_recv().is_err());
+    assert_eq!(
+        h.state.dialog.as_ref().unwrap().model.phase(),
+        &Phase::Waiting
+    );
+    assert!(
+        !h.state.insert_text("fixture"),
+        "only a real fresh prompt opens input"
+    );
+    h.prompt(first, 2, true);
+    assert!(h.state.dialog.as_ref().unwrap().response.is_none());
+    let prompt = h.prompt(second, 1, true);
+    let dialog = h.state.dialog.as_ref().unwrap();
+    assert_eq!(dialog.focus, Focus::Response);
+    assert_eq!(dialog.response.as_ref().unwrap().1.characters(), 0);
+    assert!(h.state.caret.caret_is_visible());
+    assert_eq!(
+        dialog.model.failure().unwrap().as_str(),
+        "Actual backend failure"
+    );
+    assert!(
+        h.commands.try_recv().is_err(),
+        "preparation must not submit even an empty response"
+    );
+    h.submit(prompt, true);
+    assert!(h.state.dialog.as_ref().unwrap().model.failure().is_none());
+    h.complete(Outcome::Authenticated);
+    h.finish(1);
+}
+
+#[test]
+fn cancellation_remains_available_after_failure_during_retry_and_after_response() {
+    for stage in 0..3 {
+        let mut h = Harness::new();
+        assert!(h.offer(1));
+        let first = h.selected(1, 1000);
+        h.present_and_focus();
+        h.prompt(first, 1, false);
+        assert!(h.state.insert_text("fixture"));
+        h.fail_attempt(first);
+        if stage > 0 {
+            h.state.action(KeyAction::Activate);
+            let next = h.selected(2, 1000);
+            if stage > 1 {
+                let prompt = h.prompt(next, 1, false);
+                h.submit(prompt, false);
+            }
+        }
+        h.state.action(KeyAction::Dismiss);
+        h.state.action(KeyAction::Dismiss);
+        assert!(h.agent().cancelled_for_test(first.request));
+        h.events
+            .try_send(Event::AttemptFailed {
+                session: first,
+                response_submitted: true,
+            })
+            .ok()
+            .unwrap();
+        h.turn();
+        assert_eq!(
+            h.state.dialog.as_ref().unwrap().model.phase(),
+            &Phase::Cancelling
+        );
+        h.complete(Outcome::Cancelled);
+        h.finish(1);
+    }
+}
+
+#[test]
+fn preparation_failure_before_a_response_never_cascades_into_another_preparation() {
+    let mut h = Harness::new();
+    assert!(h.offer(1));
+    let first = h.selected(1, 1000);
+    h.present_and_focus();
+    let prompt = h.prompt(first, 1, false);
+    h.submit(prompt, false);
+    let second = h.fail_attempt(first).unwrap();
+    assert!(h.fail_attempt(second).is_none());
+    assert_eq!(
+        h.state.dialog.as_ref().unwrap().model.phase(),
+        &Phase::AttemptFailed
+    );
+    h.turn();
+    assert!(h.commands.try_recv().is_err());
+    assert!(h.state.dialog.as_ref().unwrap().response.is_none());
+    h.state.action(KeyAction::Activate); // Only this explicit action can try again now.
+    let third = h.selected(3, 1000);
+    assert_eq!(third.request, first.request);
+    h.state.action(KeyAction::Dismiss);
+    h.complete(Outcome::Cancelled);
+    h.finish(1);
 }
 
 #[test]
@@ -259,14 +420,16 @@ fn multiprompt_identity_restart_cancel_acknowledge_and_next_request() {
     h.present_and_focus();
     let prompt = h.prompt(next, 1, false);
     h.submit(prompt, false);
-    h.complete(Outcome::Rejected);
+    h.fail_attempt(next);
+    h.state.action(KeyAction::Dismiss);
+    h.complete(Outcome::Cancelled);
     h.finish(2);
 }
 
 #[test]
-fn authenticated_and_rejected_are_terminal_not_privileged_operation_results() {
+fn authenticated_and_failed_attempts_have_distinct_request_lifetimes() {
     let mut h = Harness::new();
-    for (index, outcome) in [Outcome::Authenticated, Outcome::Rejected]
+    for (index, outcome) in [Outcome::Authenticated, Outcome::Cancelled]
         .into_iter()
         .enumerate()
     {
@@ -275,8 +438,10 @@ fn authenticated_and_rejected_are_terminal_not_privileged_operation_results() {
         h.present_and_focus();
         let prompt = h.prompt(session, 1, false);
         h.submit(prompt, false);
-        // Both outcomes take the same production cleanup/ack path. Neither issues a command,
-        // retries a session, leaves a success surface, or executes a privileged operation.
+        if outcome == Outcome::Cancelled {
+            h.fail_attempt(session);
+            h.state.action(KeyAction::Dismiss);
+        }
         h.complete(outcome);
     }
     h.finish(2);

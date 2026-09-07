@@ -3,6 +3,9 @@ use crate::shared::ui::{InputViewport, LineMetrics, Rect, field, modal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Control {
+    Body,
+    Above,
+    Error,
     Identity,
     Response,
     Cancel,
@@ -15,6 +18,8 @@ pub(crate) struct Layout {
     pub heading: Rect,
     pub identity: Rect,
     pub body: Rect,
+    pub above: Rect,
+    pub error: Rect,
     pub response: Rect,
     pub cancel: Rect,
     pub proceed: Rect,
@@ -65,44 +70,106 @@ impl Layout {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn new(width: i32, height: i32) -> Option<Self> {
-        Self::measured(width, height, 60.0, [80.0, 100.0])
+        Self::with_metrics(width, height, 20.0, [80.0, 100.0], true)
     }
 
-    /// Public text is measured by Pango before placement; no response bytes enter layout.
-    pub(crate) fn measured(width: i32, height: i32, body: f32, buttons: [f32; 2]) -> Option<Self> {
-        if width < 220 || height < 224 {
+    /// Provisional geometry for callers without measured public text yet.
+    #[cfg(test)]
+    pub(crate) fn with_metrics(
+        width: i32,
+        height: i32,
+        line: f32,
+        buttons: [f32; 2],
+        identities: bool,
+    ) -> Option<Self> {
+        Self::content(width, height, line, buttons, identities, [2, 0, 0])
+    }
+
+    pub(crate) fn column_width(width: i32) -> f32 {
+        (width as f32 - modal::MARGIN * 2.0).min(480.0) - modal::PADDING * 2.0
+    }
+
+    /// Only present blocks and the seams between them contribute to the preferred height.
+    /// Under pressure each nonempty public region retains a readable line and scrolls.
+    pub(crate) fn content(
+        width: i32,
+        height: i32,
+        line: f32,
+        buttons: [f32; 2],
+        identities: bool,
+        rows: [usize; 3],
+    ) -> Option<Self> {
+        let inner = Self::column_width(width);
+        if !line.is_finite()
+            || line <= 0.0
+            || line > modal::ANSWER_PILL.height
+            || buttons
+                .iter()
+                .any(|value| !value.is_finite() || *value <= 0.0)
+            || buttons[0] + buttons[1] + modal::GAP > inner
+        {
             return None;
         }
-        let w = (width as f32 - modal::MARGIN * 2.0).min(480.0);
-        // Only the gaps compress on short outputs; controls retain their shared sizes.
-        let gap = if height < 320 { 4.0 } else { modal::GAP };
+        let gap = modal::GAP;
+        let blocks = 3 + usize::from(identities) + rows.iter().filter(|count| **count > 0).count();
         let fixed = modal::PADDING * 2.0
-            + modal::HEADING_HEIGHT
+            + line * (1.0 + usize::from(identities) as f32)
             + field::HEIGHT
             + modal::ANSWER_PILL.height
-            + gap * 3.0;
-        let h = (fixed + body).min(height as f32 - modal::MARGIN * 2.0);
+            + gap * (blocks - 1) as f32;
+        let available = height as f32 - modal::MARGIN * 2.0 - fixed;
+        let mut shown = rows.map(|count| usize::from(count > 0));
+        let minimum: usize = shown.iter().sum();
+        if available < line * minimum as f32 {
+            return None;
+        }
+        let wanted: usize = rows.iter().sum();
+        let capacity = ((available / line).floor() as usize).min(wanted);
+        let mut remaining = capacity.saturating_sub(minimum);
+        while remaining > 0 {
+            for index in 0..3 {
+                if remaining > 0 && shown[index] < rows[index] {
+                    shown[index] += 1;
+                    remaining -= 1;
+                }
+            }
+        }
+        let h = fixed + shown.iter().sum::<usize>() as f32 * line;
+        let w = inner + modal::PADDING * 2.0;
         let x = (width as f32 - w) / 2.0;
         let y = (height as f32 - h) / 2.0;
         let left = x + modal::PADDING;
-        let inner = w - modal::PADDING * 2.0;
-        let button_y = y + h - modal::PADDING - modal::ANSWER_PILL.height;
-        let response_y = button_y - gap - field::HEIGHT;
-        let body_y = y + modal::PADDING + modal::HEADING_HEIGHT + gap;
-        let factor = ((inner - gap) / (buttons[0] + buttons[1]).max(1.0)).min(1.0);
-        let [cancel, proceed] = buttons.map(|width| width * factor);
+        let mut cursor = y + modal::PADDING;
+        let mut first = true;
+        let mut place = |size: f32| {
+            if size > 0.0 && !first {
+                cursor += gap;
+            }
+            let bounds = Rect::new(left, cursor, inner, size);
+            if size > 0.0 {
+                cursor += size;
+                first = false;
+            }
+            bounds
+        };
+        let heading = place(line);
+        let identity = place(if identities { line } else { 0.0 });
+        let body = place(shown[0] as f32 * line);
+        let above = place(shown[1] as f32 * line);
+        let response = place(field::HEIGHT);
+        let error = place(shown[2] as f32 * line);
+        let button_y = place(modal::ANSWER_PILL.height).y;
+        let [cancel, proceed] = buttons;
         Some(Self {
             card: Rect::new(x, y, w, h),
-            heading: Rect::new(left, y + modal::PADDING, inner, modal::TITLE_SIZE),
-            identity: Rect::new(
-                left,
-                y + modal::PADDING + modal::HEADING_HEIGHT - modal::SUBTITLE_SIZE,
-                inner,
-                modal::SUBTITLE_SIZE,
-            ),
-            body: Rect::new(left, body_y, inner, response_y - gap - body_y),
-            response: Rect::new(left, response_y, inner, field::HEIGHT),
+            heading,
+            identity,
+            body,
+            above,
+            response,
+            error,
             cancel: Rect::new(
                 left + inner - proceed - gap - cancel,
                 button_y,
@@ -124,9 +191,11 @@ mod tests {
     use super::*;
     #[test]
     fn compact_outputs_keep_input_and_both_buttons_inside_card() {
-        for (w, h) in [(220, 224), (320, 240), (1920, 1080)] {
+        for (w, h) in [(320, 360), (640, 480), (1920, 1080)] {
             let l = Layout::new(w, h).unwrap();
-            for r in [l.identity, l.body, l.response, l.cancel, l.proceed] {
+            for r in [
+                l.identity, l.body, l.above, l.error, l.response, l.cancel, l.proceed,
+            ] {
                 assert!(r.x >= l.card.x && r.y >= l.card.y);
                 assert!(r.x + r.width <= l.card.x + l.card.width + 0.01);
                 assert!(r.y + r.height <= l.card.y + l.card.height + 0.01);
@@ -137,13 +206,57 @@ mod tests {
     #[test]
     fn unusable_outputs_are_refused_instead_of_hiding_controls() {
         assert!(Layout::new(100, 100).is_none());
+        assert!(Layout::new(220, 224).is_none());
+    }
+
+    #[test]
+    fn preferred_height_counts_only_present_content_and_shared_seams() {
+        let line = 20.0;
+        let short = Layout::content(640, 900, line, [80.0, 100.0], false, [2, 0, 0]).unwrap();
+        let expected = modal::PADDING * 2.0
+            + line * 3.0
+            + field::HEIGHT
+            + modal::ANSWER_PILL.height
+            + modal::GAP * 3.0;
+        assert_eq!(short.card.height, expected);
+        assert_eq!(short.above.height, 0.0);
+        assert_eq!(short.error.height, 0.0);
+        assert_eq!(short.identity.height, 0.0);
+        for rows in [[2, 1, 0], [2, 0, 1]] {
+            let notice = Layout::content(640, 900, line, [80.0, 100.0], false, rows).unwrap();
+            assert_eq!(notice.card.height, expected + line + modal::GAP);
+        }
+        let fits = (expected + modal::MARGIN * 2.0).ceil() as i32;
+        assert!(fits < 360);
+        assert_eq!(
+            Layout::content(640, fits, line, [80.0, 100.0], false, [2, 0, 0])
+                .unwrap()
+                .card
+                .height,
+            expected
+        );
+    }
+
+    #[test]
+    fn long_content_uses_only_available_whole_rows_and_keeps_controls_reachable() {
+        let layout =
+            Layout::content(640, 400, 20.0, [80.0, 100.0], false, [4097, 4097, 4097]).unwrap();
+        assert!(layout.card.height <= 400.0 - modal::MARGIN * 2.0);
+        for region in [layout.body, layout.above, layout.error] {
+            assert!(region.height >= 20.0);
+        }
+        assert!(layout.response.y + layout.response.height <= layout.error.y);
+        assert!(layout.error.y + layout.error.height <= layout.cancel.y);
+        assert_eq!(
+            layout.cancel.y + layout.cancel.height + modal::PADDING,
+            layout.card.y + layout.card.height
+        );
     }
 
     #[test]
     fn measured_content_hugs_the_shared_field_and_trailing_answer_pills() {
-        let short = Layout::measured(1920, 1080, 60.0, [74.0, 92.0]).unwrap();
-        let long = Layout::measured(1920, 1080, 20000.0, [74.0, 92.0]).unwrap();
-        assert!(short.card.height < 320.0);
+        let short = Layout::with_metrics(1920, 1080, 20.0, [74.0, 92.0], false).unwrap();
+        let long = Layout::with_metrics(1920, 1080, 24.0, [74.0, 92.0], true).unwrap();
         assert!(long.card.height > short.card.height);
         assert_eq!(short.response.height, field::HEIGHT);
         assert_eq!(short.cancel.height, modal::ANSWER_PILL.height);
@@ -161,5 +274,34 @@ mod tests {
             assert!(layout.response.y + layout.response.height <= layout.cancel.y);
             assert!(layout.card.y >= modal::MARGIN);
         }
+    }
+
+    #[test]
+    fn measured_bands_reserve_readable_status_and_error_without_a_single_account_row() {
+        for (width, height) in [(320, 360), (640, 480), (1920, 1080)] {
+            for line in [20.0, 24.0, 28.0] {
+                for identities in [false, true] {
+                    let layout = Layout::content(
+                        width,
+                        height,
+                        line,
+                        [90.0, 112.0],
+                        identities,
+                        [20, 20, 20],
+                    )
+                    .unwrap();
+                    assert_eq!(layout.identity.height > 0.0, identities);
+                    assert!(layout.body.height >= line);
+                    assert!(layout.above.height >= line);
+                    assert!(layout.error.height >= line);
+                    assert!(layout.body.y + layout.body.height <= layout.above.y);
+                    assert!(layout.above.y + layout.above.height <= layout.response.y);
+                    assert!(layout.response.y + layout.response.height <= layout.error.y);
+                    assert!(layout.error.y + layout.error.height <= layout.cancel.y);
+                }
+            }
+        }
+        assert!(Layout::with_metrics(320, 360, 100.0, [90.0, 112.0], true).is_none());
+        assert!(Layout::with_metrics(320, 360, 20.0, [190.0, 212.0], true).is_none());
     }
 }
