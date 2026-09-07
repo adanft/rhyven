@@ -1,5 +1,13 @@
 //! Logical hit regions. Text wrapping belongs to the Pango adapter, never character estimates.
-use crate::shared::ui::{Rect, field, modal};
+use crate::shared::ui::{InputViewport, LineMetrics, Rect, field, modal};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Control {
+    Identity,
+    Response,
+    Cancel,
+    Continue,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Layout {
@@ -12,6 +20,51 @@ pub(crate) struct Layout {
     pub proceed: Rect,
 }
 impl Layout {
+    /// Shaped display-run X is logical and may name the far side of an ellipsis.
+    pub(crate) fn response_caret(self, x: f32, metrics: LineMetrics) -> Rect {
+        let viewport = self.response_viewport(metrics);
+        let bounds = viewport.clip_bounds;
+        let width = field::CARET_WIDTH.min(bounds.width);
+        let top = viewport
+            .line_bounds
+            .y
+            .max(bounds.y)
+            .min(bounds.y + bounds.height);
+        let bottom = (viewport.line_bounds.y + viewport.line_bounds.height)
+            .min(bounds.y + bounds.height)
+            .max(top);
+        Rect::new(
+            bounds.x + x.clamp(0.0, (bounds.width - width).max(0.0)),
+            top,
+            width,
+            bottom - top,
+        )
+    }
+
+    pub(crate) fn response_viewport(self, metrics: LineMetrics) -> InputViewport {
+        field::Field::new(self.response, field::FieldLead::Plain).viewport(metrics)
+    }
+
+    /// The same presented geometry governs clicks and hover, independently of keyboard focus.
+    pub(crate) fn control_at(
+        self,
+        x: i32,
+        y: i32,
+        editable: bool,
+        identities: bool,
+    ) -> Option<Control> {
+        [
+            (self.cancel, Control::Cancel, true),
+            (self.proceed, Control::Continue, editable),
+            (self.identity, Control::Identity, identities),
+            (self.response, Control::Response, editable),
+        ]
+        .into_iter()
+        .find_map(|(bounds, control, enabled)| {
+            (enabled && bounds.contains(x as f32, y as f32)).then_some(control)
+        })
+    }
+
     pub(crate) fn new(width: i32, height: i32) -> Option<Self> {
         Self::measured(width, height, 60.0, [80.0, 100.0])
     }

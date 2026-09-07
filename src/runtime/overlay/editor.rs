@@ -16,8 +16,7 @@ use crate::shared::ui::{
     TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
 };
 
-/// How wide the caret is drawn. Thin enough to sit between two glyphs rather than over one.
-pub(crate) const CARET_WIDTH: f32 = 1.5;
+pub(crate) use crate::shared::ui::field::CARET_WIDTH;
 /// The selection's corners. Barely rounded: it is a highlight behind text, and a square end
 /// against a round one reads as two different selections meeting.
 const SELECTION_RADIUS: f32 = 2.0;

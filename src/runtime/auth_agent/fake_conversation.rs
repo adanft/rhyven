@@ -111,6 +111,7 @@ impl Harness {
         assert!(self.state.surface.configured);
         // Substitute successful first-frame presentation, NOT draw/prepare_frame or GLES.
         self.state.surface.pacing.mark_render_succeeded();
+        self.state.output_ready = true; // Substitute the entered output's corrected frame as well.
         self.state.timing.presented();
         self.state.enter_focus(self.now);
         assert!(self.state.timing.deadline().is_none());
@@ -178,6 +179,8 @@ impl Harness {
         assert!(self.state.dialog.is_none());
         assert!(!self.state.surface.configured);
         assert!(self.state.repeat.is_none());
+        assert!(self.state.caret.next_deadline().is_none());
+        assert!(self.state.pointer_serial.is_none());
         assert!(self.state.timing.deadline().is_none());
         assert!(
             self.commands.try_recv().is_err(),
@@ -296,4 +299,40 @@ fn synthetic_focus_timeout_clears_request_then_admits_following_request() {
     h.present_and_focus();
     h.complete(Outcome::Authenticated);
     h.finish(2);
+}
+
+#[test]
+fn prompt_submission_identity_change_and_blur_retire_hover_and_caret() {
+    let mut h = Harness::new();
+    assert!(h.offer(1));
+    let first = h.selected(1, 1000);
+    h.present_and_focus();
+    assert!(h.state.caret.next_deadline().is_none());
+    let prompt = h.prompt(first, 1, false);
+    assert!(h.state.caret.caret_is_visible());
+    let layout = Layout::new(640, 480).unwrap();
+    h.state.dialog.as_mut().unwrap().layout = Some(layout);
+    h.state.pointer_position = Some((layout.proceed.x as i32 + 1, layout.proceed.y as i32 + 1));
+    h.state.refresh_hover();
+    assert_eq!(
+        h.state.dialog.as_ref().unwrap().hovered,
+        Some(Focus::Continue)
+    );
+    h.submit(prompt, false);
+    assert!(h.state.caret.next_deadline().is_none());
+    assert!(h.state.dialog.as_ref().unwrap().hovered.is_none());
+    h.prompt(first, 2, true);
+    assert!(h.state.caret.caret_is_visible());
+    assert!(h.state.dialog.as_ref().unwrap().layout.is_none());
+    h.state.dialog.as_mut().unwrap().focus = Focus::Identity;
+    h.state.action(KeyAction::Down);
+    let next = h.selected(2, 1001);
+    assert!(h.state.caret.next_deadline().is_none());
+    h.prompt(next, 1, false);
+    assert!(h.state.caret.caret_is_visible());
+    h.state.leave_focus();
+    assert!(h.state.caret.next_deadline().is_none());
+    assert!(h.state.dialog.as_ref().unwrap().response.is_none());
+    h.complete(Outcome::Cancelled);
+    h.finish(1);
 }

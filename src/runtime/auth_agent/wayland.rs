@@ -160,9 +160,10 @@ unsafe extern "C" fn removed(data: *mut c_void, _: *mut wl_registry, name: u32) 
         s.cursor_device = ptr::null_mut();
         s.cursor_manager = ptr::null_mut();
         s.cursor_name = None;
+        s.cursor_announced = None;
     }
     if [s.compositor_name, s.shell_name, s.seat_name].contains(&Some(name))
-        || (s.dialog.is_some() && s.selected_output == name)
+        || (s.dialog.is_some() && s.selected_output == Some(name))
     {
         s.local_teardown = true;
         s.fail("authentication Wayland capability or active output was removed");
@@ -214,7 +215,25 @@ unsafe extern "C" fn closed(data: *mut c_void, _: *mut zwlr_layer_surface_v1) {
     unsafe { state(data) }.fail("compositor closed the authentication surface");
 }
 
-unsafe extern "C" fn surface_enter(_: *mut c_void, _: *mut wl_surface, _: *mut wl_output) {}
+unsafe extern "C" fn surface_enter(
+    data: *mut c_void,
+    surface: *mut wl_surface,
+    output: *mut wl_output,
+) {
+    let s = unsafe { state(data) };
+    if surface.is_null() || surface != s.surface.surface || s.failure.is_some() {
+        return;
+    }
+    match s.entered_output(output) {
+        Ok(scale) => {
+            // SAFETY: the matching live surface now has the entered output's validated scale.
+            unsafe {
+                surface_set_buffer_scale(surface, scale);
+            }
+        }
+        Err(error) => s.fail(error),
+    }
+}
 unsafe extern "C" fn surface_leave(
     data: *mut c_void,
     surface: *mut wl_surface,
@@ -224,7 +243,7 @@ unsafe extern "C" fn surface_leave(
     if surface == s.surface.surface
         && s.outputs
             .iter()
-            .any(|known| known.name == s.selected_output && known.raw == output)
+            .any(|known| Some(known.name) == s.selected_output && known.raw == output)
     {
         s.cancel();
     }
@@ -291,7 +310,7 @@ fn pointer_capability(
     } else if !present && !s.pointer.is_null() {
         let cursor = std::mem::replace(&mut s.cursor_device, ptr::null_mut());
         let pointer = std::mem::replace(&mut s.pointer, ptr::null_mut());
-        s.pointer_position = None;
+        s.clear_pointer();
         if !cursor.is_null() {
             retire(PointerObject::Cursor(cursor));
         }
@@ -335,8 +354,8 @@ unsafe extern "C" fn key_leave(
     surface: *mut wl_surface,
 ) {
     let s = unsafe { state(data) };
-    if surface == s.surface.surface && s.dialog.as_mut().is_some_and(Dialog::lose_focus) {
-        s.cancel();
+    if surface == s.surface.surface {
+        s.leave_focus();
     }
 }
 unsafe extern "C" fn key(
@@ -384,36 +403,40 @@ unsafe extern "C" fn pointer_enter(
     y: i32,
 ) {
     let s = unsafe { state(data) };
-    if surface == s.surface.surface {
+    if !surface.is_null() && surface == s.surface.surface {
+        s.pointer_serial = Some(serial);
+        s.cursor_announced = None;
         if !s.cursor_manager.is_null() && s.failure.is_none() {
             // SAFETY: manager and pointer are live; only this pointer-enter serial authorizes shape.
             unsafe {
                 if s.cursor_device.is_null() {
                     s.cursor_device = cursor_shape_manager_get_pointer(s.cursor_manager, s.pointer);
                 }
-                if !s.cursor_device.is_null() {
-                    cursor_shape_device_set_shape(
-                        s.cursor_device,
-                        serial,
-                        WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
-                    );
-                }
             }
         }
         s.pointer_position = Some((x >> WL_FIXED_FRACTION_BITS, y >> WL_FIXED_FRACTION_BITS));
+        s.refresh_hover();
+        s.update_cursor();
     }
 }
 unsafe extern "C" fn pointer_leave(
     data: *mut c_void,
     _: *mut wl_pointer,
     _: u32,
-    _: *mut wl_surface,
+    surface: *mut wl_surface,
 ) {
-    unsafe { state(data) }.pointer_position = None;
+    let s = unsafe { state(data) };
+    if surface == s.surface.surface {
+        s.clear_pointer();
+    }
 }
 unsafe extern "C" fn motion(data: *mut c_void, _: *mut wl_pointer, _: u32, x: i32, y: i32) {
-    unsafe { state(data) }.pointer_position =
-        Some((x >> WL_FIXED_FRACTION_BITS, y >> WL_FIXED_FRACTION_BITS));
+    let s = unsafe { state(data) };
+    if s.pointer_serial.is_some() {
+        s.pointer_position = Some((x >> WL_FIXED_FRACTION_BITS, y >> WL_FIXED_FRACTION_BITS));
+        s.refresh_hover();
+        s.update_cursor();
+    }
 }
 unsafe extern "C" fn button(
     data: *mut c_void,
@@ -425,6 +448,7 @@ unsafe extern "C" fn button(
 ) {
     let s = unsafe { state(data) };
     if button == BTN_LEFT
+        && s.output_ready
         && pressed == WL_POINTER_BUTTON_STATE_PRESSED
         && let Some((x, y)) = s.pointer_position
     {
@@ -455,7 +479,8 @@ unsafe extern "C" fn output_scale(data: *mut c_void, raw: *mut wl_output, scale:
     }
     if let Some(output) = s.outputs.iter_mut().find(|output| output.raw == raw) {
         output.scale = scale;
-        if s.selected_output == output.name && !s.surface.surface.is_null() {
+        if s.selected_output == Some(output.name) && !s.surface.surface.is_null() {
+            s.output_ready = false;
             s.surface.scale = SurfaceScale::Integer(scale);
             if s.surface.configured && !usable_surface_size(&s.surface) {
                 s.fail("authentication buffer size budget exceeded");
@@ -500,6 +525,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pointer_callbacks_clear_serial_and_ignore_motion_after_leave() {
+        let mut s = State::new(Theme::DEFAULT, 1000);
+        let mut dialog = super::super::tests::dialog();
+        let prompt = PromptId {
+            session: dialog.model.session(),
+            generation: 1,
+        };
+        dialog.response = Some((prompt, Response::new(false).unwrap()));
+        dialog.layout = Layout::new(640, 480);
+        s.dialog = Some(dialog);
+        s.output_ready = true;
+        let raw = std::ptr::NonNull::<wl_surface>::dangling().as_ptr();
+        s.surface.surface = raw;
+        let layout = s.dialog.as_ref().unwrap().layout.unwrap();
+        let x = (layout.response.x as i32 + 1) << WL_FIXED_FRACTION_BITS;
+        let y = (layout.response.y as i32 + 1) << WL_FIXED_FRACTION_BITS;
+        // SAFETY: no cursor manager is present; callbacks only compare the token and update state.
+        unsafe {
+            (POINTER.enter)(s.data(), ptr::null_mut(), 31, raw, x, y);
+            (POINTER.motion)(s.data(), ptr::null_mut(), 0, x + 1, y);
+        }
+        assert_eq!(
+            s.cursor_request(),
+            Some((31, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT))
+        );
+        assert_eq!(s.dialog.as_ref().unwrap().focus, Focus::Response);
+        // SAFETY: the same token is comparison-only; these callbacks make no native calls.
+        unsafe {
+            (POINTER.leave)(s.data(), ptr::null_mut(), 32, raw);
+            (POINTER.motion)(s.data(), ptr::null_mut(), 0, x, y);
+        }
+        assert!(s.cursor_request().is_none());
+        assert!(s.pointer_position.is_none());
+        assert!(s.dialog.as_ref().unwrap().hovered.is_none());
+        s.surface.surface = ptr::null_mut();
+    }
+
+    #[test]
     fn pointer_loss_retires_dependents_cancels_only_active_and_regains_fresh_state() {
         for active in [false, true] {
             let fixture = crate::platform::polkit::test_agent();
@@ -512,6 +575,8 @@ mod tests {
             state.pointer = (&mut old_pointer as *mut u8).cast();
             state.cursor_device = (&mut old_cursor as *mut u8).cast();
             state.pointer_position = Some((10, 20));
+            state.pointer_serial = Some(17);
+            state.cursor_announced = Some((17, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT));
             if active {
                 let mut dialog = super::super::tests::dialog();
                 let prompt = PromptId {
@@ -543,6 +608,7 @@ mod tests {
             assert_eq!(retired, ["cursor", "pointer"]);
             assert!(state.pointer.is_null() && state.cursor_device.is_null());
             assert!(state.pointer_position.is_none());
+            assert!(state.pointer_serial.is_none() && state.cursor_announced.is_none());
             assert!(state.failure.is_none());
             assert!(state.repeat.is_none());
             assert!(state.dialog.as_ref().is_none_or(|d| d.response.is_none()));

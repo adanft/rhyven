@@ -723,6 +723,21 @@ impl Renderer {
         )
     }
 
+    /// Measures only the tail caret under the display run's exact shaping constraints.
+    pub(crate) fn tail_cursor_x(&mut self, text: Text<'_>) -> Result<f32, String> {
+        if text.style.size <= 0.0 || !text.style.size.is_finite() {
+            return Err("text size must be positive".into());
+        }
+        if self.fonts.is_none() {
+            self.fonts = Some(FontRasterizer::new()?);
+        }
+        let fonts = self.fonts.as_mut().ok_or("font rasterizer unavailable")?;
+        fonts.tail_cursor_x(text_run_request(
+            text,
+            text.style.size.round().max(1.0) as u32,
+        )?)
+    }
+
     /// Measures complete wrapped-line ranges without rasterizing an oversized paragraph bitmap.
     pub(crate) fn wrapped_line_ranges(
         &mut self,

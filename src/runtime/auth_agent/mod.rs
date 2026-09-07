@@ -1,15 +1,19 @@
 //! Independent long-lived authentication client. No overlay control slot or resident state.
 #[cfg(test)]
 mod fake_conversation;
+#[cfg(test)]
+mod interaction_tests;
 mod wayland;
 
 use super::{
+    input_timing::InputTiming,
     layer_surface::{FramePrep, LayerSurface, prepare_frame},
     overlay::pump::{PumpSource, SessionPump},
     surface_scale::SurfaceScale,
 };
 use crate::features::authentication::{
-    Conversation, Identity, Phase, PromptId, Request, layout::Layout,
+    Conversation, Identity, Phase, PromptId, Request,
+    layout::{Control as Focus, Layout},
 };
 use crate::platform::{
     polkit::{Agent, Command, Event, Response, Status},
@@ -111,14 +115,6 @@ impl Drop for ExitDeadline {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Focus {
-    Identity,
-    Response,
-    Cancel,
-    Continue,
-}
-
 struct Dialog {
     model: Conversation,
     response: Option<(PromptId, Response)>,
@@ -127,6 +123,7 @@ struct Dialog {
     layout: Option<Layout>,
     focused_once: bool,
     focused: bool,
+    hovered: Option<Focus>,
 }
 /// Only echo-enabled responses may be borrowed as text; hidden input yields mask glyphs alone.
 fn response_text(response: Option<&Response>) -> std::borrow::Cow<'_, str> {
@@ -152,7 +149,7 @@ impl Dialog {
                 .rounded_rect(palette),
             pill::capsule(
                 layout.cancel,
-                if self.focus == Focus::Cancel {
+                if self.hovered == Some(Focus::Cancel) || self.focus == Focus::Cancel {
                     palette.surface_hover
                 } else {
                     palette.surface
@@ -160,17 +157,22 @@ impl Dialog {
             ),
             pill::capsule(
                 layout.proceed,
-                if self.response.is_some() {
+                if self.response.is_some() && self.hovered == Some(Focus::Continue) {
+                    palette.secondary
+                } else if self.response.is_some() {
                     palette.primary
                 } else {
                     palette.background
                 },
             ),
         ];
+        if self.hovered == Some(Focus::Response) {
+            shapes[1].fill = palette.surface_hover;
+        }
         if self.model.request().identities().len() > 1 {
             shapes.push(pill::capsule(
                 layout.identity,
-                if self.focus == Focus::Identity {
+                if self.hovered == Some(Focus::Identity) || self.focus == Focus::Identity {
                     palette.surface_hover
                 } else {
                     palette.surface
@@ -206,11 +208,13 @@ impl Dialog {
             layout: None,
             focused_once: false,
             focused: false,
+            hovered: None,
         }
     }
     fn lose_focus(&mut self) -> bool {
         let cancel = self.focused_once && self.focused;
         self.focused = false;
+        self.hovered = None;
         if cancel {
             self.response = None;
         }
@@ -232,6 +236,18 @@ impl Dialog {
             .position(|focus| *focus == self.focus)
             .unwrap_or(0);
         self.focus = order[(index + if backwards { order.len() - 1 } else { 1 }) % order.len()];
+    }
+
+    fn control_at(&self, x: i32, y: i32) -> Option<Focus> {
+        if matches!(self.model.phase(), Phase::Cancelling | Phase::Finished(_)) {
+            return None;
+        }
+        self.layout?.control_at(
+            x,
+            y,
+            self.response.is_some(),
+            self.model.request().identities().len() > 1,
+        )
     }
 }
 
@@ -259,9 +275,15 @@ struct State {
     repeat_info: Option<KeyRepeat>,
     repeat: Option<(u32, Instant)>,
     outputs: Vec<Output>,
-    selected_output: u32,
+    selected_output: Option<u32>,
+    output_ready: bool,
     surface: LayerSurface,
     pointer_position: Option<(i32, i32)>,
+    pointer_serial: Option<u32>,
+    cursor_announced: Option<(u32, u32)>,
+    started: Instant,
+    // Blink only: never call start_repeat with authentication input.
+    caret: InputTiming,
     sync: *mut wl_callback,
     sync_done: bool,
     failure: Option<&'static str>,
@@ -336,9 +358,14 @@ impl State {
             repeat_info: None,
             repeat: None,
             outputs: Vec::new(),
-            selected_output: 0,
+            selected_output: None,
+            output_ready: false,
             surface: LayerSurface::default(),
             pointer_position: None,
+            pointer_serial: None,
+            cursor_announced: None,
+            started: Instant::now(),
+            caret: InputTiming::default(),
             sync: ptr::null_mut(),
             sync_done: false,
             failure: None,
@@ -458,14 +485,11 @@ impl State {
                     )
                 });
             }
+            self.advance_caret(now);
+            self.refresh_hover();
             self.draw()?;
-            if let Some(deadline) = self
-                .timing
-                .deadline()
-                .into_iter()
-                .chain(self.repeat.map(|(_, due)| due))
-                .min()
-            {
+            self.update_cursor();
+            if let Some(deadline) = self.next_deadline() {
                 pump.arm_after(deadline.saturating_duration_since(Instant::now()))?;
             } else {
                 pump.disarm();
@@ -491,6 +515,132 @@ impl State {
     fn check(&self) -> Result<(), String> {
         self.failure.map_or(Ok(()), |error| Err(error.into()))
     }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.timing
+            .deadline()
+            .into_iter()
+            .chain(self.repeat.map(|(_, due)| due))
+            .chain(self.caret.next_deadline().map(|due| self.started + due))
+            .min()
+    }
+
+    fn sync_caret(&mut self, now: Instant, reset: bool) {
+        let editable = self.output_ready
+            && self
+                .dialog
+                .as_ref()
+                .is_some_and(|d| d.focused && d.focus == Focus::Response && d.response.is_some());
+        let now = now.saturating_duration_since(self.started);
+        let changed = if !editable {
+            self.caret.focus_lost()
+        } else if !self.caret.is_focused() {
+            self.caret.focus_gained(now)
+        } else {
+            reset && self.caret.reset_after_editor_input(now)
+        };
+        if changed {
+            self.surface.pacing.mark_dirty();
+        }
+    }
+
+    fn advance_caret(&mut self, now: Instant) {
+        self.sync_caret(now, false);
+        if self
+            .caret
+            .on_timer(now.saturating_duration_since(self.started))
+            .caret_visibility_changed
+        {
+            self.surface.pacing.mark_dirty();
+        }
+    }
+
+    fn refresh_hover(&mut self) -> bool {
+        let Some(dialog) = &mut self.dialog else {
+            return false;
+        };
+        let hovered = self
+            .pointer_position
+            .filter(|_| self.output_ready)
+            .and_then(|(x, y)| dialog.control_at(x, y));
+        if dialog.hovered == hovered {
+            return false;
+        }
+        dialog.hovered = hovered;
+        self.surface.pacing.mark_dirty();
+        true
+    }
+
+    fn clear_pointer(&mut self) {
+        self.pointer_position = None;
+        self.pointer_serial = None;
+        self.cursor_announced = None;
+        self.refresh_hover();
+    }
+
+    fn cursor_request(&self) -> Option<(u32, u32)> {
+        let serial = self.pointer_serial?;
+        let shape = match self.dialog.as_ref().and_then(|d| d.hovered) {
+            Some(Focus::Response) => WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT,
+            Some(_) => WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
+            None => WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
+        };
+        Some((serial, shape))
+    }
+
+    fn update_cursor(&mut self) {
+        let Some(request) = self.cursor_request() else {
+            return;
+        };
+        if self.failure.is_some()
+            || self.cursor_device.is_null()
+            || self.cursor_announced == Some(request)
+        {
+            return;
+        }
+        // SAFETY: this live pointer device uses only the current surface's pointer-enter serial.
+        unsafe {
+            cursor_shape_device_set_shape(self.cursor_device, request.0, request.1);
+        }
+        self.cursor_announced = Some(request);
+    }
+
+    fn begin_output_selection(&mut self) -> Result<(), String> {
+        if self.outputs.is_empty() {
+            return Err("no authentication output".into());
+        }
+        // Like OverlaySession::run: null output asks the compositor afresh for each new role.
+        // Hyprland selects its focused monitor; other compositors define their own choice.
+        self.clear_pointer();
+        self.caret.focus_lost();
+        self.selected_output = None;
+        self.output_ready = false;
+        self.surface.scale = SurfaceScale::Integer(1);
+        Ok(())
+    }
+
+    /// Adopt only the first entered output; never carry credentials onto a different one.
+    fn entered_output(&mut self, raw: *mut wl_output) -> Result<i32, &'static str> {
+        let output = self
+            .outputs
+            .iter()
+            .find(|output| output.raw == raw)
+            .ok_or("authentication surface entered an unknown output")?;
+        if self
+            .selected_output
+            .is_some_and(|selected| selected != output.name)
+        {
+            return Err("authentication surface changed output during a request");
+        }
+        self.selected_output = Some(output.name);
+        self.output_ready = false;
+        self.surface.scale = SurfaceScale::Integer(output.scale);
+        if self.surface.configured && !usable_surface_size(&self.surface) {
+            return Err("authentication buffer size budget exceeded");
+        }
+        self.surface.pacing.mark_dirty();
+        Ok(output.scale)
+    }
     fn fail(&mut self, error: &'static str) {
         self.failure.get_or_insert(error);
         self.cancel();
@@ -500,6 +650,8 @@ impl State {
     }
     fn cancel_at(&mut self, now: Instant) {
         self.repeat = None;
+        self.caret.focus_lost();
+        self.clear_pointer();
         if let Some(dialog) = &mut self.dialog {
             if let Some((_, response)) = &mut dialog.response {
                 response.clear();
@@ -551,6 +703,13 @@ impl State {
             dialog.focused = true;
             dialog.focused_once = true;
             self.timing.focused();
+        }
+        self.sync_caret(now, true);
+    }
+
+    fn leave_focus(&mut self) {
+        if self.dialog.as_mut().is_some_and(Dialog::lose_focus) {
+            self.cancel();
         }
     }
     fn backend_events(&mut self) -> Result<(), String> {
@@ -615,6 +774,9 @@ impl State {
                                 .ok_or("cannot protect authentication input memory")?,
                         ));
                         dialog.focus = Focus::Response;
+                        dialog.hovered = None;
+                        // A new question must not inherit an old actionable hit region.
+                        dialog.layout = None;
                         dialog.scroll = usize::MAX;
                         if let Some(xkb) = &mut self.xkb {
                             xkb.reset_composition();
@@ -632,18 +794,12 @@ impl State {
                 }
             }
             self.surface.pacing.mark_dirty();
+            self.sync_caret(Instant::now(), true);
         }
         Ok(())
     }
     fn open_surface(&mut self) -> Result<(), String> {
-        let output = self
-            .outputs
-            .iter()
-            .min_by_key(|output| output.name)
-            .ok_or("no authentication output")?;
-        self.selected_output = output.name;
-        let (raw, scale) = (output.raw, output.scale);
-        self.surface.scale = SurfaceScale::Integer(scale);
+        self.begin_output_selection()?;
         // SAFETY: globals are live, and this new surface has no role or attached buffer yet.
         unsafe {
             self.surface.surface = compositor_create_surface(self.compositor);
@@ -654,7 +810,7 @@ impl State {
             self.surface.layer = layer_shell_get_surface(
                 self.shell,
                 self.surface.surface,
-                raw,
+                ptr::null_mut(),
                 LAYER_OVERLAY,
                 self.shell_version,
             );
@@ -669,7 +825,7 @@ impl State {
             );
             layer_set_exclusive_zone(self.surface.layer, -1);
             layer_set_keyboard_interactivity(self.surface.layer, KEYBOARD_EXCLUSIVE);
-            surface_set_buffer_scale(self.surface.surface, scale);
+            surface_set_buffer_scale(self.surface.surface, 1);
             // Default input region covers the entire backdrop, including transparent pixels.
             surface_commit(self.surface.surface);
         }
@@ -677,7 +833,10 @@ impl State {
         Ok(())
     }
     fn close_surface(&mut self) {
-        self.pointer_position = None;
+        self.clear_pointer();
+        self.caret.focus_lost();
+        self.selected_output = None;
+        self.output_ready = false;
         // SAFETY: destroy rendering resources before their Wayland surface. After global or
         // connection loss send no destructor requests; disconnect will remove server resources.
         unsafe {
@@ -693,12 +852,16 @@ impl State {
         }
     }
     fn action(&mut self, action: KeyAction) {
+        self.action_at(action, Instant::now());
+    }
+
+    fn action_at(&mut self, action: KeyAction, now: Instant) {
         self.repeat = None;
         if let Some(xkb) = &mut self.xkb {
             xkb.reset_composition();
         }
         if action == KeyAction::Dismiss {
-            self.cancel();
+            self.cancel_at(now);
             return;
         }
         let Some(mut dialog) = self.dialog.take() else {
@@ -727,6 +890,8 @@ impl State {
                 {
                     dialog.model = proposed;
                     dialog.response = None;
+                    dialog.hovered = None;
+                    dialog.layout = None;
                     if let Some(xkb) = &mut self.xkb {
                         xkb.reset_composition();
                     }
@@ -741,7 +906,7 @@ impl State {
             }
             KeyAction::Activate if dialog.focus == Focus::Cancel => {
                 self.dialog = Some(dialog);
-                self.cancel();
+                self.cancel_at(now);
                 return;
             }
             KeyAction::Activate if matches!(dialog.focus, Focus::Response | Focus::Continue) => {
@@ -762,38 +927,31 @@ impl State {
             _ => {}
         }
         self.dialog = Some(dialog);
+        self.sync_caret(now, matches!(action, KeyAction::Backspace { .. }));
+        self.refresh_hover();
         self.surface.pacing.mark_dirty();
     }
     fn click(&mut self, x: i32, y: i32) {
         let Some(dialog) = &mut self.dialog else {
             return;
         };
-        // Hit-test the measured card that was actually presented, not an estimated text height.
-        let Some(layout) = dialog.layout else {
+        let Some(control) = dialog.control_at(x, y) else {
             return;
         };
-        let inside = |r: Rect| {
-            x as f32 >= r.x
-                && (x as f32) < r.x + r.width
-                && y as f32 >= r.y
-                && (y as f32) < r.y + r.height
-        };
-        if inside(layout.cancel) {
-            dialog.focus = Focus::Cancel;
-            self.action(KeyAction::Activate);
-        } else if inside(layout.proceed) {
-            dialog.focus = Focus::Continue;
-            self.action(KeyAction::Activate);
-        } else if inside(layout.identity) && dialog.model.request().identities().len() > 1 {
-            dialog.focus = Focus::Identity;
-            self.action(KeyAction::Down);
-        } else if inside(layout.response) {
-            dialog.focus = Focus::Response;
+        let changed = dialog.focus != control;
+        dialog.focus = control;
+        match control {
+            Focus::Cancel | Focus::Continue => self.action(KeyAction::Activate),
+            Focus::Identity => self.action(KeyAction::Down),
+            Focus::Response => self.sync_caret(Instant::now(), true),
         }
-        self.surface.pacing.mark_dirty();
+        if changed {
+            self.surface.pacing.mark_dirty();
+        }
     }
     fn press(&mut self, key: u32) -> bool {
         if self.failure.is_some()
+            || !self.output_ready
             || !self.surface.configured
             || self.surface.renderer.is_none()
             || !self.dialog.as_ref().is_some_and(|dialog| dialog.focused)
@@ -818,13 +976,21 @@ impl State {
     }
     /// Consumes a borrowed input-library fragment without an ordinary response string.
     fn insert_text(&mut self, text: &str) -> bool {
-        self.dialog.as_mut().is_some_and(|dialog| {
+        self.insert_text_at(text, Instant::now())
+    }
+
+    fn insert_text_at(&mut self, text: &str, now: Instant) -> bool {
+        let inserted = self.dialog.as_mut().is_some_and(|dialog| {
             dialog.focus == Focus::Response
                 && dialog
                     .response
                     .as_mut()
                     .is_some_and(|(_, response)| response.insert(text))
-        })
+        });
+        if inserted {
+            self.sync_caret(now, true);
+        }
+        inserted
     }
     fn draw(&mut self) -> Result<(), String> {
         if self.dialog.is_none() || !self.surface.can_render() {
@@ -970,6 +1136,15 @@ impl State {
             .map(|shape| shape.scaled(scale))
             .collect();
         let response = response_text(dialog.response.as_ref().map(|(_, response)| response));
+        let response_metrics = renderer
+            .line_metrics(TextStyle::new(
+                FontStack::UI,
+                field::TEXT_SIZE * scale,
+                palette.text,
+            ))?
+            .scaled(1.0 / scale)
+            .ok_or("invalid authentication field metrics")?;
+        let response_viewport = layout.response_viewport(response_metrics);
         let make_text = |content, x: f32, y: f32, w: f32| Text {
             content,
             baseline: (x * scale, y * scale),
@@ -997,9 +1172,9 @@ impl State {
             ),
             make_text(
                 &response,
-                layout.response.x + field::PADDING,
-                layout.response.text_baseline(field::TEXT_SIZE),
-                layout.response.width - field::PADDING * 2.0,
+                response_viewport.clip_bounds.x,
+                response_viewport.baseline_y,
+                response_viewport.clip_bounds.width,
             ),
             make_text(
                 "Cancel",
@@ -1018,6 +1193,14 @@ impl State {
         text[1].style = body_style;
         text[1].style.size = modal::SUBTITLE_SIZE * scale;
         text[2].style.size = field::TEXT_SIZE * scale;
+        let mut carets = Vec::new();
+        if self.caret.caret_is_visible() {
+            // Shape exactly the public display run, including its ellipsis. Hidden bytes never
+            // reach shaping, and neither echo text nor cursor geometry is cached by the dialog.
+            let x = renderer.tail_cursor_x(text[2])? / scale;
+            let caret = layout.response_caret(x, response_metrics);
+            carets.push(RoundedRect::new(caret, CornerRadii::all(0.0), palette.text).scaled(scale));
+        }
         for run in &mut text[3..] {
             run.style.size = modal::ANSWER_TEXT_SIZE * scale;
             if let Some(constraint) = &mut run.constraint {
@@ -1096,7 +1279,7 @@ impl State {
                     confined_text: &confined,
                     icons: &[],
                     images: &[],
-                    overlays: &[],
+                    overlays: &carets,
                     editor_clip: None,
                     underlays: &[],
                     clipped_text: &[],
@@ -1107,7 +1290,12 @@ impl State {
         }?;
         dialog.layout = Some(layout);
         self.surface.pacing.mark_render_succeeded();
-        self.timing.presented();
+        self.output_ready = self.selected_output.is_some();
+        if self.output_ready {
+            self.timing.presented();
+        }
+        self.sync_caret(Instant::now(), false);
+        self.refresh_hover();
         Ok(())
     }
 }
@@ -1400,7 +1588,10 @@ mod tests {
         state.click(layout.identity.x as i32 + 1, layout.identity.y as i32 + 1);
         assert!(state.dialog.as_ref().unwrap().focus == Focus::Identity);
         state.click(layout.response.x as i32 + 1, layout.response.y as i32 + 1);
-        assert!(state.dialog.as_ref().unwrap().focus == Focus::Response);
+        assert!(
+            state.dialog.as_ref().unwrap().focus == Focus::Identity,
+            "a waiting field is not editable"
+        );
         state.click(0, 0);
         assert_eq!(
             state.dialog.as_ref().unwrap().model.phase(),
@@ -1429,7 +1620,7 @@ mod tests {
             state.compositor_name = Some(1);
             state.shell_name = Some(2);
             state.seat_name = Some(3);
-            state.selected_output = 42;
+            state.selected_output = Some(42);
             state.dialog = Some(dialog());
             // The callback only consumes the registry name; no proxy is dereferenced or marshalled.
             unsafe {

@@ -22,18 +22,41 @@ agent startup is not optional dynamic-loader dependency resolution.
 - Enter submits once after queue admission. Backspace removes whole characters.
   Physical-key repeat uses one-shot deadlines, not cached credential text. Clipboard,
   paste, cut, selection export, and general TextEditor state are not used.
+- Hover is independent of keyboard focus and uses the last presented card geometry.
+  Cancel, Continue, the multi-identity selector and the editable response field provide
+  feedback. A waiting/submitted field and Continue are inert without a current response.
+  Cursor-shape uses the existing default, pointing-hand and text (I-beam) shapes; only
+  the current pointer-enter serial is retained, cleared on leave, cancellation, pointer
+  loss and teardown. A new prompt clears the old hover and hit layout until presentation.
+- The focused editable field has a 500 ms blinking caret, driven by the launcher's
+  `InputTiming` policy and the existing one-shot `SessionPump`. Typing, Backspace and
+  refocus reset the visible phase. Blur, submission, identity change and cancellation
+  remove the caret deadline. No input text enters the timing helper's repeat cache.
+  Pango shapes the actual displayed mask (still capped at 64 marks) or borrowed echo
+  text under the field's ellipsis constraint. The tail caret is clamped inside the
+  shared field viewport; long input remains ellipsized, not horizontally scrollable.
+  The renderer asks the existing Pango cursor-position owner for only the tail stop;
+  it does not build the launcher's full visual-navigation map for each blink.
 - Escape/Cancel clear input and remove the surface on the next event-loop turn while
   native cancellation finishes. Terminal completion clears queued stale events before
   acknowledgement. There is no success toast or automatic failed-session retry.
 - One full-output backdrop absorbs outside clicks without dismissal or click-through.
-  Only that output is covered. The fallback is deterministic: the lowest advertised
-  registry ID among at most 16 outputs, not an unverified guess at the focused monitor.
+  Only that output is covered. Each new request creates a layer role with a null output,
+  exactly as the launcher does. Hyprland selects the focused monitor at role creation;
+  layer rules may override compositor placement. This is not a portable focused-monitor
+  guarantee: other compositors choose their own output under layer-shell's null-output
+  policy. There is no IPC request, worker, startup snapshot or registry-order guess.
+  The first `wl_surface.enter` identifies the output among at most 16 bound outputs.
+  An initial empty-input frame allows mapping; keyboard/click input waits for a frame
+  at that output's validated integer scale. No enter/corrected frame within the existing
+  five-second presentation deadline is a failure, not an indefinite wait. Later focus
+  changes do not retarget the request; entering a different output fails closed.
 - Required: `wl_compositor` version 3, layer-shell, a keyboard seat and an output.
   Globals bind at the supported/advertised minimum. Integer scaling supports 1–8;
   buffers are bounded to 16384 per dimension and 64 Mi pixels. Fractional scaling is
   not implemented here. Layout requires at least 220 by 224 logical pixels; smaller
   outputs are refused rather than hiding the controls. The panel clamps to 480 pixels.
-  Cursor-shape support is optional; without it pointer appearance is compositor-dependent,
+   Cursor-shape support is optional; without it pointer appearance is compositor-dependent,
   while keyboard operation remains available.
 - Initial absence of keyboard focus is tolerated for five seconds from opening the
   surface. If a first frame was drawn but focus never arrived, that request is cancelled,
@@ -87,7 +110,9 @@ Late prompts cannot restore input while cancelling. Terminal cleanup discards qu
 events and acknowledges the request before admission resumes; only non-secret request
 metadata remains in the dialog during the cancellation wait. Once both first frame and
 initial focus have arrived, there is no password-entry timeout. Existing one-shot pump
-arming selects the next deadline; no periodic poll was introduced.
+arming selects the next startup/focus/cancellation, physical-key repeat or caret deadline.
+Only a focused editable response arms caret blinking; idle and submitted dialogs do not.
+Dirty frames remain pending while a frame callback is outstanding; no periodic poll was introduced.
 
 A one-shot watchdog also bounds synchronous startup calls to
 15 seconds and UI teardown to two seconds. Those watchdogs hold no runtime/native
@@ -192,6 +217,13 @@ Primary evidence (independent Rust implementation; no upstream implementation co
   [interface versioning](https://wayland.freedesktop.org/docs/html/ch04.html): surface
   and seat children inherit the bound parent's version through `wl_proxy_get_version`.
   No protocol opcode or metadata table was duplicated in the new runtime.
+- [Layer-shell output selection](https://gitlab.freedesktop.org/wlroots/wlr-protocols/-/blob/master/unstable/wlr-layer-shell-unstable-v1.xml):
+  a null output delegates selection to the compositor; the recently interacted output
+  is guidance, not a portable guarantee.
+- [Hyprland layer creation and mapping](https://github.com/hyprwm/Hyprland/blob/main/src/desktop/view/LayerSurface.cpp):
+  `CLayerSurface::create` uses `focusState()->monitor()` for an unspecified output;
+  `onMap` sends the output enter before requesting keyboard focus. This is source
+  evidence, not validation of the installed compositor or a complete GUI interaction.
 - [GLib GDBus diagnostics](https://github.com/GNOME/glib/blob/2.86.0/gio/gdbusprivate.c):
   message/payload dumps in `_g_dbus_worker_do_read_cb` and `message_written_unlocked`.
 
@@ -249,7 +281,7 @@ Run the non-GUI fixture directly:
 timeout 120s cargo test --quiet runtime::auth_agent::fake_conversation -- --test-threads=1
 ```
 
-The three tests in `src/runtime/auth_agent/fake_conversation.rs` cover:
+The four tests in `src/runtime/auth_agent/fake_conversation.rs` cover:
 
 - Request event admission and initial identity selection, synthetic configure/presentation
   and focus, hidden then echo-on prompts, one-use submission, identity-generation restart,
@@ -259,6 +291,8 @@ The three tests in `src/runtime/auth_agent/fake_conversation.rs` cover:
   is interpreted as privileged-operation success; the fixture performs no such operation.
 - Initial-focus timeout after synthetic presentation clears input, waits for cancellation
   completion and allows the following request after the actual acknowledgement is observed.
+- Prompt/submission, identity change and keyboard blur retire hover and caret state through
+  the real runtime transitions, using the same fake backend and no native registration.
 
 | Boundary | Executed or substituted |
 | --- | --- |
@@ -274,7 +308,14 @@ session initiation or PAM in this path, and no production `--demo` route. Every 
 uses nonblocking channel operations, injected time and at most 32 event turns. Tests end
 only after the expected number of openings, an empty dialog and queues, a cleared deadline,
 and a ready fake backend. The command timeout bounds the entire test process independently.
-These three tests are included by the existing `runtime::auth_agent` allowlist prefix.
+These four tests are included by the existing `runtime::auth_agent` allowlist prefix.
+
+`interaction_tests.rs` adds deterministic caret deadlines/reset, frame-blocked redraw,
+presented-layout hover, pointer-enter/leave serial invalidation, absent cursor-shape,
+per-request output selection and constrained Pango mask/echo caret checks at scales 1, 2
+and 8. Output effects use address tokens only in pure policy tests; none reach native
+destruction. These tests do not prove monitor placement, cursor appearance or blinking
+pixels in a live session.
 
 This is **synthetic conversation coverage, not GUI end-to-end validation**. It does not
 exercise native worker admission, a helper conversation, real keymap/focus delivery,

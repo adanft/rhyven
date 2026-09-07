@@ -525,6 +525,12 @@ impl FontRasterizer {
         layout.cursor_map(request.content, revision, selection)
     }
 
+    /// Tail-only editing needs one shaped stop, not visual navigation for every character.
+    pub(crate) fn tail_cursor_x(&mut self, request: TextRunRequest<'_>) -> Result<f32, String> {
+        self.create_layout(request)?
+            .strong_cursor_x(request.content.len())
+    }
+
     /// Produces visible, byte-indexed line geometry for the exact constrained layout rasterized
     /// by [`Self::rasterize`].
     pub fn constrained_geometry(
