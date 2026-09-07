@@ -1,7 +1,7 @@
 use crate::features::controlcenter::model::Quick;
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage: rhyven [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  auth-agent            Run the optional native authentication agent\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  lock                  Cover the session until the password opens it\n  controlcenter [X] [CARD]  Show quick controls, centered on screen x X. CARD opens\n                        compact on one of sound, microphone, wifi, ethernet,\n                        bluetooth, brightness\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
+pub(crate) const USAGE: &str = "Usage: rhyven [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  polkit                Run the optional native authentication agent\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  lock                  Cover the session until the password opens it\n  controlcenter [X] [CARD]  Show quick controls, centered on screen x X. CARD opens\n                        compact on one of sound, microphone, wifi, ethernet,\n                        bluetooth, brightness\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -87,12 +87,12 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
     let arguments: Vec<_> = arguments.into_iter().collect();
     if arguments
         .first()
-        .is_some_and(|argument| argument == "auth-agent")
+        .is_some_and(|argument| argument == "polkit")
     {
         return if arguments.len() == 1 {
             Ok(Command::AuthAgent)
         } else {
-            Err(ParseError::UnexpectedArguments("auth-agent".into()))
+            Err(ParseError::UnexpectedArguments("polkit".into()))
         };
     }
 
@@ -230,19 +230,41 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
 #[cfg(test)]
 mod tests {
     #[test]
-    fn auth_agent_is_an_independent_argument_free_command() {
+    fn polkit_is_an_independent_argument_free_command() {
         assert_eq!(
-            super::parse(["auth-agent".to_owned()]),
+            super::parse(["polkit".to_owned()]),
             Ok(super::Command::AuthAgent)
         );
-        assert!(super::parse(["auth-agent".to_owned(), "--sanitized".to_owned()]).is_err());
-        assert!(
-            super::parse(["auth-agent".to_owned(), "--resolve-icon=fixture".to_owned()]).is_err()
-        );
+        for argument in [
+            "extra",
+            "--sanitized",
+            "--resolve-icon=fixture",
+            "--decode-icon=fixture",
+            "--list-apps",
+            "--list-streams",
+        ] {
+            assert_eq!(
+                super::parse(["polkit".to_owned(), argument.to_owned()]),
+                Err(super::ParseError::UnexpectedArguments("polkit".into()))
+            );
+        }
         assert_eq!(
             super::parse(Vec::<String>::new()),
             Ok(super::Command::Service)
         );
+    }
+    #[test]
+    fn old_auth_agent_command_is_not_an_alias() {
+        assert_eq!(
+            super::parse(["auth-agent".into()]),
+            Err(super::ParseError::UnknownCommand("auth-agent".into()))
+        );
+    }
+
+    #[test]
+    fn usage_advertises_polkit_not_the_old_command() {
+        assert!(super::USAGE.contains("\n  polkit "));
+        assert!(!super::USAGE.contains("auth-agent"));
     }
     use super::{Command, ParseError, Quick, parse};
     use std::path::PathBuf;

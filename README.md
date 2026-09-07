@@ -73,7 +73,7 @@ can degrade individual features — the list is in
 [docs/USAGE.md](docs/USAGE.md#requirements).
 
 Linked shared libraries, including `polkit-agent-1` and `polkit-gobject-1`, are
-required to load every command in the binary. `rhyven auth-agent` itself is an
+required to load every command in the binary. `rhyven polkit` itself is an
 optional, separately started process; nothing starts it automatically. See the
 [authentication agent contract](docs/authentication-backend.md) for controls,
 limitations, and the remaining live-session validation boundary.

@@ -67,7 +67,7 @@ unsafe extern "C" fn global(
         match interface.to_bytes() {
             b"wl_compositor" if s.compositor.is_null() => {
                 if version < 3 {
-                    s.fail("auth-agent requires wl_compositor version 3");
+                    s.fail("rhyven polkit requires wl_compositor version 3");
                     return;
                 }
                 s.compositor = registry_bind(

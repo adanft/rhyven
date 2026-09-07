@@ -202,7 +202,7 @@ impl Agent {
     pub(crate) fn acknowledged_for_test(&self, id: RequestId) -> bool {
         self.shared.acknowledged.load(Ordering::Acquire) == id.0
     }
-    /// Call in the dedicated auth-agent process after a clean-environment exec boundary.
+    /// Call in the dedicated `rhyven polkit` process after a clean-environment exec boundary.
     /// Refuses unsafe diagnostics rather than mutating environment after threads may exist.
     pub(crate) fn start() -> Result<Self, &'static str> {
         if unsafe_diagnostics() {

@@ -206,10 +206,10 @@ pub(crate) fn run() -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     if std::env::var_os("POLKIT_DEBUG").is_some() || std::env::var_os("G_DBUS_DEBUG").is_some() {
         let executable =
-            std::env::current_exe().map_err(|_| "cannot locate auth-agent executable")?;
+            std::env::current_exe().map_err(|_| "cannot locate rhyven polkit executable")?;
         let mut child = clean_command(&executable);
         let _error = child.exec();
-        return Err("cannot restart auth-agent with a safe diagnostics environment".into());
+        return Err("cannot restart rhyven polkit with a safe diagnostics environment".into());
     }
     let startup_deadline = ExitDeadline::start(Duration::from_secs(15));
     let mut state = Box::new(State::new(
@@ -238,7 +238,7 @@ pub(crate) fn run() -> Result<(), String> {
 
 fn clean_command(executable: &std::path::Path) -> std::process::Command {
     let mut command = std::process::Command::new(executable);
-    command.arg("auth-agent");
+    command.arg("polkit");
     crate::platform::polkit::sanitize_command(&mut command);
     command
 }
@@ -288,7 +288,7 @@ impl State {
         unsafe {
             self.display = wl_display_connect(ptr::null());
             if self.display.is_null() {
-                return Err("auth-agent cannot connect to Wayland".into());
+                return Err("rhyven polkit cannot connect to Wayland".into());
             }
             self.registry = display_get_registry(self.display);
             if self.registry.is_null() {
@@ -312,7 +312,7 @@ impl State {
                 self.check()?;
                 let remaining = deadline
                     .checked_duration_since(Instant::now())
-                    .ok_or("auth-agent Wayland startup timed out")?;
+                    .ok_or("rhyven polkit Wayland startup timed out")?;
                 pump.arm_after(remaining)?;
                 unsafe {
                     pump.wait(self.display, &[])?;
@@ -321,10 +321,10 @@ impl State {
         }
         self.check()?;
         if self.compositor.is_null() || self.shell.is_null() {
-            return Err("auth-agent requires wl_compositor v3 and zwlr_layer_shell_v1".into());
+            return Err("rhyven polkit requires wl_compositor v3 and zwlr_layer_shell_v1".into());
         }
         if self.keyboard.is_null() || self.outputs.is_empty() {
-            return Err("auth-agent requires an output and keyboard seat".into());
+            return Err("rhyven polkit requires an output and keyboard seat".into());
         }
         // Probe EGL before native registration, without creating or mapping an idle surface.
         drop(unsafe { Renderer::new(self.display, ptr::null_mut()) }?);
@@ -362,7 +362,7 @@ impl State {
             if status != Some(Status::Ready) {
                 return Err(match status {
                     Some(Status::AuthorityLost) => {
-                        "authentication authority lost; start a fresh auth-agent"
+                        "authentication authority lost; start a fresh rhyven polkit process"
                     }
                     Some(Status::Overloaded) => "authentication event budget exceeded",
                     _ => "authentication backend stopped",
@@ -1122,7 +1122,8 @@ mod tests {
     #[test]
     fn clean_reexec_has_no_bypass_marker_or_inherited_diagnostic_overrides() {
         let command = clean_command(std::path::Path::new("/not-executed"));
-        assert_eq!(command.get_args().collect::<Vec<_>>(), ["auth-agent"]);
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["polkit"]);
+        assert_eq!(command.get_envs().count(), 2);
         for key in ["POLKIT_DEBUG", "G_DBUS_DEBUG"] {
             assert!(
                 command

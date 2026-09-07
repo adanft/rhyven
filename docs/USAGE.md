@@ -62,7 +62,7 @@ Fontconfig and FreeType are reached underneath Pango rather than declared.
 
 The libraries above are eagerly linked, including both polkit libraries. Missing
 DSOs prevent the binary from loading for any command; they are not feature-local
-runtime service failures. The optional `rhyven auth-agent` command runs independently
+runtime service failures. The optional `rhyven polkit` command runs independently
 from the resident service and existing overlays. It is not installed as an autostart
 service and does not change policy or the lock's PAM stack. See
 [Native authentication agent](authentication-backend.md) for input controls, supported

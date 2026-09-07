@@ -1,6 +1,6 @@
 # Native authentication agent
 
-`rhyven auth-agent` is an optional, separately invoked, long-lived unprivileged agent.
+`rhyven polkit` is an optional, separately invoked, long-lived unprivileged agent.
 It registers through native libpolkit for this process's Unix session. It is not part
 of the resident service, does not claim an overlay control slot, and does not replace
 another agent. Nothing starts it automatically; no installer, service unit, policy,
@@ -53,7 +53,7 @@ layer-shell focus, without Hyprland's dismiss-on-grab mechanism.
 
 ## Runtime integration contract
 
-1. At this CLI command's startup boundary, re-exec the auth-agent command with
+1. At this CLI command's startup boundary, re-exec the `rhyven polkit` command with
    `polkit::sanitize_command` when diagnostic variables are present. This changes only
    the child environment. Do not call process-global `set_var` or `remove_var` after
    threads exist. `Agent::start` refuses either variable if this boundary was missed.
