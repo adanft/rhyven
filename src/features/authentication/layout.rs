@@ -1,8 +1,10 @@
 //! Logical hit regions. Text wrapping belongs to the Pango adapter, never character estimates.
-use crate::shared::ui::Rect;
+use crate::shared::ui::{Rect, field, modal};
 
+#[derive(Clone, Copy)]
 pub(crate) struct Layout {
     pub card: Rect,
+    pub heading: Rect,
     pub identity: Rect,
     pub body: Rect,
     pub response: Rect,
@@ -11,24 +13,54 @@ pub(crate) struct Layout {
 }
 impl Layout {
     pub(crate) fn new(width: i32, height: i32) -> Option<Self> {
+        Self::measured(width, height, 60.0, [80.0, 100.0])
+    }
+
+    /// Public text is measured by Pango before placement; no response bytes enter layout.
+    pub(crate) fn measured(width: i32, height: i32, body: f32, buttons: [f32; 2]) -> Option<Self> {
         if width < 220 || height < 224 {
             return None;
         }
-        let w = (width - 24).min(480) as f32;
-        let h = (height - 24).min(540) as f32;
+        let w = (width as f32 - modal::MARGIN * 2.0).min(480.0);
+        // Only the gaps compress on short outputs; controls retain their shared sizes.
+        let gap = if height < 320 { 4.0 } else { modal::GAP };
+        let fixed = modal::PADDING * 2.0
+            + modal::HEADING_HEIGHT
+            + field::HEIGHT
+            + modal::ANSWER_PILL.height
+            + gap * 3.0;
+        let h = (fixed + body).min(height as f32 - modal::MARGIN * 2.0);
         let x = (width as f32 - w) / 2.0;
         let y = (height as f32 - h) / 2.0;
+        let left = x + modal::PADDING;
+        let inner = w - modal::PADDING * 2.0;
+        let button_y = y + h - modal::PADDING - modal::ANSWER_PILL.height;
+        let response_y = button_y - gap - field::HEIGHT;
+        let body_y = y + modal::PADDING + modal::HEADING_HEIGHT + gap;
+        let factor = ((inner - gap) / (buttons[0] + buttons[1]).max(1.0)).min(1.0);
+        let [cancel, proceed] = buttons.map(|width| width * factor);
         Some(Self {
             card: Rect::new(x, y, w, h),
-            identity: Rect::new(x + 12.0, y + 42.0, w - 24.0, 28.0),
-            body: Rect::new(x + 12.0, y + 78.0, w - 24.0, h - 184.0),
-            response: Rect::new(x + 12.0, y + h - 96.0, w - 24.0, 36.0),
-            cancel: Rect::new(x + 12.0, y + h - 48.0, (w - 36.0) / 2.0, 36.0),
+            heading: Rect::new(left, y + modal::PADDING, inner, modal::TITLE_SIZE),
+            identity: Rect::new(
+                left,
+                y + modal::PADDING + modal::HEADING_HEIGHT - modal::SUBTITLE_SIZE,
+                inner,
+                modal::SUBTITLE_SIZE,
+            ),
+            body: Rect::new(left, body_y, inner, response_y - gap - body_y),
+            response: Rect::new(left, response_y, inner, field::HEIGHT),
+            cancel: Rect::new(
+                left + inner - proceed - gap - cancel,
+                button_y,
+                cancel,
+                modal::ANSWER_PILL.height,
+            ),
             proceed: Rect::new(
-                x + 24.0 + (w - 36.0) / 2.0,
-                y + h - 48.0,
-                (w - 36.0) / 2.0,
-                36.0,
+                left + inner - proceed,
+                button_y,
+                proceed,
+                modal::ANSWER_PILL.height,
             ),
         })
     }
@@ -52,5 +84,29 @@ mod tests {
     #[test]
     fn unusable_outputs_are_refused_instead_of_hiding_controls() {
         assert!(Layout::new(100, 100).is_none());
+    }
+
+    #[test]
+    fn measured_content_hugs_the_shared_field_and_trailing_answer_pills() {
+        let short = Layout::measured(1920, 1080, 60.0, [74.0, 92.0]).unwrap();
+        let long = Layout::measured(1920, 1080, 20000.0, [74.0, 92.0]).unwrap();
+        assert!(short.card.height < 320.0);
+        assert!(long.card.height > short.card.height);
+        assert_eq!(short.response.height, field::HEIGHT);
+        assert_eq!(short.cancel.height, modal::ANSWER_PILL.height);
+        assert_eq!(short.cancel.width, 74.0);
+        assert_eq!(
+            short.proceed.x - short.cancel.x - short.cancel.width,
+            modal::GAP
+        );
+        assert_eq!(
+            short.proceed.x + short.proceed.width,
+            short.card.x + short.card.width - modal::PADDING
+        );
+        for layout in [short, long] {
+            assert!(layout.body.y + layout.body.height <= layout.response.y);
+            assert!(layout.response.y + layout.response.height <= layout.cancel.y);
+            assert!(layout.card.y >= modal::MARGIN);
+        }
     }
 }
