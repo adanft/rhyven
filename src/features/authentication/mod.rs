@@ -166,7 +166,9 @@ impl Conversation {
         self.failure = self
             .notice
             .as_ref()
+            .filter(|(error, text)| *error && !text.as_str().is_empty())
             .map(|(_, text)| text.clone())
+            .or_else(|| self.failure.clone())
             .or_else(|| Text::new("Authentication failed"));
         true
     }

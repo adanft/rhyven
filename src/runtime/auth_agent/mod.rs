@@ -14,7 +14,7 @@ use super::{
 };
 use crate::features::authentication::{
     Conversation, Identity, Phase, PromptId, Request,
-    layout::{Control as Focus, Layout},
+    layout::{Control as Focus, Layout, TextRows},
 };
 use crate::platform::{
     polkit::{Agent, Command, Event, Response, Status},
@@ -125,7 +125,7 @@ struct Dialog {
     scroll: usize,
     above_scroll: usize,
     error_scroll: usize,
-    scroll_limits: [usize; 3],
+    scroll_limits: TextRows,
     layout: Option<Layout>,
     focused_once: bool,
     focused: bool,
@@ -143,6 +143,27 @@ fn response_text(response: Option<&Response>) -> std::borrow::Cow<'_, str> {
 }
 
 impl Dialog {
+    /// Propose a new generation, admitting its command before committing any UI state.
+    /// Callers separately decide whether preparation is automatic or human-requested.
+    fn admit_retry(&mut self, agent: Option<&Agent>) {
+        let mut proposed = self.model.clone();
+        if let Some(session) = proposed.retry()
+            && agent.is_some_and(|agent| {
+                agent.status() == Status::Ready
+                    && agent
+                        .command(Command::Select {
+                            session,
+                            identity: proposed.selected(),
+                        })
+                        .is_ok()
+            })
+        {
+            self.model = proposed;
+            self.hovered = None;
+            self.layout = None;
+        }
+    }
+
     fn can_authenticate(&self) -> bool {
         self.response.is_some() || self.model.phase() == &Phase::AttemptFailed
     }
@@ -198,12 +219,11 @@ impl Dialog {
                 },
             ));
         }
-        for (index, bounds, offset) in [
-            (0, layout.body, self.scroll),
-            (1, layout.above, self.above_scroll),
-            (2, layout.error, self.error_scroll),
+        for (limit, bounds, offset) in [
+            (self.scroll_limits.body, layout.body, self.scroll),
+            (self.scroll_limits.above, layout.above, self.above_scroll),
+            (self.scroll_limits.error, layout.error, self.error_scroll),
         ] {
-            let limit = self.scroll_limits[index];
             if limit > 0 {
                 let thumb = (bounds.height * 0.25).max(4.0);
                 let top =
@@ -244,7 +264,7 @@ impl Dialog {
             scroll: 0,
             above_scroll: 0,
             error_scroll: 0,
-            scroll_limits: [0; 3],
+            scroll_limits: Default::default(),
             layout: None,
             focused_once: false,
             focused: false,
@@ -264,10 +284,10 @@ impl Dialog {
     fn tab(&mut self, backwards: bool) {
         let order: Vec<_> = [
             (Focus::Identity, self.identities_enabled()),
-            (Focus::Body, self.scroll_limits[0] > 0),
-            (Focus::Above, self.scroll_limits[1] > 0),
+            (Focus::Body, self.scroll_limits.body > 0),
+            (Focus::Above, self.scroll_limits.above > 0),
             (Focus::Response, self.response.is_some()),
-            (Focus::Error, self.scroll_limits[2] > 0),
+            (Focus::Error, self.scroll_limits.error > 0),
             (Focus::Cancel, true),
             (Focus::Continue, self.can_authenticate()),
         ]
@@ -291,12 +311,12 @@ impl Dialog {
         {
             return Some(Focus::Continue);
         }
-        for (index, bounds, control) in [
-            (0, layout.body, Focus::Body),
-            (1, layout.above, Focus::Above),
-            (2, layout.error, Focus::Error),
+        for (limit, bounds, control) in [
+            (self.scroll_limits.body, layout.body, Focus::Body),
+            (self.scroll_limits.above, layout.above, Focus::Above),
+            (self.scroll_limits.error, layout.error, Focus::Error),
         ] {
-            if self.scroll_limits[index] > 0 && bounds.contains(x as f32, y as f32) {
+            if limit > 0 && bounds.contains(x as f32, y as f32) {
                 return Some(control);
             }
         }
@@ -721,13 +741,9 @@ impl State {
         if let Some(dialog) = &self.dialog
             && matches!(dialog.model.phase(), Phase::Finished(_))
         {
-            let id = dialog.model.request().id;
             self.dialog = None;
             self.timing = RequestTiming::Idle;
             self.close_surface();
-            if let Some(agent) = &self.agent {
-                agent.acknowledge(id);
-            }
         }
         if let Some(dialog) = &mut self.dialog {
             if let Some((_, response)) = &mut dialog.response {
@@ -847,6 +863,11 @@ impl State {
                 dialog.above_scroll = 0;
                 dialog.error_scroll = 0;
                 self.surface.pacing.mark_dirty();
+                // Native completion and retained error presentation have separate lifetimes.
+                // Admission may publish a new Request immediately: never drain after this ack.
+                if let Some(agent) = &self.agent {
+                    agent.acknowledge(id);
+                }
                 return Ok(());
             }
             self.dialog = None;
@@ -889,8 +910,15 @@ impl State {
                     }
                 }
                 Event::Request(request) => {
-                    if self.dialog.is_some() {
-                        return Err("overlapping authentication request".into());
+                    if let Some(dialog) = &self.dialog {
+                        if !matches!(dialog.model.phase(), Phase::Finished(_))
+                            || request.id == dialog.model.request().id
+                        {
+                            return Err("overlapping authentication request".into());
+                        }
+                        // Retire the ended card before installing a fresh per-request surface.
+                        // Its terminal was acknowledged already; this is presentation cleanup only.
+                        self.cancel();
                     }
                     let dialog = Dialog::new(request, self.uid);
                     let command = Command::Select {
@@ -955,22 +983,7 @@ impl State {
         if dialog.model.phase() != &Phase::Preparing {
             return;
         }
-        let mut proposed = dialog.model.clone();
-        if let Some(session) = proposed.retry()
-            && self.agent.as_ref().is_some_and(|agent| {
-                agent.status() == Status::Ready
-                    && agent
-                        .command(Command::Select {
-                            session,
-                            identity: proposed.selected(),
-                        })
-                        .is_ok()
-            })
-        {
-            dialog.model = proposed;
-            dialog.hovered = None;
-            dialog.layout = None;
-        }
+        dialog.admit_retry(self.agent.as_ref());
     }
 
     fn open_surface(&mut self) -> Result<(), String> {
@@ -1088,22 +1101,7 @@ impl State {
                 if dialog.focus == Focus::Continue
                     && dialog.model.phase() == &Phase::AttemptFailed =>
             {
-                let mut proposed = dialog.model.clone();
-                if let Some(session) = proposed.retry()
-                    && self.agent.as_ref().is_some_and(|agent| {
-                        agent.status() == Status::Ready
-                            && agent
-                                .command(Command::Select {
-                                    session,
-                                    identity: proposed.selected(),
-                                })
-                                .is_ok()
-                    })
-                {
-                    dialog.model = proposed;
-                    dialog.hovered = None;
-                    dialog.layout = None;
-                }
+                dialog.admit_retry(self.agent.as_ref());
             }
             KeyAction::Activate if matches!(dialog.focus, Focus::Response | Focus::Continue) => {
                 if let Some((prompt, response)) = dialog.response.take()
@@ -1288,24 +1286,28 @@ impl State {
             line_height,
             [cancel_width?, continue_width?],
             identities,
-            [paragraphs.len(), above.len(), errors.len()],
+            TextRows {
+                body: paragraphs.len(),
+                above: above.len(),
+                error: errors.len(),
+            },
         )
         .ok_or("authentication output cannot fit the measured 16px text and controls")?;
         let rows = (layout.body.height / line_height).floor().max(1.0) as usize;
         let visible = rows;
         let above_rows = (layout.above.height / line_height).floor().max(1.0) as usize;
         let error_rows = (layout.error.height / line_height).floor().max(1.0) as usize;
-        dialog.scroll_limits = [
-            paragraphs.len().saturating_sub(visible),
-            above.len().saturating_sub(above_rows),
-            errors.len().saturating_sub(error_rows),
-        ];
-        dialog.scroll = dialog.scroll.min(dialog.scroll_limits[0]);
-        dialog.above_scroll = dialog.above_scroll.min(dialog.scroll_limits[1]);
-        dialog.error_scroll = dialog.error_scroll.min(dialog.scroll_limits[2]);
-        if matches!(dialog.focus, Focus::Body) && dialog.scroll_limits[0] == 0
-            || matches!(dialog.focus, Focus::Above) && dialog.scroll_limits[1] == 0
-            || matches!(dialog.focus, Focus::Error) && dialog.scroll_limits[2] == 0
+        dialog.scroll_limits = TextRows {
+            body: paragraphs.len().saturating_sub(visible),
+            above: above.len().saturating_sub(above_rows),
+            error: errors.len().saturating_sub(error_rows),
+        };
+        dialog.scroll = dialog.scroll.min(dialog.scroll_limits.body);
+        dialog.above_scroll = dialog.above_scroll.min(dialog.scroll_limits.above);
+        dialog.error_scroll = dialog.error_scroll.min(dialog.scroll_limits.error);
+        if matches!(dialog.focus, Focus::Body) && dialog.scroll_limits.body == 0
+            || matches!(dialog.focus, Focus::Above) && dialog.scroll_limits.above == 0
+            || matches!(dialog.focus, Focus::Error) && dialog.scroll_limits.error == 0
             || dialog.focus == Focus::Response && dialog.response.is_none()
             || dialog.focus == Focus::Continue && !dialog.can_authenticate()
         {

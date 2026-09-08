@@ -84,7 +84,17 @@ impl Layout {
         buttons: [f32; 2],
         identities: bool,
     ) -> Option<Self> {
-        Self::content(width, height, line, buttons, identities, [2, 0, 0])
+        Self::content(
+            width,
+            height,
+            line,
+            buttons,
+            identities,
+            TextRows {
+                body: 2,
+                ..TextRows::default()
+            },
+        )
     }
 
     pub(crate) fn column_width(width: i32) -> f32 {
@@ -99,7 +109,7 @@ impl Layout {
         line: f32,
         buttons: [f32; 2],
         identities: bool,
-        rows: [usize; 3],
+        rows: TextRows,
     ) -> Option<Self> {
         let inner = Self::column_width(width);
         if !line.is_finite()
@@ -113,30 +123,38 @@ impl Layout {
             return None;
         }
         let gap = modal::GAP;
-        let blocks = 3 + usize::from(identities) + rows.iter().filter(|count| **count > 0).count();
+        let mut shown = TextRows {
+            body: usize::from(rows.body > 0),
+            above: usize::from(rows.above > 0),
+            error: usize::from(rows.error > 0),
+        };
+        let minimum = shown.total();
+        let blocks = 3 + usize::from(identities) + minimum;
         let fixed = modal::PADDING * 2.0
             + line * (1.0 + usize::from(identities) as f32)
             + field::HEIGHT
             + modal::ANSWER_PILL.height
             + gap * (blocks - 1) as f32;
         let available = height as f32 - modal::MARGIN * 2.0 - fixed;
-        let mut shown = rows.map(|count| usize::from(count > 0));
-        let minimum: usize = shown.iter().sum();
         if available < line * minimum as f32 {
             return None;
         }
-        let wanted: usize = rows.iter().sum();
+        let wanted = rows.total();
         let capacity = ((available / line).floor() as usize).min(wanted);
         let mut remaining = capacity.saturating_sub(minimum);
         while remaining > 0 {
-            for index in 0..3 {
-                if remaining > 0 && shown[index] < rows[index] {
-                    shown[index] += 1;
+            for (shown, wanted) in [
+                (&mut shown.body, rows.body),
+                (&mut shown.above, rows.above),
+                (&mut shown.error, rows.error),
+            ] {
+                if remaining > 0 && *shown < wanted {
+                    *shown += 1;
                     remaining -= 1;
                 }
             }
         }
-        let h = fixed + shown.iter().sum::<usize>() as f32 * line;
+        let h = fixed + shown.total() as f32 * line;
         let w = inner + modal::PADDING * 2.0;
         let x = (width as f32 - w) / 2.0;
         let y = (height as f32 - h) / 2.0;
@@ -156,10 +174,10 @@ impl Layout {
         };
         let heading = place(line);
         let identity = place(if identities { line } else { 0.0 });
-        let body = place(shown[0] as f32 * line);
-        let above = place(shown[1] as f32 * line);
+        let body = place(shown.body as f32 * line);
+        let above = place(shown.above as f32 * line);
         let response = place(field::HEIGHT);
-        let error = place(shown[2] as f32 * line);
+        let error = place(shown.error as f32 * line);
         let button_y = place(modal::ANSWER_PILL.height).y;
         let [cancel, proceed] = buttons;
         Some(Self {
@@ -183,6 +201,20 @@ impl Layout {
                 modal::ANSWER_PILL.height,
             ),
         })
+    }
+}
+
+/// Counts for the dialog's three independently scrolling public text regions.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct TextRows {
+    pub(crate) body: usize,
+    pub(crate) above: usize,
+    pub(crate) error: usize,
+}
+
+impl TextRows {
+    fn total(self) -> usize {
+        self.body + self.above + self.error
     }
 }
 
@@ -212,7 +244,18 @@ mod tests {
     #[test]
     fn preferred_height_counts_only_present_content_and_shared_seams() {
         let line = 20.0;
-        let short = Layout::content(640, 900, line, [80.0, 100.0], false, [2, 0, 0]).unwrap();
+        let short = Layout::content(
+            640,
+            900,
+            line,
+            [80.0, 100.0],
+            false,
+            TextRows {
+                body: 2,
+                ..TextRows::default()
+            },
+        )
+        .unwrap();
         let expected = modal::PADDING * 2.0
             + line * 3.0
             + field::HEIGHT
@@ -222,25 +265,57 @@ mod tests {
         assert_eq!(short.above.height, 0.0);
         assert_eq!(short.error.height, 0.0);
         assert_eq!(short.identity.height, 0.0);
-        for rows in [[2, 1, 0], [2, 0, 1]] {
+        for rows in [
+            TextRows {
+                body: 2,
+                above: 1,
+                error: 0,
+            },
+            TextRows {
+                body: 2,
+                above: 0,
+                error: 1,
+            },
+        ] {
             let notice = Layout::content(640, 900, line, [80.0, 100.0], false, rows).unwrap();
             assert_eq!(notice.card.height, expected + line + modal::GAP);
         }
         let fits = (expected + modal::MARGIN * 2.0).ceil() as i32;
         assert!(fits < 360);
         assert_eq!(
-            Layout::content(640, fits, line, [80.0, 100.0], false, [2, 0, 0])
-                .unwrap()
-                .card
-                .height,
+            Layout::content(
+                640,
+                fits,
+                line,
+                [80.0, 100.0],
+                false,
+                TextRows {
+                    body: 2,
+                    ..TextRows::default()
+                }
+            )
+            .unwrap()
+            .card
+            .height,
             expected
         );
     }
 
     #[test]
     fn long_content_uses_only_available_whole_rows_and_keeps_controls_reachable() {
-        let layout =
-            Layout::content(640, 400, 20.0, [80.0, 100.0], false, [4097, 4097, 4097]).unwrap();
+        let layout = Layout::content(
+            640,
+            400,
+            20.0,
+            [80.0, 100.0],
+            false,
+            TextRows {
+                body: 4097,
+                above: 4097,
+                error: 4097,
+            },
+        )
+        .unwrap();
         assert!(layout.card.height <= 400.0 - modal::MARGIN * 2.0);
         for region in [layout.body, layout.above, layout.error] {
             assert!(region.height >= 20.0);
@@ -287,7 +362,11 @@ mod tests {
                         line,
                         [90.0, 112.0],
                         identities,
-                        [20, 20, 20],
+                        TextRows {
+                            body: 20,
+                            above: 20,
+                            error: 20,
+                        },
                     )
                     .unwrap();
                     assert_eq!(layout.identity.height > 0.0, identities);

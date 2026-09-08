@@ -229,7 +229,7 @@ impl Harness {
                 .expect("terminal failure remains visible");
             assert_eq!(dialog.model.phase(), &Phase::Finished(outcome));
             assert!(dialog.response.is_none());
-            assert!(!self.agent().acknowledged_for_test(id));
+            assert!(self.agent().acknowledged_for_test(id));
             self.state.action(KeyAction::Dismiss);
         }
         assert!(self.agent().acknowledged_for_test(id));
@@ -254,6 +254,90 @@ impl Harness {
         assert_eq!(self.agent().status(), Status::Ready);
         // Dropping State only closes empty native handles and drops channel ownership.
     }
+}
+
+#[test]
+fn terminal_failure_releases_admission_without_dismissing_its_error_card() {
+    for outcome in [Outcome::Failed, Outcome::ResourceLimit] {
+        let mut h = Harness::new();
+        assert!(h.offer(1));
+        let old = h.selected(1, 1000);
+        h.present_and_focus();
+        h.prompt(old, 1, false);
+        assert!(h.state.insert_text("fixture"));
+        h.terminal.try_send((old.request, outcome)).unwrap();
+        h.turn();
+        assert!(h.agent().acknowledged_for_test(old.request));
+        assert_eq!(
+            h.state.dialog.as_ref().unwrap().model.phase(),
+            &Phase::Finished(outcome)
+        );
+        assert!(h.state.dialog.as_ref().unwrap().response.is_none());
+        assert!(h.state.caret.next_deadline().is_none());
+        h.turn();
+        assert!(
+            h.state.dialog.is_some(),
+            "the error remains until dismissal or replacement"
+        );
+        assert!(h.offer(2));
+        let next = h.selected(1, 1000);
+        let dialog = h.state.dialog.as_ref().unwrap();
+        assert!(!dialog.focused && !dialog.focused_once);
+        assert!(dialog.layout.is_none() && dialog.response.is_none());
+        assert!(dialog.model.notice().is_none());
+        assert!(!h.state.output_ready);
+        assert!(h.state.timing.deadline().is_some());
+        h.prompt(old, 2, true);
+        assert!(h.state.dialog.as_ref().unwrap().response.is_none());
+        assert!(!h.agent().cancelled_for_test(next.request));
+        h.present_and_focus();
+        h.prompt(next, 1, false);
+        h.state.action(KeyAction::Dismiss);
+        h.complete(Outcome::Cancelled);
+        h.state.action(KeyAction::Dismiss);
+        assert!(h.agent().acknowledged_for_test(next.request));
+        h.finish(2);
+    }
+}
+
+#[test]
+fn dismissing_ended_card_preserves_request_queued_after_acknowledgement() {
+    let mut h = Harness::new();
+    assert!(h.offer(1));
+    let old = h.selected(1, 1000);
+    h.present_and_focus();
+    h.terminal.try_send((old.request, Outcome::Failed)).unwrap();
+    h.turn();
+    assert!(h.agent().acknowledged_for_test(old.request));
+    // Model native admission immediately following the real UI acknowledgement, before
+    // another event turn. Dismissal must not consume or cancel this queued new request.
+    let next = RequestId(2);
+    h.events
+        .try_send(Event::Request(
+            Request::new(
+                next,
+                Message::new("org.rhyven.fake-test").unwrap(),
+                Message::new("New fake request").unwrap(),
+                vec![Identity(1000)],
+            )
+            .unwrap(),
+        ))
+        .ok()
+        .unwrap();
+    h.pending = Some(next);
+    // A sentinel makes a second acknowledgement of the old card observable.
+    let sentinel = RequestId(99);
+    h.agent().acknowledge(sentinel);
+    h.state.action(KeyAction::Dismiss);
+    h.state.action(KeyAction::Dismiss);
+    assert!(h.agent().acknowledged_for_test(sentinel));
+    assert!(!h.agent().cancelled_for_test(next));
+    h.turn();
+    h.selected(1, 1000);
+    assert_eq!(h.state.dialog.as_ref().unwrap().model.request().id, next);
+    h.present_and_focus();
+    h.complete(Outcome::Authenticated);
+    h.finish(2);
 }
 
 #[test]

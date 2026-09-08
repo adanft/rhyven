@@ -64,7 +64,9 @@ agent startup is not optional dynamic-loader dependency resolution.
 - Escape/Cancel clear input and remove the surface on the next event-loop turn while
    native cancellation finishes. Success and cancellation close normally. A failed session
    clears protected input, stops repeat/caret timing and shows `Authentication failed`
-   together with the latest backend notice. The card and outer request remain present.
+   together with the latest backend notice in its original information/error band.
+   Only actual errors become sticky failure text; information is never promoted to danger.
+   The card and outer request remain present.
    After failure of a session that actually received a user response, one fresh session is
    prepared automatically for the same identity/cookie and next generation. No response is
    replayed or submitted automatically. Only the matching actual native prompt creates a
@@ -98,8 +100,10 @@ and before starting a session, including cancellation signals emitted by session
 PAM/polkit enforce account policies. Their actual notices are displayed without invented
 attempt counts, lockout expiry, countdowns or automatic loops. Rhyven's request-wide event
 budget is not reset on retry; exhaustion reports an authentication-service event limit,
-not an account lock. A genuine terminal service/resource failure retains an accurately
-disabled card until dismissal, with no retry capability after task completion. Authority
+not an account lock. A genuine terminal service/resource failure acknowledges native
+completion immediately while retaining an accurately disabled card, with no retry capability
+after task completion. The card remains until dismissal or replacement by the next valid
+request; it does not hold the native admission slot. Authority
 or connection loss remains fatal and cannot restart a session.
 
 ### Surface and input lifecycle
@@ -170,9 +174,12 @@ layer-shell focus, without Hyprland's dismiss-on-grab mechanism.
    Otherwise retain controlled manual retry. Failure text survives generation/prompt changes.
    No prompt/response is fabricated, and no old response is attached to a fresh session.
 7. On terminal, retain only matching public notices, discard stale prompts/input and
-   finish the model. For an ended failure, defer UI acknowledgement until dismissal;
-   the native GTask has already completed and no response or identity change is accepted.
-   No new request is admitted until acknowledgement. Helper authentication success
+   finish the model and acknowledge exactly once, after draining old events. The native
+   GTask has already completed. For an ended failure, retain the public error card but accept
+   no response or identity change. Acknowledgement can immediately enqueue the next request,
+   so never drain events after it. A new request replaces the ended presentation with a fresh
+   surface, focus, output selection, timing and protected-input state. Dismissing the old card
+   neither acknowledges again nor cancels a queued new request. Helper authentication success
    is **not** evidence that the privileged operation succeeded.
 8. Use a bounded `shutdown(Duration)` outside live rendering. `false` means cleanup is
    still in progress. Drop never joins. The worker owns all callback data and native
@@ -185,8 +192,8 @@ after opening. Missing configure/first render is fatal even if focus arrived. In
 focus timeout after presentation cancels only the request. Cancellation has its own
 five-second terminal wait, never extended by duplicate cancellation or late enter.
 Late prompts cannot restore input while cancelling or after completion. Terminal cleanup
-discards queued prompts; failed cards defer acknowledgement until dismissal. Only non-secret request
-metadata remains in the dialog during the cancellation wait. Once both first frame and
+discards queued prompts before acknowledgement; failed cards retain presentation only.
+Only non-secret request metadata remains in the dialog during the cancellation wait. Once both first frame and
 initial focus have arrived, there is no password-entry timeout. Existing one-shot pump
 arming selects the next startup/focus/cancellation, physical-key repeat or caret deadline.
 Only a focused editable response arms caret blinking; idle and submitted dialogs do not.
@@ -202,7 +209,7 @@ as a periodic idle timer.
 
 | Rhyven-owned resource | Admission / overflow behavior |
 | --- | --- |
-| Active requests | One, including the terminal acknowledgement interval; others fail |
+| Active requests | One, including the brief terminal acknowledgement interval; an ended error card does not retain admission |
 | Offered identities | 1–16 unique Unix uids; unsupported identities reject the request |
 | Action / icon / detail key | 512 bytes each; oversized input rejects, never truncates |
 | Message / prompt / notice / detail value | 4096 bytes each; invalid UTF-8 rejects |
@@ -359,7 +366,7 @@ Run the non-GUI fixture directly:
 timeout 120s cargo test --quiet runtime::auth_agent::fake_conversation -- --test-threads=1
 ```
 
-The seven tests in `src/runtime/auth_agent/fake_conversation.rs` cover:
+The tests in `src/runtime/auth_agent/fake_conversation.rs` cover:
 
 - Request event admission and initial identity selection, synthetic configure/presentation
   and focus, hidden then echo-on prompts, one-use submission, identity-generation restart,
@@ -374,6 +381,9 @@ The seven tests in `src/runtime/auth_agent/fake_conversation.rs` cover:
   completion and allows the following request after the actual acknowledgement is observed.
 - Prompt/submission, identity change and keyboard blur retire hover and caret state through
   the real runtime transitions, using the same fake backend and no native registration.
+- Terminal service/resource failures release admission while preserving their error card.
+  Replacement opens fresh request-local state; stale prompts cannot restore the old input.
+  Dismissal preserves a new request queued after acknowledgement and never acknowledges twice.
 
 | Boundary | Executed or substituted |
 | --- | --- |
@@ -389,7 +399,7 @@ session initiation or PAM in this path, and no production `--demo` route. Every 
 uses nonblocking channel operations, injected time and at most 32 event turns. Tests end
 only after the expected number of openings, an empty dialog and queues, a cleared deadline,
 and a ready fake backend. The command timeout bounds the entire test process independently.
-These seven tests are included by the existing `runtime::auth_agent` allowlist prefix.
+These tests are included by the existing `runtime::auth_agent` allowlist prefix.
 
 Local native tests exercise `advance_attempt` and `select_with` using real GTasks,
 cancellables and PolkitAgentSession objects with synthetic signals. Only the initiate

@@ -210,7 +210,21 @@ fn failed_outer_task_finishes_once_without_a_live_retry_capability() {
 
 #[test]
 fn failed_session_keeps_outer_task_pending_until_manual_retry_or_real_terminal() {
-    for ending in 0..5 {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Ending {
+        RetryAuthenticated,
+        UiCancelled,
+        RetryCancelled,
+        AuthorityLost,
+        EventLimit,
+    }
+    for ending in [
+        Ending::RetryAuthenticated,
+        Ending::UiCancelled,
+        Ending::RetryCancelled,
+        Ending::AuthorityLost,
+        Ending::EventLimit,
+    ] {
         let context = GlibContext::new().unwrap();
         context.with_thread_default(|| {
             let shared = shared();
@@ -238,7 +252,7 @@ fn failed_session_keeps_outer_task_pending_until_manual_retry_or_real_terminal()
                 g_signal_emit_by_name(raw, c"request".as_ptr(), c"Password:".as_ptr(), 0 as c_int);
                 g_signal_emit_by_name(raw, c"show-error".as_ptr(), c"Actual backend failure".as_ptr());
             }
-            if ending == 0 {
+            if ending == Ending::RetryAuthenticated {
                 let prompt = active.session.as_ref().unwrap().signals.prompt.get().unwrap();
                 let mut response = Response::new(false).unwrap();
                 assert!(response.insert("fixture"));
@@ -255,19 +269,19 @@ fn failed_session_keeps_outer_task_pending_until_manual_retry_or_real_terminal()
             assert_eq!(advance_attempt(&mut active, &owner), None);
             assert!(active.session.is_none());
             assert!(owner.busy.get());
-            assert_eq!(owner.pending_tasks.get(), 1);
-            assert_eq!(results.calls.get(), 0);
+            assert_eq!(owner.pending_tasks.get(), 1, "{ending:?}: failed session retains its outer task");
+            assert_eq!(results.calls.get(), 0, "{ending:?}: attempt failure is not terminal");
             assert_eq!(active.event_count.get(), 3);
             assert!(active.cookie.as_cstr().is_some());
             assert!(matches!(events.try_recv().unwrap(), Event::Prompt { .. }));
             assert!(matches!(events.try_recv().unwrap(), Event::Notice { error: true, .. }));
-            assert!(matches!(events.try_recv().unwrap(), Event::AttemptFailed { session, response_submitted } if session == first && response_submitted == (ending == 0)));
+            assert!(matches!(events.try_recv().unwrap(), Event::AttemptFailed { session, response_submitted } if session == first && response_submitted == (ending == Ending::RetryAuthenticated)), "{ending:?}: native response delivery controls preparation eligibility");
             assert_eq!(advance_attempt(&mut active, &owner), None);
             assert_eq!(starts.get(), 1, "no automatic session restart");
             assert!(events.try_recv().is_err());
             let next = SessionId { generation: 2, ..first };
             let expected = match ending {
-                0 | 2 => {
+                Ending::RetryAuthenticated | Ending::RetryCancelled => {
                     assert!(select_with(&mut active, next, Identity(0), &owner, |_| starts.set(starts.get() + 1)));
                     assert!(!select_with(&mut active, next, Identity(0), &owner, |_| panic!("duplicate initiation")));
                     assert_eq!(starts.get(), 2);
@@ -278,33 +292,33 @@ fn failed_session_keeps_outer_task_pending_until_manual_retry_or_real_terminal()
                     assert_eq!(owner.pending_tasks.get(), 1);
                     // SAFETY: test-owned cancellable and live non-initiated session.
                     unsafe {
-                        if ending == 2 { g_cancellable_cancel(cancellable.0); }
-                        g_signal_emit_by_name(active.session.as_ref().unwrap().object.0, c"completed".as_ptr(), (ending == 0) as c_int);
+                        if ending == Ending::RetryCancelled { g_cancellable_cancel(cancellable.0); }
+                        g_signal_emit_by_name(active.session.as_ref().unwrap().object.0, c"completed".as_ptr(), (ending == Ending::RetryAuthenticated) as c_int);
                     }
-                    if ending == 0 { Outcome::Authenticated } else { Outcome::Cancelled }
+                    if ending == Ending::RetryAuthenticated { Outcome::Authenticated } else { Outcome::Cancelled }
                 }
-                1 => { shared.cancel.store(first.request.0, Ordering::Release); Outcome::Cancelled }
-                3 => {
+                Ending::UiCancelled => { shared.cancel.store(first.request.0, Ordering::Release); Outcome::Cancelled }
+                Ending::AuthorityLost => {
                     // SAFETY: real authority callback only reads this live Owner; native args unused.
                     unsafe { authority_changed(ptr::null_mut(), ptr::null_mut(), owner_data); }
                     Outcome::Cancelled
                 }
-                _ => { active.event_count.set(EVENT_LIMIT); Outcome::ResourceLimit }
+                Ending::EventLimit => { active.event_count.set(EVENT_LIMIT); Outcome::ResourceLimit }
             };
-            assert_eq!(advance_attempt(&mut active, &owner), Some(expected));
+            assert_eq!(advance_attempt(&mut active, &owner), Some(expected), "{ending:?}: expected terminal outcome");
             assert!(events.try_recv().is_err(), "cancellation is never an attempt failure");
-            if ending != 0 {
+            if ending != Ending::RetryAuthenticated {
                 let later = SessionId { generation: active.generation + 1, ..first };
                 assert!(!select_with(&mut active, later, Identity(0), &owner, |_| panic!("ended request restart")));
             }
             if let Some(session) = active.session.take() { session.cancel(); }
             active.task.complete(expected);
             for _ in 0..8 { context.iterate(); }
-            assert_eq!(results.calls.get(), 1);
+            assert_eq!(results.calls.get(), 1, "{ending:?}: outer completion is delivered once");
             assert_eq!(owner.pending_tasks.get(), 0);
             assert_eq!(results.accepted.get(), usize::from(expected == Outcome::Authenticated));
             for _ in 0..8 { context.iterate(); }
-            assert_eq!(results.calls.get(), 1);
+            assert_eq!(results.calls.get(), 1, "{ending:?}: further context dispatch cannot complete twice");
             // SAFETY: remove the borrowed owner pointer before its allocation leaves scope.
             unsafe { g_object_set_data(listener.0, OWNER_KEY.as_ptr(), ptr::null_mut()); }
         });

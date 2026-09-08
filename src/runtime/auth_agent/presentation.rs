@@ -33,7 +33,9 @@ pub(super) fn public_lines(
         }
     }
     if let Some((error, notice)) = model.notice() {
-        if notice.as_str().is_empty() || model.failure().is_some_and(|failure| failure == notice) {
+        if notice.as_str().is_empty()
+            || error && model.failure().is_some_and(|failure| failure == notice)
+        {
             // Empty notices have no visual band.
         } else if error {
             error_lines.extend(wrap(notice.as_str())?);
@@ -265,12 +267,137 @@ mod tests {
             20.0,
             [80.0, 100.0],
             false,
-            [failed.body.len(), failed.above.len(), failed.error.len()],
+            crate::features::authentication::layout::TextRows {
+                body: failed.body.len(),
+                above: failed.above.len(),
+                error: failed.error.len(),
+            },
         )
         .unwrap();
         assert!(layout.above.y + layout.above.height <= layout.response.y);
         assert!(layout.response.y + layout.response.height <= layout.error.y);
         assert!(layout.error.y + layout.error.height <= layout.cancel.y);
+    }
+
+    #[test]
+    fn failed_attempt_keeps_information_out_of_the_error_band() {
+        for (error, notice) in [
+            (false, "Use your token"),
+            (true, "Token rejected"),
+            (false, ""),
+            (true, ""),
+            (false, "Authentication failed"),
+        ] {
+            let request = Request::new(
+                RequestId(1),
+                Message::new("action").unwrap(),
+                Message::new("message").unwrap(),
+                vec![Identity(0), Identity(1)],
+            )
+            .unwrap();
+            let mut model = Conversation::new(request, Identity(0));
+            model.inform(model.session(), error, Message::new(notice).unwrap());
+            assert!(model.attempt_failed(model.session()));
+            let wrap = |text: &str| Ok(vec![text.to_owned()]);
+            let lines = public_lines(&model, wrap).unwrap();
+            let mut expected_error = vec!["Authentication failed"];
+            if error && !notice.is_empty() {
+                expected_error.push(notice);
+            }
+            let expected_info: Vec<_> = (!error && !notice.is_empty())
+                .then_some(notice)
+                .into_iter()
+                .collect();
+            assert_eq!(
+                lines.error, expected_error,
+                "notice: {notice:?}, error: {error}"
+            );
+            assert_eq!(
+                lines.above, expected_info,
+                "notice: {notice:?}, error: {error}"
+            );
+            model.prepare();
+            let next = model.retry().unwrap();
+            let prompt = PromptId {
+                session: next,
+                generation: 1,
+            };
+            assert!(model.prompt(prompt, Message::new("Password:").unwrap(), false));
+            assert_eq!(public_lines(&model, wrap).unwrap().error, expected_error);
+            model.inform(next, false, Message::new("New information").unwrap());
+            let updated = public_lines(&model, wrap).unwrap();
+            assert_eq!(updated.above, ["New information"]);
+            assert_eq!(updated.error, expected_error);
+            assert!(model.submitted(prompt));
+            assert!(public_lines(&model, wrap).unwrap().error.is_empty());
+        }
+    }
+
+    #[test]
+    fn sticky_failure_and_new_notices_keep_their_classifications_without_duplicates() {
+        let request = Request::new(
+            RequestId(1),
+            Message::new("action").unwrap(),
+            Message::new("message").unwrap(),
+            vec![Identity(0), Identity(1)],
+        )
+        .unwrap();
+        let mut model = Conversation::new(request, Identity(0));
+        let wrap = |text: &str| Ok(vec![text.to_owned()]);
+        model.inform(
+            model.session(),
+            true,
+            Message::new("Policy notice").unwrap(),
+        );
+        assert!(model.attempt_failed(model.session()));
+        let next = model.retry().unwrap();
+        for (error, text, expected_info, expected_errors) in [
+            (
+                false,
+                "Policy notice",
+                vec!["Policy notice", "Waiting for authentication…"],
+                vec!["Authentication failed", "Policy notice"],
+            ),
+            (
+                true,
+                "Policy notice",
+                vec!["Waiting for authentication…"],
+                vec!["Authentication failed", "Policy notice"],
+            ),
+            (
+                true,
+                "New error",
+                vec!["Waiting for authentication…"],
+                vec!["Authentication failed", "Policy notice", "New error"],
+            ),
+            (
+                false,
+                "",
+                vec!["Waiting for authentication…"],
+                vec!["Authentication failed", "Policy notice"],
+            ),
+        ] {
+            model.inform(next, error, Message::new(text).unwrap());
+            let lines = public_lines(&model, wrap).unwrap();
+            assert_eq!(
+                lines.above, expected_info,
+                "notice {text:?}, error: {error}"
+            );
+            assert_eq!(
+                lines.error, expected_errors,
+                "notice {text:?}, error: {error}"
+            );
+        }
+        assert!(model.attempt_failed(next));
+        assert_eq!(
+            public_lines(&model, wrap).unwrap().error,
+            ["Authentication failed", "Policy notice"]
+        );
+        let mut cancelled = model.clone();
+        assert!(cancelled.cancel().is_some());
+        assert!(public_lines(&cancelled, wrap).unwrap().error.is_empty());
+        assert!(model.select(Identity(1)).is_some());
+        assert!(public_lines(&model, wrap).unwrap().error.is_empty());
     }
 
     #[test]

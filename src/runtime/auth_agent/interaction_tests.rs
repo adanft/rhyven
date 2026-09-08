@@ -336,7 +336,7 @@ fn ended_service_failure_keeps_latest_error_and_clears_input_until_explicit_dism
         "Native authentication error"
     );
     assert!(
-        !state
+        state
             .agent
             .as_ref()
             .unwrap()
@@ -585,7 +585,11 @@ fn header_has_no_disclosure_hit_target_or_keyboard_stop() {
 fn public_regions_scroll_independently_and_only_overflowing_regions_take_focus() {
     let mut state = responding(false);
     let dialog = state.dialog.as_mut().unwrap();
-    dialog.scroll_limits = [5, 7, 9];
+    dialog.scroll_limits = TextRows {
+        body: 5,
+        above: 7,
+        error: 9,
+    };
     dialog.focus = Focus::Above;
     state.action(KeyAction::Down);
     let dialog = state.dialog.as_mut().unwrap();
@@ -600,7 +604,7 @@ fn public_regions_scroll_independently_and_only_overflowing_regions_take_focus()
         (dialog.scroll, dialog.above_scroll, dialog.error_scroll),
         (0, 1, 1)
     );
-    dialog.scroll_limits = [0; 3];
+    dialog.scroll_limits = Default::default();
     for _ in 0..12 {
         dialog.tab(false);
         assert!(!matches!(
