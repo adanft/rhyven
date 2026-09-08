@@ -1,4 +1,5 @@
 //! All native objects and callback storage are constructed and destroyed on this thread.
+mod enrichment;
 use super::ffi::*;
 use super::{Command, Event, Outcome, PromptId, RequestId, Response, SessionId, Shared, Status};
 use crate::features::authentication::{
@@ -466,13 +467,6 @@ fn connect_session(session: Ptr, signals: &mut Signals) {
     }
 }
 
-fn select(active: &mut Active, id: SessionId, identity: Identity, owner: &Owner<'_>) -> bool {
-    select_with(active, id, identity, owner, |raw| {
-        // SAFETY: the session and its connected callback storage are owned by active.
-        unsafe { polkit_agent_session_initiate(raw) };
-    })
-}
-
 /// Only initiation is substituted by local native-object tests; ownership and IDs are real.
 fn select_with(
     active: &mut Active,
@@ -571,13 +565,6 @@ fn advance_attempt(active: &mut Active, owner: &Owner<'_>) -> Option<Outcome> {
     }
 }
 
-fn respond(active: &mut Active, prompt: PromptId, response: Response) {
-    respond_with(active, prompt, response, |raw, value| {
-        // SAFETY: validated one-use native prompt and bounded protected response borrow.
-        unsafe { polkit_agent_session_response(raw, value) };
-    });
-}
-
 fn respond_with(
     active: &mut Active,
     prompt: PromptId,
@@ -615,6 +602,7 @@ pub(super) fn run(
     commands: Receiver<Command>,
     sender: SyncSender<Event>,
     terminal: SyncSender<(RequestId, Outcome)>,
+    extra: SyncSender<crate::features::authentication::enrichment::Enrichment>,
 ) {
     let Some(context) = GlibContext::new() else {
         shared.status(Status::Failed);
@@ -711,94 +699,43 @@ pub(super) fn run(
         if !owner.closing.get() {
             shared.status(Status::Ready);
         }
-        let mut active: Option<Active> = None;
-        let mut awaiting_ack = 0;
+        let mut scheduling = Scheduling::default();
+        let mut enrichment = enrichment::Enricher::new(extra);
         loop {
-            shared.input.drain();
-            if shared.stop.load(Ordering::Acquire) {
-                owner.closing.set(true);
-            }
-            if active.is_none() {
-                active = owner.incoming.borrow_mut().take();
-                if let Some(request) = &active {
-                    if owner
-                        .sender
-                        .try_send(Event::Request(request.request.clone()))
-                        .is_err()
-                    {
-                        owner.closing.set(true);
-                        shared.status(Status::Overloaded);
-                    }
-                    shared.wake.signal();
-                }
-            }
-            if awaiting_ack != 0 && shared.acknowledged.load(Ordering::Acquire) == awaiting_ack {
-                awaiting_ack = 0;
-                owner.busy.set(false);
-            }
-            let mut outcome = None;
-            let mut consumed_command = false;
-            if let Some(request) = &mut active {
-                outcome = advance_attempt(request, &owner);
-                if outcome.is_none()
-                    && let Ok(command) = commands.try_recv()
-                {
-                    consumed_command = true;
-                    match command {
-                        Command::Select { session, identity } => {
-                            select(request, session, identity, &owner);
-                        }
-                        Command::Respond { prompt, response } => respond(request, prompt, response),
-                    }
-                    // A pending UI preparation retries queue admission only on event-loop wakes.
-                    shared.wake.signal();
-                }
-            } else {
-                // Drop stale protected input even while no request exists.
-                consumed_command = commands.try_recv().is_ok();
-                if consumed_command {
-                    shared.wake.signal();
-                }
-            }
-            if let Some(outcome) = outcome
-                && let Some(mut request) = active.take()
-            {
-                if let Some(session) = request.session.take() {
-                    session.cancel();
-                }
-                awaiting_ack = request.request.id.0;
-                request.task.complete(outcome);
-                if terminal.try_send((request.request.id, outcome)).is_err() {
-                    owner.closing.set(true);
-                    shared.status(Status::Overloaded);
-                }
-                shared.wake.signal();
-            }
-            if owner.closing.get() && active.is_none() {
-                break;
-            }
-            if owner.closing.get() {
-                continue;
-            }
-            // A synchronous native initiate can already have completed or queued a prompt.
-            if active
+            let turn = scheduling.turn(
+                &owner,
+                &commands,
+                &terminal,
+                |raw| {
+                    // SAFETY: the selected session and callback storage remain owner-thread local.
+                    unsafe { polkit_agent_session_initiate(raw) };
+                },
+                |raw, value| {
+                    // SAFETY: one-use prompt and protected NUL-terminated response borrow.
+                    unsafe { polkit_agent_session_response(raw, value) };
+                },
+            );
+            let request = scheduling
+                .active
                 .as_ref()
-                .and_then(|a| a.session.as_ref())
-                .is_some_and(|s| s.signals.completed.get().is_some() || s.signals.invalid.get())
-            {
-                continue;
+                .filter(|request| !request_cancelled(request, &owner))
+                .map(|request| &request.request);
+            enrichment.poll(request, authority.0, &context, shared);
+            match turn {
+                Turn::Stop => break,
+                Turn::Again => continue,
+                Turn::Dispatch => {
+                    context.iterate();
+                }
+                // SAFETY: private context with command eventfd attached for cancellation.
+                Turn::Wait => {
+                    unsafe { g_main_context_iteration(context.as_ptr(), 1) };
+                }
             }
-            // SAFETY: private thread-default context, with input eventfd attached for cancellation.
-            if consumed_command {
-                // Drain already queued work without losing coalesced eventfd wakes. Each extra
-                // turn consumes a command and gives GLib one nonblocking dispatch, never a spin.
-                context.iterate();
-                continue;
-            }
-            unsafe { g_main_context_iteration(context.as_ptr(), 1) };
         }
+        enrichment.cancel();
         // Complete GTasks before unregistering; their native finish callback still uses Owner.
-        while owner.pending_tasks.get() != 0 {
+        while owner.pending_tasks.get() != 0 || enrichment.pending() {
             unsafe { g_main_context_iteration(context.as_ptr(), 1) };
         }
         // SAFETY: stop source/observer before freeing registration and callback data. The native
@@ -814,6 +751,114 @@ pub(super) fn run(
             shared.status(Status::Stopped);
         }
     });
+}
+
+#[derive(Default)]
+struct Scheduling {
+    active: Option<Active>,
+    awaiting_ack: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    Stop,
+    Again,
+    Dispatch,
+    Wait,
+}
+
+impl Scheduling {
+    /// One production owner turn. Only native initiation/response I/O vary in local tests;
+    /// admission, command routing, synchronous signal reduction, cleanup and ack fencing do not.
+    fn turn(
+        &mut self,
+        owner: &Owner<'_>,
+        commands: &Receiver<Command>,
+        terminal: &SyncSender<(RequestId, Outcome)>,
+        initiate: impl FnOnce(Ptr),
+        send: impl FnOnce(Ptr, *const c_char),
+    ) -> Turn {
+        let shared = owner.shared;
+        shared.input.drain();
+        if shared.stop.load(Ordering::Acquire) {
+            owner.closing.set(true);
+        }
+        if self.active.is_none() {
+            self.active = owner.incoming.borrow_mut().take();
+            if let Some(request) = &self.active {
+                if owner
+                    .sender
+                    .try_send(Event::Request(request.request.clone()))
+                    .is_err()
+                {
+                    owner.closing.set(true);
+                    shared.status(Status::Overloaded);
+                }
+                shared.wake.signal();
+            }
+        }
+        if self.awaiting_ack != 0
+            && shared.acknowledged.load(Ordering::Acquire) == self.awaiting_ack
+        {
+            self.awaiting_ack = 0;
+            owner.busy.set(false);
+        }
+        let mut outcome = None;
+        let consumed;
+        if let Some(request) = &mut self.active {
+            outcome = advance_attempt(request, owner);
+            if outcome.is_none()
+                && let Ok(command) = commands.try_recv()
+            {
+                match command {
+                    Command::Select { session, identity } => {
+                        select_with(request, session, identity, owner, initiate);
+                    }
+                    Command::Respond { prompt, response } => {
+                        respond_with(request, prompt, response, send)
+                    }
+                }
+                consumed = true;
+            } else {
+                consumed = false;
+            }
+        } else {
+            // Stale protected responses are dropped even while awaiting terminal acknowledgement.
+            consumed = commands.try_recv().is_ok();
+        }
+        if consumed {
+            shared.wake.signal();
+        }
+        if let Some(outcome) = outcome
+            && let Some(mut request) = self.active.take()
+        {
+            if let Some(session) = request.session.take() {
+                session.cancel();
+            }
+            self.awaiting_ack = request.request.id.0;
+            request.task.complete(outcome);
+            if terminal.try_send((request.request.id, outcome)).is_err() {
+                owner.closing.set(true);
+                shared.status(Status::Overloaded);
+            }
+            shared.wake.signal();
+        }
+        if owner.closing.get() && self.active.is_none() {
+            return Turn::Stop;
+        }
+        if owner.closing.get()
+            || self
+                .active
+                .as_ref()
+                .and_then(|a| a.session.as_ref())
+                .is_some_and(|s| s.signals.completed.get().is_some() || s.signals.invalid.get())
+        {
+            return Turn::Again;
+        }
+        // A consumed command buys one nonblocking GLib dispatch and another turn. Coalesced
+        // eventfd writes cannot strand the next queued command, and an empty queue never spins.
+        if consumed { Turn::Dispatch } else { Turn::Wait }
+    }
 }
 
 fn free_error(error: Ptr) {

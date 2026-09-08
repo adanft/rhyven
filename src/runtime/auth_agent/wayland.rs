@@ -123,6 +123,28 @@ unsafe extern "C" fn global(
                 .cast();
                 s.cursor_name = Some(name);
             }
+            b"wp_viewporter" if !s.scaling.viewporter.is_bound() => {
+                let raw = registry_bind(
+                    registry,
+                    name,
+                    interface.as_ptr(),
+                    1,
+                    &raw const WP_VIEWPORTER_INTERFACE,
+                )
+                .cast();
+                s.scaling.viewporter.bind(raw, name);
+            }
+            b"wp_fractional_scale_manager_v1" if !s.scaling.manager.is_bound() => {
+                let raw = registry_bind(
+                    registry,
+                    name,
+                    interface.as_ptr(),
+                    1,
+                    &raw const WP_FRACTIONAL_SCALE_MANAGER_V1_INTERFACE,
+                )
+                .cast();
+                s.scaling.manager.bind(raw, name);
+            }
             b"wl_output" if s.outputs.len() < 16 => {
                 let raw: *mut wl_output = registry_bind(
                     registry,
@@ -152,6 +174,9 @@ unsafe extern "C" fn global(
 }
 unsafe extern "C" fn removed(data: *mut c_void, _: *mut wl_registry, name: u32) {
     let s = unsafe { state(data) };
+    if let Err(_error) = s.scaling_removed(name) {
+        s.fail("cannot restore integer authentication presentation");
+    }
     if s.cursor_name == Some(name) {
         unsafe {
             proxy_destroy(s.cursor_device.cast());
@@ -204,6 +229,10 @@ unsafe extern "C" fn configure(
         unsafe {
             s.surface.configure(serial, w, h);
         }
+        if let Err(error) = s.apply_scale() {
+            s.fail(error);
+            return;
+        }
         // Physical eligibility stays here; draw validates the actual measured content height.
         if Layout::column_width(s.surface.width) <= 0.0 || !usable_surface_size(&s.surface) {
             s.fail("authentication output is too small");
@@ -224,10 +253,9 @@ unsafe extern "C" fn surface_enter(
         return;
     }
     match s.entered_output(output) {
-        Ok(scale) => {
-            // SAFETY: the matching live surface now has the entered output's validated scale.
-            unsafe {
-                surface_set_buffer_scale(surface, scale);
+        Ok(_) => {
+            if let Err(error) = s.apply_scale() {
+                s.fail(error);
             }
         }
         Err(error) => s.fail(error),
@@ -285,9 +313,7 @@ unsafe extern "C" fn capabilities(data: *mut c_void, _: *mut wl_seat, caps: u32)
                     cursor_shape_device_destroy(cursor);
                     proxy_destroy(cursor.cast());
                 }
-                // No version-aware pointer release helper exists at the protocol boundary.
-                // Retire locally; connection teardown releases the server-side resource.
-                PointerObject::Pointer(pointer) => proxy_destroy(pointer.cast()),
+                PointerObject::Pointer(pointer) => pointer_release(pointer),
             },
         );
     }
@@ -333,6 +359,7 @@ unsafe extern "C" fn keymap(
     } else {
         Keyboard::close_keymap_fd(fd);
     }
+    s.keyboard_state_changed();
 }
 unsafe extern "C" fn key_enter(
     data: *mut c_void,
@@ -389,8 +416,13 @@ unsafe extern "C" fn modifiers(
     locked: u32,
     group: u32,
 ) {
-    if let Some(xkb) = &mut unsafe { state(data) }.xkb {
+    let s = unsafe { state(data) };
+    let was_visible = s.caps_lock_visible();
+    if let Some(xkb) = &mut s.xkb {
         xkb.update_modifiers(depressed, latched, locked, group);
+    }
+    if was_visible != s.caps_lock_visible() {
+        s.keyboard_state_changed();
     }
 }
 unsafe extern "C" fn pointer_enter(
@@ -479,17 +511,11 @@ unsafe extern "C" fn output_scale(data: *mut c_void, raw: *mut wl_output, scale:
     }
     if let Some(output) = s.outputs.iter_mut().find(|output| output.raw == raw) {
         output.scale = scale;
-        if s.selected_output == Some(output.name) && !s.surface.surface.is_null() {
-            s.output_ready = false;
-            s.surface.scale = SurfaceScale::Integer(scale);
-            if s.surface.configured && !usable_surface_size(&s.surface) {
-                s.fail("authentication buffer size budget exceeded");
-                return;
-            }
-            unsafe {
-                surface_set_buffer_scale(s.surface.surface, scale);
-            };
-            s.surface.pacing.mark_dirty();
+        if s.selected_output == Some(output.name)
+            && !s.surface.surface.is_null()
+            && let Err(error) = s.apply_scale()
+        {
+            s.fail(error);
         }
     }
 }
@@ -523,6 +549,100 @@ unsafe extern "C" fn axis_discrete(_: *mut c_void, _: *mut wl_pointer, _: u32, _
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caps_lock_follows_modifiers_keymap_replacement_and_focus_without_reading_input() {
+        use std::io::Write;
+        use std::os::fd::IntoRawFd;
+        fn install(s: &mut State) {
+            let text = b"xkb_keymap { xkb_keycodes { minimum = 8; maximum = 255; <AD01> = 24; }; xkb_types { type \"ONE_LEVEL\" { modifiers = none; map[none] = Level1; }; }; xkb_compat { }; xkb_symbols { key <AD01> { [ q ] }; }; };\0";
+            let path =
+                std::env::temp_dir().join(format!("rhyven-auth-caps-{}", std::process::id()));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(text).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            // SAFETY: ownership of the real file descriptor is transferred to the keymap callback.
+            unsafe {
+                keymap(
+                    s.data(),
+                    ptr::null_mut(),
+                    1,
+                    file.into_raw_fd(),
+                    text.len() as u32,
+                );
+            }
+        }
+        let mut s = State::new(Theme::DEFAULT, 1000);
+        s.xkb = Some(Keyboard::new().unwrap());
+        let mut dialog = super::super::tests::dialog();
+        let prompt = PromptId {
+            session: dialog.model.session(),
+            generation: 1,
+        };
+        dialog.model.prompt(
+            prompt,
+            crate::features::authentication::Text::new("Password:").unwrap(),
+            false,
+        );
+        let mut response = Response::new(false).unwrap();
+        response.insert("fixture");
+        dialog.response = Some((prompt, response));
+        s.dialog = Some(dialog);
+        install(&mut s);
+        let now = Instant::now();
+        s.enter_focus(now);
+        assert!(!s.caps_lock_visible());
+        // SAFETY: callbacks update only this State's real XKB object, never a Wayland proxy.
+        unsafe {
+            modifiers(s.data(), ptr::null_mut(), 0, 2, 0, 0, 0);
+        }
+        assert!(!s.caps_lock_visible(), "depressed Lock is not locked Lock");
+        unsafe {
+            modifiers(s.data(), ptr::null_mut(), 0, 0, 0, 2, 0);
+        }
+        assert!(s.caps_lock_visible());
+        assert!(s.surface.pacing.is_dirty());
+        let lines = super::super::presentation::public_lines(
+            &s.dialog.as_ref().unwrap().model,
+            s.caps_lock_visible(),
+            |text| Ok(vec![text.to_owned()]),
+        )
+        .unwrap();
+        assert_eq!(lines.above, ["Caps Lock is on"]);
+        assert!(lines.error.is_empty());
+        assert_eq!(
+            s.dialog
+                .as_ref()
+                .unwrap()
+                .response
+                .as_ref()
+                .unwrap()
+                .1
+                .characters(),
+            7
+        );
+        install(&mut s);
+        assert!(
+            !s.caps_lock_visible(),
+            "a replacement keymap cannot retain the old lock state"
+        );
+        unsafe {
+            modifiers(s.data(), ptr::null_mut(), 0, 0, 0, 2, 0);
+        }
+        s.leave_focus();
+        assert!(!s.caps_lock_visible());
+        assert!(s.dialog.as_ref().unwrap().response.is_none());
+        s.enter_focus(now);
+        assert!(
+            !s.caps_lock_visible(),
+            "late focus cannot reopen a cancelling prompt"
+        );
+    }
 
     #[test]
     fn pointer_callbacks_clear_serial_and_ignore_motion_after_leave() {

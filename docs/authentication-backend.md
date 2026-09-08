@@ -19,10 +19,12 @@ agent startup is not optional dynamic-loader dependency resolution.
   message and always-visible primary-accent action ID, information/current prompt,
   the 42-pixel response capsule, the latest error, and trailing Cancel/Authenticate pills.
   There is no disclosure button. The message is preserved, not rewritten into an app name.
-- Application and vendor data are absent from the current request model. Their rows
-  are omitted, without placeholders, inferred names, NSS lookups or policy enumeration.
-  A single offered account has no visible numeric row. Multiple accounts retain a
-  compact primary-accent numeric selector; Up/Down or clicking cycles offered values.
+- Requesting-application identity is not inferred. Optional authority policy description
+  and vendor are explicitly labeled `Policy` and `Policy vendor`; absent fields are omitted.
+  A single offered account still has no account row. Multiple accounts retain a compact
+  primary-accent selector; Up/Down or clicking cycles only offered UIDs. An asynchronously
+  resolved account label follows its UID, so ellipsis cannot hide the numeric identity.
+  Lookup failure leaves the numeric selector unchanged. No NSS lookup is performed.
 - Tab/Shift+Tab skip absent, disabled and non-scrolling controls. Message/details,
   information/prompt and errors scroll independently: focus an overflowing region and
   use Up/Down, or wheel over it. A right-edge scroll indicator marks each overflow;
@@ -120,8 +122,15 @@ or connection loss remains fatal and cannot restart a session.
   changes do not retarget the request; entering a different output fails closed.
 - Required: `wl_compositor` version 3, layer-shell, a keyboard seat and an output.
   Globals bind at the supported/advertised minimum. Integer scaling supports 1–8;
-  buffers are bounded to 16384 per dimension and 64 Mi pixels. Fractional scaling is
-  not implemented here. Height is the sum of measured visible blocks, shared padding
+  buffers are bounded to 16384 per dimension and 64 Mi pixels. Fractional scaling requires
+  both `wp_fractional_scale_manager_v1` and `wp_viewporter`; preferred numerators are
+  bounded to 120–960 (1–8 in units of 1/120). Until a preference arrives, integer scaling
+  remains active. Buffers use the shared ceiling conversion, buffer scale 1 and a viewport
+  destination matching the logical configure size. Input, hit targets and layout remain
+  logical; scale changes invalidate presented hit geometry and gate input until a corrected
+  frame. Missing either global retains integer scaling without disabling authentication.
+  A pair advertised later is used when the next presentation surface is created.
+  Height is the sum of measured visible blocks, shared padding
   and gaps only between present blocks; absent information, prompt and error text add
   no empty bands. Width is capped at 480 logical pixels. Long content uses the available
   whole text rows, retaining at least one line per nonempty scroll region. There is no
@@ -136,15 +145,31 @@ or connection loss remains fatal and cannot restart a session.
   A real enter followed by leave still clears/cancels. Pointer loss retires the cursor
   device before the pointer, clears its position, and cancels only an active request;
   idle keyboard operation survives. Regain creates a fresh pointer and lazily creates
-  a new cursor device on enter. Cursor destruction sends the existing protocol request;
-  pointer retirement is local because the protocol boundary has no version-aware release
-  helper. Its server resource remains until connection teardown, not reused on regain.
+  a new cursor device on enter. Live capability loss sends cursor destruction followed by
+  `wl_pointer.release` for version 3 or later, consuming the proxy exactly once. Older
+  pointers have no release request and retire locally until disconnect. Connection/global
+  loss still uses local-only teardown. Deterministic tests cover version selection and
+  cursor/pointer ordering; live compositor resource churn has not been validated.
+  Removing either optional scaling global retires its extension proxies locally. Because
+  local viewport destruction does not remove its server-side destination state, the runtime
+  replaces the presentation surface rather than reusing stale viewport geometry. Typed input
+  is cleared, focus/configure readiness is reacquired, and integer fallback remains restricted
+  to the original output. This sends no authentication selection, response or retry. A request
+  already cancelling keeps its original cancellation deadline and is not reopened. Extension
+  server objects retired locally remain the connection's responsibility until disconnect.
   Keyboard loss, active-output removal, required-global removal, renderer failure,
   or Wayland loss remain fatal. Recovery
   after a fatal failure is a fresh invocation, never an in-process connection rebuild.
 
 This is **not a secure desktop or a session lock**. It uses ordinary compositor-managed
 layer-shell focus, without Hyprland's dismiss-on-grab mechanism.
+
+Caps Lock is shown only for a focused prompt, using `Keyboard::caps_lock_active` rather
+than examining response text. Modifier changes and keymap replacement refresh the measured
+public information band; focus loss hides it and retains the existing cancellation/wipe
+behavior. The indication uses the same 16px logical text style and informational tone as
+other public notices. It is not a new error, a password-reveal control or a screen-reader
+transport.
 
 ## Runtime integration contract
 
@@ -159,8 +184,11 @@ layer-shell focus, without Hyprland's dismiss-on-grab mechanism.
    reserved terminal result. `Status` is atomic and cannot be lost to a full queue.
 4. For each `Event::Request`, construct `Conversation` with the current uid and send
    `Command::Select` using its session and selected identity. Use only offered uids.
-   Identity presentation is numeric; NSS names, avatars and icon/vendor metadata are
-   deliberately not loaded. Identity changes increment the session generation.
+   Optional account labels come only from matching offered UIDs through asynchronous
+   AccountsService reads. Policy description/vendor come from native authority enumeration,
+   never caller details or message inference. Avatars, icons, URLs and application identity
+   are not loaded. Identity changes increment the session generation without changing the
+   offered-UID set or the request-scoped metadata identity.
 5. For a prompt create `Response::new(echo)`. Edit characters directly, never through
    a `String`/TextEditor. Hidden responses expose no echo text. A successful queue send
    transfers the response owner; only then call `Conversation::submitted`. A refused
@@ -173,14 +201,18 @@ layer-shell focus, without Hyprland's dismiss-on-grab mechanism.
    nonblocking GLib dispatch between them so coalesced eventfd wakes cannot strand a command.
    Otherwise retain controlled manual retry. Failure text survives generation/prompt changes.
    No prompt/response is fabricated, and no old response is attached to a fresh session.
-7. On terminal, retain only matching public notices, discard stale prompts/input and
+7. On terminal, reconcile any queued matching request before discarding stale prompts/input and
    finish the model and acknowledge exactly once, after draining old events. The native
    GTask has already completed. For an ended failure, retain the public error card but accept
    no response or identity change. Acknowledgement can immediately enqueue the next request,
    so never drain events after it. A new request replaces the ended presentation with a fresh
    surface, focus, output selection, timing and protected-input state. Dismissing the old card
    neither acknowledges again nor cancels a queued new request. Helper authentication success
-   is **not** evidence that the privileged operation succeeded.
+   is **not** evidence that the privileged operation succeeded. A request cancelled before
+   its first UI turn is acknowledged without changing an earlier retained error card or
+   opening a surface. An unseen terminal error gets its own request context and error card,
+   without sending identity selection or a response. Duplicate/stale terminals are rejected
+   independently of whether an old card remains visible.
 8. Use a bounded `shutdown(Duration)` outside live rendering. `false` means cleanup is
    still in progress. Drop never joins. The worker owns all callback data and native
    objects even after the caller leaves; the dedicated process must exit on a terminal
@@ -220,6 +252,11 @@ as a periodic idle timer.
 | Commands | One slot; nonblocking refusal returns ownership |
 | Terminal / cancellation / shutdown | Separate reserved slot / atomic state; never queued behind responses |
 | Response | 1024 UTF-8 bytes; embedded NUL/newline/CR refused at input |
+| Optional enrichment | One async operation in flight across all request generations; one separate result slot |
+| Account labels | At most 16 offered UIDs, 256 bytes each; no lookup for a single offered identity |
+| Policy description / vendor | 512 / 256 bytes; exact action match among at most 256 enumerated entries inspected |
+| Account property reply | Exact `(a{sv})`, at most 64 properties, matching unsigned 64-bit `Uid`; bounded name copies |
+| Enrichment deadline | One two-second GLib source per whole batch, plus finite GDBus call timeout; timeout publishes only completed optional fields |
 
 These are **Rhyven callback admission, retained-state, and queue bounds**. Native
 libpolkit/GLib allocate full D-Bus metadata/identity lists and helper lines before
@@ -230,6 +267,41 @@ temporary key vector during admission, before its 32-entry limit can be checked;
 Rhyven frees that vector on every path. There is no public bounded iterator in this
 API. This native allocation/free work is also outside Rhyven's allocation bound and
 stays on the worker, never the rendering thread.
+
+Optional metadata follows the same native allocation limitation. Polkit enumeration finishes
+by constructing the complete native action-description list before Rhyven scans at most 256
+entries. The entire list and every native reference are freed, including entries beyond the
+scan limit. GIO materializes complete AccountsService replies before the property/name bounds
+are applied. Native allocation, decoding and full-result destruction are not covered by a
+hard time or allocation bound. The two-second deadline is event-loop cancellation, not
+preemption of native code; it cannot guarantee that a stuck native callback has returned.
+
+## Optional enrichment lifecycle
+
+`platform/polkit/native/enrichment.rs` runs on the existing private owner context. It uses
+native asynchronous policy enumeration, asynchronous system-bus acquisition, then serial
+read-only AccountsService `Properties.GetAll` calls for multi-identity requests. Account
+calls use `NO_AUTO_START`: an absent optional service is not activated. They address only
+`/org/freedesktop/Accounts/User<offered UID>` and require the returned `Uid` to match before
+accepting `RealName`, or `UserName` when the real name is absent or unusable. Display strings
+reject invalid UTF-8, controls, bidi overrides/isolates and over-budget values rather than
+substituting or truncating their meaning. No user-environment name is trusted as a fallback.
+
+There is one lookup pending at a time, not one worker or callback per offered account.
+Cancellation, authority loss and request replacement cancel the batch. A replacement waits
+until the prior callback has finished; it cannot accumulate another pending native operation.
+Every callback owns its storage, calls the matching native finish API even after cancellation,
+and validates request and operation identity before accepting a result. Shutdown cancels and
+drains outstanding completion callbacks under the existing process shutdown containment.
+No new worker thread, periodic polling, authentication protocol or policy change is added.
+
+The UI receives at most one optional snapshot per request through a separate one-slot channel.
+Overflow drops only enrichment; it cannot consume a conversation-event or response slot.
+The UI revalidates request ID, action ID, offered UIDs and display bounds. Cancelled, ended
+or replaced requests reject late snapshots. Authentication input and selection never wait
+for enrichment. Missing fields add no rows; the original action ID remains the action-accent
+range, separate from the explicitly labeled policy fields. Policy publisher information is
+not evidence of the identity of the process requesting authorization.
 
 Native string admission uses a higher-ranked closure-scoped borrow: validated public
 text becomes owned event text, while cookie bytes go directly into protected storage,
@@ -298,10 +370,20 @@ Primary evidence (independent Rust implementation; no upstream implementation co
   signal signatures, `polkit_agent_session_initiate`, `complete_session`, `kill_helper`, response writes.
 - Installed `polkitagentlistener.h`, `polkitagentsession.h`, `polkitunixsession.h`,
   `polkitunixuser.h`, `polkiterror.h`; GLib `gtype.h`, `gobject.h`, `gsignal.h`, `gtask.h`.
+- Installed `polkitauthority.h`, `polkitactiondescription.h`, GIO `gdbusconnection.h`,
+  and `org.freedesktop.Accounts.User.xml`; header compilation checks the added async
+  signatures and bus flags without running a service call. API ownership/context evidence:
+  [PolkitAuthority](https://polkit.pages.freedesktop.org/polkit/PolkitAuthority.html) and
+  [GIO asynchronous calls](https://docs.gtk.org/gio/method.DBusConnection.call.html).
 - Wayland's generated `/usr/include/wayland-client-protocol.h` constructors and
   [interface versioning](https://wayland.freedesktop.org/docs/html/ch04.html): surface
   and seat children inherit the bound parent's version through `wl_proxy_get_version`.
   No protocol opcode or metadata table was duplicated in the new runtime.
+- Installed upstream `stable/viewporter/viewporter.xml` and
+  `staging/fractional-scale/fractional-scale-v1.xml`: existing paired constructors,
+  logical destination, preferred-scale numerator, and version-1 opcode-zero destructors.
+  The new consuming destructor helpers stay in `platform/wayland.rs` and reuse its
+  existing tables; no ABI declarations are duplicated in the auth runtime.
 - [Layer-shell output selection](https://gitlab.freedesktop.org/wlroots/wlr-protocols/-/blob/master/unstable/wlr-layer-shell-unstable-v1.xml):
   a null output delegates selection to the compositor; the recently interacted output
   is guidance, not a portable guarantee.
@@ -357,6 +439,29 @@ passed to native destruction. Native regressions exercise the actual authority c
 without registration, every status roundtrip/unknown byte, null/empty/boundary/invalid
 UTF-8 string admission, and owned prompt text after its original native input is freed.
 These are follow-up improvements, not formal review approval.
+
+The production native loop now delegates each turn to `Scheduling::turn`. Local tests
+exercise that same request publication, command routing, synchronous signal reduction,
+session retirement, GTask completion, terminal delivery and acknowledgement fence. Only
+native session initiation and response I/O are replaced with synthetic signal emission on
+non-initiated local objects. Tests cover coalesced wakes, queued response cleanup, full
+command/event/terminal slots and exact acknowledgement identity. Their request factory
+supplies an incoming native-owned task directly: it does not prove authority registration
+or the listener's external D-Bus admission. No helper is started.
+
+Fractional tests substitute only constructors/destruction and surface allocation where
+necessary; they exercise paired admission, partial-construction cleanup, logical configure
+destinations, stale preference rejection, buffer budgets, removal of either global and
+presentation rebuilding without native retry. Caps Lock tests install a synthetic XKB
+keymap through a real transferred file descriptor. None of these tests creates an EGL
+context, sends requests to a compositor or proves visual/live protocol compatibility.
+
+Enrichment tests use the production scheduling reducer with fake I/O dispatch, local GTask
+completion and cancellables, synthetic GVariants and bounded native-string/list fixtures.
+They cover lookup refusal, timeout, cancellation, replacement, stale completions, UID/action
+matching, queue limits, sanitation, numeric fallback and omitted rows. They never acquire a
+bus, enumerate an authority, contact AccountsService or start authentication. This validates
+local behavior and ABI signatures, not actual service availability or end-to-end integration.
 
 ## Bounded synthetic conversation harness
 

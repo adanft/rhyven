@@ -68,6 +68,14 @@ impl Harness {
     }
 
     fn offer(&mut self, id: u64) -> bool {
+        if !self.offer_pending(id) {
+            return false;
+        }
+        self.turn();
+        true
+    }
+
+    fn offer_pending(&mut self, id: u64) -> bool {
         // Fake the backend's admission fence; inspect the REAL UI acknowledgement atomic.
         // This does not claim to execute native::run's own admission branch.
         if self
@@ -91,7 +99,6 @@ impl Harness {
             .ok()
             .unwrap();
         self.pending = Some(id);
-        self.turn();
         true
     }
 
@@ -254,6 +261,187 @@ impl Harness {
         assert_eq!(self.agent().status(), Status::Ready);
         // Dropping State only closes empty native handles and drops channel ownership.
     }
+}
+
+#[test]
+fn unseen_terminal_is_reconciled_without_applying_it_to_a_retained_card() {
+    for retained in [Some(Outcome::Failed), Some(Outcome::ResourceLimit), None] {
+        for outcome in [Outcome::Cancelled, Outcome::Failed, Outcome::ResourceLimit] {
+            let mut h = Harness::new();
+            if let Some(old_outcome) = retained {
+                assert!(h.offer(1));
+                h.selected(1, 1000);
+                h.present_and_focus();
+                h.terminal.try_send((RequestId(1), old_outcome)).unwrap();
+                h.turn();
+            }
+            let openings = h.openings;
+            assert!(h.offer_pending(2));
+            let session = SessionId {
+                request: RequestId(2),
+                generation: 1,
+            };
+            h.events
+                .try_send(Event::Prompt {
+                    id: PromptId {
+                        session,
+                        generation: 1,
+                    },
+                    text: Message::new("Late question").unwrap(),
+                    echo: false,
+                })
+                .ok()
+                .unwrap();
+            h.events
+                .try_send(Event::Notice {
+                    session,
+                    error: true,
+                    text: Message::new("Second request failed").unwrap(),
+                })
+                .ok()
+                .unwrap();
+            h.terminal.try_send((RequestId(2), outcome)).unwrap();
+            h.turn();
+            assert!(h.agent().acknowledged_for_test(RequestId(2)));
+            assert!(h.commands.try_recv().is_err());
+            if outcome == Outcome::Cancelled {
+                assert_eq!(h.openings, openings);
+                assert_eq!(
+                    h.state.dialog.as_ref().map(|d| d.model.request().id),
+                    retained.map(|_| RequestId(1))
+                );
+                if let Some(old_outcome) = retained {
+                    assert_eq!(
+                        h.state.dialog.as_ref().unwrap().model.phase(),
+                        &Phase::Finished(old_outcome)
+                    );
+                }
+            } else {
+                assert_eq!(h.openings, openings + 1);
+                assert_eq!(
+                    h.state.dialog.as_ref().unwrap().model.request().id,
+                    RequestId(2)
+                );
+                assert_eq!(
+                    h.state.dialog.as_ref().unwrap().model.phase(),
+                    &Phase::Finished(outcome)
+                );
+                assert!(h.state.dialog.as_ref().unwrap().response.is_none());
+                if outcome == Outcome::Failed {
+                    assert_eq!(
+                        h.state
+                            .dialog
+                            .as_ref()
+                            .unwrap()
+                            .model
+                            .notice()
+                            .unwrap()
+                            .1
+                            .as_str(),
+                        "Second request failed"
+                    );
+                }
+                h.present_and_focus();
+            }
+            // Admission immediately after ack must survive the next UI turn.
+            assert!(h.offer_pending(3));
+            let sentinel = RequestId(99);
+            h.agent().acknowledge(sentinel);
+            h.turn();
+            assert!(
+                h.agent().acknowledged_for_test(sentinel),
+                "no repeated acknowledgement"
+            );
+            h.selected(1, 1000);
+            assert_eq!(
+                h.state.dialog.as_ref().unwrap().model.request().id,
+                RequestId(3)
+            );
+            h.present_and_focus();
+            h.complete(Outcome::Cancelled);
+        }
+    }
+}
+
+#[test]
+fn duplicate_terminal_cannot_acknowledge_again_or_consume_the_next_request() {
+    for retained in [false, true] {
+        let mut h = Harness::new();
+        if retained {
+            assert!(h.offer(1));
+            h.selected(1, 1000);
+            h.present_and_focus();
+            h.terminal
+                .try_send((RequestId(1), Outcome::Failed))
+                .unwrap();
+            h.turn();
+        }
+        assert!(h.offer_pending(2));
+        h.terminal
+            .try_send((RequestId(2), Outcome::Cancelled))
+            .unwrap();
+        h.turn();
+        assert!(h.offer_pending(3));
+        let sentinel = RequestId(99);
+        h.agent().acknowledge(sentinel);
+        h.terminal
+            .try_send((RequestId(2), Outcome::Failed))
+            .unwrap();
+        assert_eq!(
+            h.state
+                .backend_events_with(|_| panic!("stale terminal opened a surface")),
+            Err("stale authentication terminal result".into())
+        );
+        assert!(h.agent().acknowledged_for_test(sentinel));
+        h.turn();
+        h.selected(1, 1000);
+        h.present_and_focus();
+        h.complete(Outcome::Cancelled);
+    }
+}
+
+#[test]
+fn terminal_after_request_presentation_and_live_overlap_remain_distinct() {
+    let mut h = Harness::new();
+    assert!(h.offer(1));
+    h.selected(1, 1000);
+    h.present_and_focus();
+    h.terminal
+        .try_send((RequestId(1), Outcome::Failed))
+        .unwrap();
+    h.turn();
+    assert!(h.offer(2)); // Opposite scheduling: Request(B) is processed before terminal(B).
+    h.selected(1, 1000);
+    h.present_and_focus();
+    h.complete(Outcome::Cancelled);
+    assert!(h.offer(3));
+    h.selected(1, 1000);
+    h.present_and_focus();
+    // Deliberately violate fake admission to prove a terminal cannot launder live overlap.
+    h.pending = None;
+    assert!(h.offer_pending(4));
+    h.terminal
+        .try_send((RequestId(4), Outcome::Cancelled))
+        .unwrap();
+    assert_eq!(
+        h.state
+            .backend_events_with(|_| panic!("overlap opened a surface")),
+        Err("overlapping authentication request".into())
+    );
+    assert_eq!(
+        h.state.dialog.as_ref().unwrap().model.request().id,
+        RequestId(3)
+    );
+    assert!(!h.agent().acknowledged_for_test(RequestId(4)));
+    h.terminal
+        .try_send((RequestId(4), Outcome::Cancelled))
+        .unwrap();
+    assert_eq!(
+        h.state
+            .backend_events_with(|_| panic!("stale terminal opened a surface")),
+        Err("stale authentication terminal result".into())
+    );
+    assert!(!h.agent().acknowledged_for_test(RequestId(4)));
 }
 
 #[test]

@@ -78,6 +78,20 @@ unsafe extern "C" {
     pub fn polkit_details_lookup(details: Ptr, key: *const c_char) -> *const c_char;
     pub fn polkit_authority_get_sync(cancellable: Ptr, error: *mut Ptr) -> Ptr;
     pub fn polkit_authority_get_owner(authority: Ptr) -> *mut c_char;
+    pub fn polkit_authority_enumerate_actions(
+        authority: Ptr,
+        cancellable: Ptr,
+        callback: Ready,
+        data: Ptr,
+    );
+    pub fn polkit_authority_enumerate_actions_finish(
+        authority: Ptr,
+        result: Ptr,
+        error: *mut Ptr,
+    ) -> *mut List;
+    pub fn polkit_action_description_get_action_id(description: Ptr) -> *const c_char;
+    pub fn polkit_action_description_get_description(description: Ptr) -> *const c_char;
+    pub fn polkit_action_description_get_vendor_name(description: Ptr) -> *const c_char;
     pub fn polkit_error_quark() -> c_uint;
 }
 #[link(name = "gobject-2.0")]
@@ -118,6 +132,25 @@ unsafe extern "C" {
     pub fn g_task_propagate_boolean(task: Ptr, error: *mut Ptr) -> c_int;
     pub fn g_task_is_valid(task: Ptr, source: Ptr) -> c_int;
     pub fn g_cancellable_is_cancelled(cancellable: Ptr) -> c_int;
+    pub fn g_cancellable_new() -> Ptr;
+    pub fn g_cancellable_cancel(cancellable: Ptr);
+    pub fn g_bus_get(kind: c_int, cancellable: Ptr, callback: Ready, data: Ptr);
+    pub fn g_bus_get_finish(result: Ptr, error: *mut Ptr) -> Ptr;
+    pub fn g_dbus_connection_call(
+        connection: Ptr,
+        name: *const c_char,
+        path: *const c_char,
+        interface: *const c_char,
+        method: *const c_char,
+        parameters: Ptr,
+        reply_type: *const c_void,
+        flags: c_int,
+        timeout_ms: c_int,
+        cancellable: Ptr,
+        callback: Ready,
+        data: Ptr,
+    );
+    pub fn g_dbus_connection_call_finish(connection: Ptr, result: Ptr, error: *mut Ptr) -> Ptr;
 }
 #[link(name = "glib-2.0")]
 unsafe extern "C" {
@@ -136,6 +169,9 @@ unsafe extern "C" {
     pub fn g_source_destroy(source: Ptr);
     pub fn g_source_unref(source: Ptr);
     pub fn g_main_context_iteration(context: Ptr, may_block: c_int) -> c_int;
+    pub fn g_timeout_source_new(milliseconds: u32) -> Ptr;
+    pub fn g_variant_new(format: *const c_char, ...) -> Ptr;
+    pub fn g_list_free_full(list: *mut List, free: Option<unsafe extern "C" fn(Ptr)>);
 }
 
 /// # Safety

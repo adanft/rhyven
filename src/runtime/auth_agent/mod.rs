@@ -4,6 +4,7 @@ mod fake_conversation;
 #[cfg(test)]
 mod interaction_tests;
 mod presentation;
+mod scaling;
 mod wayland;
 
 use super::{
@@ -364,6 +365,7 @@ struct State {
     selected_output: Option<u32>,
     output_ready: bool,
     surface: LayerSurface,
+    scaling: scaling::Scaling,
     pointer_position: Option<(i32, i32)>,
     pointer_serial: Option<u32>,
     cursor_announced: Option<(u32, u32)>,
@@ -376,6 +378,8 @@ struct State {
     local_teardown: bool,
     agent: Option<Agent>,
     dialog: Option<Dialog>,
+    // Native request IDs increase for this agent lifetime, independently of retained cards.
+    last_terminal: u64,
     theme: Theme,
     timing: RequestTiming,
     uid: u32,
@@ -447,6 +451,7 @@ impl State {
             selected_output: None,
             output_ready: false,
             surface: LayerSurface::default(),
+            scaling: scaling::Scaling::default(),
             pointer_position: None,
             pointer_serial: None,
             cursor_announced: None,
@@ -458,6 +463,7 @@ impl State {
             local_teardown: false,
             agent: None,
             dialog: None,
+            last_terminal: 0,
             theme,
             timing: RequestTiming::Idle,
             uid,
@@ -720,12 +726,12 @@ impl State {
         }
         self.selected_output = Some(output.name);
         self.output_ready = false;
-        self.surface.scale = SurfaceScale::Integer(output.scale);
+        self.update_scale()?;
         if self.surface.configured && !usable_surface_size(&self.surface) {
             return Err("authentication buffer size budget exceeded");
         }
         self.surface.pacing.mark_dirty();
-        Ok(output.scale)
+        Ok(self.surface.scale.buffer_scale())
     }
     fn fail(&mut self, error: &'static str) {
         self.failure.get_or_insert(error);
@@ -798,6 +804,22 @@ impl State {
             self.timing.focused();
         }
         self.sync_caret(now, true);
+        self.keyboard_state_changed();
+    }
+
+    fn caps_lock_visible(&self) -> bool {
+        self.dialog
+            .as_ref()
+            .is_some_and(|d| d.focused && matches!(d.model.phase(), Phase::Prompt { .. }))
+            && self.xkb.as_ref().is_some_and(Keyboard::caps_lock_active)
+    }
+
+    fn keyboard_state_changed(&mut self) {
+        if let Some(dialog) = &mut self.dialog {
+            dialog.layout = None;
+            dialog.above_scroll = 0;
+            self.surface.pacing.mark_dirty();
+        }
     }
 
     fn leave_focus(&mut self) {
@@ -814,14 +836,32 @@ impl State {
         mut open_surface: impl FnMut(&mut Self) -> Result<(), String>,
     ) -> Result<(), String> {
         if let Some((id, outcome)) = self.agent.as_ref().and_then(Agent::terminal) {
+            if id.0 <= self.last_terminal {
+                return Err("stale authentication terminal result".into());
+            }
+            let mut unseen = None;
             let was_cancelling = self
                 .dialog
                 .as_ref()
                 .is_some_and(|dialog| matches!(dialog.model.phase(), Phase::Cancelling));
             // The terminal slot has priority, but public notices sent before completion still
-            // belong to this result. Never replay queued prompts or admit another request here.
+            // belong to this result. Reconcile a queued request without selecting an identity
+            // or replaying prompts: native completion can precede its first presentation.
             if let Some(agent) = &self.agent {
                 while let Some(event) = agent.event() {
+                    if let Event::Request(request) = event {
+                        if request.id != id
+                            || unseen.is_some()
+                            || self.dialog.as_ref().is_some_and(|d| {
+                                !matches!(d.model.phase(), Phase::Finished(_))
+                                    || d.model.request().id == id
+                            })
+                        {
+                            return Err("overlapping authentication request".into());
+                        }
+                        unseen = Some(Dialog::new(request, self.uid));
+                        continue;
+                    }
                     if let Event::Notice {
                         session,
                         error: true,
@@ -829,17 +869,40 @@ impl State {
                     } = event
                         && session.request == id
                         && !text.as_str().is_empty()
-                        && let Some(dialog) = &mut self.dialog
+                        && let Some(dialog) = unseen.as_mut().or(self.dialog.as_mut())
                     {
                         dialog.model.inform(session, true, text);
                     }
                 }
+            }
+            if let Some(dialog) = unseen {
+                if matches!(
+                    outcome,
+                    crate::features::authentication::Outcome::Cancelled
+                        | crate::features::authentication::Outcome::Authenticated
+                ) {
+                    // No card for this request ever existed. Its completion cannot dismiss or
+                    // change an earlier ended card. Nothing is drained after releasing admission.
+                    self.last_terminal = id.0;
+                    if let Some(agent) = &self.agent {
+                        agent.acknowledge(id);
+                    }
+                    return Ok(());
+                }
+                // A terminal error still needs its own request context, never the old card's.
+                self.cancel();
+                self.dialog = Some(dialog);
+                open_surface(self)?;
+            }
+            if self.dialog.is_none() {
+                return Err("stale authentication terminal result".into());
             }
             if let Some(dialog) = &mut self.dialog
                 && !dialog.model.finish(id, outcome)
             {
                 return Err("stale authentication terminal result".into());
             }
+            self.last_terminal = id.0;
             self.repeat = None;
             self.caret.focus_lost();
             if let Some(xkb) = &mut self.xkb {
@@ -874,7 +937,6 @@ impl State {
             self.timing = RequestTiming::Idle;
             self.close_surface();
             if let Some(agent) = &self.agent {
-                while agent.event().is_some() {}
                 agent.acknowledge(id);
             }
             return Ok(());
@@ -910,6 +972,9 @@ impl State {
                     }
                 }
                 Event::Request(request) => {
+                    if request.id.0 <= self.last_terminal {
+                        return Err("stale authentication request".into());
+                    }
                     if let Some(dialog) = &self.dialog {
                         if !matches!(dialog.model.phase(), Phase::Finished(_))
                             || request.id == dialog.model.request().id
@@ -972,6 +1037,14 @@ impl State {
             self.sync_caret(Instant::now(), true);
         }
         self.prepare_next_prompt();
+        if let Some(extra) = self.agent.as_ref().and_then(Agent::enrichment)
+            && let Some(dialog) = &mut self.dialog
+            && dialog.model.enrich(extra)
+        {
+            dialog.layout = None;
+            dialog.scroll = 0;
+            self.surface.pacing.mark_dirty();
+        }
         Ok(())
     }
 
@@ -995,6 +1068,7 @@ impl State {
                 return Err("cannot create authentication surface".into());
             }
             add_listener(self.surface.surface.cast(), &wayland::SURFACE, self.data())?;
+            self.create_scaling();
             self.surface.layer = layer_shell_get_surface(
                 self.shell,
                 self.surface.surface,
@@ -1021,6 +1095,7 @@ impl State {
         Ok(())
     }
     fn close_surface(&mut self) {
+        self.retire_scaling(self.local_teardown);
         self.clear_pointer();
         self.caret.focus_lost();
         self.selected_output = None;
@@ -1213,6 +1288,7 @@ impl State {
         if column_width <= 0.0 {
             return Err("authentication output has no room for readable controls".into());
         }
+        let caps_lock = self.caps_lock_visible();
         let dialog = self
             .dialog
             .as_mut()
@@ -1221,7 +1297,7 @@ impl State {
         let scale = self.surface.scale.factor();
         let identities = dialog.model.request().identities().len() > 1;
         let identity = if identities {
-            format!("{}  ↑↓", dialog.model.selected().0)
+            format!("{}  ↑↓", dialog.model.account_label())
         } else {
             String::new()
         };
@@ -1271,7 +1347,7 @@ impl State {
             error: errors,
             message_end,
             prompt_start,
-        } = presentation::public_lines(&dialog.model, wrapped)?;
+        } = presentation::public_lines(&dialog.model, caps_lock, wrapped)?;
         let line_height = (ascender + descender).ceil().max(18.0);
         let button_style = presentation::style(scale, palette.text);
         let buttons = ["Cancel", "Authenticate"].map(|label| {
@@ -1529,6 +1605,8 @@ impl Drop for State {
             }
             proxy_destroy(self.seat.cast());
             proxy_destroy(self.cursor_manager.cast());
+            proxy_destroy(self.scaling.viewporter.release_raw());
+            proxy_destroy(self.scaling.manager.release_raw());
             proxy_destroy(self.shell.cast());
             proxy_destroy(self.compositor.cast());
             proxy_destroy(self.registry.cast());

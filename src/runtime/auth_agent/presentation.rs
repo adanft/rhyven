@@ -15,6 +15,7 @@ pub(super) struct PublicLines {
 /// Uses only the public conversation fields. The caller shapes every section with one style.
 pub(super) fn public_lines(
     model: &Conversation,
+    caps_lock: bool,
     mut wrap: impl FnMut(&str) -> Result<Vec<String>, String>,
 ) -> Result<PublicLines, String> {
     let mut body = if model.request().message.as_str().is_empty() {
@@ -22,6 +23,14 @@ pub(super) fn public_lines(
     } else {
         wrap(model.request().message.as_str())?
     };
+    if let Some(extra) = model.enrichment() {
+        if let Some(description) = &extra.policy.description {
+            body.extend(wrap(&format!("Policy: {}", description.as_str()))?);
+        }
+        if let Some(vendor) = &extra.policy.vendor {
+            body.extend(wrap(&format!("Policy vendor: {}", vendor.as_str()))?);
+        }
+    }
     let message_end = body.len();
     body.extend(wrap(model.request().action.as_str())?);
     let mut above = Vec::new();
@@ -45,6 +54,9 @@ pub(super) fn public_lines(
     }
     if let Some(status) = processing(model.phase()) {
         above.extend(wrap(status)?);
+    }
+    if caps_lock && matches!(model.phase(), Phase::Prompt { .. }) {
+        above.extend(wrap("Caps Lock is on")?);
     }
     let prompt_start = above.len();
     if let Some(prompt) = prompt_label(model.phase()).filter(|text| !text.is_empty()) {
@@ -208,7 +220,7 @@ mod tests {
             Message::new("Use your token").unwrap(),
         );
         let wrap = |text: &str| Ok(vec![text.to_owned()]);
-        let initial = public_lines(&model, wrap).unwrap();
+        let initial = public_lines(&model, false, wrap).unwrap();
         assert_eq!(
             initial.body,
             ["Supplied message intact", "org.example.action"]
@@ -220,7 +232,7 @@ mod tests {
             true,
             Message::new("Token rejected").unwrap(),
         );
-        let latest = public_lines(&model, wrap).unwrap();
+        let latest = public_lines(&model, false, wrap).unwrap();
         assert_eq!(
             latest.body,
             ["Supplied message intact", "org.example.action"]
@@ -248,14 +260,14 @@ mod tests {
         model.prompt(prompt, Message::new("Password:").unwrap(), false);
         model.submitted(prompt);
         let wrap = |text: &str| Ok(vec![text.to_owned()]);
-        let checking = public_lines(&model, wrap).unwrap();
+        let checking = public_lines(&model, false, wrap).unwrap();
         assert_eq!(checking.above, ["Checking response…"]);
         assert!(checking.error.is_empty());
         model.finish(
             RequestId(1),
             crate::features::authentication::Outcome::Failed,
         );
-        let failed = public_lines(&model, wrap).unwrap();
+        let failed = public_lines(&model, false, wrap).unwrap();
         assert_eq!(failed.error, ["Authentication failed"]);
         assert_eq!(
             failed.above,
@@ -299,7 +311,7 @@ mod tests {
             model.inform(model.session(), error, Message::new(notice).unwrap());
             assert!(model.attempt_failed(model.session()));
             let wrap = |text: &str| Ok(vec![text.to_owned()]);
-            let lines = public_lines(&model, wrap).unwrap();
+            let lines = public_lines(&model, false, wrap).unwrap();
             let mut expected_error = vec!["Authentication failed"];
             if error && !notice.is_empty() {
                 expected_error.push(notice);
@@ -323,13 +335,16 @@ mod tests {
                 generation: 1,
             };
             assert!(model.prompt(prompt, Message::new("Password:").unwrap(), false));
-            assert_eq!(public_lines(&model, wrap).unwrap().error, expected_error);
+            assert_eq!(
+                public_lines(&model, false, wrap).unwrap().error,
+                expected_error
+            );
             model.inform(next, false, Message::new("New information").unwrap());
-            let updated = public_lines(&model, wrap).unwrap();
+            let updated = public_lines(&model, false, wrap).unwrap();
             assert_eq!(updated.above, ["New information"]);
             assert_eq!(updated.error, expected_error);
             assert!(model.submitted(prompt));
-            assert!(public_lines(&model, wrap).unwrap().error.is_empty());
+            assert!(public_lines(&model, false, wrap).unwrap().error.is_empty());
         }
     }
 
@@ -378,7 +393,7 @@ mod tests {
             ),
         ] {
             model.inform(next, error, Message::new(text).unwrap());
-            let lines = public_lines(&model, wrap).unwrap();
+            let lines = public_lines(&model, false, wrap).unwrap();
             assert_eq!(
                 lines.above, expected_info,
                 "notice {text:?}, error: {error}"
@@ -390,14 +405,19 @@ mod tests {
         }
         assert!(model.attempt_failed(next));
         assert_eq!(
-            public_lines(&model, wrap).unwrap().error,
+            public_lines(&model, false, wrap).unwrap().error,
             ["Authentication failed", "Policy notice"]
         );
         let mut cancelled = model.clone();
         assert!(cancelled.cancel().is_some());
-        assert!(public_lines(&cancelled, wrap).unwrap().error.is_empty());
+        assert!(
+            public_lines(&cancelled, false, wrap)
+                .unwrap()
+                .error
+                .is_empty()
+        );
         assert!(model.select(Identity(1)).is_some());
-        assert!(public_lines(&model, wrap).unwrap().error.is_empty());
+        assert!(public_lines(&model, false, wrap).unwrap().error.is_empty());
     }
 
     #[test]
@@ -416,7 +436,7 @@ mod tests {
             Message::new("Backend policy: try later").unwrap(),
         );
         assert!(model.attempt_failed(model.session()));
-        let lines = public_lines(&model, |text| Ok(vec![text.to_owned()])).unwrap();
+        let lines = public_lines(&model, false, |text| Ok(vec![text.to_owned()])).unwrap();
         assert_eq!(
             lines.error,
             ["Authentication failed", "Backend policy: try later"]

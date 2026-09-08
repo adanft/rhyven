@@ -1,6 +1,7 @@
 //! Authentication conversation policy, independent of native objects and protected input memory.
 
 pub(crate) const TEXT_LIMIT: usize = 4096;
+pub(crate) mod enrichment;
 pub(crate) mod layout;
 pub(crate) const IDENTITY_LIMIT: usize = 16;
 pub(crate) const EVENT_LIMIT: usize = 64;
@@ -36,7 +37,7 @@ pub(crate) struct PromptId {
     pub(crate) generation: u64,
 }
 
-/// Only an offered Unix uid is actionable. Numeric presentation avoids blocking NSS lookups.
+/// Only an offered Unix uid is actionable; optional display names never replace its authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Identity(pub(crate) u32);
 
@@ -112,6 +113,7 @@ pub(crate) struct Conversation {
     phase: Phase,
     notice: Option<(bool, Text)>,
     failure: Option<Text>,
+    enrichment: Option<enrichment::Enrichment>,
 }
 
 impl Conversation {
@@ -135,10 +137,27 @@ impl Conversation {
             phase: Phase::Waiting,
             notice: None,
             failure: None,
+            enrichment: None,
         }
     }
     pub(crate) fn request(&self) -> &Request {
         &self.request
+    }
+    pub(crate) fn enrich(&mut self, extra: enrichment::Enrichment) -> bool {
+        if !extra.applies(&self.request, &self.phase) {
+            return false;
+        }
+        self.enrichment = Some(extra);
+        true
+    }
+    pub(crate) fn enrichment(&self) -> Option<&enrichment::Enrichment> {
+        self.enrichment.as_ref()
+    }
+    pub(crate) fn account_label(&self) -> String {
+        self.enrichment.as_ref().map_or_else(
+            || self.selected.0.to_string(),
+            |extra| extra.account_label(self.selected),
+        )
     }
     pub(crate) fn selected(&self) -> Identity {
         self.selected

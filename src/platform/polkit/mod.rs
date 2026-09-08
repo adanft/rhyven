@@ -51,6 +51,7 @@ pub(crate) struct TestAgent {
     pub commands: Receiver<Command>,
     pub events: SyncSender<Event>,
     pub terminal: SyncSender<(RequestId, Outcome)>,
+    pub enrichment: SyncSender<crate::features::authentication::enrichment::Enrichment>,
 }
 
 #[cfg(test)]
@@ -67,6 +68,7 @@ pub(crate) fn test_agent() -> TestAgent {
     let (send, commands) = mpsc::sync_channel(1);
     let (events, receive) = mpsc::sync_channel(16);
     let (terminal, terminals) = mpsc::sync_channel(1);
+    let (enrichment, extra) = mpsc::sync_channel(1);
     let (_, stopped) = mpsc::sync_channel(1);
     TestAgent {
         agent: Agent {
@@ -74,11 +76,13 @@ pub(crate) fn test_agent() -> TestAgent {
             commands: send,
             events: receive,
             terminal: terminals,
+            enrichment: extra,
             stopped,
         },
         commands,
         events,
         terminal,
+        enrichment,
     }
 }
 
@@ -194,6 +198,7 @@ pub(crate) struct Agent {
     commands: SyncSender<Command>,
     events: Receiver<Event>,
     terminal: Receiver<(RequestId, Outcome)>,
+    enrichment: Receiver<crate::features::authentication::enrichment::Enrichment>,
     stopped: Receiver<()>,
 }
 
@@ -225,13 +230,14 @@ impl Agent {
         let (event_tx, events) = mpsc::sync_channel(16);
         // One terminal slot is reserved, and no new request is admitted until it is acknowledged.
         let (terminal_tx, terminal) = mpsc::sync_channel(1);
+        let (extra_tx, enrichment) = mpsc::sync_channel(1);
         let (done, stopped) = mpsc::sync_channel(1);
         let owner = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("rhyven-polkit".into())
             .spawn(move || {
                 let _exit = OwnerExit(&owner);
-                native::run(&owner, command_rx, event_tx, terminal_tx);
+                native::run(&owner, command_rx, event_tx, terminal_tx, extra_tx);
                 owner.finished.store(true, Ordering::Release);
                 let _ = done.send(());
             })
@@ -241,6 +247,7 @@ impl Agent {
             commands,
             events,
             terminal,
+            enrichment,
             stopped,
         })
     }
@@ -255,6 +262,11 @@ impl Agent {
     }
     pub(crate) fn terminal(&self) -> Option<(RequestId, Outcome)> {
         self.terminal.try_recv().ok()
+    }
+    pub(crate) fn enrichment(
+        &self,
+    ) -> Option<crate::features::authentication::enrichment::Enrichment> {
+        self.enrichment.try_recv().ok()
     }
     pub(crate) fn acknowledge(&self, request: RequestId) {
         self.shared.acknowledged.store(request.0, Ordering::Release);
@@ -390,6 +402,7 @@ mod tests {
             commands,
             events,
             terminal,
+            enrichment: mpsc::sync_channel(1).1,
             stopped,
         };
         let session = SessionId {

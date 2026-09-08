@@ -1274,6 +1274,25 @@ pub unsafe fn viewport_set_destination(viewport: *mut wp_viewport, width: i32, h
         );
     }
 }
+/// Removes a live surface's viewport state on its next commit and consumes the proxy.
+/// # Safety
+/// `viewport` must be null or an owned live viewport; use local destruction after global loss.
+pub(crate) unsafe fn viewport_destroy(viewport: *mut wp_viewport) {
+    if !viewport.is_null() {
+        // SAFETY: viewporter.xml, wp_viewport.destroy: opcode 0, version 1, no arguments.
+        unsafe { marshal_destroy(viewport.cast(), 0, 1) };
+    }
+}
+
+/// Consumes a live surface's fractional-scale object.
+/// # Safety
+/// `scale` must be null or owned and live; use local destruction after global loss.
+pub(crate) unsafe fn fractional_scale_destroy(scale: *mut wp_fractional_scale_v1) {
+    if !scale.is_null() {
+        // SAFETY: fractional-scale-v1.xml, destroy: opcode 0, version 1, no arguments.
+        unsafe { marshal_destroy(scale.cast(), 0, 1) };
+    }
+}
 /// Creates fractional-scale state for a live surface.
 ///
 /// # Safety
@@ -1359,6 +1378,32 @@ pub unsafe fn seat_get_pointer(seat: *mut wl_seat) -> *mut wl_pointer {
         .cast()
     }
 }
+/// Releases a pointer on a live connection, or retires pre-v3 proxies locally.
+/// After connection/global loss use [`proxy_destroy`] instead.
+///
+/// # Safety
+/// `pointer` must be null or an owned live pointer whose seat global still exists.
+/// This consumes the proxy; do not destroy it again.
+pub(crate) unsafe fn pointer_release(pointer: *mut wl_pointer) {
+    if pointer.is_null() {
+        return;
+    }
+    // SAFETY: the caller owns a live proxy; the version determines whether release exists.
+    let version = unsafe { wl_proxy_get_version(pointer.cast()) };
+    if let Some(opcode) = pointer_release_opcode(version) {
+        // SAFETY: core wayland.xml: wl_pointer.release is destructor opcode 1, since 3,
+        // with no arguments (wire signature "3"). marshal_destroy also frees the proxy.
+        unsafe { marshal_destroy(pointer.cast(), opcode, version) };
+    } else {
+        // SAFETY: older pointers have no release request; consume only the local proxy.
+        unsafe { proxy_destroy(pointer.cast()) };
+    }
+}
+
+fn pointer_release_opcode(version: u32) -> Option<u32> {
+    (version >= 3).then_some(1)
+}
+
 pub unsafe fn seat_get_keyboard(seat: *mut wl_seat) -> *mut wl_keyboard {
     unsafe {
         marshal(
@@ -1556,6 +1601,45 @@ pub unsafe fn add_listener<T>(
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    #[test]
+    fn paired_scaling_destructors_match_existing_protocol_metadata() {
+        for interface in [&WP_VIEWPORT_INTERFACE, &WP_FRACTIONAL_SCALE_V1_INTERFACE] {
+            assert_eq!(interface.version, 1);
+            // SAFETY: static protocol tables contain at least their opcode-zero destructor.
+            unsafe {
+                let request = &*interface.methods;
+                assert_eq!(CStr::from_ptr(request.name), c"destroy");
+                assert_eq!(CStr::from_ptr(request.signature), c"");
+            }
+        }
+        // SAFETY: null consumption is explicitly allowed and issues no native request.
+        unsafe {
+            viewport_destroy(ptr::null_mut());
+            fractional_scale_destroy(ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn pointer_release_is_versioned_and_matches_the_core_interface() {
+        assert_eq!(pointer_release_opcode(1), None);
+        assert_eq!(pointer_release_opcode(2), None);
+        for version in [3, 5, 11] {
+            assert_eq!(pointer_release_opcode(version), Some(1));
+        }
+        // SAFETY: libwayland's immutable core interface exports its two request descriptors;
+        // no display connection, proxy allocation or protocol request occurs in this test.
+        unsafe {
+            let interface = &wl_pointer_interface;
+            assert!(interface.method_count >= 2);
+            let release = &*interface
+                .methods
+                .add(pointer_release_opcode(3).unwrap() as usize);
+            assert_eq!(std::ffi::CStr::from_ptr(release.name), c"release");
+            assert_eq!(std::ffi::CStr::from_ptr(release.signature), c"3");
+            pointer_release(ptr::null_mut());
+        }
+    }
 
     #[test]
     fn cursor_shape_protocol_metadata_matches_version_one() {

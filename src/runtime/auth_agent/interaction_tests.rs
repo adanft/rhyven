@@ -482,6 +482,102 @@ fn responding(echo: bool) -> State {
 }
 
 #[test]
+fn optional_enrichment_is_request_scoped_and_never_changes_authentication_commands() {
+    use crate::features::authentication::{
+        RequestId, Text as Message,
+        enrichment::{Enrichment, Policy},
+    };
+    let fixture = crate::platform::polkit::test_agent();
+    let mut state = responding(false);
+    let request = Request::new(
+        RequestId(1),
+        Message::new("real.action").unwrap(),
+        Message::new("Caller message").unwrap(),
+        vec![Identity(1000), Identity(1001)],
+    )
+    .unwrap();
+    state.dialog.as_mut().unwrap().model = Conversation::new(request.clone(), Identity(1000));
+    state.agent = Some(fixture.agent);
+    let mut extra = Enrichment::empty(&request);
+    extra
+        .accounts
+        .push((Identity(1000), Message::new("Alice").unwrap()));
+    extra.policy = Policy {
+        description: Some(Message::new("Policy description").unwrap()),
+        vendor: Some(Message::new("Policy publisher").unwrap()),
+    };
+    fixture.enrichment.try_send(extra.clone()).unwrap();
+    state.backend_events().unwrap();
+    let dialog = state.dialog.as_ref().unwrap();
+    assert_eq!(dialog.model.account_label(), "1000 — Alice");
+    assert!(dialog.layout.is_none());
+    assert!(fixture.commands.try_recv().is_err());
+    let lines =
+        presentation::public_lines(&dialog.model, false, |text| Ok(vec![text.to_owned()])).unwrap();
+    assert_eq!(
+        lines.body,
+        [
+            "Caller message",
+            "Policy: Policy description",
+            "Policy vendor: Policy publisher",
+            "real.action"
+        ]
+    );
+    assert_eq!(
+        &lines.body[lines.message_end..],
+        ["real.action"],
+        "only the real action ID occupies the accent range"
+    );
+    let mut next = request.clone();
+    next.id = RequestId(2);
+    state.dialog = Some(Dialog::new(next, 1000));
+    fixture.enrichment.try_send(extra).unwrap();
+    state.backend_events().unwrap();
+    assert_eq!(state.dialog.as_ref().unwrap().model.account_label(), "1000");
+    assert!(state.dialog.as_ref().unwrap().model.enrichment().is_none());
+    let extra = Enrichment::empty(state.dialog.as_ref().unwrap().model.request());
+    state.cancel();
+    fixture.enrichment.try_send(extra).unwrap();
+    state.backend_events().unwrap();
+    assert!(state.dialog.as_ref().unwrap().model.enrichment().is_none());
+    assert!(fixture.commands.try_recv().is_err());
+}
+
+#[test]
+fn policy_metadata_does_not_create_a_single_identity_row_or_invent_missing_fields() {
+    use crate::features::authentication::enrichment::{Enrichment, Policy};
+    let mut state = responding(false);
+    let dialog = state.dialog.as_mut().unwrap();
+    let mut extra = Enrichment::empty(dialog.model.request());
+    extra.policy = Policy {
+        description: Some(crate::features::authentication::Text::new("Available policy").unwrap()),
+        vendor: None,
+    };
+    assert!(dialog.model.enrich(extra));
+    assert!(!dialog.identities_enabled());
+    let lines =
+        presentation::public_lines(&dialog.model, false, |text| Ok(vec![text.to_owned()])).unwrap();
+    assert!(
+        lines
+            .body
+            .iter()
+            .any(|line| line == "Policy: Available policy")
+    );
+    assert!(
+        lines
+            .body
+            .iter()
+            .all(|line| !line.contains("vendor") && !line.contains("application"))
+    );
+    assert_eq!(
+        dialog
+            .shapes(dialog.layout.unwrap(), &Theme::DEFAULT.palette)
+            .len(),
+        4
+    );
+}
+
+#[test]
 fn hover_uses_presented_layout_without_moving_keyboard_focus() {
     let mut s = responding(false);
     let layout = s.dialog.as_ref().unwrap().layout.unwrap();

@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn g_variant_get_boolean(value: *mut c_void) -> c_int;
     fn g_variant_get_uint16(value: *mut c_void) -> u16;
     fn g_variant_get_uint32(value: *mut c_void) -> u32;
+    fn g_variant_get_uint64(value: *mut c_void) -> u64;
     fn g_variant_get_int32(value: *mut c_void) -> i32;
     fn g_variant_get_int64(value: *mut c_void) -> i64;
     fn g_variant_n_children(value: *mut c_void) -> usize;
@@ -189,6 +190,12 @@ impl Variant {
         // SAFETY: guarded by the type check, which is what makes the read well-defined.
         self.is("u")
             .then(|| unsafe { g_variant_get_uint32(self.0) })
+    }
+
+    pub(crate) fn as_u64(&self) -> Option<u64> {
+        // SAFETY: only the exact unsigned 64-bit variant type reaches this accessor.
+        self.is("t")
+            .then(|| unsafe { g_variant_get_uint64(self.0) })
     }
 
     pub(crate) fn as_u8(&self) -> Option<u8> {

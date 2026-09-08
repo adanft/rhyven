@@ -13,6 +13,8 @@ unsafe extern "C" {
     fn g_signal_emit_by_name(instance: Ptr, signal: *const c_char, ...);
 }
 
+mod scheduling;
+
 fn shared() -> Shared {
     Shared {
         wake: WakeChannel::new().unwrap(),
@@ -382,6 +384,19 @@ typedef void (*Respond)(PolkitAgentSession*, const gchar*);
 _Static_assert(_Generic(&polkit_agent_session_response, Respond: 1, default: 0), "response signature");
 typedef GTask *(*TaskNew)(gpointer, GCancellable*, GAsyncReadyCallback, gpointer);
 _Static_assert(_Generic(&g_task_new, TaskNew: 1, default: 0), "task signature");
+typedef void (*Enumerate)(PolkitAuthority*, GCancellable*, GAsyncReadyCallback, gpointer);
+typedef GList *(*EnumerateFinish)(PolkitAuthority*, GAsyncResult*, GError**);
+typedef const gchar *(*PolicyText)(PolkitActionDescription*);
+typedef void (*BusGet)(GBusType, GCancellable*, GAsyncReadyCallback, gpointer);
+typedef void (*BusCall)(GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar*, GVariant*, const GVariantType*, GDBusCallFlags, gint, GCancellable*, GAsyncReadyCallback, gpointer);
+_Static_assert(_Generic(&polkit_authority_enumerate_actions, Enumerate: 1, default: 0), "enumerate signature");
+_Static_assert(_Generic(&polkit_authority_enumerate_actions_finish, EnumerateFinish: 1, default: 0), "enumerate finish signature");
+_Static_assert(_Generic(&polkit_action_description_get_action_id, PolicyText: 1, default: 0), "action id signature");
+_Static_assert(_Generic(&polkit_action_description_get_description, PolicyText: 1, default: 0), "description signature");
+_Static_assert(_Generic(&polkit_action_description_get_vendor_name, PolicyText: 1, default: 0), "vendor signature");
+_Static_assert(_Generic(&g_bus_get, BusGet: 1, default: 0), "async bus signature");
+_Static_assert(_Generic(&g_dbus_connection_call, BusCall: 1, default: 0), "async call signature");
+_Static_assert(G_BUS_TYPE_SYSTEM == 1 && G_DBUS_CALL_FLAGS_NO_AUTO_START == 1, "bus constants");
 "#,
         size_of::<TypeQuery>(),
         size_of::<List>(),
