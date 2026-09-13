@@ -2202,7 +2202,7 @@ unsafe fn compile_shader(shader_type: u32, source: &[u8]) -> Result<u32, String>
 impl Drop for Renderer {
     fn drop(&mut self) {
         crate::platform::log::line(
-            crate::platform::log::Level::State,
+            crate::platform::log::Level::Debug,
             "render.teardown",
             &format!(
                 "pid={} begin context={:p}",
@@ -2266,7 +2266,7 @@ impl Drop for Renderer {
         // of current objects. Do not terminate the display shared with other renderers.
         if !self.display.is_null() {
             crate::platform::log::line(
-                crate::platform::log::Level::State,
+                crate::platform::log::Level::Debug,
                 "render.teardown",
                 &format!(
                     "pid={} unbind context={:p}",
@@ -2315,7 +2315,7 @@ impl Drop for Renderer {
             // when the process exits.
         }
         crate::platform::log::line(
-            crate::platform::log::Level::State,
+            crate::platform::log::Level::Debug,
             "render.teardown",
             &format!("pid={} end context={:p}", std::process::id(), self.context),
         );
