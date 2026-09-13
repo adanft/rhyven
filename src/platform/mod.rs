@@ -42,6 +42,7 @@ pub(crate) mod secret;
 pub mod secret_agent;
 pub mod secure_dir;
 mod settings;
+pub(crate) mod shutdown;
 pub mod state_dir;
 pub mod system_bus;
 pub mod system_services;

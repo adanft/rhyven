@@ -1050,7 +1050,20 @@ pub(crate) fn run() -> Result<(), String> {
             "narrating every axis event; this shell is the one listening",
         );
     }
-    ResidentRuntime::new()?.run()
+    let shutdown = crate::platform::shutdown::Shutdown::new()?;
+    log::line(
+        Level::State,
+        "resident.lifecycle",
+        &format!("pid={} start", std::process::id()),
+    );
+    let result = (|| ResidentRuntime::new()?.run(&shutdown))();
+    // The runtime and all worker fields have dropped before this end marker.
+    log::line(
+        Level::State,
+        "resident.lifecycle",
+        &format!("pid={} end success={}", std::process::id(), result.is_ok()),
+    );
+    result
 }
 
 /// Storage is feature-local: an unusable state path degrades to in-memory history and never
@@ -1071,6 +1084,18 @@ fn open_store() -> Option<StoreRoot> {
 
 impl Drop for ResidentRuntime {
     fn drop(&mut self) {
+        self.log.state(
+            "resident.lifecycle",
+            &format!("pid={} shutdown begin graphics", std::process::id()),
+        );
+        self.cleanup_wayland_startup();
+        self.log.state(
+            "resident.lifecycle",
+            &format!(
+                "pid={} graphics teardown returned; joining workers",
+                std::process::id()
+            ),
+        );
         self.shutdown_backlight_worker();
         let latest = self.history_dirty.then(|| {
             (
@@ -1377,7 +1402,7 @@ impl ResidentRuntime {
         })
     }
 
-    fn run(&mut self) -> Result<(), String> {
+    fn run(&mut self, shutdown: &crate::platform::shutdown::Shutdown) -> Result<(), String> {
         self.restore_history();
         self.start_store_worker();
         self.advance_clock();
@@ -1409,7 +1434,14 @@ impl ResidentRuntime {
             self.ensure_expiry_timer(self.now());
             self.rearm_expiry();
             let plan = self.glib.prepare_poll()?;
+            let signal_plan = shutdown.context().prepare_poll()?;
             let mut fds = Vec::with_capacity(28);
+            fds.extend(signal_plan.fds().map(|(fd, events)| PollFd {
+                fd,
+                events,
+                revents: 0,
+            }));
+            let signal_count = fds.len();
             let wayland_index = if self.display.is_null() {
                 None
             } else {
@@ -1569,7 +1601,11 @@ impl ResidentRuntime {
                 });
                 index
             });
-            let timeout = self.bounded_timeout(plan.timeout());
+            let timeout = if signal_plan.timeout() == 0 {
+                0
+            } else {
+                self.bounded_timeout(plan.timeout())
+            };
             // SAFETY: all descriptors are live for this one poll transaction.
             let result = unsafe { poll(fds.as_mut_ptr(), fds.len(), timeout) };
             if result < 0 {
@@ -1582,11 +1618,30 @@ impl ResidentRuntime {
                 // next turn would raise the reader count to two, and `read_events` would then
                 // block forever waiting for a second reader that is this same thread.
                 // SAFETY: `display` is the live connection `prepare_wayland` just prepared.
-                unsafe { wl_display_cancel_read(self.display) };
+                if wayland_index.is_some() {
+                    unsafe { wl_display_cancel_read(self.display) };
+                }
                 if interrupted {
                     continue;
                 }
                 return Err("unable to poll notification runtime file descriptors".into());
+            }
+            let signal_revents: Vec<_> = fds[..signal_count].iter().map(|fd| fd.revents).collect();
+            let signal_result = shutdown
+                .context()
+                .complete_poll(signal_plan, &signal_revents);
+            if signal_result.is_err() || shutdown.requested() {
+                if wayland_index.is_some() {
+                    // SAFETY: cancel the prepared read without dispatching or rendering another frame.
+                    unsafe { wl_display_cancel_read(self.display) };
+                }
+                drop(plan);
+                signal_result?;
+                self.log.state(
+                    "resident.lifecycle",
+                    &format!("pid={} termination requested", std::process::id()),
+                );
+                return Ok(());
             }
             // Everything this loop does outside the poll is supposed to be brief; the poll
             // itself is supposed to be long, so timing the whole turn would report sleeping as

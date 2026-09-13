@@ -2201,6 +2201,15 @@ unsafe fn compile_shader(shader_type: u32, source: &[u8]) -> Result<u32, String>
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        crate::platform::log::line(
+            crate::platform::log::Level::State,
+            "render.teardown",
+            &format!(
+                "pid={} begin context={:p}",
+                std::process::id(),
+                self.context
+            ),
+        );
         let has_gl_objects = self.rounded_rect_program != 0
             || self.text_program != 0
             || self.image_program != 0
@@ -2253,6 +2262,39 @@ impl Drop for Renderer {
             }
         }
 
+        // Unbind before destroying the surface/native window: EGL otherwise defers destruction
+        // of current objects. Do not terminate the display shared with other renderers.
+        if !self.display.is_null() {
+            crate::platform::log::line(
+                crate::platform::log::Level::State,
+                "render.teardown",
+                &format!(
+                    "pid={} unbind context={:p}",
+                    std::process::id(),
+                    self.context
+                ),
+            );
+            // SAFETY: the display is live; null draw/read/context releases this thread's binding.
+            if unsafe {
+                eglMakeCurrent(
+                    self.display,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            } == 0
+            {
+                crate::platform::log::line(
+                    crate::platform::log::Level::Error,
+                    "render.teardown",
+                    &format!(
+                        "pid={} unbind failed; retaining native resources until exit",
+                        std::process::id()
+                    ),
+                );
+                return;
+            }
+        }
         // SAFETY: EGL and Wayland resources are exclusively owned by this Renderer. GL objects
         // were deleted only while this Renderer context was current; EGL objects are then released
         // from children to parents.
@@ -2272,6 +2314,11 @@ impl Drop for Renderer {
             // exactly how one closed panel used to disable all visual output. It is released
             // when the process exits.
         }
+        crate::platform::log::line(
+            crate::platform::log::Level::State,
+            "render.teardown",
+            &format!("pid={} end context={:p}", std::process::id(), self.context),
+        );
     }
 }
 

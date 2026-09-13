@@ -242,6 +242,8 @@ pub(crate) fn spawn_tracked_reporting_ready(
 ) -> Result<(RunningProcess, OwnedFd), ProcessError> {
     let (read, write) = ready_pipe().map_err(ProcessError::Command)?;
     let mut child = Command::new(&command.program);
+    // The lock outlives the resident; terminal group signals must not terminate it or its checker.
+    child.process_group(0);
     child
         .args(&command.arguments)
         .stdin(Stdio::null())
@@ -561,6 +563,126 @@ fn terminal_arguments(terminal: &OsStr, app_argv: &[String]) -> Vec<OsString> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resident_signals_preserve_child_signal_semantics() {
+        for signal in ["2", "15"] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "platform::process::tests::resident_signal_fixture",
+                    "--nocapture",
+                ])
+                .env("RHYVEN_SIGNAL_FIXTURE", signal);
+            let status = super::status_until(
+                command,
+                std::time::Instant::now() + std::time::Duration::from_secs(8),
+            )
+            .unwrap()
+            .expect("isolated signal fixture timed out");
+            assert!(status.success(), "signal {signal}: {status}");
+        }
+    }
+
+    #[test]
+    fn resident_signal_fixture() {
+        use crate::platform::{
+            shutdown::Shutdown,
+            timer::{PollFd, poll},
+        };
+        use std::os::unix::process::ExitStatusExt;
+        let Ok(signal) = std::env::var("RHYVEN_SIGNAL_FIXTURE") else {
+            return;
+        };
+        let signal: i32 = signal.parse().unwrap();
+        // Each fixture is a new process group. Never signal the test runner's group.
+        unsafe extern "C" {
+            fn getpgrp() -> i32;
+        }
+        // SAFETY: getpgrp only reads this fixture's process group.
+        let group = unsafe { getpgrp() };
+        assert_eq!(group as u32, std::process::id());
+        let shutdown = Shutdown::new().unwrap();
+        struct Fixture(super::RunningProcess);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = self.0.child.kill();
+                let _ = self.0.child.wait();
+            }
+        }
+        let sleeping = || super::DirectCommand::direct("/bin/sleep".into(), vec!["60".into()]);
+        let mut ordinary = Fixture(super::spawn_tracked(sleeping()).unwrap());
+        let (lock, _ready) = super::spawn_tracked_reporting_ready(sleeping()).unwrap();
+        let mut lock = Fixture(lock);
+        let plan = shutdown.context().prepare_poll().unwrap();
+        let mut fds: Vec<_> = plan
+            .fds()
+            .map(|(fd, events)| PollFd {
+                fd,
+                events,
+                revents: 0,
+            })
+            .collect();
+        let sender = std::thread::spawn(move || {
+            // SAFETY: the unreaped fixture leads this isolated group, never the host group.
+            assert_eq!(unsafe { super::kill(-group, signal) }, 0);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut plan = Some(plan);
+        while !shutdown.requested() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "signal did not wake GLib poll"
+            );
+            // SAFETY: this fixture owns every descriptor throughout this bounded poll.
+            let result = unsafe { poll(fds.as_mut_ptr(), fds.len(), 3_000) };
+            if result < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            assert!(result > 0, "signal must wake poll, not rely on a timer");
+            let revents: Vec<_> = fds.iter().map(|fd| fd.revents).collect();
+            shutdown
+                .context()
+                .complete_poll(plan.take().unwrap(), &revents)
+                .unwrap();
+            if !shutdown.requested() {
+                let next = shutdown.context().prepare_poll().unwrap();
+                fds = next
+                    .fds()
+                    .map(|(fd, events)| PollFd {
+                        fd,
+                        events,
+                        revents: 0,
+                    })
+                    .collect();
+                plan = Some(next);
+            }
+        }
+        sender.join().unwrap();
+        let status = loop {
+            if let Some(status) = ordinary.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "exec child inherited signal suppression"
+            );
+            std::thread::yield_now();
+        };
+        assert_eq!(status.signal(), Some(signal));
+        assert!(
+            lock.0.try_wait().unwrap().is_none(),
+            "lock followed foreground group termination"
+        );
+        drop(shutdown);
+        assert!(
+            lock.0.try_wait().unwrap().is_none(),
+            "resident cleanup terminated the lock"
+        );
+    }
+
     use super::{
         SIGKILL, command_from_argv, handoff_to_reaper, kill, launched, output_until,
         output_until_with_reader, reap, resolve_terminal_with, spawn, status_until,
