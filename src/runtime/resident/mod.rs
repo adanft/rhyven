@@ -685,6 +685,8 @@ struct ResidentRuntime {
     services: SystemServices,
     services_worker: Option<SystemServicesWorker>,
     services_worker_retry: ServiceRetry,
+    /// Failed current-generation reads, independent of whether the worker started successfully.
+    services_snapshot_retry: ServiceRetry,
     #[cfg(test)]
     services_worker_start: Option<Box<dyn FnMut() -> Result<SystemServicesWorker, String>>>,
     services_generation: u64,
@@ -1249,6 +1251,7 @@ impl ResidentRuntime {
             services: SystemServices::default(),
             services_worker: None,
             services_worker_retry: ServiceRetry::default(),
+            services_snapshot_retry: ServiceRetry::default(),
             #[cfg(test)]
             services_worker_start: None,
             services_generation: 0,
@@ -1826,6 +1829,7 @@ impl ResidentRuntime {
             self.retry_hypr_worker(self.now());
             self.retry_hypr_snapshot(self.now());
             self.refresh_system_services();
+            self.retry_services_snapshot(self.now());
             self.refresh_tray();
             self.reduce_mailbox();
             self.resolve_presentation();
@@ -2085,6 +2089,7 @@ impl ResidentRuntime {
             .chain(self.store_retry.remaining(self.now()))
             .chain(self.system_bus_retry.remaining(self.now()))
             .chain(self.services_worker_retry.remaining(self.now()))
+            .chain(self.services_snapshot_retry.remaining(self.now()))
             .chain(self.tray_bus_retry.remaining(self.now()))
             .chain(
                 self.bar_retries
@@ -2448,6 +2453,7 @@ impl ResidentRuntime {
         self.pending_services = None;
         *self.services_dirty = false;
         self.services_worker_retry.healthy();
+        self.services_snapshot_retry.healthy();
         self.bluetooth_agent = None;
         self.logind = None;
         self.system_bus = None;

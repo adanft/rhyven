@@ -1046,6 +1046,7 @@ impl ResidentRuntime {
             return;
         }
         *self.services_dirty = false;
+        self.services_snapshot_retry.cancel();
         self.services_generation = self.services_generation.wrapping_add(1);
         self.pending_services = Some(ServicesDemand {
             generation: self.services_generation,
@@ -1057,6 +1058,19 @@ impl ResidentRuntime {
         *self.services_dirty = true;
         self.refresh_system_services();
         self.ensure_services_worker(now, true);
+    }
+
+    pub(super) fn retry_services_snapshot(&mut self, now: Duration) {
+        if !self.services_snapshot_retry.is_due(now) {
+            return;
+        }
+        // Consume the deadline even if admission is busy. The existing pending slot then
+        // owns delivery; an expired retry must not keep the poll awake while a read runs.
+        self.services_snapshot_retry.cancel();
+        self.pending_services = Some(ServicesDemand {
+            generation: self.services_generation,
+        });
+        self.submit_pending_services();
     }
 
     pub(super) fn ensure_services_worker(&mut self, now: Duration, bus_available: bool) {
@@ -1120,15 +1134,28 @@ impl ResidentRuntime {
     }
 
     fn apply_services_snapshot(&mut self, result: crate::platform::system_services_worker::Result) {
-        if result.generation == self.services_generation
-            && let Ok(next) = result.services
-        {
-            self.services_worker_retry.healthy();
-            if next != self.services {
-                self.services = next;
-                self.bars.mark_all_dirty();
-                self.try_render();
+        self.apply_services_snapshot_at(result, self.now());
+    }
+
+    fn apply_services_snapshot_at(
+        &mut self,
+        result: crate::platform::system_services_worker::Result,
+        now: Duration,
+    ) {
+        if result.generation != self.services_generation {
+            return;
+        }
+        match result.services {
+            Ok(next) => {
+                self.services_snapshot_retry.healthy();
+                self.services_worker_retry.healthy();
+                if next != self.services {
+                    self.services = next;
+                    self.bars.mark_all_dirty();
+                    self.try_render();
+                }
             }
+            Err(_) => self.services_snapshot_retry.failed(now),
         }
     }
 
@@ -2404,6 +2431,217 @@ pub(super) struct BarRenderProbe {
 #[cfg(test)]
 mod tests {
     use crate::platform::system_services::SystemServices;
+
+    #[test]
+    fn services_read_failure_bounds_poll_without_an_external_event() {
+        let mut runtime =
+            ResidentRuntime::new_with_notification_dbus(|_| Err("test".into())).unwrap();
+        runtime.notification_service_retry.cancel();
+        runtime.clock.arm(Duration::ZERO, Duration::from_secs(60));
+        runtime
+            .stats_timer
+            .arm(Duration::ZERO, Duration::from_secs(60));
+        runtime.hypr_retry_at = Instant::now() + Duration::from_secs(60);
+        assert_eq!(runtime.bounded_timeout(5000), 5000);
+        runtime.apply_services_snapshot(crate::platform::system_services_worker::Result {
+            generation: runtime.services_generation,
+            services: Err("transient read failure".into()),
+        });
+        assert!((0..=1000).contains(&runtime.bounded_timeout(5000)));
+        runtime.started = Instant::now() - Duration::from_secs(2);
+        assert_eq!(runtime.bounded_timeout(5000), 0);
+        runtime.retry_services_snapshot(runtime.now());
+        assert_eq!(runtime.bounded_timeout(5000), 5000);
+    }
+
+    #[test]
+    fn services_read_retry_recovers_on_the_same_worker_without_a_dirty_event() {
+        use crate::platform::system_services_worker::SystemServicesWorker;
+        use crate::platform::wake::probe::woken_within;
+        let mut runtime =
+            ResidentRuntime::new_with_notification_dbus(|_| Err("test".into())).unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let (answer_tx, answer_rx) = mpsc::channel();
+        runtime.services_worker = Some(
+            SystemServicesWorker::with_reader(move || {
+                move |demand| {
+                    seen_tx.send(demand).unwrap();
+                    answer_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+                }
+            })
+            .unwrap(),
+        );
+        runtime.services.name = Some("retained".into());
+        runtime.services_connected(Duration::ZERO);
+        let first = seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let fd = runtime.services_worker.as_ref().unwrap().fd();
+        answer_tx.send(Err("transient".into())).unwrap();
+        assert!(woken_within(fd, Duration::from_secs(2)));
+        let result = runtime
+            .services_worker
+            .as_ref()
+            .unwrap()
+            .drain()
+            .pop()
+            .unwrap();
+        runtime.apply_services_snapshot_at(result, Duration::ZERO);
+        assert_eq!(runtime.services.name.as_deref(), Some("retained"));
+        assert!(!*runtime.services_dirty);
+        runtime.retry_services_snapshot(Duration::from_millis(999));
+        assert!(seen_rx.try_recv().is_err());
+        assert!(runtime.pending_services.is_none());
+        runtime.retry_services_snapshot(Duration::from_secs(1));
+        assert_eq!(seen_rx.recv_timeout(Duration::from_secs(2)).unwrap(), first);
+        runtime.retry_services_snapshot(Duration::from_secs(1));
+        assert_eq!(
+            runtime
+                .services_snapshot_retry
+                .remaining(Duration::from_secs(1)),
+            None
+        );
+        assert!(runtime.pending_services.is_none());
+        assert_eq!(runtime.services_worker.as_ref().unwrap().fd(), fd);
+        answer_tx
+            .send(Ok(SystemServices {
+                name: Some("recovered".into()),
+                ..SystemServices::default()
+            }))
+            .unwrap();
+        assert!(woken_within(fd, Duration::from_secs(2)));
+        runtime.drain_system_services();
+        assert_eq!(runtime.services.name.as_deref(), Some("recovered"));
+        assert_eq!(
+            runtime
+                .services_snapshot_retry
+                .remaining(Duration::from_secs(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn services_read_retry_backs_off_and_success_resets_it() {
+        use crate::platform::system_services_worker::Result as Snapshot;
+        let mut runtime =
+            ResidentRuntime::new_with_notification_dbus(|_| Err("test".into())).unwrap();
+        let mut now = Duration::ZERO;
+        for seconds in [1, 2, 4, 8, 16, 30, 30] {
+            runtime.apply_services_snapshot_at(
+                Snapshot {
+                    generation: runtime.services_generation,
+                    services: Err("transient".into()),
+                },
+                now,
+            );
+            let delay = Duration::from_secs(seconds);
+            assert_eq!(runtime.services_snapshot_retry.remaining(now), Some(delay));
+            now += delay;
+            runtime.retry_services_snapshot(now);
+            assert_eq!(runtime.services_snapshot_retry.remaining(now), None);
+            assert_eq!(
+                runtime.pending_services.unwrap().generation,
+                runtime.services_generation
+            );
+            runtime.pending_services = None; // Model admission to the existing worker.
+        }
+        runtime.apply_services_snapshot_at(
+            Snapshot {
+                generation: runtime.services_generation,
+                services: Ok(SystemServices::default()),
+            },
+            now,
+        );
+        runtime.apply_services_snapshot_at(
+            Snapshot {
+                generation: runtime.services_generation,
+                services: Err("later failure".into()),
+            },
+            now,
+        );
+        assert_eq!(
+            runtime.services_snapshot_retry.remaining(now),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn services_read_retry_is_superseded_by_new_demand_and_bus_loss() {
+        use crate::platform::system_services_worker::Result as Snapshot;
+        let mut runtime =
+            ResidentRuntime::new_with_notification_dbus(|_| Err("test".into())).unwrap();
+        let old = runtime.services_generation;
+        runtime.services.name = Some("retained".into());
+        runtime.apply_services_snapshot_at(
+            Snapshot {
+                generation: old,
+                services: Err("transient".into()),
+            },
+            Duration::ZERO,
+        );
+        *runtime.services_dirty = true;
+        runtime.refresh_system_services();
+        let latest = runtime.pending_services.unwrap();
+        assert_eq!(
+            runtime.services_snapshot_retry.remaining(Duration::ZERO),
+            None
+        );
+        runtime.apply_services_snapshot_at(
+            Snapshot {
+                generation: old,
+                services: Err("stale".into()),
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(
+            runtime.services_snapshot_retry.remaining(Duration::ZERO),
+            None
+        );
+        runtime.apply_services_snapshot_at(
+            Snapshot {
+                generation: latest.generation,
+                services: Err("current".into()),
+            },
+            Duration::ZERO,
+        );
+        let deadline = runtime.services_snapshot_retry.remaining(Duration::ZERO);
+        runtime.apply_services_snapshot_at(
+            Snapshot {
+                generation: old,
+                services: Ok(SystemServices::default()),
+            },
+            Duration::ZERO,
+        );
+        assert_eq!(
+            runtime.services_snapshot_retry.remaining(Duration::ZERO),
+            deadline
+        );
+        runtime.apply_services_snapshot_at(
+            Snapshot {
+                generation: old,
+                services: Err("stale".into()),
+            },
+            Duration::from_secs(10),
+        );
+        assert_eq!(
+            runtime.services_snapshot_retry.remaining(Duration::ZERO),
+            deadline
+        );
+        runtime.drop_system_bus();
+        runtime.apply_services_snapshot_at(
+            Snapshot {
+                generation: latest.generation,
+                services: Err("lost bus".into()),
+            },
+            Duration::from_secs(10),
+        );
+        runtime.retry_services_snapshot(Duration::from_secs(60));
+        assert_eq!(runtime.services.name.as_deref(), Some("retained"));
+        assert_eq!(
+            runtime.services_snapshot_retry.remaining(Duration::ZERO),
+            None
+        );
+        assert!(runtime.pending_services.is_none());
+    }
+
     #[test]
     fn services_startup_and_reconnect_queue_without_waiting_for_reader() {
         use crate::platform::system_services_worker::SystemServicesWorker;
