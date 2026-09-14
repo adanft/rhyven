@@ -1053,6 +1053,45 @@ impl ResidentRuntime {
         self.submit_pending_services();
     }
 
+    pub(super) fn services_connected(&mut self, now: Duration) {
+        *self.services_dirty = true;
+        self.refresh_system_services();
+        self.ensure_services_worker(now, true);
+    }
+
+    pub(super) fn ensure_services_worker(&mut self, now: Duration, bus_available: bool) {
+        if !bus_available
+            || self.services_worker.is_some()
+            || !self.services_worker_retry.ready(now)
+        {
+            return;
+        }
+        self.services_worker_retry.cancel();
+        match self.create_services_worker() {
+            Ok(worker) => {
+                self.services_worker = Some(worker);
+                self.submit_pending_services();
+            }
+            Err(error) => {
+                self.services_worker_retry.failed(now);
+                self.log.error(
+                    "system.services",
+                    &format!("could not start worker; retrying: {error}"),
+                );
+            }
+        }
+    }
+
+    fn create_services_worker(
+        &mut self,
+    ) -> Result<crate::platform::system_services_worker::SystemServicesWorker, String> {
+        #[cfg(test)]
+        if let Some(start) = self.services_worker_start.as_mut() {
+            return start();
+        }
+        crate::platform::system_services_worker::SystemServicesWorker::new()
+    }
+
     fn submit_pending_services(&mut self) {
         let Some(demand) = self.pending_services else {
             return;
@@ -1075,18 +1114,22 @@ impl ResidentRuntime {
             .map(|worker| worker.drain())
             .unwrap_or_default();
         for result in results {
-            if result.generation != self.services_generation {
-                continue;
-            }
-            if let Ok(next) = result.services
-                && next != self.services
-            {
+            self.apply_services_snapshot(result);
+        }
+        self.submit_pending_services();
+    }
+
+    fn apply_services_snapshot(&mut self, result: crate::platform::system_services_worker::Result) {
+        if result.generation == self.services_generation
+            && let Ok(next) = result.services
+        {
+            self.services_worker_retry.healthy();
+            if next != self.services {
                 self.services = next;
                 self.bars.mark_all_dirty();
                 self.try_render();
             }
         }
-        self.submit_pending_services();
     }
 
     /// Reads whatever the subscription has to say and refreshes once if any of it mattered.
@@ -2360,6 +2403,137 @@ pub(super) struct BarRenderProbe {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::system_services::SystemServices;
+    #[test]
+    fn services_startup_and_reconnect_queue_without_waiting_for_reader() {
+        use crate::platform::system_services_worker::SystemServicesWorker;
+        let mut runtime =
+            ResidentRuntime::new_with_notification_dbus(|_| Err("test".into())).unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut release_rx = Some(release_rx);
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let finished = completed.clone();
+        runtime.services_worker_start = Some(Box::new(move || {
+            let seen_tx = seen_tx.clone();
+            let release_rx = release_rx.take().unwrap();
+            let finished = finished.clone();
+            SystemServicesWorker::with_reader(move || {
+                move |demand| {
+                    seen_tx.send(demand).unwrap();
+                    let released = release_rx.recv_timeout(Duration::from_secs(2));
+                    finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    released.map_err(|error| error.to_string())?;
+                    Ok(SystemServices::default())
+                }
+            })
+        }));
+        runtime.services_connected(Duration::ZERO);
+        let first = seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let fd = runtime.services_worker.as_ref().unwrap().fd();
+        runtime.drop_system_bus();
+        runtime.services_connected(Duration::ZERO);
+        assert_eq!(runtime.services_worker.as_ref().unwrap().fd(), fd);
+        assert!(runtime.pending_services.is_none());
+        assert_ne!(first.generation, runtime.services_generation);
+        // Both resident transitions returned while the reader still waits for permission.
+        assert_eq!(completed.load(std::sync::atomic::Ordering::SeqCst), 0);
+        release_tx.send(()).unwrap();
+        let second = seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(second.generation, runtime.services_generation);
+        release_tx.send(()).unwrap();
+    }
+
+    #[test]
+    fn services_worker_start_retries_on_healthy_bus_and_keeps_latest_demand() {
+        use crate::platform::system_services_worker::SystemServicesWorker;
+        let mut runtime =
+            ResidentRuntime::new_with_notification_dbus(|_| Err("test".into())).unwrap();
+        let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = attempts.clone();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        runtime.services_worker_start = Some(Box::new(move || {
+            count.set(count.get() + 1);
+            if count.get() == 1 {
+                return Err("injected start failure".into());
+            }
+            let seen_tx = seen_tx.clone();
+            SystemServicesWorker::with_reader(move || {
+                move |demand| {
+                    seen_tx.send(demand).unwrap();
+                    Ok(SystemServices::default())
+                }
+            })
+        }));
+        runtime.services_connected(Duration::ZERO);
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(
+            runtime.services_worker_retry.remaining(Duration::ZERO),
+            Some(Duration::from_secs(1))
+        );
+        assert!((0..=1000).contains(&runtime.bounded_timeout(-1)));
+        *runtime.services_dirty = true;
+        runtime.refresh_system_services();
+        let latest = runtime.pending_services.unwrap();
+        runtime.ensure_services_worker(Duration::from_millis(999), true);
+        assert_eq!(attempts.get(), 1);
+        runtime.ensure_services_worker(Duration::from_secs(1), true);
+        assert_eq!(
+            seen_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            latest
+        );
+        assert!(runtime.pending_services.is_none());
+        runtime.ensure_services_worker(Duration::from_secs(30), true);
+        assert_eq!(attempts.get(), 2);
+        runtime.services.name = Some("retained".into());
+        runtime.apply_services_snapshot(crate::platform::system_services_worker::Result {
+            generation: latest.generation.wrapping_sub(1),
+            services: Ok(SystemServices::default()),
+        });
+        assert_eq!(runtime.services.name.as_deref(), Some("retained"));
+        runtime.apply_services_snapshot(crate::platform::system_services_worker::Result {
+            generation: latest.generation,
+            services: Err("unavailable".into()),
+        });
+        assert_eq!(runtime.services.name.as_deref(), Some("retained"));
+        runtime.apply_services_snapshot(crate::platform::system_services_worker::Result {
+            generation: latest.generation,
+            services: Ok(SystemServices {
+                name: Some("current".into()),
+                ..SystemServices::default()
+            }),
+        });
+        assert_eq!(runtime.services.name.as_deref(), Some("current"));
+        runtime.drop_system_bus();
+        runtime.apply_services_snapshot(crate::platform::system_services_worker::Result {
+            generation: latest.generation,
+            services: Ok(SystemServices::default()),
+        });
+        assert_eq!(runtime.services.name.as_deref(), Some("current"));
+    }
+
+    #[test]
+    fn services_worker_retry_is_cancelled_while_bus_is_absent() {
+        let mut runtime =
+            ResidentRuntime::new_with_notification_dbus(|_| Err("test".into())).unwrap();
+        runtime.services_worker_start = Some(Box::new(|| Err("injected".into())));
+        runtime.services_connected(Duration::ZERO);
+        runtime.drop_system_bus();
+        runtime.ensure_services_worker(Duration::from_secs(10), false);
+        assert_eq!(
+            runtime.services_worker_retry.remaining(Duration::ZERO),
+            None
+        );
+        runtime.services_connected(Duration::from_secs(10));
+        assert!(runtime.pending_services.is_some());
+        assert_eq!(
+            runtime
+                .services_worker_retry
+                .remaining(Duration::from_secs(10)),
+            Some(Duration::from_secs(1))
+        );
+    }
+
     use crate::platform::wayland::wl_callback;
     fn render_test_runtime() -> ResidentRuntime {
         let mut runtime =

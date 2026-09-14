@@ -684,6 +684,9 @@ struct ResidentRuntime {
     idle_notification_listener: IdleNotificationListener,
     services: SystemServices,
     services_worker: Option<SystemServicesWorker>,
+    services_worker_retry: ServiceRetry,
+    #[cfg(test)]
+    services_worker_start: Option<Box<dyn FnMut() -> Result<SystemServicesWorker, String>>>,
     services_generation: u64,
     pending_services: Option<ServicesDemand>,
     /// The session bus, used only for the tray. Separate from the system bus because the tray's
@@ -1245,6 +1248,9 @@ impl ResidentRuntime {
             next_tray_handle: 0,
             services: SystemServices::default(),
             services_worker: None,
+            services_worker_retry: ServiceRetry::default(),
+            #[cfg(test)]
+            services_worker_start: None,
             services_generation: 0,
             pending_services: None,
             services_dirty: Box::new(false),
@@ -2078,6 +2084,7 @@ impl ResidentRuntime {
             .chain(self.notification_service_retry.remaining(self.now()))
             .chain(self.store_retry.remaining(self.now()))
             .chain(self.system_bus_retry.remaining(self.now()))
+            .chain(self.services_worker_retry.remaining(self.now()))
             .chain(self.tray_bus_retry.remaining(self.now()))
             .chain(
                 self.bar_retries
@@ -2409,6 +2416,7 @@ impl ResidentRuntime {
             self.system_bus_retry.failed(now);
         }
         if self.system_bus.is_some() || !self.system_bus_retry.ready(now) {
+            self.ensure_services_worker(now, self.system_bus.is_some());
             return;
         }
         // Before the attempt, so a failure arms a fresh deadline rather than finding the expired
@@ -2434,6 +2442,12 @@ impl ResidentRuntime {
     /// dispatches can run between these statements — dispatch only happens inside the poll —
     /// so no callback can fire against a flag that has already gone.
     fn drop_system_bus(&mut self) {
+        // Keep the worker: replacing it would join a pending read on the live loop.
+        // Its next demand reconnects off-thread; replies from this connection are obsolete.
+        self.services_generation = self.services_generation.wrapping_add(1);
+        self.pending_services = None;
+        *self.services_dirty = false;
+        self.services_worker_retry.healthy();
         self.bluetooth_agent = None;
         self.logind = None;
         self.system_bus = None;
@@ -2454,14 +2468,6 @@ impl ResidentRuntime {
                 bus.watch_properties(service, flag);
             }
         });
-        self.services = system_services::read(&bus);
-        match SystemServicesWorker::new() {
-            Ok(worker) => self.services_worker = Some(worker),
-            Err(error) => self.log.error(
-                "system.services",
-                &format!("could not start worker: {error}"),
-            ),
-        }
         // Exported under this loop's own context, so everything BlueZ later calls on the agent
         // lands in the poll cycle that can draw the question rather than in a default context
         // nothing here iterates.
@@ -2501,6 +2507,7 @@ impl ResidentRuntime {
             ),
         }
         self.system_bus = Some(bus);
+        self.services_connected(self.now());
         self.hold_sleep();
     }
 

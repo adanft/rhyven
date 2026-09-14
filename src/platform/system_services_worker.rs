@@ -33,6 +33,29 @@ pub(crate) struct SystemServicesWorker {
 }
 impl SystemServicesWorker {
     pub(crate) fn new() -> std::result::Result<Self, String> {
+        Self::with_reader(|| {
+            let mut bus: Option<SystemBus> = None;
+            move |_| {
+                if bus.as_ref().is_none_or(SystemBus::is_closed) {
+                    bus = SystemBus::connect();
+                }
+                let bus = bus.as_ref().ok_or("system bus unavailable")?;
+                let services = system_services::read(bus);
+                if bus.is_closed() {
+                    return Err("system bus closed during snapshot".into());
+                }
+                Ok(services)
+            }
+        })
+    }
+
+    /// Initializes the reader on its owner thread; tests can gate reads without a live bus.
+    pub(crate) fn with_reader<F>(
+        initialize: impl FnOnce() -> F + Send + 'static,
+    ) -> std::result::Result<Self, String>
+    where
+        F: FnMut(Demand) -> std::result::Result<SystemServices, String> + 'static,
+    {
         let wake =
             Arc::new(WakeChannel::new().map_err(|error| format!("system services {error}"))?);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -44,7 +67,7 @@ impl SystemServicesWorker {
                 let r = Arc::clone(&results);
                 let w = Arc::clone(&wake);
                 let c = Arc::clone(&cancelled);
-                move || run(rx, r, w, c)
+                move || run(rx, r, w, c, initialize())
             })
             .map_err(|e| format!("unable to start system services worker: {e}"))?;
         Ok(Self {
@@ -95,16 +118,13 @@ fn run(
     results: Arc<Mutex<Option<Result>>>,
     wake: Arc<WakeChannel>,
     cancelled: Arc<AtomicBool>,
+    mut read: impl FnMut(Demand) -> std::result::Result<SystemServices, String>,
 ) {
-    let bus = SystemBus::connect();
     while let Ok(demand) = rx.recv() {
         if cancelled.load(Ordering::Acquire) {
             break;
         }
-        let services = bus
-            .as_ref()
-            .map(system_services::read)
-            .ok_or_else(|| "system bus unavailable".to_owned());
+        let services = read(demand);
         if cancelled.load(Ordering::Acquire) {
             break;
         }
