@@ -702,8 +702,8 @@ impl ResidentRuntime {
         // A gated sampler is skipped whole, previous-sample state and all: its delta only has
         // to stay meaningful while something displays it, and the file is read once at startup,
         // so a sampler gated off today is not one that resumes mid-baseline tomorrow.
-        let traffic_changed = self.bar_config.shows(ModuleId::NetworkThroughput)
-            && self.traffic.sample(STATS_INTERVAL);
+        let traffic_changed =
+            self.bar_config.shows(ModuleId::NetworkThroughput) && self.traffic.sample();
         let heat_changed =
             self.bar_config.shows(ModuleId::Temperature) && self.thermometer.sample();
         let load_changed = (self.bar_config.shows(ModuleId::Processor)

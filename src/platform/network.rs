@@ -89,6 +89,7 @@ pub(crate) fn format_rate(bytes_per_second: u64) -> String {
 pub(crate) struct NetworkTraffic {
     interface: Option<String>,
     previous: Option<Counters>,
+    sampled_at: Option<Duration>,
     throughput: Throughput,
 }
 
@@ -102,12 +103,30 @@ impl NetworkTraffic {
     }
 
     /// Reads the routing table and the active interface's counters.
-    pub(crate) fn sample(&mut self, elapsed: Duration) -> bool {
+    pub(crate) fn sample(&mut self) -> bool {
         let route_table = read_to_string(PROC_ROUTE).unwrap_or_default();
         let interface = parse_default_interface(&route_table);
         let counters = interface
             .as_deref()
             .and_then(|name| read_counters(Path::new(SYS_CLASS_NET), name));
+        // Timestamp the actual reading, never the timer's requested interval. BOOTTIME includes
+        // suspend: the first resumed rate is the average across that gap, not an awake-time spike.
+        self.observe(interface, counters, super::timer::boot_elapsed())
+    }
+
+    /// Pairs counters with their observation time. A missing, equal or regressing timestamp
+    /// establishes a new baseline without a rate, just like a counter/interface discontinuity.
+    fn observe(
+        &mut self,
+        interface: Option<String>,
+        counters: Option<Counters>,
+        now: Option<Duration>,
+    ) -> bool {
+        let elapsed = now
+            .zip(self.sampled_at)
+            .and_then(|(now, previous)| now.checked_sub(previous))
+            .unwrap_or_default();
+        self.sampled_at = now;
         self.adopt(interface, counters, elapsed)
     }
 
@@ -176,6 +195,153 @@ fn read_number(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn observe(traffic: &mut NetworkTraffic, name: &str, rx: u64, tx: u64, millis: u64) -> bool {
+        traffic.observe(
+            Some(name.into()),
+            Some(Counters {
+                received: rx,
+                transmitted: tx,
+            }),
+            Some(Duration::from_millis(millis)),
+        )
+    }
+
+    #[test]
+    fn actual_observation_times_handle_early_and_delayed_ticks_without_extra_redraws() {
+        let mut traffic = NetworkTraffic::default();
+        observe(&mut traffic, "eth0", 10_000, 20_000, 8_000);
+        assert_eq!(traffic.throughput(), Throughput::default());
+        assert!(observe(&mut traffic, "eth0", 11_500, 20_750, 8_750));
+        assert_eq!(
+            traffic.throughput(),
+            Throughput {
+                received: 2_000,
+                transmitted: 1_000
+            }
+        );
+        // Timer wanted one second; dispatch took two. Same rate, not twice the rate or a redraw.
+        assert!(!observe(&mut traffic, "eth0", 15_500, 22_750, 10_750));
+        assert_eq!(
+            traffic.throughput(),
+            Throughput {
+                received: 2_000,
+                transmitted: 1_000
+            }
+        );
+    }
+
+    #[test]
+    fn suspension_is_included_in_the_average_without_needing_logind() {
+        let mut traffic = NetworkTraffic::default();
+        observe(&mut traffic, "eth0", 10_000, 20_000, 1_000);
+        observe(&mut traffic, "eth0", 13_600, 27_200, 3_601_000);
+        assert_eq!(
+            traffic.throughput(),
+            Throughput {
+                received: 1,
+                transmitted: 2
+            }
+        );
+        observe(&mut traffic, "eth0", 15_600, 28_200, 3_602_000);
+        assert_eq!(
+            traffic.throughput(),
+            Throughput {
+                received: 2_000,
+                transmitted: 1_000
+            }
+        );
+    }
+
+    #[test]
+    fn zero_or_regressing_observation_time_establishes_a_fresh_baseline() {
+        for next_time in [1_000, 750] {
+            let mut traffic = NetworkTraffic::default();
+            observe(&mut traffic, "eth0", 100, 200, 1_000);
+            observe(&mut traffic, "eth0", 50_000, 60_000, next_time);
+            assert_eq!(traffic.throughput(), Throughput::default());
+            observe(&mut traffic, "eth0", 50_750, 60_150, next_time + 750);
+            assert_eq!(
+                traffic.throughput(),
+                Throughput {
+                    received: 1_000,
+                    transmitted: 200
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_clock_requires_two_new_timed_samples() {
+        let mut traffic = NetworkTraffic::default();
+        observe(&mut traffic, "eth0", 100, 100, 1_000);
+        observe(&mut traffic, "eth0", 200, 200, 2_000);
+        assert!(traffic.observe(
+            Some("eth0".into()),
+            Some(Counters {
+                received: 300,
+                transmitted: 300
+            }),
+            None
+        ));
+        assert_eq!(traffic.throughput(), Throughput::default());
+        observe(&mut traffic, "eth0", 10_000, 20_000, 4_000);
+        assert_eq!(traffic.throughput(), Throughput::default());
+        observe(&mut traffic, "eth0", 12_000, 21_000, 6_000);
+        assert_eq!(
+            traffic.throughput(),
+            Throughput {
+                received: 1_000,
+                transmitted: 500
+            }
+        );
+    }
+
+    #[test]
+    fn interface_changes_and_missing_counters_cannot_bridge_timed_baselines() {
+        let mut traffic = NetworkTraffic::default();
+        observe(&mut traffic, "eth0", 9_000_000, 9_000_000, 1_000);
+        observe(&mut traffic, "wlan0", 200, 400, 3_000);
+        assert_eq!(traffic.throughput(), Throughput::default());
+        observe(&mut traffic, "wlan0", 950, 1_900, 3_750);
+        assert_eq!(
+            traffic.throughput(),
+            Throughput {
+                received: 1_000,
+                transmitted: 2_000
+            }
+        );
+        assert!(traffic.observe(Some("wlan0".into()), None, Some(Duration::from_secs(4))));
+        observe(&mut traffic, "wlan0", 100_000, 100_000, 5_000);
+        assert_eq!(traffic.throughput(), Throughput::default());
+        observe(&mut traffic, "wlan0", 102_000, 101_000, 7_000);
+        assert_eq!(
+            traffic.throughput(),
+            Throughput {
+                received: 1_000,
+                transmitted: 500
+            }
+        );
+        assert!(traffic.observe(None, None, Some(Duration::from_secs(8))));
+        observe(&mut traffic, "wlan0", 200_000, 300_000, 9_000);
+        assert_eq!(traffic.throughput(), Throughput::default());
+    }
+
+    #[test]
+    fn one_counter_reset_resets_both_rates_then_uses_the_new_observation_time() {
+        let mut traffic = NetworkTraffic::default();
+        observe(&mut traffic, "eth0", 50_000, 50_000, 1_000);
+        observe(&mut traffic, "eth0", 100, 51_000, 2_000);
+        assert_eq!(traffic.throughput(), Throughput::default());
+        observe(&mut traffic, "eth0", 2_100, 52_000, 4_000);
+        assert_eq!(
+            traffic.throughput(),
+            Throughput {
+                received: 1_000,
+                transmitted: 500
+            }
+        );
+    }
 
     const HEADER: &str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n";
 

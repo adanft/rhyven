@@ -45,6 +45,7 @@ pub struct PollFd {
 
 #[link(name = "c")]
 unsafe extern "C" {
+    fn clock_gettime(clockid: i32, time: *mut Timespec) -> i32;
     fn timerfd_create(clockid: i32, flags: i32) -> i32;
     fn timerfd_settime(
         fd: i32,
@@ -54,6 +55,22 @@ unsafe extern "C" {
     ) -> i32;
     fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
     pub fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+}
+
+/// Monotonic elapsed time including suspend, independent of wall-clock adjustments and logind.
+pub(crate) fn boot_elapsed() -> Option<Duration> {
+    let mut time = MaybeUninit::<Timespec>::uninit();
+    // SAFETY: time is writable storage for the clock's timespec; read only on success.
+    if unsafe { clock_gettime(CLOCK_BOOTTIME, time.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: clock_gettime initialized the entire timespec on success.
+    let time = unsafe { time.assume_init() };
+    let seconds = u64::try_from(time.tv_sec).ok()?;
+    let nanos = u32::try_from(time.tv_nsec)
+        .ok()
+        .filter(|&n| n < 1_000_000_000)?;
+    Some(Duration::new(seconds, nanos))
 }
 
 /// A one-shot wakeup source. The caller owns the scheduling policy.
@@ -160,5 +177,15 @@ impl TimerFd {
 
     pub fn fd(&self) -> RawFd {
         self.fd.as_raw_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn boot_clock_is_available_and_nondecreasing() {
+        let first = super::boot_elapsed().expect("Linux CLOCK_BOOTTIME");
+        let second = super::boot_elapsed().expect("Linux CLOCK_BOOTTIME");
+        assert!(second >= first);
     }
 }

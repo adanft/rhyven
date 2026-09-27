@@ -688,6 +688,28 @@ checked against the Khronos references for [termination](https://registry.khrono
 [thread release](https://registry.khronos.org/EGL/sdk/docs/man/html/eglReleaseThread.xhtml)
 and [swap interval](https://registry.khronos.org/EGL/sdk/docs/man/html/eglSwapInterval.xhtml).
 
+### Network throughput uses observation time (MOTOR-07)
+
+The stats timer still runs every second. `NetworkTraffic::sample()` timestamps
+the actual counter reading instead of accepting the timer's intended interval.
+Rates use the difference between consecutive observation timestamps: a delayed
+two-second reading divides by two seconds, and a 750 ms reading by 750 ms.
+Unchanged throughput still requests no redraw; hidden modules still skip sampling.
+
+The timestamp comes from Linux `CLOCK_BOOTTIME` through `platform::timer`, so it
+includes suspend and does not depend on logind or wall-clock corrections. After
+resume, the first rate is the average over the whole interval, including sleep;
+the next sample naturally covers only the new interval. There is no arbitrary
+long-gap cutoff or extra wakeup. An interface change, unavailable counters or
+counter reset keeps the existing fresh-baseline behavior. A failed clock read,
+equal timestamp or clock regression yields no rate rather than inventing one.
+
+Deterministic tests cover early/late ticks, suspend-sized gaps, timestamp failures,
+interface/route loss and counter resets. A native clock smoke checks availability
+and monotonic order; it does not suspend the machine or generate network traffic.
+Rollback the sampler timestamp, BOOTTIME accessor and no-argument runtime call
+together with their tests; no timer cadence or rendering lifecycle is changed.
+
 ### Generation tags, concretely
 
 The request struct carries a `u64` the **main thread** owns and increments. The
