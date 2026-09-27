@@ -117,6 +117,78 @@ No frame latencies or presentation timestamps were collected. Do not change
 shader caches, rendering cadence or driver settings based on these percentages
 alone: this experiment has not established a beneficial runtime change.
 
+## Direct swap timing and rejected yield-policy experiment
+
+A deeper 64,000-byte DWARF capture collected 3,070 samples without reported loss;
+2,705 reached `Renderer::render`, but none reached `__libc_start_main`. Increasing
+stack depth improved attribution without making the stacks complete.
+
+To measure the call directly, a temporary, resident-only `LD_PRELOAD` probe
+wrapped `eglSwapBuffers`. It forwarded arguments/results, measured monotonic and
+thread-CPU time around the call, stored at most 8,192 records, and wrote its CSV
+only at teardown. It added no worker or per-frame file I/O. A fake-EGL fixture
+checked handle forwarding, return-value preservation and wall/CPU clock accounting
+without using a GPU. This diagnostic is not shipped or enabled in Rhyven.
+
+One 40.083-second active window contained 2,400 complete swaps. Inside those
+calls, thread CPU totalled **3.995 seconds**, versus **4.019 seconds elapsed** and
+**4.38 seconds of process CPU** from `/proc`: approximately 91% of measured process
+CPU was spent inside swap. The complete trace had 2,412 calls, zero failed swaps
+and zero dropped probe records. These are call timings, not presentation latency.
+Near-equal CPU/wall time indicates on-CPU work in the call, not merely sleeping;
+it does not identify the driver's internal reason for that work.
+
+NVIDIA's installed README documents `__GL_YIELD=USLEEP` as an alternative to its
+default yield behavior. A process-local ABBA experiment tested unset / USLEEP /
+USLEEP / unset with identical probes and workload, without changing the host
+environment or system configuration:
+
+| Condition | Process CPU, % of one core | Complete swaps | CPU seconds inside swap |
+| --- | ---: | ---: | ---: |
+| unset | 21.49 | 4,801 | 7.905 |
+| USLEEP | 20.75 | 4,812 | 7.640 |
+| USLEEP | 19.03 | 4,797 | 7.107 |
+| unset | 19.07 | 4,815 | 6.764 |
+
+All calls succeeded and all test processes exited normally. **Do not adopt this
+option based on these results:** there was no consistent advantage over the
+normal configuration, and its effect on this EGL path was not established.
+
+This experiment's nested geometry was 911 × 1388, not 947 × 1028 as in the previous
+capture. Its swap rate was also roughly twice as high, despite the nested output
+still advertising 60 Hz. A subsequent 12-second trace with per-surface IDs found
+1,432 swaps on one surface (119.05/s; median inter-call spacing 8.265 ms), ruling
+out multiple surfaces as the explanation for that trace. Host outputs at 60, 75
+and 120 Hz are a potential confounder: nested output metadata alone is not enough
+to establish actual callback cadence. Do not infer a Rhyven pacing defect or
+compare CPU totals across these runs without controlling host placement.
+
+### Host-placement check
+
+A follow-up fixed the test window at 800 × 600 and placed only that owned window
+on the host's 60 Hz and 119.998 Hz monitors in turn. Each resident received ten
+seconds of warmup and 120 workspace dispatches over twelve seconds. Both nested
+output snapshots still reported 800 × 600, scale 1 and **60 Hz**.
+
+| Host refresh | Complete swaps | Swaps/second | Process CPU seconds | CPU seconds inside swap |
+| --- | ---: | ---: | ---: | ---: |
+| 60 Hz | 718 | 59.69 | 1.47 | 1.371 |
+| 119.998 Hz | 1,445 | 120.15 | 2.53 | 2.367 |
+
+Both traces involved one EGL surface, with no failed calls or dropped records.
+All test children exited with status 0 and the original resident stayed running.
+The host was controlled through its Lua API, targeting the nested compositor's
+PID/address only; no global rules, monitor modes or refresh settings were changed.
+Earlier attempts using legacy dispatcher syntax aborted before measurement.
+
+This paired diagnostic exposes a concrete confounder: the effective nested swap
+cadence followed host placement, not the advertised nested refresh. It is not
+evidence that Rhyven requested duplicate frames, and it does not justify capping
+its rendering at 60 Hz. About 93% of process CPU remained inside swap in both
+runs. These two short windows still are not a reproducible optimization benchmark
+or a latency result. Future before/after runs must fix and record host placement,
+window geometry, visibility and **observed** swap count as well as build identity.
+
 ## Virtual output probe: blocked, not passed
 
 A separate probe attempted five nested headless-output add/scale/remove cycles.
