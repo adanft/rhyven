@@ -10,6 +10,10 @@ pub struct wl_display {
     _private: [u8; 0],
 }
 #[repr(C)]
+struct wl_event_queue {
+    _private: [u8; 0],
+}
+#[repr(C)]
 pub struct wl_proxy {
     _private: [u8; 0],
 }
@@ -160,14 +164,23 @@ unsafe impl Sync for wl_interface {}
 #[link(name = "wayland-client")]
 unsafe extern "C" {
     pub fn wl_display_connect(name: *const c_char) -> *mut wl_display;
+    #[cfg(test)]
+    fn wl_display_connect_to_fd(fd: i32) -> *mut wl_display;
     pub fn wl_display_disconnect(display: *mut wl_display);
     pub fn wl_display_dispatch_pending(display: *mut wl_display) -> i32;
+    fn wl_display_dispatch_queue_pending(
+        display: *mut wl_display,
+        queue: *mut wl_event_queue,
+    ) -> i32;
     pub fn wl_display_prepare_read(display: *mut wl_display) -> i32;
+    fn wl_display_prepare_read_queue(display: *mut wl_display, queue: *mut wl_event_queue) -> i32;
     pub fn wl_display_cancel_read(display: *mut wl_display);
     pub fn wl_display_read_events(display: *mut wl_display) -> i32;
     pub fn wl_display_flush(display: *mut wl_display) -> i32;
     pub fn wl_display_get_fd(display: *mut wl_display) -> i32;
     pub fn wl_display_roundtrip(display: *mut wl_display) -> i32;
+    fn wl_display_create_queue(display: *mut wl_display) -> *mut wl_event_queue;
+    fn wl_event_queue_destroy(queue: *mut wl_event_queue);
     pub fn wl_proxy_add_listener(
         proxy: *mut wl_proxy,
         implementation: *mut *const c_void,
@@ -178,6 +191,7 @@ unsafe extern "C" {
     pub fn wl_proxy_destroy(proxy: *mut wl_proxy);
     /// The version a proxy was bound at, which is the version its children inherit.
     pub fn wl_proxy_get_version(proxy: *mut wl_proxy) -> u32;
+    fn wl_proxy_set_queue(proxy: *mut wl_proxy, queue: *mut wl_event_queue);
     pub fn wl_proxy_marshal_array_flags(
         proxy: *mut wl_proxy,
         opcode: u32,
@@ -198,6 +212,50 @@ unsafe extern "C" {
     pub static wl_data_device_manager_interface: wl_interface;
     pub static wl_data_device_interface: wl_interface;
     pub static wl_data_source_interface: wl_interface;
+}
+
+/// An isolated dispatch queue for a bounded protocol transaction.
+///
+/// Events read from the display for every other proxy remain pending on their own queues, so a
+/// caller can wait for one callback without running unrelated application callbacks reentrantly.
+pub(crate) struct EventQueue {
+    display: *mut wl_display,
+    queue: *mut wl_event_queue,
+}
+
+impl EventQueue {
+    /// # Safety
+    /// `display` must remain live until this queue is dropped.
+    pub(crate) unsafe fn new(display: *mut wl_display) -> Option<Self> {
+        let queue = unsafe { wl_display_create_queue(display) };
+        (!queue.is_null()).then_some(Self { display, queue })
+    }
+
+    /// # Safety
+    /// `proxy` must be live, owned by this client, and destroyed before this queue is dropped.
+    pub(crate) unsafe fn assign(&self, proxy: *mut wl_proxy) {
+        unsafe { wl_proxy_set_queue(proxy, self.queue) };
+    }
+
+    /// # Safety
+    /// No other thread may dispatch this queue concurrently.
+    pub(crate) unsafe fn dispatch_pending(&self) -> i32 {
+        unsafe { wl_display_dispatch_queue_pending(self.display, self.queue) }
+    }
+
+    /// # Safety
+    /// The caller must finish a successful preparation with `wl_display_read_events` or
+    /// `wl_display_cancel_read` on this queue's display.
+    pub(crate) unsafe fn prepare_read(&self) -> i32 {
+        unsafe { wl_display_prepare_read_queue(self.display, self.queue) }
+    }
+}
+
+impl Drop for EventQueue {
+    fn drop(&mut self) {
+        // SAFETY: construction owns the queue and its assigned proxies have been destroyed first.
+        unsafe { wl_event_queue_destroy(self.queue) };
+    }
 }
 
 const fn message(name: &'static [u8], signature: &'static [u8]) -> wl_message {
@@ -1600,7 +1658,115 @@ pub unsafe fn add_listener<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::timer::{POLLIN, PollFd, poll};
+    use std::cell::Cell;
     use std::ffi::CStr;
+    use std::io::{Read, Write};
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    unsafe extern "C" fn count_sync_done(data: *mut c_void, _: *mut wl_callback, _: u32) {
+        // SAFETY: the test keeps the stack-owned Cell live through both callback dispatches.
+        if let Some(count) = unsafe { data.cast::<Cell<u32>>().as_ref() } {
+            count.set(count.get() + 1);
+        }
+    }
+
+    #[test]
+    fn private_queue_dispatch_does_not_run_default_queue_callbacks() {
+        let (client, mut server) = UnixStream::pair().expect("local Wayland socket pair");
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("bounded fake-server read");
+        let (done_tx, done_rx) = mpsc::channel();
+        let responder = std::thread::spawn(move || {
+            // wl_display.sync is opcode 0 with a single new_id (12 bytes). The callback's
+            // done event is opcode 0 with one uint (12 bytes), as in core wayland.xml.
+            let mut requests = [0_u8; 24];
+            server.read_exact(&mut requests).expect("two sync requests");
+            let mut events = Vec::with_capacity(24);
+            for request in requests.as_chunks::<12>().0 {
+                assert_eq!(u32::from_ne_bytes(request[0..4].try_into().unwrap()), 1);
+                assert_eq!(
+                    u32::from_ne_bytes(request[4..8].try_into().unwrap()),
+                    12 << 16
+                );
+                events.extend_from_slice(&request[8..12]);
+                events.extend_from_slice(&(12_u32 << 16).to_ne_bytes());
+                events.extend_from_slice(&0_u32.to_ne_bytes());
+            }
+            server.write_all(&events).expect("two ordered done events");
+            // Keep the connection live until the client has dispatched both queues.
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        });
+
+        // SAFETY: libwayland takes ownership of the newly transferred client descriptor.
+        let display = unsafe { wl_display_connect_to_fd(client.into_raw_fd()) };
+        assert!(!display.is_null());
+        // SAFETY: the display outlives the queue and every proxy assigned to it.
+        let queue = unsafe { EventQueue::new(display) }.expect("private Wayland queue");
+        // SAFETY: both callbacks are created on the live display, and neither is dispatched yet.
+        let ordinary = unsafe { display_sync(display) };
+        let private = unsafe { display_sync(display) };
+        assert!(!ordinary.is_null() && !private.is_null());
+        // SAFETY: the private callback is live and will be destroyed before the queue.
+        unsafe { queue.assign(private.cast()) };
+        let listener = CallbackListener {
+            done: count_sync_done,
+        };
+        let ordinary_count = Cell::new(0_u32);
+        let private_count = Cell::new(0_u32);
+        // SAFETY: both listener data pointers refer to live local Cells through dispatch.
+        unsafe {
+            add_listener(
+                ordinary.cast(),
+                &listener,
+                (&raw const ordinary_count).cast_mut().cast(),
+            )
+            .expect("ordinary listener");
+            add_listener(
+                private.cast(),
+                &listener,
+                (&raw const private_count).cast_mut().cast(),
+            )
+            .expect("private listener");
+            assert_eq!(queue.prepare_read(), 0);
+            assert!(wl_display_flush(display) >= 0);
+        }
+        let mut fd = PollFd {
+            // SAFETY: the display remains live throughout this bounded poll.
+            fd: unsafe { wl_display_get_fd(display) },
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll receives one live descriptor and a valid mutable PollFd.
+        assert_eq!(unsafe { poll(&mut fd, 1, 1000) }, 1);
+        assert_ne!(fd.revents & POLLIN, 0);
+        // SAFETY: this matches the successful prepare_read above; only the private queue is
+        // dispatched, while the ordinary event stays pending on libwayland's default queue.
+        unsafe {
+            assert_eq!(wl_display_read_events(display), 0);
+            assert_eq!(queue.dispatch_pending(), 1);
+        }
+        assert_eq!(private_count.get(), 1);
+        assert_eq!(ordinary_count.get(), 0);
+        // SAFETY: dispatch the still-live default queue before destroying its callback proxy.
+        assert_eq!(unsafe { wl_display_dispatch_pending(display) }, 1);
+        assert_eq!(ordinary_count.get(), 1);
+        // SAFETY: both callback proxies are owned by this test; destroy them before the private
+        // queue, and disconnect the display only after the queue has been dropped.
+        unsafe {
+            proxy_destroy(private.cast());
+            proxy_destroy(ordinary.cast());
+        }
+        drop(queue);
+        // SAFETY: no client proxies or queues remain on the display.
+        unsafe { wl_display_disconnect(display) };
+        done_tx.send(()).expect("fake server still waiting");
+        responder.join().expect("fake server completed");
+    }
 
     #[test]
     fn paired_scaling_destructors_match_existing_protocol_metadata() {

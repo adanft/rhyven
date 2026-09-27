@@ -65,7 +65,7 @@ use crate::platform::system_bus::SystemBus;
 use crate::platform::system_services::{self, SystemServices};
 use crate::platform::system_services_worker::{Demand as ServicesDemand, SystemServicesWorker};
 use crate::platform::system_stats::SystemStats;
-use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, TimerFd, poll};
+use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, TimerFd, poll};
 use crate::platform::tray::TrayItem;
 use crate::platform::tray_watcher::TrayWatcher;
 use crate::platform::tray_worker::TrayWorker;
@@ -95,6 +95,7 @@ use crate::theme::{CatalogueTheme, Theme};
 #[cfg(test)]
 use bar::TRAY_RECONCILE_TICKS;
 use lock::{AfterLock, LockChild, LockDecision, LockReason, WaitEnd};
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
@@ -116,6 +117,9 @@ mod wallpaper;
 /// this client's callbacks, the bus, the timers, the workers' descriptors, and the upkeep that
 /// closes the turn.
 const TURN_PHASES: usize = 5;
+/// Long enough for one ordinary compositor turn, but short enough that a compositor which stopped
+/// answering cannot hold resident shutdown open indefinitely.
+const SHUTDOWN_UNMAP_ACK_TIMEOUT: Duration = Duration::from_millis(250);
 /// The four surfaces one pass of the renderer visits, named for the breakdown.
 ///
 /// Rendering is not a stretch of the turn the way the others are: it happens inside whichever
@@ -401,6 +405,99 @@ fn connector_name(name: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         && name.contains('-')
+}
+
+fn flush_queued_unmaps_with(
+    display: *mut wl_display,
+    unmapped: usize,
+    synthetic: bool,
+    flush: impl FnOnce(*mut wl_display) -> i32,
+) -> Option<i32> {
+    (unmapped > 0 && !synthetic && !display.is_null()).then(|| flush(display))
+}
+
+fn wayland_poll_events_after_flush(flushed: i32, error: Option<i32>) -> Option<i16> {
+    if flushed >= 0 {
+        Some(POLLIN)
+    } else if error == Some(11) {
+        Some(POLLIN | POLLOUT)
+    } else {
+        None
+    }
+}
+
+fn wayland_connection_failed(revents: i16) -> bool {
+    revents & (POLLERR | POLLHUP | POLLNVAL) != 0
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct QueuedUnmaps {
+    count: usize,
+    can_acknowledge: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ShutdownDrain {
+    Acknowledged,
+    TimedOut,
+    Failed(String),
+}
+
+struct ShutdownSync {
+    callback: Cell<*mut wl_callback>,
+    acknowledged: Cell<bool>,
+}
+
+impl ShutdownSync {
+    fn new(callback: *mut wl_callback) -> Self {
+        Self {
+            callback: Cell::new(callback),
+            acknowledged: Cell::new(false),
+        }
+    }
+
+    fn acknowledge(&self, callback: *mut wl_callback) -> bool {
+        if callback.is_null() || self.callback.get() != callback {
+            return false;
+        }
+        self.callback.set(ptr::null_mut());
+        self.acknowledged.set(true);
+        true
+    }
+
+    fn take_pending(&self) -> *mut wl_callback {
+        self.callback.replace(ptr::null_mut())
+    }
+}
+
+static SHUTDOWN_SYNC_LISTENER: CallbackListener = CallbackListener {
+    done: shutdown_sync_done,
+};
+
+fn poll_timeout_until(deadline: Instant, now: Instant) -> i32 {
+    let millis = deadline
+        .saturating_duration_since(now)
+        .as_millis()
+        .clamp(1, i32::MAX as u128);
+    i32::try_from(millis).unwrap_or(i32::MAX)
+}
+
+fn wait_for_shutdown_ack_with(
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+    mut turn: impl FnMut(i32) -> Result<bool, String>,
+) -> ShutdownDrain {
+    loop {
+        let current = now();
+        if current >= deadline {
+            return ShutdownDrain::TimedOut;
+        }
+        match turn(poll_timeout_until(deadline, current)) {
+            Ok(true) => return ShutdownDrain::Acknowledged,
+            Ok(false) => {}
+            Err(error) => return ShutdownDrain::Failed(error),
+        }
+    }
 }
 
 fn resolve_target(
@@ -1029,6 +1126,9 @@ struct ResidentRuntime {
     target: Option<String>,
     hypr_json: Option<String>,
     presentation_disabled: bool,
+    /// Prevents a second shutdown drain. The private queue only dispatches its sync callback;
+    /// ordinary presentation callbacks remain pending until the display is disconnected.
+    presentation_draining: bool,
     registry_listener: RegistryListener,
     output_listener: OutputListener,
     layer_listener: LayerListener,
@@ -1061,7 +1161,14 @@ pub(crate) fn run() -> Result<(), String> {
         "resident.lifecycle",
         &format!("pid={} start", std::process::id()),
     );
-    let result = (|| ResidentRuntime::new()?.run(&shutdown))();
+    let result = (|| {
+        let mut runtime = ResidentRuntime::new()?;
+        let result = runtime.run(&shutdown);
+        if result.is_ok() {
+            runtime.drain_presentation_before_shutdown();
+        }
+        result
+    })();
     // The runtime and all worker fields have dropped before this end marker.
     log::line(
         Level::State,
@@ -1362,6 +1469,7 @@ impl ResidentRuntime {
             target: None,
             hypr_json: None,
             presentation_disabled: false,
+            presentation_draining: false,
             registry_listener: RegistryListener {
                 global: registry_global,
                 global_remove: registry_remove,
@@ -1454,16 +1562,15 @@ impl ResidentRuntime {
             let wayland_index = if self.display.is_null() {
                 None
             } else {
-                Some(fds.len())
-            };
-            if wayland_index.is_some() {
-                self.prepare_wayland()?;
+                let events = self.prepare_wayland()?;
+                let index = fds.len();
                 fds.push(PollFd {
                     fd: unsafe { wl_display_get_fd(self.display) },
-                    events: POLLIN,
+                    events,
                     revents: 0,
                 });
-            }
+                Some(index)
+            };
             let timer_index = self.timer.as_ref().map(|timer| {
                 let index = fds.len();
                 fds.push(PollFd {
@@ -1639,6 +1746,8 @@ impl ResidentRuntime {
             let signal_result = shutdown
                 .context()
                 .complete_poll(signal_plan, &signal_revents);
+            let wayland_failed =
+                wayland_index.is_some_and(|index| wayland_connection_failed(fds[index].revents));
             if signal_result.is_err() || shutdown.requested() {
                 if wayland_index.is_some() {
                     // SAFETY: cancel the prepared read without dispatching or rendering another frame.
@@ -1646,6 +1755,9 @@ impl ResidentRuntime {
                 }
                 drop(plan);
                 signal_result?;
+                if wayland_failed {
+                    return Err("lost the connection to the Wayland compositor".into());
+                }
                 self.log.state(
                     "resident.lifecycle",
                     &format!("pid={} termination requested", std::process::id()),
@@ -3040,6 +3152,7 @@ impl ResidentRuntime {
         // of the feature-local removal path.
         let layer_shell = std::mem::replace(&mut self.layer_shell, ptr::null_mut());
         self.presentation_disabled = true;
+        self.unmap_presentation_before_destroy();
         self.disable_presentation();
         self.release_seat();
         self.release_focus_grab_manager();
@@ -3090,7 +3203,245 @@ impl ResidentRuntime {
         }
     }
 
-    fn prepare_wayland(&mut self) -> Result<(), String> {
+    /// Queues every live surface's ordinary unmap transition before any renderer is destroyed.
+    ///
+    /// One nonblocking flush starts the transition without making fallback cleanup wait. An
+    /// orderly shutdown follows it with the bounded sync barrier below; the destruction phase
+    /// retains its existing ownership order: renderer, layer role, then `wl_surface`.
+    fn unmap_presentation_before_destroy(&mut self) -> QueuedUnmaps {
+        let synthetic = self.uses_synthetic_proxies();
+        let mut unmapped = 0;
+        for toast in self.toasts.toasts_mut() {
+            // SAFETY: each toast owns its live surface; synthetic tests use inert placeholders.
+            unmapped += usize::from(unsafe { toast.surface.unmap_before_destroy(synthetic) });
+        }
+        // SAFETY: the runtime exclusively owns the prompt surface and its test placeholder.
+        unmapped += usize::from(unsafe { self.prompt.unmap_before_destroy(synthetic) });
+        // SAFETY: the runtime exclusively owns the center surface and its test placeholder.
+        unmapped += usize::from(unsafe { self.center.unmap_before_destroy(synthetic) });
+        for bar in self.bars.bars_mut() {
+            // SAFETY: each bar owns its live surface; synthetic tests use inert placeholders.
+            unmapped += usize::from(unsafe { bar.surface.unmap_before_destroy(synthetic) });
+        }
+        for wallpaper in self.wallpapers.wallpapers_mut() {
+            // SAFETY: each wallpaper owns its live surface; synthetic tests use inert placeholders.
+            unmapped += usize::from(unsafe { wallpaper.surface.unmap_before_destroy(synthetic) });
+        }
+        let flushed = flush_queued_unmaps_with(self.display, unmapped, synthetic, |display| {
+            // SAFETY: the display is live and exclusively owned by this thread. Flush is
+            // nonblocking; failure only means disconnect remains the final cleanup boundary.
+            unsafe { wl_display_flush(display) }
+        });
+        let mut can_acknowledge = true;
+        if let Some(flushed) = flushed {
+            let error = (flushed < 0)
+                .then(std::io::Error::last_os_error)
+                .and_then(|error| error.raw_os_error());
+            can_acknowledge = wayland_poll_events_after_flush(flushed, error).is_some();
+            log::line(
+                Level::Debug,
+                "resident.lifecycle",
+                &format!(
+                    "pid={} queued {unmapped} surface unmaps; flush={flushed}",
+                    std::process::id()
+                ),
+            );
+        }
+        QueuedUnmaps {
+            count: unmapped,
+            can_acknowledge,
+        }
+    }
+
+    /// Gives the compositor a bounded opportunity to retire every mapped surface before EGL and
+    /// the protocol objects that carried those buffers are destroyed.
+    ///
+    /// `wl_display.sync` is an asynchronous ordering barrier, not a blocking roundtrip. This keeps
+    /// dispatching only the Wayland connection until its callback arrives or the deadline expires;
+    /// either outcome leaves Drop free to complete local ownership cleanup.
+    fn drain_presentation_before_shutdown(&mut self) {
+        if self.presentation_draining {
+            return;
+        }
+        self.presentation_draining = true;
+        let unmaps = self.unmap_presentation_before_destroy();
+        if unmaps.count == 0 || self.display.is_null() || self.uses_synthetic_proxies() {
+            return;
+        }
+        if !unmaps.can_acknowledge {
+            log::line(
+                Level::Error,
+                "resident.lifecycle",
+                "surface unmap flush lost the compositor connection; skipping acknowledgement",
+            );
+            return;
+        }
+        let unmapped = unmaps.count;
+
+        // SAFETY: the display remains live until this runtime drops after the bounded drain.
+        let Some(queue) = (unsafe { EventQueue::new(self.display) }) else {
+            log::line(
+                Level::Error,
+                "resident.lifecycle",
+                "surface unmaps could not create an isolated acknowledgement queue; continuing teardown",
+            );
+            return;
+        };
+
+        // SAFETY: the display remains live and exclusively owned until Drop runs after this method.
+        let callback = unsafe { display_sync(self.display) };
+        if callback.is_null() {
+            log::line(
+                Level::Error,
+                "resident.lifecycle",
+                "surface unmaps could not request a compositor acknowledgement; continuing teardown",
+            );
+            return;
+        }
+        // SAFETY: this callback is newly created, exclusively owned here, and destroyed before
+        // the local queue. Normal runtime events remain pending instead of executing during drain.
+        unsafe { queue.assign(callback.cast()) };
+        let sync = ShutdownSync::new(callback);
+        let data = (&raw const sync).cast_mut().cast();
+        // SAFETY: the listener and stack-owned sync state outlive this bounded dispatch. A pending
+        // callback is locally destroyed before the state leaves scope.
+        if let Err(error) = unsafe { add_listener(callback.cast(), &SHUTDOWN_SYNC_LISTENER, data) }
+        {
+            // SAFETY: listener installation failed, so this live callback is still solely ours.
+            unsafe { proxy_destroy(sync.take_pending().cast()) };
+            log::line(
+                Level::Error,
+                "resident.lifecycle",
+                &format!("surface unmaps could not listen for compositor acknowledgement: {error}"),
+            );
+            return;
+        }
+
+        let started = Instant::now();
+        let outcome = wait_for_shutdown_ack_with(
+            started + SHUTDOWN_UNMAP_ACK_TIMEOUT,
+            Instant::now,
+            |timeout| {
+                self.shutdown_sync_turn(&sync, &queue, timeout)?;
+                Ok(sync.acknowledged.get())
+            },
+        );
+        // SAFETY: a callback which fired cleared this pointer before destroying its proxy. Any
+        // callback still here is live local state that must not retain the stack listener data.
+        unsafe { proxy_destroy(sync.take_pending().cast()) };
+        let elapsed = started.elapsed().as_millis();
+        match outcome {
+            ShutdownDrain::Acknowledged => log::line(
+                Level::State,
+                "resident.lifecycle",
+                &format!(
+                    "pid={} compositor acknowledged {unmapped} surface unmaps in {elapsed}ms",
+                    std::process::id()
+                ),
+            ),
+            ShutdownDrain::TimedOut => log::line(
+                Level::Error,
+                "resident.lifecycle",
+                &format!(
+                    "compositor did not acknowledge {unmapped} surface unmaps within {elapsed}ms; continuing teardown"
+                ),
+            ),
+            ShutdownDrain::Failed(error) => log::line(
+                Level::Error,
+                "resident.lifecycle",
+                &format!(
+                    "compositor acknowledgement failed after {elapsed}ms: {error}; continuing teardown"
+                ),
+            ),
+        }
+    }
+
+    fn shutdown_sync_turn(
+        &mut self,
+        sync: &ShutdownSync,
+        queue: &EventQueue,
+        timeout: i32,
+    ) -> Result<(), String> {
+        let events = self.prepare_shutdown_wayland(queue)?;
+        if sync.acknowledged.get() {
+            // SAFETY: prepare_shutdown_wayland established one read transaction; no poll is needed
+            // now that isolated queue dispatch delivered the acknowledgement.
+            unsafe { wl_display_cancel_read(self.display) };
+            return Ok(());
+        }
+        let mut fd = PollFd {
+            // SAFETY: the display remains live for this bounded transaction.
+            fd: unsafe { wl_display_get_fd(self.display) },
+            events,
+            revents: 0,
+        };
+        // SAFETY: this one-element poll array and the display descriptor remain live for the call.
+        let result = unsafe { poll(&mut fd, 1, timeout) };
+        if result < 0 {
+            // SAFETY: every prepare_read path must finish by reading or cancelling.
+            unsafe { wl_display_cancel_read(self.display) };
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                return Ok(());
+            }
+            return Err("unable to poll the Wayland shutdown acknowledgement".into());
+        }
+        self.finish_shutdown_wayland(queue, fd.revents)
+    }
+
+    fn prepare_shutdown_wayland(&mut self, queue: &EventQueue) -> Result<i16, String> {
+        loop {
+            // SAFETY: only this thread dispatches the private queue, whose sole proxy is the
+            // shutdown sync callback. Ordinary runtime callbacks remain pending elsewhere.
+            if unsafe { queue.dispatch_pending() } < 0 {
+                return Err(
+                    "lost the connection while dispatching the Wayland shutdown acknowledgement"
+                        .into(),
+                );
+            }
+            // SAFETY: every successful preparation is completed in shutdown_sync_turn.
+            if unsafe { queue.prepare_read() } == 0 {
+                break;
+            }
+        }
+        // SAFETY: prepare_read succeeded and this transaction finishes it.
+        let flushed = unsafe { wl_display_flush(self.display) };
+        if let Some(events) = wayland_poll_events_after_flush(
+            flushed,
+            (flushed < 0)
+                .then(std::io::Error::last_os_error)
+                .and_then(|error| error.raw_os_error()),
+        ) {
+            return Ok(events);
+        }
+        // SAFETY: a fatal flush cannot leave the prepared read outstanding.
+        unsafe { wl_display_cancel_read(self.display) };
+        Err("lost the connection while flushing the Wayland shutdown acknowledgement".into())
+    }
+
+    fn finish_shutdown_wayland(&mut self, queue: &EventQueue, revents: i16) -> Result<(), String> {
+        if wayland_connection_failed(revents) {
+            // SAFETY: prepare_shutdown_wayland established this read transaction.
+            unsafe { wl_display_cancel_read(self.display) };
+            return Err("lost the connection to the Wayland compositor".into());
+        }
+        if revents & POLLIN != 0 {
+            // SAFETY: poll reported readable data after prepare_read. Reading distributes events
+            // to every queue, but only the private acknowledgement queue is dispatched here.
+            if unsafe { wl_display_read_events(self.display) } < 0
+                || unsafe { queue.dispatch_pending() } < 0
+            {
+                return Err(
+                    "lost the connection while reading the Wayland shutdown acknowledgement".into(),
+                );
+            }
+        } else {
+            // SAFETY: no readable data was reported for this prepared transaction.
+            unsafe { wl_display_cancel_read(self.display) };
+        }
+        Ok(())
+    }
+
+    fn prepare_wayland(&mut self) -> Result<i16, String> {
         loop {
             // SAFETY: display is live and exclusively owned by this runtime.
             if unsafe { wl_display_dispatch_pending(self.display) } < 0 {
@@ -3103,22 +3454,24 @@ impl ResidentRuntime {
             }
         }
         // SAFETY: prepare_read succeeded and this transaction finishes it.
-        if unsafe { wl_display_flush(self.display) } < 0
-            && std::io::Error::last_os_error().raw_os_error() != Some(11)
-        {
-            unsafe { wl_display_cancel_read(self.display) };
-            return Err(
-                "lost the connection to the Wayland compositor while flushing requests".into(),
-            );
+        let flushed = unsafe { wl_display_flush(self.display) };
+        if let Some(events) = wayland_poll_events_after_flush(
+            flushed,
+            (flushed < 0)
+                .then(std::io::Error::last_os_error)
+                .and_then(|error| error.raw_os_error()),
+        ) {
+            return Ok(events);
         }
-        Ok(())
+        unsafe { wl_display_cancel_read(self.display) };
+        Err("lost the connection to the Wayland compositor while flushing requests".into())
     }
 
     fn finish_wayland(&mut self, revents: Option<i16>) -> Result<(), String> {
         let Some(revents) = revents else {
             return Ok(());
         };
-        if revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+        if wayland_connection_failed(revents) {
             unsafe { wl_display_cancel_read(self.display) };
             return Err("lost the connection to the Wayland compositor".into());
         }
@@ -7771,6 +8124,19 @@ unsafe extern "C" fn keyboard_modifiers(
     }
 }
 unsafe extern "C" fn keyboard_repeat_info(_: *mut c_void, _: *mut wl_keyboard, _: i32, _: i32) {}
+unsafe extern "C" fn shutdown_sync_done(data: *mut c_void, callback: *mut wl_callback, _: u32) {
+    if data.is_null() {
+        // SAFETY: the callback is the live object which invoked this listener and fires once.
+        unsafe { proxy_destroy(callback.cast()) };
+        return;
+    }
+    // SAFETY: data points to the stack-owned ShutdownSync kept live by the bounded drain loop.
+    let sync = unsafe { &*data.cast::<ShutdownSync>() };
+    if sync.acknowledge(callback) {
+        // SAFETY: the callback is the live object which invoked this listener and fires once.
+        unsafe { proxy_destroy(callback.cast()) };
+    }
+}
 unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _: u32) {
     if let Some(app) = unsafe { app(data) } {
         unsafe { proxy_destroy(callback.cast()) };
@@ -10255,6 +10621,175 @@ mod tests {
         assert!(runtime.center.layer.is_null());
         assert!(runtime.center.renderer.is_none());
         assert!(!runtime.center.configured);
+    }
+
+    #[test]
+    fn shutdown_unmaps_every_configured_surface_before_destroying_ownership() {
+        let mut runtime = runtime_with_notification();
+        runtime.prompt = synthetic_toast_surface();
+        arm_center_surface(&mut runtime);
+        runtime.bars.push(Bar {
+            output_global: 2,
+            surface: synthetic_toast_surface(),
+        });
+        runtime.wallpapers.push(wallpaper::Wallpaper {
+            output_global: 3,
+            surface: synthetic_toast_surface(),
+        });
+        let toast_surface = runtime.toasts.toasts()[0].surface.surface;
+        let center_surface = runtime.center.surface;
+
+        assert_eq!(
+            runtime.unmap_presentation_before_destroy(),
+            QueuedUnmaps {
+                count: 5,
+                can_acknowledge: true,
+            }
+        );
+        assert!(!runtime.toasts.toasts()[0].surface.configured);
+        assert!(!runtime.prompt.configured);
+        assert!(!runtime.center.configured);
+        assert!(!runtime.bars.bars()[0].surface.configured);
+        assert!(
+            !runtime
+                .wallpapers
+                .at_mut(0)
+                .expect("synthetic wallpaper remains owned")
+                .surface
+                .configured
+        );
+        assert_eq!(runtime.toasts.toasts()[0].surface.surface, toast_surface);
+        assert_eq!(runtime.center.surface, center_surface);
+        assert_eq!(
+            runtime.unmap_presentation_before_destroy(),
+            QueuedUnmaps {
+                count: 0,
+                can_acknowledge: true,
+            }
+        );
+    }
+
+    #[test]
+    fn orderly_shutdown_enters_the_unmap_phase_once_before_drop() {
+        let mut runtime = runtime_with_notification();
+        let surface = runtime.toasts.toasts()[0].surface.surface;
+
+        runtime.drain_presentation_before_shutdown();
+        runtime.drain_presentation_before_shutdown();
+
+        assert!(runtime.presentation_draining);
+        assert!(!runtime.toasts.toasts()[0].surface.configured);
+        assert_eq!(runtime.toasts.toasts()[0].surface.surface, surface);
+    }
+
+    #[test]
+    fn shutdown_flushes_once_and_never_retries_a_failed_nonblocking_flush() {
+        let display = std::ptr::NonNull::<wl_display>::dangling().as_ptr();
+        let calls = std::cell::Cell::new(0);
+
+        let result = flush_queued_unmaps_with(display, 6, false, |_| {
+            calls.set(calls.get() + 1);
+            -1
+        });
+
+        assert_eq!(result, Some(-1));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(flush_queued_unmaps_with(display, 0, false, |_| 0), None);
+        assert_eq!(flush_queued_unmaps_with(display, 6, true, |_| 0), None);
+    }
+
+    #[test]
+    fn a_full_wayland_socket_polls_writable_without_losing_read_dispatch() {
+        assert_eq!(wayland_poll_events_after_flush(0, None), Some(POLLIN));
+        assert_eq!(
+            wayland_poll_events_after_flush(-1, Some(11)),
+            Some(POLLIN | POLLOUT)
+        );
+        assert_eq!(wayland_poll_events_after_flush(-1, Some(32)), None);
+        assert!(!wayland_connection_failed(POLLIN | POLLOUT));
+        for failure in [POLLERR, POLLHUP, POLLNVAL] {
+            assert!(wayland_connection_failed(POLLIN | failure));
+        }
+    }
+
+    #[test]
+    fn shutdown_sync_accepts_only_its_callback_and_forgets_it_after_acknowledgement() {
+        let mut expected_value = 0_u8;
+        let mut foreign_value = 0_u8;
+        let expected = (&raw mut expected_value).cast::<wl_callback>();
+        let foreign = (&raw mut foreign_value).cast::<wl_callback>();
+        let sync = ShutdownSync::new(expected);
+
+        assert!(!sync.acknowledge(foreign));
+        assert_eq!(sync.callback.get(), expected);
+        assert!(!sync.acknowledged.get());
+        assert!(sync.acknowledge(expected));
+        assert!(sync.callback.get().is_null());
+        assert!(sync.acknowledged.get());
+        assert!(!sync.acknowledge(expected));
+        assert!(sync.take_pending().is_null());
+    }
+
+    #[test]
+    fn shutdown_wait_retries_until_the_compositor_acknowledges() {
+        let started = Instant::now();
+        let turns = Cell::new(0);
+
+        let outcome = wait_for_shutdown_ack_with(
+            started + Duration::from_millis(25),
+            || started,
+            |timeout| {
+                assert_eq!(timeout, 25);
+                turns.set(turns.get() + 1);
+                Ok(turns.get() == 2)
+            },
+        );
+
+        assert_eq!(outcome, ShutdownDrain::Acknowledged);
+        assert_eq!(turns.get(), 2);
+    }
+
+    #[test]
+    fn shutdown_wait_stops_at_its_deadline_without_polling_again() {
+        let deadline = Instant::now();
+        let turns = Cell::new(0);
+
+        let outcome = wait_for_shutdown_ack_with(
+            deadline,
+            || deadline,
+            |_| {
+                turns.set(turns.get() + 1);
+                Ok(false)
+            },
+        );
+
+        assert_eq!(outcome, ShutdownDrain::TimedOut);
+        assert_eq!(turns.get(), 0);
+        assert_eq!(
+            poll_timeout_until(deadline + Duration::from_nanos(1), deadline),
+            1
+        );
+    }
+
+    #[test]
+    fn shutdown_wait_reports_a_wayland_failure_instead_of_retrying_it() {
+        let started = Instant::now();
+        let turns = Cell::new(0);
+
+        let outcome = wait_for_shutdown_ack_with(
+            started + Duration::from_millis(25),
+            || started,
+            |_| {
+                turns.set(turns.get() + 1);
+                Err("synthetic Wayland failure".into())
+            },
+        );
+
+        assert_eq!(
+            outcome,
+            ShutdownDrain::Failed("synthetic Wayland failure".into())
+        );
+        assert_eq!(turns.get(), 1);
     }
 
     fn assert_toast_presentation_intact(runtime: &ResidentRuntime) {

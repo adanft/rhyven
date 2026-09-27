@@ -143,6 +143,32 @@ impl LayerSurface {
         true
     }
 
+    /// Unmaps a configured surface while retaining every owned object for the destruction phase.
+    ///
+    /// Shutdown queues this for every surface before dropping any EGL state. That gives the
+    /// compositor an ordinary `mapped -> unmapped` transition instead of making one client exit
+    /// retire all of its live layer surfaces and buffers in the same step.
+    ///
+    /// # Safety
+    /// `self.surface` must be a live surface owned by this client unless `synthetic` marks it as a
+    /// test placeholder.
+    pub(crate) unsafe fn unmap_before_destroy(&mut self, synthetic: bool) -> bool {
+        if self.surface.is_null() || !self.configured {
+            return false;
+        }
+        self.configured = false;
+        self.pacing.reset();
+        if !synthetic {
+            // SAFETY: this surface is live and owned here. A null-buffer commit is the Wayland
+            // transition from mapped to unmapped; object ownership is deliberately retained.
+            unsafe {
+                surface_attach_null(self.surface);
+                surface_commit(self.surface);
+            }
+        }
+        true
+    }
+
     /// # Safety
     /// Every owned proxy must be live unless `synthetic` marks them as test placeholders.
     pub(crate) unsafe fn destroy(&mut self, synthetic: bool) {
@@ -316,5 +342,37 @@ mod tests {
         assert!(surface.frame.is_null());
         assert!(surface.frame_submitted_at.is_none());
         assert!(surface.pacing.can_render(1, 1));
+    }
+
+    #[test]
+    fn shutdown_unmap_is_idempotent_and_keeps_owned_objects_for_destroy() {
+        let surface_proxy = std::ptr::NonNull::<wl_surface>::dangling().as_ptr();
+        let layer_proxy = std::ptr::NonNull::<zwlr_layer_surface_v1>::dangling().as_ptr();
+        let frame_proxy = std::ptr::NonNull::<wl_callback>::dangling().as_ptr();
+        let mut surface = LayerSurface {
+            surface: surface_proxy,
+            layer: layer_proxy,
+            frame: frame_proxy,
+            configured: true,
+            ..LayerSurface::default()
+        };
+        surface.pacing.mark_dirty();
+
+        assert!(unsafe { surface.unmap_before_destroy(true) });
+        assert!(!surface.configured);
+        assert_eq!(surface.surface, surface_proxy);
+        assert_eq!(surface.layer, layer_proxy);
+        assert_eq!(surface.frame, frame_proxy);
+        assert!(!unsafe { surface.unmap_before_destroy(true) });
+    }
+
+    #[test]
+    fn shutdown_unmap_ignores_a_surface_that_never_configured() {
+        let mut surface = LayerSurface {
+            surface: std::ptr::NonNull::<wl_surface>::dangling().as_ptr(),
+            ..LayerSurface::default()
+        };
+
+        assert!(!unsafe { surface.unmap_before_destroy(true) });
     }
 }

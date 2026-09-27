@@ -311,6 +311,10 @@ impl Wallpapers {
         self.wallpapers.push(wallpaper);
     }
 
+    pub(super) fn wallpapers_mut(&mut self) -> &mut [Wallpaper] {
+        &mut self.wallpapers
+    }
+
     pub(super) fn find_layer(
         &mut self,
         layer: *mut zwlr_layer_surface_v1,
