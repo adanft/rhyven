@@ -190,7 +190,8 @@ fn main() {
             }
         },
         cli::Command::ListStreams => {
-            for stream in platform::audio::streams() {
+            let helpers = platform::process::Helpers::default();
+            for stream in platform::audio::streams(&helpers) {
                 println!(
                     "{}\t{}\tvol={}{}\tbinary={}\ticon={}\tmedia={}",
                     stream.id,

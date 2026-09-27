@@ -1,5 +1,6 @@
 //! Bounded off-thread audio snapshots for the resident runtime.
 use super::audio::{self, AudioState};
+use super::process::Helpers;
 use super::wake::WakeChannel;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,7 +45,7 @@ pub(crate) struct AudioSnapshotResult {
     pub(crate) demand: AudioSnapshotDemand,
     pub(crate) state: AudioState,
 }
-type Reader = Box<dyn Fn(AudioSnapshotDemand) -> AudioState + Send>;
+type Reader = Box<dyn Fn(AudioSnapshotDemand, &Helpers) -> AudioState + Send>;
 
 pub(crate) struct AudioSnapshotWorker {
     demand: Arc<Mutex<Option<AudioSnapshotDemand>>>,
@@ -56,32 +57,38 @@ pub(crate) struct AudioSnapshotWorker {
 }
 impl AudioSnapshotWorker {
     pub(crate) fn new() -> Result<Self, String> {
-        Self::with_reader(Box::new(|demand: AudioSnapshotDemand| {
+        Self::with_helper_reader(Box::new(|demand: AudioSnapshotDemand, helpers| {
             match demand.request {
                 AudioRequest::Sample => {}
                 AudioRequest::Volume { direction, percent } => {
                     // Read here rather than carried in the demand: the endpoint a write is aimed
                     // at is whatever the server says it is now, and the caller's copy of it is one
                     // reading old by the time this runs.
-                    let state = audio::query();
+                    let state = audio::query(helpers);
                     let endpoint = match direction {
                         audio::Direction::Output => state.sink,
                         audio::Direction::Input => state.source,
                     };
                     if endpoint.muted {
                         // Turning the wheel means "I want to hear the difference".
-                        audio::toggle_mute(direction);
+                        audio::toggle_mute(helpers, direction);
                     }
-                    audio::set_volume(endpoint, direction, percent);
+                    audio::set_volume(helpers, endpoint, direction, percent);
                 }
                 AudioRequest::Mute { direction } => {
-                    audio::toggle_mute(direction);
+                    audio::toggle_mute(helpers, direction);
                 }
             }
-            audio::query()
+            audio::query(helpers)
         }))
     }
-    pub(crate) fn with_reader(reader: Reader) -> Result<Self, String> {
+    #[cfg(test)]
+    pub(crate) fn with_reader(
+        reader: Box<dyn Fn(AudioSnapshotDemand) -> AudioState + Send>,
+    ) -> Result<Self, String> {
+        Self::with_helper_reader(Box::new(move |demand, _| reader(demand)))
+    }
+    fn with_helper_reader(reader: Reader) -> Result<Self, String> {
         let wake = Arc::new(WakeChannel::new().map_err(|error| format!("audio worker {error}"))?);
         let demand = Arc::new(Mutex::new(None));
         let result = Arc::new(Mutex::new(None));
@@ -160,6 +167,7 @@ fn run(
     stopped: Arc<AtomicBool>,
     reader: Reader,
 ) {
+    let helpers = Helpers::new(Arc::clone(&stopped));
     loop {
         let next = demand.lock().ok().and_then(|mut latest| latest.take());
         let Some(next) = next else {
@@ -172,7 +180,7 @@ fn run(
         if stopped.load(Ordering::Acquire) {
             return;
         }
-        let state = reader(next);
+        let state = reader(next, &helpers);
         if stopped.load(Ordering::Acquire) {
             return;
         }
@@ -290,5 +298,54 @@ mod tests {
         let started = std::time::Instant::now();
         worker.shutdown();
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn shutdown_cancels_helper_work_and_discards_queued_demands() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(0);
+        let completed = Arc::new(AtomicBool::new(false));
+        let reader_completed = Arc::clone(&completed);
+        let mut worker = AudioSnapshotWorker::with_helper_reader(Box::new(move |_, helpers| {
+            entered_tx.send(()).unwrap();
+            let mut command = std::process::Command::new("sleep");
+            command.arg("60");
+            assert!(
+                helpers
+                    .output_until(
+                        command,
+                        std::time::Instant::now() + Duration::from_secs(60),
+                        16
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+            reader_completed.store(true, Ordering::Release);
+            AudioState::default()
+        }))
+        .unwrap();
+        let demand = AudioSnapshotDemand {
+            generation: 1,
+            connection_epoch: 1,
+            intent: 0,
+            request: AudioRequest::Sample,
+        };
+        accepted(&worker, demand);
+        entered_rx.recv().unwrap();
+        accepted(
+            &worker,
+            AudioSnapshotDemand {
+                generation: 2,
+                ..demand
+            },
+        );
+        let start = std::time::Instant::now();
+        worker.shutdown();
+        assert!(
+            completed.load(Ordering::Acquire),
+            "worker panicked instead of completing cancellation"
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(worker.drain().is_none());
+        assert!(!worker.submit(demand));
     }
 }

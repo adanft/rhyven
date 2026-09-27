@@ -17,8 +17,7 @@ use std::process::Command;
 #[cfg(not(test))]
 use std::time::{Duration, Instant};
 
-#[cfg(not(test))]
-use super::process;
+use super::process::Helpers;
 
 const BACKLIGHT_ROOT: &str = "/sys/class/backlight";
 #[cfg(not(test))]
@@ -71,7 +70,7 @@ pub(crate) fn read_from(root: &Path) -> Option<Brightness> {
 ///
 /// Every value is passed as its own argument to a process, never interpolated into a shell.
 #[cfg(not(test))]
-pub(crate) fn set(percentage: u8) -> bool {
+pub(crate) fn set(helpers: &Helpers, percentage: u8) -> bool {
     let Some(device) = device_name(Path::new(BACKLIGHT_ROOT)) else {
         return false;
     };
@@ -82,7 +81,8 @@ pub(crate) fn set(percentage: u8) -> bool {
         "set",
         &format!("{}%", percentage.min(100)),
     ]);
-    process::status_until(command, Instant::now() + SET_DEADLINE)
+    helpers
+        .status_until(command, Instant::now() + SET_DEADLINE)
         .is_ok_and(|status| status.is_some_and(|status| status.success()))
 }
 
@@ -91,7 +91,7 @@ pub(crate) fn set(percentage: u8) -> bool {
 /// Recorded without resolving a device, because whether the machine running the tests has a
 /// backlight at all is a fact about that machine, not about the code under test.
 #[cfg(test)]
-pub(crate) fn set(percentage: u8) -> bool {
+pub(crate) fn set(_helpers: &Helpers, percentage: u8) -> bool {
     crate::platform::machine_writes::record(format!("brightnessctl set {}%", percentage.min(100)));
     true
 }

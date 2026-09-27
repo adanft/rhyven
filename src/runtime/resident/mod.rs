@@ -692,6 +692,7 @@ struct ResidentRuntime {
     /// Absent when the state path is unusable, in which case history lives only in memory.
     store: Option<StoreRoot>,
     store_worker: Option<NotificationStoreWorker>,
+    retired_store_worker: Option<NotificationStoreWorker>,
     history_generation: u64,
     bars: Bars,
     hypr_sockets: Option<SocketPaths>,
@@ -853,6 +854,7 @@ struct ResidentRuntime {
     /// PulseAudio's change stream. Events trigger, a query resolves — so an idle session spawns
     /// nothing, and nothing here samples on a timer.
     audio_events: Option<AudioEvents>,
+    audio_helpers: crate::platform::process::Helpers,
     // Declared after the subscription so automatic teardown stops event admission before joining.
     audio_worker: Option<AudioSnapshotWorker>,
     audio_generation: u64,
@@ -1142,6 +1144,8 @@ struct ResidentRuntime {
     bar_render_probe: bar::BarRenderProbe,
     #[cfg(test)]
     bar_buffer_scale_requests: Vec<(*mut wl_surface, i32)>,
+    // Last: containment stays armed through every worker/native field destructor.
+    exit_deadline: Option<crate::platform::shutdown::ExitDeadline>,
 }
 
 pub(crate) fn run() -> Result<(), String> {
@@ -1155,6 +1159,10 @@ pub(crate) fn run() -> Result<(), String> {
             "narrating every axis event; this shell is the one listening",
         );
     }
+    // One dormant thread for this process, created before workers. It is armed only on final
+    // shutdown; normal operation and all live readings keep their existing scheduling.
+    let exit_deadline = crate::platform::shutdown::ExitDeadline::new()?;
+    // Declared after containment, so even its native source destructors remain covered.
     let shutdown = crate::platform::shutdown::Shutdown::new()?;
     log::line(
         Level::State,
@@ -1163,7 +1171,16 @@ pub(crate) fn run() -> Result<(), String> {
     );
     let result = (|| {
         let mut runtime = ResidentRuntime::new()?;
+        runtime.exit_deadline = Some(exit_deadline.clone());
         let result = runtime.run(&shutdown);
+        if let Some(deadline) = &runtime.exit_deadline {
+            deadline.arm_teardown();
+        }
+        log::line(
+            Level::State,
+            "resident.lifecycle",
+            "shutdown budget=3s; pending history persistence is best-effort",
+        );
         if result.is_ok() {
             runtime.drain_presentation_before_shutdown();
         }
@@ -1196,6 +1213,9 @@ fn open_store() -> Option<StoreRoot> {
 
 impl Drop for ResidentRuntime {
     fn drop(&mut self) {
+        if let Some(deadline) = &self.exit_deadline {
+            deadline.arm_teardown();
+        }
         self.log.state(
             "resident.lifecycle",
             &format!("pid={} shutdown begin graphics", std::process::id()),
@@ -1288,6 +1308,7 @@ impl ResidentRuntime {
             tray_bus_retry: ServiceRetry::default(),
             store,
             store_worker: None,
+            retired_store_worker: None,
             history_generation: 0,
             bars: Bars::default(),
             hypr_sockets: hyprland_ipc::socket_paths(),
@@ -1368,6 +1389,7 @@ impl ResidentRuntime {
             tray_local_items: None,
             tray_reconcile_ticks: 0,
             audio_events: None,
+            audio_helpers: crate::platform::process::Helpers::default(),
             audio_worker: None,
             audio_generation: 0,
             audio_intent: 0,
@@ -1516,6 +1538,7 @@ impl ResidentRuntime {
             bar_render_probe: bar::BarRenderProbe::default(),
             #[cfg(test)]
             bar_buffer_scale_requests: Vec::new(),
+            exit_deadline: None,
         })
     }
 
@@ -1973,6 +1996,14 @@ impl ResidentRuntime {
     /// owns. A worker that will not start leaves history in memory only, which is a smaller loss
     /// than refusing to deliver notifications at all.
     fn start_store_worker(&mut self) {
+        if !self.reap_retired_store_worker() {
+            self.store = None;
+            self.log.state(
+                "notifications.storage",
+                "previous writer is still stopping; recovered service keeps history in memory",
+            );
+            return;
+        }
         if let Some(store) = self.store.take() {
             match NotificationStoreWorker::new(store) {
                 Ok(worker) => self.store_worker = Some(worker),
@@ -1982,6 +2013,19 @@ impl ResidentRuntime {
                 ),
             }
         }
+    }
+
+    fn reap_retired_store_worker(&mut self) -> bool {
+        if self
+            .retired_store_worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            return false;
+        }
+        // Joining an already finished thread cannot wait for a filesystem/native call.
+        self.retired_store_worker = None;
+        true
     }
 
     /// Loads stored history at startup and again after the service is rebuilt. A corrupt or
@@ -3628,7 +3672,8 @@ impl ResidentRuntime {
         self.notification_service_retry.failed(self.now());
         self.store = None;
         if let Some(mut worker) = self.store_worker.take() {
-            worker.cancel_and_detach();
+            worker.cancel_without_join();
+            self.retired_store_worker = Some(worker);
         }
         self.history_dirty = false;
         self.state = NotificationState::default();
@@ -8148,6 +8193,135 @@ unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeated_service_loss_retains_one_blocked_writer_instead_of_detaching_it() {
+        let mut runtime = runtime_with_notification();
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        struct Release(Option<std::sync::mpsc::SyncSender<()>>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.try_send(());
+                }
+            }
+        }
+        let (entered, waiting) = std::sync::mpsc::sync_channel(1);
+        let released = std::sync::Mutex::new(released);
+        let mut worker = NotificationStoreWorker::with_test_saver(move |_| {
+            entered.send(()).unwrap();
+            released.lock().unwrap().recv().unwrap();
+            Ok(0)
+        })
+        .unwrap();
+        let release = Release(Some(release));
+        let until = Instant::now() + Duration::from_secs(2);
+        while worker.submit(1, Snapshot::default())
+            != crate::platform::notification_store::SaveAdmission::Accepted
+        {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        runtime.store_worker = Some(worker);
+        runtime.disable_notifications("fixture loss");
+        let fd = runtime.retired_store_worker.as_ref().unwrap().fd();
+        for _ in 0..8 {
+            runtime.start_store_worker();
+            runtime.disable_notifications("fixture repeated loss");
+            assert!(runtime.store_worker.is_none());
+            assert!(!runtime.reap_retired_store_worker());
+            assert_eq!(runtime.retired_store_worker.as_ref().unwrap().fd(), fd);
+        }
+        drop(release);
+        let until = Instant::now() + Duration::from_secs(2);
+        while !runtime.reap_retired_store_worker() {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        assert!(runtime.retired_store_worker.is_none());
+    }
+
+    #[test]
+    fn shutdown_contains_a_blocked_save_and_a_blocked_field_destructor() {
+        for mode in ["save", "field", "clean"] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "runtime::resident::tests::shutdown_containment_fixture",
+                    "--nocapture",
+                ])
+                .env("RHYVEN_RESIDENT_SHUTDOWN_FIXTURE", mode);
+            let status = crate::platform::process::status_until(
+                command,
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()
+            .expect("resident teardown did not exit");
+            assert_eq!(
+                status.code(),
+                Some(if mode == "clean" { 0 } else { 70 }),
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_containment_fixture() {
+        let Ok(mode) = std::env::var("RHYVEN_RESIDENT_SHUTDOWN_FIXTURE") else {
+            return;
+        };
+        let mut runtime = runtime_with_notification();
+        runtime.exit_deadline = Some(crate::platform::shutdown::ExitDeadline::new().unwrap());
+        let saved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        runtime.history_dirty = true;
+        runtime.store_worker = Some(
+            NotificationStoreWorker::with_test_saver({
+                let saved = std::sync::Arc::clone(&saved);
+                let blocked = mode == "save";
+                move |snapshot| {
+                    assert!(!snapshot.records.is_empty());
+                    if blocked {
+                        loop {
+                            std::thread::park();
+                        }
+                    }
+                    saved.store(true, std::sync::atomic::Ordering::Release);
+                    Ok(snapshot.records.len())
+                }
+            })
+            .unwrap(),
+        );
+        if mode == "field" {
+            let (entered, waiting) = std::sync::mpsc::sync_channel(0);
+            let worker = AudioSnapshotWorker::with_reader(Box::new(move |_| {
+                entered.send(()).unwrap();
+                loop {
+                    std::thread::park();
+                }
+            }))
+            .unwrap();
+            let demand = AudioSnapshotDemand {
+                generation: 1,
+                connection_epoch: 1,
+                intent: 0,
+                request: AudioRequest::Sample,
+            };
+            let until = Instant::now() + Duration::from_secs(2);
+            while !worker.submit(demand) {
+                assert!(Instant::now() < until);
+                std::thread::yield_now();
+            }
+            waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+            runtime.audio_worker = Some(worker);
+        }
+        drop(runtime);
+        assert_eq!(mode, "clean", "blocked destructor unexpectedly returned");
+        assert!(
+            saved.load(std::sync::atomic::Ordering::Acquire),
+            "normal shutdown lost the latest history"
+        );
+    }
 
     #[test]
     fn startup_failure_cleanup_releases_synthetic_wayland_resources() {

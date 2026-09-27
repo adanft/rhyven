@@ -391,6 +391,7 @@ pub(crate) struct ControlCenterFeature {
     /// and a poll interval short enough to feel the same would be a panel that spends its life
     /// asking questions whose answer has not changed.
     audio_events: Option<AudioEvents>,
+    audio_helpers: crate::platform::process::Helpers,
     /// Where the audio descriptor landed in what this cycle asked to watch, so its result is
     /// told apart from the bus's.
     /// How many of this cycle's descriptors belong to the bus. GLib refuses a result count that
@@ -504,6 +505,7 @@ fn reveals_networks(before: Option<Section>, after: Option<Section>) -> bool {
 impl Default for ControlCenterFeature {
     fn default() -> Self {
         let context = GlibContext::new();
+        let audio_helpers = crate::platform::process::Helpers::default();
         // Connected with the context as thread-default, which is what binds everything the
         // connection later delivers to this overlay's poll cycle rather than to nowhere.
         let bus = match context.as_ref() {
@@ -521,7 +523,7 @@ impl Default for ControlCenterFeature {
             field_cursor_map: None,
             field_metrics: None,
             pointer_edit: editor::EditorPointer::default(),
-            audio: audio::query(),
+            audio: audio::query(&audio_helpers),
             outputs: Vec::new(),
             inputs: Vec::new(),
             streams: Vec::new(),
@@ -547,7 +549,10 @@ impl Default for ControlCenterFeature {
             uptime: crate::platform::system_stats::uptime(),
             // On this overlay's own context, so the signals arrive on the same turn as the bus's
             // do and the subscription needs no descriptor of its own.
-            audio_events: context.as_ref().and_then(AudioEvents::start),
+            audio_events: context
+                .as_ref()
+                .and_then(|context| AudioEvents::start(context, &audio_helpers)),
+            audio_helpers,
             bus_sources: 0,
             // Due immediately after the first cycle rather than on open: the values above were
             // just read, and re-reading them before anything could have moved would be a poll
@@ -965,7 +970,10 @@ impl ControlCenterFeature {
         let relevant = match self.audio_events.as_mut().map(AudioEvents::drain) {
             Some(Some(relevant)) => relevant,
             Some(None) => {
-                self.audio_events = self.context.as_ref().and_then(AudioEvents::start);
+                self.audio_events = self
+                    .context
+                    .as_ref()
+                    .and_then(|context| AudioEvents::start(context, &self.audio_helpers));
                 true
             }
             None => return OverlayEffect::None,
@@ -2678,6 +2686,7 @@ mod tests {
             // No subscription and no deadline that will ever come due: a unit test must not
             // spawn a PulseAudio client, and nothing here is measuring real time.
             audio_events: None,
+            audio_helpers: crate::platform::process::Helpers::default(),
             bus_sources: 0,
             next_network: Instant::now() + Duration::from_secs(3_600),
             next_uptime: Instant::now() + Duration::from_secs(3_600),

@@ -10,7 +10,7 @@
 //! session spawns nothing at all. That is the same rule the status bar plan already applies to
 //! compositor state: events trigger, a request resolves.
 
-use super::descriptor;
+use super::process::{Helper, Helpers};
 use crate::platform::glib_context::GlibContext;
 use crate::platform::wireplumber::Session;
 #[cfg(not(test))]
@@ -18,8 +18,7 @@ use std::cell::RefCell;
 use std::ffi::CStr;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::process::CommandExt;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// The longest event line worth keeping. Real lines are far shorter; the cap only exists so a
@@ -27,15 +26,12 @@ use std::time::{Duration, Instant};
 const MAX_LINE_BYTES: usize = 512;
 const MAX_BUFFER_BYTES: usize = 8 * 1024;
 const MAX_QUERY_OUTPUT: usize = 16 * 1024;
+const MAX_LIST_OUTPUT: usize = 1024 * 1024;
 const QUERY_TIMEOUT: Duration = Duration::from_millis(750);
 
 /// The default sink and source, named the way PulseAudio's own client resolves them.
 const DEFAULT_SINK: &str = "@DEFAULT_SINK@";
 const DEFAULT_SOURCE: &str = "@DEFAULT_SOURCE@";
-
-/// Asks the kernel to signal a child when its parent dies, whatever kills the parent.
-const PR_SET_PDEATHSIG: i32 = 1;
-const SIGTERM: i32 = 15;
 
 /// One endpoint's state: how loud it is, whether it is silenced, and whether it exists at all.
 ///
@@ -104,11 +100,6 @@ pub(crate) fn is_relevant(line: &str) -> bool {
     matches!(object, "sink" | "source" | "server")
 }
 
-unsafe extern "C" {
-    fn prctl(option: i32, argument: i32) -> i32;
-    fn getppid() -> i32;
-}
-
 /// A live subscription to what is happening to audio on this machine.
 ///
 /// Two shapes, and the ordinary one costs nothing. The session manager reports changes on a
@@ -124,10 +115,10 @@ pub(crate) enum AudioEvents {
 
 impl AudioEvents {
     /// Subscribes, preferring the session manager and falling back to a child.
-    pub(crate) fn start(context: &GlibContext) -> Option<Self> {
+    pub(crate) fn start(context: &GlibContext, helpers: &Helpers) -> Option<Self> {
         Session::start_on(context)
             .map(Self::Watched)
-            .or_else(|| Subscription::start().map(Self::Subscribed))
+            .or_else(|| Subscription::start(helpers).map(Self::Subscribed))
     }
 
     /// The descriptor this needs in the caller's poll, when it needs one at all.
@@ -161,7 +152,7 @@ impl AudioEvents {
 /// to hear them. On the ordinary machine nothing here runs — the session manager answers first,
 /// and this child is never spawned at all.
 pub(crate) struct Subscription {
-    child: Child,
+    _child: Helper,
     stdout: ChildStdout,
     buffer: Vec<u8>,
     /// Set while discarding an over-long line, so its tail is not mistaken for a new event.
@@ -176,42 +167,19 @@ impl Subscription {
     /// clients, and one left behind holds its slot for as long as it lives. Enough of them and
     /// the server refuses every client on the machine — which is every application's audio, not
     /// only this shell's, and it stays broken until somebody finds the orphans and kills them.
-    fn start() -> Option<Self> {
-        // Read before the fork, so the child can tell "still ours" from "already reparented"
-        // exactly, rather than by guessing at which process adopts an orphan on this machine.
-        let parent = std::process::id();
+    fn start(helpers: &Helpers) -> Option<Self> {
         let mut command = Command::new("pactl");
         command
             .arg("subscribe")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        // SAFETY: this runs in the forked child, between fork and exec, where only
-        // async-signal-safe calls are allowed. Both of these are single syscalls and nothing
-        // else happens here.
-        unsafe {
-            command.pre_exec(move || {
-                if prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                // The parent can already have died in the moment between the fork and the line
-                // above, and the signal just asked for would then never come. Checked rather
-                // than assumed: being sure nothing outlives the shell is the entire point.
-                if getppid() as u32 != parent {
-                    return Err(io::Error::other(
-                        "the shell exited before the child started",
-                    ));
-                }
-                Ok(())
-            });
-        }
-        let mut child = command.spawn().ok()?;
-        let stdout = child.stdout.take()?;
+        let mut child = helpers.spawn(command).ok()?;
         // A read on this pipe while the subscription is quiet must return rather than stall the
         // one event loop this process has.
-        descriptor::set_nonblocking(stdout.as_raw_fd()).then_some(())?;
+        let stdout = child.take_stdout().ok()?;
         Some(Self {
-            child,
+            _child: child,
             stdout,
             buffer: Vec::with_capacity(MAX_LINE_BYTES),
             skipping: false,
@@ -272,35 +240,32 @@ impl Subscription {
     }
 }
 
-impl Drop for Subscription {
-    /// The subscription is a child of this process and must not outlive it. Killing before
-    /// reaping keeps a shutdown from blocking on a process that would otherwise never exit.
-    ///
-    /// This covers the ordinary ways a subscription ends — one dropped to be restarted, and a
-    /// shell that returns from its own main loop. It cannot cover the common one: a shell is
-    /// usually stopped by a signal, and a signalled process runs no destructor at all. That is
-    /// what the kernel-side tie in [`Subscription::start`] is for.
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 /// Sets an endpoint's volume, clamped to what a control can express.
 ///
 /// Absolute rather than relative: a slider knows the value it wants, and a relative step would
 /// drift from what the user is looking at if anything else adjusted the same device meanwhile.
-pub(crate) fn set_volume(target: Endpoint, kind: Direction, percent: u8) -> bool {
+pub(crate) fn set_volume(
+    helpers: &Helpers,
+    target: Endpoint,
+    kind: Direction,
+    percent: u8,
+) -> bool {
+    if helpers.is_cancelled() {
+        return false;
+    }
     let percent = percent.min(100);
-    let written = with_session(|session| session.set_endpoint_level(kind.media_class(), percent))
-        .unwrap_or_else(|| {
-            run_command(
-                kind.set_volume_command(),
-                kind.name(),
-                &format!("{percent}%"),
-            )
-            .is_some()
-        });
+    let written = with_session(|session| {
+        !helpers.is_cancelled() && session.set_endpoint_level(kind.media_class(), percent)
+    })
+    .unwrap_or_else(|| {
+        run_command(
+            helpers,
+            kind.set_volume_command(),
+            kind.name(),
+            &format!("{percent}%"),
+        )
+        .is_some()
+    });
     written && target.available
 }
 
@@ -312,9 +277,16 @@ pub(crate) fn set_volume(target: Endpoint, kind: Direction, percent: u8) -> bool
 /// between the read and the write is overwritten rather than respected. It is the width of one
 /// signal round trip through a module already in memory — tens of microseconds against the tens
 /// of milliseconds a fork and an exec used to cost — and the fallback below still toggles.
-pub(crate) fn toggle_mute(kind: Direction) -> bool {
-    with_session(|session| session.toggle_endpoint_mute(kind.media_class()))
-        .unwrap_or_else(|| run_command(kind.set_mute_command(), kind.name(), "toggle").is_some())
+pub(crate) fn toggle_mute(helpers: &Helpers, kind: Direction) -> bool {
+    if helpers.is_cancelled() {
+        return false;
+    }
+    with_session(|session| {
+        !helpers.is_cancelled() && session.toggle_endpoint_mute(kind.media_class())
+    })
+    .unwrap_or_else(|| {
+        run_command(helpers, kind.set_mute_command(), kind.name(), "toggle").is_some()
+    })
 }
 
 /// Which end of the audio path a control is addressing.
@@ -380,19 +352,16 @@ impl Direction {
 /// Runs one `pactl` command with literal arguments. No shell, and the only caller-supplied part
 /// is a percentage this module formatted itself.
 #[cfg(not(test))]
-fn run_command(command: &str, target: &str, value: &str) -> Option<()> {
+fn run_command(helpers: &Helpers, command: &str, target: &str, value: &str) -> Option<()> {
     let mut process = Command::new("pactl");
     process.arg(command).arg(target);
     // Some commands take only a target; passing an empty argument would be a literal empty name.
     if !value.is_empty() {
         process.arg(value);
     }
-    let status = process
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()?;
+    let status = helpers
+        .status_until(process, Instant::now() + QUERY_TIMEOUT)
+        .ok()??;
     status.success().then_some(())
 }
 
@@ -402,7 +371,7 @@ fn run_command(command: &str, target: &str, value: &str) -> Option<()> {
 /// test that drags a slider from dragging the developer's actual volume with it. The listings
 /// are deliberately not swapped — reading changes nothing, and the live probes depend on them.
 #[cfg(test)]
-fn run_command(command: &str, target: &str, value: &str) -> Option<()> {
+fn run_command(_helpers: &Helpers, command: &str, target: &str, value: &str) -> Option<()> {
     let mut line = format!("pactl {command} {target}");
     if !value.is_empty() {
         line.push(' ');
@@ -674,7 +643,10 @@ fn with_session<T>(_body: impl FnOnce(&Session) -> T) -> Option<T> {
 ///
 /// The rows are still keyed by `object.serial`, which is the number the shim calls a sink input
 /// and therefore the number every write below is still addressed by.
-pub(crate) fn streams() -> Vec<Stream> {
+pub(crate) fn streams(helpers: &Helpers) -> Vec<Stream> {
+    if helpers.is_cancelled() {
+        return Vec::new();
+    }
     with_session(|session| {
         session
             .streams()
@@ -691,29 +663,42 @@ pub(crate) fn streams() -> Vec<Stream> {
             })
             .collect()
     })
-    .unwrap_or_else(|| parse_streams(&run_list("sink-inputs").unwrap_or_default()))
+    .unwrap_or_else(|| parse_streams(&run_list(helpers, "sink-inputs").unwrap_or_default()))
 }
 
 /// Sets one stream's volume, leaving every other application alone.
-pub(crate) fn set_stream_volume(id: u32, percent: u8) -> bool {
-    with_session(|session| session.set_stream_level(id, percent)).unwrap_or_else(|| {
-        run_command(
-            "set-sink-input-volume",
-            &id.to_string(),
-            &format!("{}%", percent.min(100)),
-        )
-        .is_some()
-    })
+pub(crate) fn set_stream_volume(helpers: &Helpers, id: u32, percent: u8) -> bool {
+    if helpers.is_cancelled() {
+        return false;
+    }
+    with_session(|session| !helpers.is_cancelled() && session.set_stream_level(id, percent))
+        .unwrap_or_else(|| {
+            run_command(
+                helpers,
+                "set-sink-input-volume",
+                &id.to_string(),
+                &format!("{}%", percent.min(100)),
+            )
+            .is_some()
+        })
 }
 
 /// Flips one stream's mute, read and written for the same reason [`toggle_mute`] is.
-pub(crate) fn toggle_stream_mute(id: u32) -> bool {
-    with_session(|session| session.toggle_stream_mute(id))
-        .unwrap_or_else(|| run_command("set-sink-input-mute", &id.to_string(), "toggle").is_some())
+pub(crate) fn toggle_stream_mute(helpers: &Helpers, id: u32) -> bool {
+    if helpers.is_cancelled() {
+        return false;
+    }
+    with_session(|session| !helpers.is_cancelled() && session.toggle_stream_mute(id))
+        .unwrap_or_else(|| {
+            run_command(helpers, "set-sink-input-mute", &id.to_string(), "toggle").is_some()
+        })
 }
 
 /// Lists the devices in one direction, marking the current default.
-pub(crate) fn devices(kind: Direction) -> Vec<Device> {
+pub(crate) fn devices(helpers: &Helpers, kind: Direction) -> Vec<Device> {
+    if helpers.is_cancelled() {
+        return Vec::new();
+    }
     let read = with_session(|session| {
         session
             .devices(kind.media_class())
@@ -726,9 +711,9 @@ pub(crate) fn devices(kind: Direction) -> Vec<Device> {
             .collect::<Vec<_>>()
     });
     let read = read.unwrap_or_else(|| {
-        let default = run(kind.default_query(), "").unwrap_or_default();
+        let default = run(helpers, kind.default_query(), "").unwrap_or_default();
         parse_devices(
-            &run_list(kind.list_command()).unwrap_or_default(),
+            &run_list(helpers, kind.list_command()).unwrap_or_default(),
             default.trim(),
         )
     });
@@ -759,20 +744,23 @@ fn sort_devices(devices: &mut [Device]) {
 }
 
 /// Makes a device the default for its direction.
-pub(crate) fn set_default_device(kind: Direction, name: &str) -> bool {
-    with_session(|session| session.set_default_device(kind.media_class(), name))
-        .unwrap_or_else(|| run_command(kind.set_default_command(), name, "").is_some())
+pub(crate) fn set_default_device(helpers: &Helpers, kind: Direction, name: &str) -> bool {
+    if helpers.is_cancelled() {
+        return false;
+    }
+    with_session(|session| {
+        !helpers.is_cancelled() && session.set_default_device(kind.media_class(), name)
+    })
+    .unwrap_or_else(|| run_command(helpers, kind.set_default_command(), name, "").is_some())
 }
 
 /// Runs a `pactl list` with no target argument.
-fn run_list(command: &str) -> Option<String> {
-    let output = Command::new("pactl")
-        .arg("list")
-        .arg(command)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+fn run_list(helpers: &Helpers, command: &str) -> Option<String> {
+    let mut process = Command::new("pactl");
+    process.args(["list", command]);
+    let output = helpers
+        .output_until(process, Instant::now() + QUERY_TIMEOUT, MAX_LIST_OUTPUT)
+        .ok()??;
     output
         .status
         .success()
@@ -781,7 +769,10 @@ fn run_list(command: &str) -> Option<String> {
 }
 
 /// Reads both endpoints. Runs only in response to an event, never on a timer.
-pub(crate) fn query() -> AudioState {
+pub(crate) fn query(helpers: &Helpers) -> AudioState {
+    if helpers.is_cancelled() {
+        return AudioState::default();
+    }
     if let Some(state) = with_session(|session| AudioState {
         sink: endpoint_of(session, Direction::Output),
         source: endpoint_of(session, Direction::Input),
@@ -790,8 +781,13 @@ pub(crate) fn query() -> AudioState {
     }
     let deadline = Instant::now() + QUERY_TIMEOUT;
     AudioState {
-        sink: query_endpoint(("get-sink-volume", "get-sink-mute", DEFAULT_SINK), deadline),
+        sink: query_endpoint(
+            helpers,
+            ("get-sink-volume", "get-sink-mute", DEFAULT_SINK),
+            deadline,
+        ),
         source: query_endpoint(
+            helpers,
             ("get-source-volume", "get-source-mute", DEFAULT_SOURCE),
             deadline,
         ),
@@ -817,9 +813,9 @@ fn endpoint_of(session: &Session, kind: Direction) -> Endpoint {
 ///
 /// A query that fails leaves the endpoint unavailable rather than reporting a plausible zero: no
 /// answer and "silent" are different facts, and only one of them is worth showing as a reading.
-fn query_endpoint(commands: (&str, &str, &str), deadline: Instant) -> Endpoint {
+fn query_endpoint(helpers: &Helpers, commands: (&str, &str, &str), deadline: Instant) -> Endpoint {
     let (volume_command, mute_command, target) = commands;
-    let Some(volume) = run_until(volume_command, target, deadline)
+    let Some(volume) = run_until(helpers, volume_command, target, deadline)
         .as_deref()
         .and_then(parse_volume)
     else {
@@ -827,7 +823,7 @@ fn query_endpoint(commands: (&str, &str, &str), deadline: Instant) -> Endpoint {
     };
     Endpoint {
         volume,
-        muted: run_until(mute_command, target, deadline)
+        muted: run_until(helpers, mute_command, target, deadline)
             .as_deref()
             .and_then(parse_mute)
             .unwrap_or(false),
@@ -835,10 +831,17 @@ fn query_endpoint(commands: (&str, &str, &str), deadline: Instant) -> Endpoint {
     }
 }
 
-fn run_until(subcommand: &str, target: &str, deadline: Instant) -> Option<String> {
+fn run_until(
+    helpers: &Helpers,
+    subcommand: &str,
+    target: &str,
+    deadline: Instant,
+) -> Option<String> {
     let mut command = Command::new("pactl");
     command.args([subcommand, target]);
-    let output = super::process::output_until(command, deadline, MAX_QUERY_OUTPUT).ok()??;
+    let output = helpers
+        .output_until(command, deadline, MAX_QUERY_OUTPUT)
+        .ok()??;
     output
         .status
         .success()
@@ -847,17 +850,15 @@ fn run_until(subcommand: &str, target: &str, deadline: Instant) -> Option<String
 }
 
 /// Runs one `pactl` query with literal arguments. No shell, and nothing here is caller-supplied.
-fn run(command: &str, target: &str) -> Option<String> {
+fn run(helpers: &Helpers, command: &str, target: &str) -> Option<String> {
     let mut process = Command::new("pactl");
     process.arg(command);
     if !target.is_empty() {
         process.arg(target);
     }
-    let output = process
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let output = helpers
+        .output_until(process, Instant::now() + QUERY_TIMEOUT, MAX_QUERY_OUTPUT)
+        .ok()??;
     if !output.status.success() {
         return None;
     }
@@ -867,6 +868,28 @@ fn run(command: &str, target: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_owner_starts_no_further_reads_or_writes() {
+        super::super::machine_writes::taken();
+        let helpers = Helpers::new(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )));
+        let endpoint = Endpoint {
+            available: true,
+            volume: 50,
+            muted: false,
+        };
+        assert!(!set_volume(&helpers, endpoint, Direction::Output, 75));
+        assert!(!toggle_mute(&helpers, Direction::Input));
+        assert!(!set_stream_volume(&helpers, 1, 75));
+        assert!(!toggle_stream_mute(&helpers, 1));
+        assert!(!set_default_device(&helpers, Direction::Output, "fixture"));
+        assert_eq!(query(&helpers), AudioState::default());
+        assert!(devices(&helpers, Direction::Output).is_empty());
+        assert!(streams(&helpers).is_empty());
+        assert!(super::super::machine_writes::taken().is_empty());
+    }
 
     #[test]
     fn devices_sort_active_then_description_then_name() {
@@ -1151,7 +1174,7 @@ mod live_probe {
     #[test]
     fn listing_the_live_devices_does_not_crash() {
         for kind in [Direction::Output, Direction::Input] {
-            for device in devices(kind) {
+            for device in devices(&Helpers::default(), kind) {
                 println!(
                     "{kind:?}: {} default={}",
                     device.description, device.is_default
@@ -1171,7 +1194,7 @@ mod stream_probe {
     /// matches the shape PulseAudio actually emits, which a fixture cannot keep honest.
     #[test]
     fn listing_the_live_streams_does_not_crash() {
-        for stream in streams() {
+        for stream in streams(&Helpers::default()) {
             println!(
                 "stream #{} {} at {}% muted={}",
                 stream.id, stream.name, stream.volume, stream.muted

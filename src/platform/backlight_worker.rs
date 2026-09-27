@@ -1,4 +1,5 @@
 use super::backlight::{self, Brightness};
+use super::process::Helpers;
 use super::wake::WakeChannel;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +22,7 @@ pub(crate) struct BacklightSnapshotResult {
     pub(crate) demand: BacklightSnapshotDemand,
     pub(crate) brightness: Option<Brightness>,
 }
-type Executor = Box<dyn Fn(BacklightSnapshotDemand) -> Option<Brightness> + Send>;
+type Executor = Box<dyn Fn(BacklightSnapshotDemand, &Helpers) -> Option<Brightness> + Send>;
 pub(crate) struct BacklightSnapshotWorker {
     demand: Arc<Mutex<Option<BacklightSnapshotDemand>>>,
     result: Arc<Mutex<Option<BacklightSnapshotResult>>>,
@@ -51,16 +52,18 @@ pub(crate) enum Admission {
 
 impl BacklightSnapshotWorker {
     pub(crate) fn new() -> Result<Self, String> {
-        Self::with_executor(Box::new(|demand| {
+        Self::with_executor(Box::new(|demand, helpers| {
             if let BacklightRequest::Target(target) = demand.request {
-                backlight::set(target);
+                backlight::set(helpers, target);
             }
             backlight::read()
         }))
     }
     #[cfg(test)]
-    pub(crate) fn with_test_executor(executor: Executor) -> Result<Self, String> {
-        Self::with_executor(executor)
+    pub(crate) fn with_test_executor(
+        executor: Box<dyn Fn(BacklightSnapshotDemand) -> Option<Brightness> + Send>,
+    ) -> Result<Self, String> {
+        Self::with_executor(Box::new(move |demand, _| executor(demand)))
     }
     fn with_executor(executor: Executor) -> Result<Self, String> {
         let wake =
@@ -151,6 +154,7 @@ fn run(
     stopped: Arc<AtomicBool>,
     executor: Executor,
 ) {
+    let helpers = Helpers::new(Arc::clone(&stopped));
     loop {
         let next = demand.lock().ok().and_then(|mut latest| latest.take());
         let Some(next) = next else {
@@ -163,7 +167,7 @@ fn run(
         if stopped.load(Ordering::Acquire) {
             return;
         }
-        let brightness = executor(next);
+        let brightness = executor(next, &helpers);
         if stopped.load(Ordering::Acquire) {
             return;
         }
@@ -204,7 +208,7 @@ mod tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        let worker = BacklightSnapshotWorker::with_executor(Box::new(move |demand| {
+        let worker = BacklightSnapshotWorker::with_executor(Box::new(move |demand, _| {
             entered_tx.send(demand).expect("test receiver");
             release_rx.recv().expect("release work");
             done_tx.send(demand).expect("test receiver");

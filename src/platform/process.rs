@@ -3,17 +3,22 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::{self, Read};
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 use super::log::{self, Level};
+
+mod helpers;
+pub(crate) use helpers::{Helper, Helpers};
 
 const TERMINAL_CANDIDATES: [&str; 11] = [
     "x-terminal-emulator",
@@ -311,143 +316,22 @@ fn ready_pipe() -> Result<(OwnedFd, OwnedFd), String> {
     Ok((read, write))
 }
 
-/// Captures bounded stdout until the child exits or its absolute deadline passes.
+// Convenience only for isolated fixtures; production owners retain Helpers across requests.
+#[cfg(test)]
 pub(crate) fn output_until(
     command: Command,
     deadline: Instant,
     max_stdout: usize,
-) -> io::Result<Option<Output>> {
-    output_until_with_reader(command, deadline, max_stdout, move |stdout| {
-        let mut bytes = Vec::new();
-        stdout
-            .take(max_stdout.saturating_add(1) as u64)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes)
-    })
+) -> io::Result<Option<std::process::Output>> {
+    Helpers::default().output_until(command, deadline, max_stdout)
 }
 
-/// Waits for a silent child until its absolute deadline, killing and reaping its process group.
+#[cfg(test)]
 pub(crate) fn status_until(
-    mut command: Command,
+    command: Command,
     deadline: Instant,
 ) -> io::Result<Option<std::process::ExitStatus>> {
-    if Instant::now() >= deadline {
-        return Ok(None);
-    }
-    command
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = command.spawn()?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(Some(status)),
-            Ok(None) => {}
-            Err(error) => {
-                terminate_group_and_wait(&mut child);
-                return Err(error);
-            }
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            terminate_group_and_wait(&mut child);
-            return Ok(None);
-        }
-        thread::sleep(deadline.saturating_duration_since(now).min(CHILD_WAIT_STEP));
-    }
-}
-
-fn output_until_with_reader(
-    mut command: Command,
-    deadline: Instant,
-    max_stdout: usize,
-    read_stdout: impl FnOnce(std::process::ChildStdout) -> io::Result<Vec<u8>> + Send + 'static,
-) -> io::Result<Option<Output>> {
-    if Instant::now() >= deadline {
-        return Ok(None);
-    }
-    command
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = command.spawn()?;
-    let Some(stdout) = child.stdout.take() else {
-        terminate_group_and_wait(&mut child);
-        return Err(io::Error::other("child stdout was not captured"));
-    };
-    let reader = match thread::Builder::new()
-        .name("rhyven-process-output".into())
-        .spawn(move || read_stdout(stdout))
-    {
-        Ok(reader) => reader,
-        Err(error) => {
-            terminate_group_and_wait(&mut child);
-            return Err(error);
-        }
-    };
-    let stdout = loop {
-        if reader.is_finished() {
-            break match reader.join() {
-                Ok(stdout) => stdout,
-                Err(_) => Err(io::Error::other("child output reader panicked")),
-            };
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            terminate_group_and_wait(&mut child);
-            let stdout = reader
-                .join()
-                .map_err(|_| io::Error::other("child output reader panicked"))?;
-            stdout?;
-            return Ok(None);
-        }
-        thread::sleep(deadline.saturating_duration_since(now).min(CHILD_WAIT_STEP));
-    };
-    let stdout = match stdout {
-        Ok(stdout) => stdout,
-        Err(error) => {
-            terminate_group_and_wait(&mut child);
-            return Err(error);
-        }
-    };
-    if stdout.len() > max_stdout {
-        terminate_group_and_wait(&mut child);
-        return Err(io::Error::other("child stdout exceeded its limit"));
-    }
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(error) => {
-                terminate_group_and_wait(&mut child);
-                return Err(error);
-            }
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            terminate_group_and_wait(&mut child);
-            return Ok(None);
-        }
-        thread::sleep(deadline.saturating_duration_since(now).min(CHILD_WAIT_STEP));
-    };
-    Ok(Some(Output {
-        status,
-        stdout,
-        stderr: Vec::new(),
-    }))
-}
-
-fn terminate_group_and_wait(child: &mut Child) {
-    if let Ok(process_id) = i32::try_from(child.id())
-        && process_id > 0
-    {
-        // SAFETY: the child was placed in a process group whose id is its pid. A negative id
-        // targets exactly that group; the child is still owned and unreaped here, preventing reuse.
-        let _ = unsafe { kill(-process_id, SIGKILL) };
-    }
-    let _ = child.wait();
+    Helpers::default().status_until(command, deadline)
 }
 
 /// Clears out the launched children that have since exited, reporting any that failed.
@@ -684,12 +568,11 @@ mod tests {
     }
 
     use super::{
-        SIGKILL, command_from_argv, handoff_to_reaper, kill, launched, output_until,
-        output_until_with_reader, reap, resolve_terminal_with, spawn, status_until,
-        terminal_arguments,
+        Helpers, SIGKILL, command_from_argv, handoff_to_reaper, kill, launched, output_until, reap,
+        resolve_terminal_with, spawn, status_until, terminal_arguments,
     };
     use std::ffi::{OsStr, OsString};
-    use std::io::BufRead;
+    use std::io::Read;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -831,14 +714,20 @@ mod tests {
         command.args(["-c", "sleep 60 & printf '%s %s\n' \"$$\" \"$!\"; sleep 60"]);
         let started = Instant::now();
 
-        let result = output_until_with_reader(
+        let mut line = Vec::new();
+        let result = Helpers::default().capture_with_reader(
             command,
             started + Duration::from_secs(2),
             64,
-            move |stdout| {
-                let mut line = String::new();
-                std::io::BufReader::new(stdout).read_line(&mut line)?;
-                let mut fields = line.split_whitespace();
+            false,
+            move |stdout, chunk| {
+                let count = stdout.read(chunk)?;
+                line.extend_from_slice(&chunk[..count]);
+                if !line.contains(&b'\n') {
+                    return Ok(count);
+                }
+                let text = std::str::from_utf8(&line).unwrap();
+                let mut fields = text.split_whitespace();
                 let group_id = fields
                     .next()
                     .expect("group id")

@@ -846,7 +846,7 @@ impl ResidentRuntime {
         }
         // On the loop's own context, so the signals arrive on the same turn as everything else
         // GLib carries for it and the subscription needs no descriptor of its own.
-        self.audio_events = AudioEvents::start(&self.glib);
+        self.audio_events = AudioEvents::start(&self.glib, &self.audio_helpers);
         if let Some(health) = audio_news(
             audio_health(self.audio_events.as_ref()),
             self.audio_reported_health,

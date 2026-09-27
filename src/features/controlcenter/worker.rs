@@ -1,5 +1,6 @@
 use super::model::{ControlIntent, Section};
 use super::runtime::ControlCenterSnapshot;
+use crate::platform::process::Helpers;
 use crate::platform::system_bus::SystemBus;
 use crate::platform::wake::WakeChannel;
 use crate::platform::wifi::JoinOutcome;
@@ -168,7 +169,10 @@ impl RefreshWorker {
     pub(crate) fn new() -> Option<Self> {
         #[cfg(test)]
         {
-            Self::new_inner(None, Arc::new(read_snapshot))
+            Self::new_inner(
+                None,
+                Arc::new(|scope| read_snapshot(scope, &Helpers::default())),
+            )
         }
         #[cfg(not(test))]
         Self::new_inner(None, ())
@@ -208,6 +212,7 @@ impl RefreshWorker {
         let thread = thread::Builder::new()
             .name("control-center-refresh".into())
             .spawn(move || {
+                let helpers = Helpers::new(Arc::clone(&worker_stop));
                 let (lock, signal) = &*worker_state;
                 let mut generation: u64 = 0;
                 // Outlives every batch and nothing else: what the toggle turned off has to still
@@ -233,7 +238,7 @@ impl RefreshWorker {
                         actions,
                         scope,
                         &mut wired,
-                        worker_stop.as_ref(),
+                        &helpers,
                         #[cfg(test)]
                         worker_observer.as_deref(),
                         #[cfg(test)]
@@ -241,7 +246,7 @@ impl RefreshWorker {
                         #[cfg(not(test))]
                         None,
                         #[cfg(not(test))]
-                        read_snapshot,
+                        |scope| read_snapshot(scope, &helpers),
                     );
                     // Handed over before the reading below, not with it. This is the answer
                     // somebody is holding a modal open for, and the reading is housekeeping —
@@ -269,7 +274,7 @@ impl RefreshWorker {
                         }
                         #[cfg(not(test))]
                         {
-                            read_snapshot(scope)
+                            read_snapshot(scope, &helpers)
                         }
                     }) else {
                         break;
@@ -448,31 +453,31 @@ fn apply_actions(
     actions: Vec<WorkerAction>,
     scope: SnapshotScope,
     wired: &mut WiredMemory,
-    stop: &AtomicBool,
+    helpers: &Helpers,
     #[cfg(test)] observer: Option<&(dyn Fn() + Send + Sync)>,
     #[cfg(test)] reader: &(dyn Fn(SnapshotScope) -> ControlCenterSnapshot + Send + Sync),
     #[cfg(not(test))] _observer: Option<&()>,
-    #[cfg(not(test))] reader: fn(SnapshotScope) -> ControlCenterSnapshot,
+    #[cfg(not(test))] reader: impl Fn(SnapshotScope) -> ControlCenterSnapshot,
 ) -> Option<JoinReport> {
-    if stop.load(Ordering::Acquire) {
+    if helpers.is_cancelled() {
         return None;
     }
     #[cfg(test)]
     let bus = None;
     #[cfg(not(test))]
     let bus = SystemBus::connect();
-    if stop.load(Ordering::Acquire) {
+    if helpers.is_cancelled() {
         return None;
     }
     let before = reader(scope);
     let mut reported = None;
     for intent in actions {
-        if stop.load(Ordering::Acquire) {
+        if helpers.is_cancelled() {
             break;
         }
         // The last join in a batch wins: two of them is somebody who answered twice, and the
         // second is the one they are waiting on.
-        if let Some(report) = apply_action(&intent, bus.as_ref(), &before, wired) {
+        if let Some(report) = apply_action(&intent, bus.as_ref(), &before, wired, helpers) {
             reported = Some(report);
         }
         #[cfg(test)]
@@ -492,6 +497,7 @@ fn apply_action(
     bus: Option<&SystemBus>,
     snapshot: &ControlCenterSnapshot,
     wired: &mut WiredMemory,
+    helpers: &Helpers,
 ) -> Option<JoinReport> {
     match action {
         WorkerAction::Intent(intent)
@@ -500,10 +506,10 @@ fn apply_action(
             if let ControlIntent::JoinNetwork { ssid } = intent {
                 return Some(JoinReport {
                     ssid: ssid.clone(),
-                    outcome: wifi::join(ssid),
+                    outcome: wifi::join(helpers, ssid),
                 });
             }
-            apply_intent(intent, bus, snapshot, wired);
+            apply_intent(intent, bus, snapshot, wired, helpers);
             None
         }
         // Both secret-carrying joins go over the system bus rather than through a command line,
@@ -528,6 +534,7 @@ fn apply_intent(
     bus: Option<&SystemBus>,
     snapshot: &ControlCenterSnapshot,
     wired: &mut WiredMemory,
+    helpers: &Helpers,
 ) {
     match intent {
         ControlIntent::SetVolume { direction, percent } => {
@@ -539,22 +546,22 @@ fn apply_intent(
                 audio::Direction::Output => snapshot.audio.sink,
                 audio::Direction::Input => snapshot.audio.source,
             };
-            audio::set_volume(endpoint, *direction, *percent);
+            audio::set_volume(helpers, endpoint, *direction, *percent);
         }
         ControlIntent::SetStreamVolume { id, percent } => {
-            audio::set_stream_volume(*id, *percent);
+            audio::set_stream_volume(helpers, *id, *percent);
         }
         ControlIntent::SetBrightness { percent } => {
-            backlight::set((*percent).max(1));
+            backlight::set(helpers, (*percent).max(1));
         }
         ControlIntent::ToggleMute { direction } => {
-            audio::toggle_mute(*direction);
+            audio::toggle_mute(helpers, *direction);
         }
         ControlIntent::ToggleStreamMute { id } => {
-            audio::toggle_stream_mute(*id);
+            audio::toggle_stream_mute(helpers, *id);
         }
         ControlIntent::SetDefaultDevice { direction, name } => {
-            audio::set_default_device(*direction, name);
+            audio::set_default_device(helpers, *direction, name);
         }
         ControlIntent::SetWireless(value) => {
             if let Some(bus) = bus {
@@ -630,10 +637,10 @@ fn apply_intent(
         // question stays open waiting for, so the caller keeps what it said.
         ControlIntent::JoinNetwork { .. } => {}
         ControlIntent::DisconnectNetwork { ssid } => {
-            wifi::disconnect(ssid);
+            wifi::disconnect(helpers, ssid);
         }
         ControlIntent::ForgetNetwork { ssid } => {
-            wifi::forget(ssid);
+            wifi::forget(helpers, ssid);
         }
         ControlIntent::RescanWifi => {
             if let Some(bus) = bus {
@@ -720,14 +727,14 @@ fn set_wired(bus: &SystemBus, wired: &mut WiredMemory, path: String, up: bool) {
 /// brightness readings, the service states each toggle shows, the adapter a row names. Only the
 /// lists a section hides are conditional, because only they are what a closed section stops
 /// drawing.
-fn read_snapshot(scope: SnapshotScope) -> ControlCenterSnapshot {
+fn read_snapshot(scope: SnapshotScope, helpers: &Helpers) -> ControlCenterSnapshot {
     let open = scope.open;
     let bus = SystemBus::connect();
     let (services, networks, wifi_last_scan, adapters, bluetooth_adapter, wired_profiles) =
         match bus.as_ref() {
             Some(bus) => (
                 system_services::read(bus),
-                (open == Some(Section::Wifi)).then(|| wifi::networks(bus)),
+                (open == Some(Section::Wifi)).then(|| wifi::networks(bus, helpers)),
                 (open == Some(Section::Wifi))
                     .then(|| wifi::last_scan(bus))
                     .flatten(),
@@ -739,11 +746,13 @@ fn read_snapshot(scope: SnapshotScope) -> ControlCenterSnapshot {
         };
     ControlCenterSnapshot {
         bus_available: bus.is_some(),
-        audio: audio::query(),
-        outputs: (open == Some(Section::Output)).then(|| audio::devices(audio::Direction::Output)),
-        inputs: (open == Some(Section::Input)).then(|| audio::devices(audio::Direction::Input)),
+        audio: audio::query(helpers),
+        outputs: (open == Some(Section::Output))
+            .then(|| audio::devices(helpers, audio::Direction::Output)),
+        inputs: (open == Some(Section::Input))
+            .then(|| audio::devices(helpers, audio::Direction::Input)),
         // The output card hides the applications as well as the devices sound could go to.
-        streams: (open == Some(Section::Output)).then(audio::streams),
+        streams: (open == Some(Section::Output)).then(|| audio::streams(helpers)),
         networks,
         wifi_last_scan,
         adapters,
@@ -789,11 +798,11 @@ mod tests {
     #[test]
     fn a_join_is_answered_without_waiting_for_the_reading_that_follows_it() {
         let mut wired = WiredMemory::default();
-        let stop = std::sync::atomic::AtomicBool::new(false);
+        let helpers = Helpers::default();
         let taken = std::sync::atomic::AtomicUsize::new(0);
         let reader = |scope: SnapshotScope| {
             taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            read_snapshot(scope)
+            read_snapshot(scope, &Helpers::default())
         };
 
         let reported = apply_actions(
@@ -803,7 +812,7 @@ mod tests {
             }],
             SnapshotScope::default(),
             &mut wired,
-            &stop,
+            &helpers,
             None,
             &reader,
         );
@@ -996,7 +1005,7 @@ mod tests {
             ],
             SnapshotScope::default(),
             &mut wired,
-            &stop,
+            &Helpers::new(Arc::clone(&stop)),
             Some(&observer),
             &reader,
         );

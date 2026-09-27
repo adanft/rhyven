@@ -489,9 +489,15 @@ pub(crate) struct NotificationStoreWorker {
     parker: thread::Thread,
     thread: Option<JoinHandle<()>>,
     disabled: bool,
-    detached: bool,
 }
 impl NotificationStoreWorker {
+    #[cfg(test)]
+    pub(crate) fn with_test_saver(
+        saver: impl Fn(&Snapshot) -> Result<usize, String> + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        Self::new_with_saver(saver)
+    }
+
     pub(crate) fn new(store: StoreRoot) -> Result<Self, String> {
         Self::new_with_saver(move |snapshot| store.save(snapshot))
     }
@@ -525,7 +531,6 @@ impl NotificationStoreWorker {
             parker,
             thread: Some(thread),
             disabled: false,
-            detached: false,
         })
     }
     pub(crate) fn fd(&self) -> RawFd {
@@ -582,21 +587,21 @@ impl NotificationStoreWorker {
         let _ = self.shutdown_with_latest(None);
     }
 
-    /// Stops admission and wakes the worker without joining from the resident dispatch path.
-    /// The thread owns clones of everything it still needs and exits after any in-flight save.
-    pub(crate) fn cancel_and_detach(&mut self) {
+    /// Stops admission without joining. The resident retains this owner until completion or
+    /// final process teardown; a blocked save must not allow unlimited replacement writers.
+    pub(crate) fn cancel_without_join(&mut self) {
         self.disabled = true;
         self.stop.store(true, Ordering::Release);
         self.parker.unpark();
-        self.thread.take();
-        self.detached = true;
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 }
 impl Drop for NotificationStoreWorker {
     fn drop(&mut self) {
-        if !self.detached {
-            self.shutdown();
-        }
+        self.shutdown();
     }
 }
 fn run_store_worker(
@@ -1335,11 +1340,13 @@ mod tests {
             NotificationStoreWorker::new_with_saver(|snapshot| Ok(snapshot.records.len()))
                 .expect("test worker starts");
 
-        worker.cancel_and_detach();
+        worker.cancel_without_join();
 
         assert!(worker.disabled);
-        assert!(worker.detached);
-        assert!(worker.thread.is_none());
+        assert!(
+            worker.thread.is_some(),
+            "the caller retains custody until completion"
+        );
         assert!(worker.stop.load(Ordering::Acquire));
         assert_eq!(
             worker.submit(1, Snapshot::default()),

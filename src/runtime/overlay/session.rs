@@ -364,6 +364,8 @@ pub(crate) struct OverlaySession<F> {
     data_device_listener: DataDeviceListener,
     data_offer_listener: DataOfferListener,
     data_source_listener: DataSourceListener,
+    // Last, so the feature's workers cannot outlive shutdown containment.
+    exit_deadline: Option<crate::platform::shutdown::ExitDeadline>,
 }
 
 impl<F: OverlayFeature> OverlaySession<F> {
@@ -499,10 +501,12 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 send: data_source_send::<F>,
                 cancelled: data_source_cancelled::<F>,
             },
+            exit_deadline: None,
         }
     }
 
     pub(crate) fn run(mut self) -> Result<(), String> {
+        self.exit_deadline = Some(crate::platform::shutdown::ExitDeadline::new_or_exit());
         // SAFETY: `self` remains stack-pinned for the entire event loop and callbacks execute on it.
         unsafe {
             self.display = wl_display_connect(ptr::null());
@@ -1861,6 +1865,9 @@ fn icon_dimension(value: f32) -> u32 {
 
 impl<F> Drop for OverlaySession<F> {
     fn drop(&mut self) {
+        if let Some(deadline) = &self.exit_deadline {
+            deadline.arm_teardown();
+        }
         self.shutdown_icon_worker();
         // SAFETY: all proxies are owned by this client; local destruction sends no requests.
         unsafe {
@@ -2742,6 +2749,57 @@ unsafe extern "C" fn data_source_cancelled<F: OverlayFeature>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn final_deadline_outlives_the_overlay_feature_destructor() {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "runtime::overlay::session::tests::blocked_feature_teardown_fixture",
+                "--nocapture",
+            ])
+            .env("RHYVEN_OVERLAY_SHUTDOWN_FIXTURE", "1");
+        let status = crate::platform::process::status_until(
+            command,
+            std::time::Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap()
+        .expect("overlay teardown did not exit");
+        assert_eq!(status.code(), Some(70));
+    }
+
+    #[test]
+    fn blocked_feature_teardown_fixture() {
+        if std::env::var_os("RHYVEN_OVERLAY_SHUTDOWN_FIXTURE").is_none() {
+            return;
+        }
+        struct BlockedFeature;
+        impl OverlayFeature for BlockedFeature {
+            fn panel_bounds(&self, width: i32, height: i32) -> Rect {
+                Rect::new(0.0, 0.0, width as f32, height as f32)
+            }
+            fn resized(&mut self, _: i32, _: i32) {}
+            fn handle_input(&mut self, _: SessionInputEvent) -> OverlayEffect {
+                OverlayEffect::None
+            }
+            fn scene(&self, _: i32, _: i32, _: bool) -> OverlayScene {
+                OverlayScene::default()
+            }
+        }
+        impl Drop for BlockedFeature {
+            fn drop(&mut self) {
+                loop {
+                    std::thread::park();
+                }
+            }
+        }
+        // No compositor connection or service is opened by this fixture.
+        let mut session = OverlaySession::with_optional_control(BlockedFeature, None);
+        session.exit_deadline = Some(crate::platform::shutdown::ExitDeadline::new().unwrap());
+        drop(session);
+        panic!("blocked feature unexpectedly finished");
+    }
+
     use super::super::registry::Bound;
     use super::{
         ClipboardOffer, ClipboardSerialTransition, ClipboardSource, OverlayEffect, OverlayFeature,

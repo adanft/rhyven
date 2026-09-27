@@ -445,6 +445,65 @@ Twelve files hold a `WakeChannel`: the seven `platform/*_worker.rs`, plus
 `notification_store.rs`, `wallpaper.rs`, `features/controlcenter/worker.rs` and
 `features/traymenu/worker.rs`.
 
+### Bounded helpers and final shutdown (MOTOR-01)
+
+The resident and overlay sessions attempt normal cleanup, including the latest
+notification history, but give final teardown **three seconds total**. After
+that, `platform::shutdown::ExitDeadline` calls `_exit(70)` in this process only.
+The last unpersisted history may be lost. It never signals Hyprland, the session
+lock or applications launched by the user. This is process containment, **not**
+safe cancellation of a thread inside a filesystem call or native decoder.
+
+The runtime keeps a deadline owner as its **last field**: it remains armed after
+the runtime's `Drop` body, through worker and native field destructors. The
+resident entry point retains a copy through signal-source cleanup too. Arming is
+idempotent and cannot renew the budget. Its single dormant monitor blocks on a
+channel during normal operation; it does not poll or alter live reading cadence.
+Overlay startup fails closed if that monitor cannot be created after the feature
+has already acquired workers. PAM and polkit retain their separate policies.
+
+`platform::process::Helpers` handles `pactl`, `nmcli` and `brightnessctl`:
+
+| Owner | Lifetime and failure policy |
+|---|---|
+| Audio/backlight worker | One pool per worker, shared cancellation with its mailbox; no replacement worker on helper timeout |
+| Control-center worker | One pool across snapshots and action batches; cancellation stops helper admission/capture |
+| Resident/control-center audio subscription | Pool survives subscription reconnects; dropping a subscription never waits |
+| Notification store | One active **or** retired writer; service loss cancels admission but retains the handle, not a detached writer per recovery |
+| Icon, wallpaper, tray, services and other runtime workers | Existing cooperative stop/join, contained by the runtime's final process deadline if native work does not return |
+
+Each helper pool admits at most four live/retired children. Output capture uses
+nonblocking pipes, no reader thread, one absolute execution deadline and a byte
+cap. Queries retain their existing limits; verbose audio lists allow 1 MiB and
+750 ms, audio writes 750 ms, and open/saved-network joins 15 seconds. Cleanup adds
+at most 25 ms of polling: a child still pending after SIGKILL occupies a custody
+slot and is checked again before the next admission. No detached reaper or new
+worker is created to escape that limit. Admission resumes when reaping succeeds.
+
+The group leader is not reaped before capture reaches EOF, so an inherited pipe
+cannot make cleanup signal a recycled PGID. A writer that escapes the group can
+still hold its pipe, but cannot hold up a reader thread: the pipe closes at the
+deadline. Direct helper children also receive a parent-death signal. This is not
+a cgroup sandbox and does not guarantee termination of escaped descendants.
+
+A blocked retired history writer prevents a replacement writer. Notification
+service recovery still works in memory; persistence can resume at a subsequent
+service recovery after that writer finishes, or on resident restart. Ordinary
+shutdown still joins and saves the latest snapshot. No thread is forcibly killed
+or replaced while it may still be using native objects or the history file.
+
+Limits are userspace waiting budgets, not real-time kernel guarantees:
+`Command::spawn`/exec and filesystem syscalls can themselves stall. The final
+process deadline contains teardown, not arbitrary startup or live dispatch work
+(MOTOR-02 remains separate). The screenshot capture subprocess has its own
+helper implementation and is not migrated by this change; the power menu's
+one-shot action and independently launched applications also retain their owners.
+
+Regression coverage uses controlled time, harmless child fixtures, and isolated
+test processes with blocked saves/destructors; it does not stop the desktop or
+prove the Hyprland/GPU freeze fixed. Rollback is this work unit as a whole: helper
+ownership and its call-site plumbing must be reverted together.
+
 ### Generation tags, concretely
 
 The request struct carries a `u64` the **main thread** owns and increments. The

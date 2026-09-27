@@ -13,13 +13,11 @@
 #[cfg(test)]
 use super::gvariant::Variant;
 use super::system_bus::{Call, Property, SystemBus};
-use crate::platform::process;
+use crate::platform::process::Helpers;
 #[cfg(not(test))]
 use std::ffi::CString;
 use std::ffi::{CStr, c_char, c_void};
 use std::process::Command;
-#[cfg(not(test))]
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 unsafe extern "C" {
@@ -87,12 +85,12 @@ pub(crate) struct Network {
 /// bands. They share an SSID and joining any of them joins the same network, so the strongest is
 /// kept and the rest dropped: a list that showed the same name four times would be asking the
 /// user to choose between things that are not choices.
-pub(crate) fn networks(bus: &SystemBus) -> Vec<Network> {
+pub(crate) fn networks(bus: &SystemBus, helpers: &Helpers) -> Vec<Network> {
     let Some(device) = wireless_device(bus) else {
         return Vec::new();
     };
     let active = active_access_point(bus, &device);
-    let known = known_networks();
+    let known = known_networks(helpers);
     let mut networks: Vec<Network> = Vec::new();
 
     for path in bus.path_array(Property {
@@ -245,10 +243,11 @@ fn active_access_point(bus: &SystemBus, device: &str) -> Option<String> {
 }
 
 fn known_networks_output(
+    helpers: &Helpers,
     command: Command,
     deadline: Instant,
 ) -> std::io::Result<Option<std::process::Output>> {
-    process::output_until(command, deadline, MAX_QUERY_OUTPUT)
+    helpers.output_until(command, deadline, MAX_QUERY_OUTPUT)
 }
 
 /// The names of the wireless profiles NetworkManager has saved.
@@ -256,10 +255,10 @@ fn known_networks_output(
 /// What "known" means for a network in range: joining it again needs no password, and there is
 /// a profile to forget. Read through nmcli rather than another page of D-Bus plumbing, exactly
 /// as joining already goes through it.
-pub(crate) fn known_networks() -> Vec<String> {
+pub(crate) fn known_networks(helpers: &Helpers) -> Vec<String> {
     let mut command = Command::new("nmcli");
     command.args(["-t", "-f", "NAME,TYPE", "connection", "show"]);
-    let output = known_networks_output(command, Instant::now() + COMMAND_DEADLINE);
+    let output = known_networks_output(helpers, command, Instant::now() + COMMAND_DEADLINE);
     let Ok(Some(output)) = output else {
         return Vec::new();
     };
@@ -276,31 +275,32 @@ pub(crate) fn known_networks() -> Vec<String> {
 }
 
 /// Forgets a saved network: the profile is deleted, and joining again asks for the key.
-pub(crate) fn forget(ssid: &str) -> bool {
+pub(crate) fn forget(helpers: &Helpers, ssid: &str) -> bool {
     if ssid.is_empty() {
         return false;
     }
-    spawn_forget(ssid)
+    spawn_forget(helpers, ssid)
 }
 
 fn forget_status(
+    helpers: &Helpers,
     command: Command,
     deadline: Instant,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
-    process::status_until(command, deadline)
+    helpers.status_until(command, deadline)
 }
 
 #[cfg(not(test))]
-fn spawn_forget(ssid: &str) -> bool {
+fn spawn_forget(helpers: &Helpers, ssid: &str) -> bool {
     let mut command = Command::new("nmcli");
     command.args(["connection", "delete", "id", ssid]);
-    forget_status(command, Instant::now() + COMMAND_DEADLINE)
+    forget_status(helpers, command, Instant::now() + COMMAND_DEADLINE)
         .is_ok_and(|status| status.is_some_and(|status| status.success()))
 }
 
 /// What the test build runs instead: the command is recorded, and no profile is deleted.
 #[cfg(test)]
-fn spawn_forget(ssid: &str) -> bool {
+fn spawn_forget(_helpers: &Helpers, ssid: &str) -> bool {
     crate::platform::machine_writes::record(format!("nmcli connection delete id {ssid}"));
     true
 }
@@ -310,29 +310,30 @@ fn spawn_forget(ssid: &str) -> bool {
 /// A successful return does not mean NetworkManager completed the request: the existing caller
 /// contract is admission-only, while the bounded wait below ensures this overlay worker still
 /// owns and reaps the child if it does not finish promptly.
-pub(crate) fn disconnect(ssid: &str) -> bool {
+pub(crate) fn disconnect(helpers: &Helpers, ssid: &str) -> bool {
     if ssid.is_empty() {
         return false;
     }
-    spawn_disconnect(ssid)
+    spawn_disconnect(helpers, ssid)
 }
 
 fn disconnect_status(
+    helpers: &Helpers,
     command: Command,
     deadline: Instant,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
-    process::status_until(command, deadline)
+    helpers.status_until(command, deadline)
 }
 
 #[cfg(not(test))]
-fn spawn_disconnect(ssid: &str) -> bool {
+fn spawn_disconnect(helpers: &Helpers, ssid: &str) -> bool {
     let mut command = Command::new("nmcli");
     command.args(["connection", "down", "id", ssid]);
-    disconnect_status(command, Instant::now() + COMMAND_DEADLINE).is_ok()
+    disconnect_status(helpers, command, Instant::now() + COMMAND_DEADLINE).is_ok()
 }
 
 #[cfg(test)]
-fn spawn_disconnect(ssid: &str) -> bool {
+fn spawn_disconnect(_helpers: &Helpers, ssid: &str) -> bool {
     crate::platform::machine_writes::record(format!("nmcli connection down id {ssid}"));
     true
 }
@@ -378,19 +379,19 @@ pub(crate) enum JoinOutcome {
 /// The SSID is passed as its own argument to a process, never interpolated into a shell — a
 /// network name is chosen by whoever runs the access point, and treating one as text to be parsed
 /// would put that choice inside this machine's command line.
-pub(crate) fn join(ssid: &str) -> JoinOutcome {
+pub(crate) fn join(helpers: &Helpers, ssid: &str) -> JoinOutcome {
     if ssid.is_empty() {
         return JoinOutcome::Unknown;
     }
-    run_join(ssid)
+    run_join(helpers, ssid)
 }
 
 #[cfg(not(test))]
-fn run_join(ssid: &str) -> JoinOutcome {
+fn run_join(helpers: &Helpers, ssid: &str) -> JoinOutcome {
     let wait = JOIN_WAIT.as_secs().to_string();
     let mut command = Command::new("nmcli");
     command.args(["--wait", &wait, "device", "wifi", "connect", ssid]);
-    outcome(command)
+    outcome(helpers, command)
 }
 
 #[cfg(not(test))]
@@ -771,7 +772,7 @@ unsafe fn enterprise_argument(
 
 /// What the test build runs instead: the command is recorded, and no network is joined.
 #[cfg(test)]
-fn run_join(ssid: &str) -> JoinOutcome {
+fn run_join(_helpers: &Helpers, ssid: &str) -> JoinOutcome {
     crate::platform::machine_writes::record(format!("nmcli device wifi connect {ssid}"));
     JoinOutcome::Joined
 }
@@ -782,12 +783,9 @@ fn run_join(ssid: &str) -> JoinOutcome {
 /// here, so no value that leaves holds text a process printed — and therefore none can hold an
 /// argument that process was given.
 #[cfg(not(test))]
-fn outcome(mut command: Command) -> JoinOutcome {
-    let Ok(output) = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
+fn outcome(helpers: &Helpers, command: Command) -> JoinOutcome {
+    let Ok(Some(output)) =
+        helpers.stderr_until(command, Instant::now() + JOIN_WAIT, MAX_QUERY_OUTPUT)
     else {
         return JoinOutcome::Unknown;
     };
@@ -878,13 +876,13 @@ mod tests {
     fn disconnecting_uses_the_saved_connection_name() {
         crate::platform::machine_writes::taken();
 
-        assert!(disconnect("Home Network"));
+        assert!(disconnect(&Helpers::default(), "Home Network"));
         assert_eq!(
             crate::platform::machine_writes::taken(),
             vec!["nmcli connection down id Home Network"]
         );
 
-        assert!(!disconnect(""));
+        assert!(!disconnect(&Helpers::default(), ""));
         assert!(crate::platform::machine_writes::taken().is_empty());
     }
 
@@ -1037,7 +1035,7 @@ mod tests {
     #[test]
     fn joining_needs_a_name_to_join() {
         // An empty SSID is what a hidden network reports, and there is nothing to ask for.
-        assert_eq!(join(""), JoinOutcome::Unknown);
+        assert_eq!(join(&Helpers::default(), ""), JoinOutcome::Unknown);
     }
 
     #[test]
@@ -1095,7 +1093,11 @@ mod tests {
         command.arg("60");
         let started = std::time::Instant::now();
 
-        let result = known_networks_output(command, started + Duration::from_millis(20));
+        let result = known_networks_output(
+            &Helpers::default(),
+            command,
+            started + Duration::from_millis(20),
+        );
 
         assert!(matches!(result, Ok(None)));
         assert!(started.elapsed() < Duration::from_secs(1));
@@ -1106,8 +1108,11 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "head -c 16385 /dev/zero"]);
 
-        let result =
-            known_networks_output(command, std::time::Instant::now() + Duration::from_secs(2));
+        let result = known_networks_output(
+            &Helpers::default(),
+            command,
+            std::time::Instant::now() + Duration::from_secs(2),
+        );
 
         assert!(matches!(
             result,
@@ -1121,7 +1126,11 @@ mod tests {
         command.arg("60");
         let started = std::time::Instant::now();
 
-        let result = forget_status(command, started + Duration::from_millis(20));
+        let result = forget_status(
+            &Helpers::default(),
+            command,
+            started + Duration::from_millis(20),
+        );
 
         assert!(matches!(result, Ok(None)));
         assert!(started.elapsed() < Duration::from_secs(1));
@@ -1133,7 +1142,11 @@ mod tests {
         command.arg("60");
         let started = std::time::Instant::now();
 
-        let result = disconnect_status(command, started + Duration::from_millis(20));
+        let result = disconnect_status(
+            &Helpers::default(),
+            command,
+            started + Duration::from_millis(20),
+        );
 
         assert!(matches!(result, Ok(None)));
         assert!(started.elapsed() < Duration::from_secs(1));
@@ -1147,7 +1160,7 @@ mod tests {
         // parameter to put one in, and the two that carry secrets never spawn a process.
         crate::platform::machine_writes::taken();
 
-        assert_eq!(join("Home"), JoinOutcome::Joined);
+        assert_eq!(join(&Helpers::default(), "Home"), JoinOutcome::Joined);
         let written = crate::platform::machine_writes::taken();
         assert_eq!(written, vec!["nmcli device wifi connect Home"]);
         assert!(!written.iter().any(|line| line.contains("hunter2")));
@@ -1185,7 +1198,7 @@ mod live_probe {
         let Some(bus) = SystemBus::connect() else {
             return;
         };
-        for network in networks(&bus) {
+        for network in networks(&bus, &Helpers::default()) {
             println!(
                 "{} {}% secured={} active={}",
                 network.ssid, network.strength, network.secured, network.active
