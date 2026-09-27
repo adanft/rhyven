@@ -713,8 +713,10 @@ together with their tests; no timer cadence or rendering lifecycle is changed.
 ### Measurement before optimization (MOTOR-08)
 
 [PERFORMANCE.md](PERFORMANCE.md) records the release idle pilot, its environment,
-invalidated first attempt and remaining measurement limits. This is a baseline,
-not evidence of a before/after improvement; runtime optimization remains pending.
+active-workload profiles and final placement-controlled round. MOTOR-08 is closed
+as the agreed bounded investigation, with no demonstrated runtime optimization
+retained. The document separates unvalidated output/driver work from that closure;
+it does not claim a before/after improvement or that the historical freeze is fixed.
 
 ### Generation tags, concretely
 

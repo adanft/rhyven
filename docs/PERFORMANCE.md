@@ -1,9 +1,75 @@
 # MOTOR-08: measurement before optimization
 
-**Status: exploratory baseline, not a demonstrated optimization.** No renderer,
-sampling cadence, UI or worker policy was changed for this measurement. The idle
-scenario below did not exceed the investigation threshold of 1% of one CPU core;
-that threshold is not a product performance guarantee.
+**Status: closed as a bounded investigation on 2026-09-27, with no runtime
+optimization retained.** The user approved one final controlled round followed
+by a decision, including closure without a code change if no improvement was
+justified. No renderer, sampling cadence, UI, worker policy or persistent driver
+setting was changed. This is not a claim of improved performance, resolved driver
+behavior or complete graphical validation.
+
+## Closing decision
+
+The tested active workload spends most measured CPU time inside `eglSwapBuffers`.
+Host placement explained a major source of variation, and the tested NVIDIA
+yield option offered no consistent benefit. The evidence does not justify
+changing Rhyven's caches or reducing rendering cadence to make these numbers
+smaller. Other workloads could expose different costs; they were not ruled out.
+
+The final round used the same symbol-bearing release binary described below
+(SHA-256 `d10a5e3b575dd18988434007514f96dabb29b664288d7488b5fc486983b80886`).
+Its runtime source is unchanged between build revision `82d5e13` and the checkout
+used for this round, `68f5357`; the intervening commits only document evidence.
+Each of five fresh resident processes had ten seconds of warmup followed by 400
+workspace dispatches at a requested 10 Hz. The test window stayed at 800 × 600
+on the host's 60 Hz monitor. The swap probe remained identical in all five runs;
+`perf` was not attached and `__GL_YIELD` was unset.
+
+| Run | Window, seconds | CPU, % of one core | Complete swaps | Swaps/second | Process CPU accounted for inside swap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 40.372 | 12.61 | 2,418 | 59.89 | 93.20% |
+| 2 | 40.362 | 13.06 | 2,423 | 60.03 | 93.53% |
+| 3 | 40.366 | 13.28 | 2,422 | 60.00 | 94.00% |
+| 4 | 40.365 | 13.43 | 2,422 | 60.00 | 94.05% |
+| 5 | 40.374 | 13.72 | 2,423 | 60.01 | 94.04% |
+
+The predeclared diagnostic comparability checks passed: all swap rates were in
+57–63/s, and `(maximum CPU - minimum CPU) / median CPU` was **8.39%**, below the
+20% limit. Median CPU was 13.28% of one core. These are limited comparability
+checks, not statistical confidence or a product performance budget. The earlier
+5% active-workload investigation threshold is still exceeded, not "fixed".
+
+A sixth run with the same binary, placement and workload, but **without the swap
+probe**, measured 14.32% of one core over 40.356 seconds. Its swaps were not
+counted. This single, later sanity check is not an A/B improvement or an estimate
+of probe overhead; ordering, thermal state and background activity can matter.
+
+All 246 placement snapshots (41 per run) confirmed the selected monitor, 800 ×
+600 size, floating/not-hidden window, active host workspace and approximately
+60 Hz refresh. This is a visibility proxy, not proof of pixel-level occlusion
+control; background desktop activity was not eliminated. All 2,400 workload
+dispatches succeeded. The five traces had no failed swaps or dropped records and
+one active swap target per measured window. FDs ended at 72 in every run, with
+transient samples up to 75. Threads went from 15 to 14. All six residents, the
+nested compositor and private bus exited with status 0. The original resident
+was not stopped.
+
+### Separate follow-up work, not prerequisites for this agreed closure
+
+| Follow-up | Evidence and remaining limit |
+| --- | --- |
+| EGL/driver cost | Swap dominates this artificial continuous-animation workload. Internal cause, driver changes and physical-session comparisons remain unverified. No `USLEEP` recommendation is retained. |
+| Output hotplug/scaling | The nested headless probe failed with GBM allocation errors before one complete cycle. Repair that test environment before claiming lifecycle coverage. |
+| Other performance scenarios | Panel interaction, hidden surfaces, wallpaper and long resource-retention tests are not certified by this round. Untested cache optimizations remain hypotheses, not rejected implementations. |
+| Presentation and hardware reliability | No visual-latency distribution, GPU-memory accounting or proof of resolving the historical freeze was obtained. Swap timings are not presentation timings. |
+
+These items require separately scoped work; closing MOTOR-08 does not mark them
+as passed. The decision and its evidence are documentation-only and can be
+reverted independently of the runtime corrections in MOTOR-01 through MOTOR-07.
+
+## Earlier measurements
+
+The idle pilot below did not exceed its investigation threshold of 1% of one
+CPU core; that threshold was not a product performance guarantee either.
 
 ## Release identity and environment
 
