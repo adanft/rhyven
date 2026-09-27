@@ -1228,6 +1228,17 @@ mod tests {
     use crate::shared::ui::{Color, FontStack, FontWeight, TextAlignment, TextOverflow, Tint};
 
     #[test]
+    fn text_pixel_copy_rejects_rows_outside_its_cairo_surface() {
+        use super::{CAIRO_FORMAT_A8, CAIRO_FORMAT_ARGB32, ImageSurface, TextPixels};
+        let alpha = ImageSurface::new(CAIRO_FORMAT_A8, 2, 2).unwrap();
+        let color = ImageSurface::new(CAIRO_FORMAT_ARGB32, 2, 2).unwrap();
+        assert_eq!(alpha.copy_alpha_pixels(2, 2).unwrap(), vec![0; 4]);
+        assert_eq!(color.copy_rgba_pixels(2, 2).unwrap(), vec![0; 16]);
+        assert!(alpha.copy_alpha_pixels(2, 3).is_err());
+        assert!(color.copy_rgba_pixels(2, 3).is_err());
+    }
+
+    #[test]
     fn end_alignment_maps_to_pango_right() {
         assert_eq!(pango_alignment(TextAlignment::End), 2);
     }

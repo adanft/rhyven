@@ -577,6 +577,22 @@ Graphical/service-restart validation remains separate; unit tests do not establi
 physical GPU reliability or measured latency. Rollback this work unit's request
 type, mailbox merge, epoch/cache reset, setters and resident call sites together.
 
+### Cairo image row bounds (MOTOR-04)
+
+`platform::cairo::ImageSurface` retains its immutable allocation height.
+`rows(height)` accepts a prefix, including zero rows from a nonempty image,
+but rejects negative heights and positive excess before constructing a slice.
+Empty backing images, invalid strides and error surfaces are rejected. Byte
+length arithmetic checks both overflow and Rust's `isize::MAX` slice limit.
+
+Text and icon consumers keep their existing API, pixel format and conversion
+policies; the allocation bound belongs only to the Cairo wrapper. Tests cover
+exact/prefix/excess rows, empty images, padded alpha strides, arithmetic limits,
+and rejection through both consumers. Excess-row tests are run only after the
+guard is in place: reproducing an out-of-allocation Rust slice is itself undefined
+behavior, not a safe way to obtain a failing test. Rollback this row-bound unit
+and its regression tests together; no Wayland/EGL lifecycle changes are involved.
+
 ### Generation tags, concretely
 
 The request struct carries a `u64` the **main thread** owns and increments. The

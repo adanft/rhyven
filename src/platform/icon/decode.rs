@@ -1951,6 +1951,12 @@ fn linear_to_srgb(component: f64) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn icon_pixel_copy_rejects_rows_outside_its_cairo_surface() {
+        let surface = super::ImageSurface::new(super::CAIRO_FORMAT_ARGB32, 2, 2).unwrap();
+        assert!(super::copy_cairo_argb32(&surface, 2, 2).is_ok());
+        assert!(super::copy_cairo_argb32(&surface, 2, 3).is_err());
+    }
     use super::*;
     use std::fs::File;
 
