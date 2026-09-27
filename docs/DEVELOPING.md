@@ -778,6 +778,16 @@ None of `scripts/` is wired into the build.
 | `sample-proc.py` | 135 | Samples `/proc` accounting at a cadence; shared by both sweeps |
 | `step-cost.py` | 135 | Slices a sampler CSV by a sweep's timeline TSV |
 | `sweep-probe.py` | 682 | Decodes `grim` frames and reads the resolved theme, so a sweep can assert instead of diff |
+| `shutdown-freeze-probe.py` | 443 | External evidence harness for the resident-shutdown Hyprland freeze; preflight-only unless given `--signal` |
+| `test_shutdown_freeze_probe.py` | 209 | Tests target selection, identity validation, command deadlines, and probe classification |
+
+Run `python3 scripts/shutdown-freeze-probe.py` first: it prints the exact
+resident and current Hyprland identities, prerequisites, and private artifact
+directory without sending a signal. Only run it again with `--signal` from a
+session with TTY/SSH recovery access. It never attaches to, kills, or restarts
+Hyprland: GDB accepts only a numeric PID, not the race-safe pidfd the probe uses
+for Rhyven. Revalidate the PID and start time recorded in `summary.json` before
+a manual debugger capture. Nested tests do not cover physical NVIDIA/DRM/KMS.
 
 Runtime probes:
 
