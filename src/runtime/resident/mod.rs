@@ -924,6 +924,7 @@ struct ResidentRuntime {
     expiry_timer_retry: ServiceRetry,
     started: Instant,
     display: *mut wl_display,
+    egl: crate::render::EglSession,
     registry: *mut wl_registry,
     compositor: *mut wl_compositor,
     compositor_version: u32,
@@ -1428,6 +1429,7 @@ impl ResidentRuntime {
             expiry_timer_retry: ServiceRetry::default(),
             started: Instant::now(),
             display: ptr::null_mut(),
+            egl: crate::render::EglSession::default(),
             registry: ptr::null_mut(),
             compositor: ptr::null_mut(),
             compositor_version: 0,
@@ -3253,6 +3255,7 @@ impl ResidentRuntime {
             unsafe { proxy_destroy(registry.cast()) };
         }
         let display = std::mem::replace(&mut self.display, ptr::null_mut());
+        self.egl.shutdown();
         if !display.is_null() && !self.uses_synthetic_proxies() {
             // SAFETY: this display is owned by the runtime and all child proxies are gone.
             unsafe { wl_display_disconnect(display) };
@@ -5310,6 +5313,7 @@ impl ResidentRuntime {
         let (width, height) = match unsafe {
             prepare_frame(
                 &mut self.prompt,
+                &mut self.egl,
                 self.display,
                 &self.frame_listener,
                 data,
@@ -5469,20 +5473,28 @@ impl ResidentRuntime {
         };
         let target = toast.surface.surface;
         // SAFETY: the display owns this surface and the runtime outlives its frame listener.
-        let (width, height) =
-            match unsafe { prepare_frame(&mut toast.surface, display, listener, data, now) } {
-                FramePrep::Skip => return,
-                FramePrep::RendererLost => {
-                    let global = toast.output_global;
-                    self.log.error(
-                        "notifications.toast-render",
-                        "a toast column lost its renderer and was removed",
-                    );
-                    self.destroy_toast(global);
-                    return;
-                }
-                FramePrep::Ready { width, height } => (width, height),
-            };
+        let (width, height) = match unsafe {
+            prepare_frame(
+                &mut toast.surface,
+                &mut self.egl,
+                display,
+                listener,
+                data,
+                now,
+            )
+        } {
+            FramePrep::Skip => return,
+            FramePrep::RendererLost => {
+                let global = toast.output_global;
+                self.log.error(
+                    "notifications.toast-render",
+                    "a toast column lost its renderer and was removed",
+                );
+                self.destroy_toast(global);
+                return;
+            }
+            FramePrep::Ready { width, height } => (width, height),
+        };
         let factor = toast.surface.scale.factor();
         // Must land before `render()`: its EGL swap performs the surface's actual commit, and
         // `wl_surface.set_input_region` only takes effect on the commit that follows it. Setting
@@ -5592,6 +5604,7 @@ impl ResidentRuntime {
         let (width, height) = match unsafe {
             prepare_frame(
                 &mut self.center,
+                &mut self.egl,
                 self.display,
                 &self.frame_listener,
                 data,

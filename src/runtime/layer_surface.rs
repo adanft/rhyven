@@ -221,6 +221,7 @@ pub(crate) enum FramePrep {
 /// frame listener registration.
 pub(crate) unsafe fn prepare_frame(
     surface: &mut LayerSurface,
+    egl: &mut crate::render::EglSession,
     display: *mut wl_display,
     listener: &CallbackListener,
     data: *mut c_void,
@@ -230,7 +231,17 @@ pub(crate) unsafe fn prepare_frame(
         return FramePrep::Skip;
     }
     if surface.renderer.is_none() {
-        surface.renderer = unsafe { Renderer::new(display, surface.surface) }.ok();
+        surface.renderer = match unsafe { Renderer::new(egl, display) } {
+            Ok(renderer) => Some(renderer),
+            Err(error) => {
+                crate::platform::log::line(
+                    crate::platform::log::Level::Error,
+                    "render.egl",
+                    &error,
+                );
+                None
+            }
+        };
         if surface.renderer.is_none() {
             return FramePrep::RendererLost;
         }

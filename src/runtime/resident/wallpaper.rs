@@ -502,18 +502,26 @@ impl ResidentRuntime {
         };
         wallpaper.surface.recover_stale_frame(now);
         // SAFETY: the display owns this surface and the runtime outlives its frame listener.
-        let (width, height) =
-            match unsafe { prepare_frame(&mut wallpaper.surface, display, listener, data, now) } {
-                FramePrep::Skip => return,
-                FramePrep::RendererLost => {
-                    let global = wallpaper.output_global;
-                    self.log
-                        .error("wallpaper.render", "a background lost its renderer");
-                    self.destroy_wallpaper(global);
-                    return;
-                }
-                FramePrep::Ready { width, height } => (width, height),
-            };
+        let (width, height) = match unsafe {
+            prepare_frame(
+                &mut wallpaper.surface,
+                &mut self.egl,
+                display,
+                listener,
+                data,
+                now,
+            )
+        } {
+            FramePrep::Skip => return,
+            FramePrep::RendererLost => {
+                let global = wallpaper.output_global;
+                self.log
+                    .error("wallpaper.render", "a background lost its renderer");
+                self.destroy_wallpaper(global);
+                return;
+            }
+            FramePrep::Ready { width, height } => (width, height),
+        };
         let Some(decoded) = self.wallpaper_image.as_ref() else {
             return;
         };

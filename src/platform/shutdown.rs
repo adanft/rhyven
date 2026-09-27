@@ -22,6 +22,13 @@ unsafe extern "C" {
     fn g_source_unref(source: *mut c_void);
 }
 
+/// Stops only this process when unknown native ownership makes further destruction unsafe.
+pub(crate) fn exit_failed_teardown() -> ! {
+    // SAFETY: native ownership is unknown; exit this process without running further destructors
+    // or native atexit handlers. Never signal the compositor, session, or independent children.
+    unsafe { _exit(70) }
+}
+
 /// Process-level containment for final teardown, not cancellation of a native call.
 /// Create before starting workers, arm only after leaving the event loop, and keep alive
 /// until every runtime field has dropped. No Wayland, GLib or worker state crosses threads.

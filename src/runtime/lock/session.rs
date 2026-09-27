@@ -217,6 +217,7 @@ pub(super) struct LockSession {
     authenticator: Authenticator,
     theme: Theme,
     display: *mut wl_display,
+    egl: crate::render::EglSession,
     registry: *mut wl_registry,
     compositor: Bound<wl_compositor>,
     seat: Bound<wl_seat>,
@@ -294,6 +295,7 @@ impl LockSession {
             authenticator,
             theme,
             display: ptr::null_mut(),
+            egl: crate::render::EglSession::default(),
             registry: ptr::null_mut(),
             compositor: Bound::absent(),
             seat: Bound::absent(),
@@ -786,7 +788,7 @@ impl LockSession {
         let surface = self.outputs[index].surface;
         if self.outputs[index].renderer.is_none() {
             // SAFETY: the display and the surface are live until this session's teardown.
-            match unsafe { Renderer::new(self.display, surface) } {
+            match unsafe { Renderer::new(&mut self.egl, self.display) } {
                 Ok(renderer) => self.outputs[index].renderer = Some(renderer),
                 Err(error) => {
                     self.stop_drawing(index, &format!("EGL initialization failed: {error}"));
@@ -1130,6 +1132,33 @@ impl Drop for LockSession {
     fn drop(&mut self) {
         if let Some(images) = &mut self.images {
             images.shutdown();
+        }
+        // Also covers early startup errors which never reached finish(). Never unlock here:
+        // disconnect without unlock_and_destroy preserves the compositor's fail-closed lock.
+        for index in 0..self.outputs.len() {
+            // SAFETY: the session still owns these proxies; normal finish has nulled its children.
+            unsafe { self.destroy_output_surface(index) };
+        }
+        self.egl.shutdown();
+        if !self.display.is_null() {
+            // SAFETY: no callback dispatch occurs during teardown. Local proxy destruction sends
+            // no unlock request; normal finish already nulled the lock and manager when released.
+            unsafe {
+                proxy_destroy(self.lock.cast());
+                proxy_destroy(self.keyboard.cast());
+                for output in &self.outputs {
+                    proxy_destroy(output.proxy.cast());
+                }
+                proxy_destroy(self.lock_manager.release_raw());
+                proxy_destroy(self.fractional_scale_manager.release_raw());
+                proxy_destroy(self.viewporter.release_raw());
+                proxy_destroy(self.seat.release_raw());
+                proxy_destroy(self.compositor.release_raw());
+                proxy_destroy(self.registry.cast());
+                // No renderer or EGL thread state can reference the native connection now.
+                wl_display_disconnect(self.display);
+            }
+            self.display = ptr::null_mut();
         }
     }
 }

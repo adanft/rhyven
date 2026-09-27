@@ -2263,10 +2263,28 @@ impl ResidentRuntime {
             prepare(&mut bar.surface, now)
         } else {
             // SAFETY: tests without a hook only exercise surfaces that cannot render.
-            unsafe { prepare_frame(&mut bar.surface, display, listener, data, now) }
+            unsafe {
+                prepare_frame(
+                    &mut bar.surface,
+                    &mut self.egl,
+                    display,
+                    listener,
+                    data,
+                    now,
+                )
+            }
         };
         #[cfg(not(test))]
-        let prepared = unsafe { prepare_frame(&mut bar.surface, display, listener, data, now) };
+        let prepared = unsafe {
+            prepare_frame(
+                &mut bar.surface,
+                &mut self.egl,
+                display,
+                listener,
+                data,
+                now,
+            )
+        };
         // SAFETY: the display owns this surface and the runtime outlives its frame listener.
         let (width, height) = match prepared {
             FramePrep::Skip => return,

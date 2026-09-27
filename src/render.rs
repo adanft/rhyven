@@ -1,8 +1,9 @@
 //! EGL/OpenGL ES 2 renderer. It deliberately owns no Wayland state.
 //!
 //! The FFI calls in this module run on the single Wayland dispatch thread.
-//! `Renderer` owns every EGL and `wl_egl_window` resource it creates, and its
-//! destructor releases them before the associated `wl_surface` is destroyed.
+//! Each runtime owns one `EglSession`; `Renderer` leases its display and owns its context,
+//! EGL surface and `wl_egl_window`. Renderers drop before their Wayland surfaces; the session
+//! terminates EGL and releases thread state only after all renderers and before disconnect.
 
 use crate::platform::font::{
     FontRasterizer, RasterizedText, TextPixelFormat, TextRunRequest, is_color_promoted,
@@ -20,6 +21,10 @@ use std::ffi::c_void;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::rc::Rc;
+
+mod egl;
+pub(crate) use egl::EglSession;
 
 const EGL_NONE: i32 = 0x3038;
 const EGL_SURFACE_TYPE: i32 = 0x3033;
@@ -109,6 +114,14 @@ unsafe extern "C" {
     fn eglSwapInterval(display: EglDisplay, interval: i32) -> u32;
     fn eglDestroySurface(display: EglDisplay, surface: EglSurface) -> u32;
     fn eglDestroyContext(display: EglDisplay, context: EglContext) -> u32;
+    fn eglGetConfigAttrib(
+        display: EglDisplay,
+        config: EglConfig,
+        attribute: i32,
+        value: *mut i32,
+    ) -> u32;
+    fn eglTerminate(display: EglDisplay) -> u32;
+    fn eglReleaseThread() -> u32;
 }
 
 #[link(name = "wayland-egl")]
@@ -350,6 +363,7 @@ pub struct RenderImage<'a> {
 }
 
 pub struct Renderer {
+    owner: Rc<egl::Display>,
     display: EglDisplay,
     context: EglContext,
     config: EglConfig,
@@ -419,76 +433,28 @@ impl Renderer {
         }
         Ok(())
     }
-    /// Creates EGL state for a live Wayland display.
+    /// Creates one context leased from the session's EGL display.
     ///
     /// # Safety
-    /// `display` must remain connected and be used only from this thread for
-    /// the renderer's lifetime. `_surface` is intentionally not retained here;
-    /// it is used only when the first frame creates a `wl_egl_window`.
-    pub unsafe fn new(display: *mut wl_display, _surface: *mut wl_surface) -> Result<Self, String> {
-        // SAFETY: `display` is a live Wayland display for this renderer's lifetime.
-        let egl_display = unsafe { eglGetDisplay(display.cast()) };
-        if egl_display.is_null() {
-            return Err("eglGetDisplay failed".into());
-        }
-
-        let mut major = 0;
-        let mut minor = 0;
-        // SAFETY: `egl_display` was returned by EGL and the version outputs are writable.
-        if unsafe { eglInitialize(egl_display, &mut major, &mut minor) } == 0 {
-            return Err("eglInitialize failed".into());
-        }
-        // SAFETY: EGL was initialized above and this thread owns the renderer's EGL use.
-        if unsafe { eglBindAPI(EGL_OPENGL_ES_API) } == 0 {
-            // SAFETY: Initialization succeeded, and no EGL children exist on this path.
-            return Err("eglBindAPI(OpenGL ES) failed".into());
-        }
-
-        let attributes = [
-            EGL_SURFACE_TYPE,
-            EGL_WINDOW_BIT,
-            EGL_RENDERABLE_TYPE,
-            EGL_OPENGL_ES2_BIT,
-            EGL_RED_SIZE,
-            8,
-            EGL_GREEN_SIZE,
-            8,
-            EGL_BLUE_SIZE,
-            8,
-            EGL_ALPHA_SIZE,
-            8,
-            EGL_NONE,
-        ];
-        let mut config = ptr::null_mut();
-        let mut count = 0;
-        // SAFETY: EGL is initialized; `attributes` is EGL_NONE-terminated and the outputs are writable.
-        if unsafe { eglChooseConfig(egl_display, attributes.as_ptr(), &mut config, 1, &mut count) }
-            == 0
-            || count == 0
-        {
-            // The display is shared with every other renderer, so a failure here reports and
-            // leaves it alone rather than tearing down surfaces that are working.
-            return Err("no EGL config with alpha and OpenGL ES 2 support".into());
-        }
-        let context_attributes = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
-        // SAFETY: EGL is initialized; `config` was selected above and attributes are EGL_NONE-terminated.
-        let context = unsafe {
-            eglCreateContext(
-                egl_display,
-                config,
-                ptr::null_mut(),
-                context_attributes.as_ptr(),
-            )
-        };
+    /// `display` remains connected until all renderers drop and `session.shutdown()` completes.
+    /// There is exactly one session owner for this connection and its single EGL thread.
+    pub(crate) unsafe fn new(
+        session: &mut EglSession,
+        display: *mut wl_display,
+    ) -> Result<Self, String> {
+        // SAFETY: forwarded native connection and thread ownership contract.
+        let owner = unsafe { session.acquire(display) }?;
+        let context = owner.create_context();
         if context.is_null() {
             // SAFETY: EGL is initialized and context creation did not produce a child resource.
             return Err("eglCreateContext(OpenGL ES 2) failed".into());
         }
 
         Ok(Self {
-            display: egl_display,
+            display: owner.raw,
             context,
-            config,
+            config: owner.config(),
+            owner,
             surface: ptr::null_mut(),
             window: ptr::null_mut(),
             width: 0,
@@ -540,18 +506,12 @@ impl Renderer {
         if unsafe { eglMakeCurrent(self.display, self.surface, self.surface, self.context) } == 0 {
             return Err("eglMakeCurrent failed".into());
         }
-        // This client already paces itself: nothing is drawn until the compositor's frame
-        // callback for the previous frame has come back. At the default interval of one, EGL
-        // paces us a second time, and its wait is a blocking one inside the swap.
-        //
-        // Those two agree until a surface stops being composited — a window covering it whole,
-        // which is what fullscreen is. The compositor then owes it no frames, so the swap waits
-        // for one that will never arrive and takes the event loop down with it: every bar on
-        // every output stops answering, notifications stop arriving, and nothing opens, until the
-        // window that covered it goes away. The frame callback is the only pacing this client
-        // wants, and it is the one that knows how to stop waiting.
-        if unsafe { eglSwapInterval(self.display, 0) } == 0 {
-            return Err("eglSwapInterval(0) failed".into());
+        // Prefer zero, but EGL silently clamps requests. The session queried this config's
+        // bounds and reported its effective policy. Even zero does not guarantee a nonblocking
+        // swap: buffer availability and native-driver synchronization can still wait.
+        let interval = self.owner.interval();
+        if unsafe { eglSwapInterval(self.display, interval) } == 0 {
+            return Err(format!("eglSwapInterval({interval}) failed"));
         }
         if self.icon_cache_invalidated {
             unsafe { self.clear_icon_textures() };
@@ -2262,57 +2222,14 @@ impl Drop for Renderer {
             }
         }
 
-        // Unbind before destroying the surface/native window: EGL otherwise defers destruction
-        // of current objects. Do not terminate the display shared with other renderers.
-        if !self.display.is_null() {
-            crate::platform::log::line(
-                crate::platform::log::Level::Debug,
-                "render.teardown",
-                &format!(
-                    "pid={} unbind context={:p}",
-                    std::process::id(),
-                    self.context
-                ),
-            );
-            // SAFETY: the display is live; null draw/read/context releases this thread's binding.
-            if unsafe {
-                eglMakeCurrent(
-                    self.display,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-            } == 0
-            {
-                crate::platform::log::line(
-                    crate::platform::log::Level::Error,
-                    "render.teardown",
-                    &format!(
-                        "pid={} unbind failed; retaining native resources until exit",
-                        std::process::id()
-                    ),
-                );
-                return;
-            }
+        // Per-surface retirement never terminates the session's shared display. On unrecoverable
+        // native cleanup failure, stop this process before callers destroy its Wayland surface.
+        if let Err(error) = self.owner.destroy_target(self.surface, self.context) {
+            egl::teardown_failed(&error);
         }
-        // SAFETY: EGL and Wayland resources are exclusively owned by this Renderer. GL objects
-        // were deleted only while this Renderer context was current; EGL objects are then released
-        // from children to parents.
-        unsafe {
-            if !self.surface.is_null() {
-                eglDestroySurface(self.display, self.surface);
-            }
-            if !self.window.is_null() {
-                wl_egl_window_destroy(self.window);
-            }
-            if !self.context.is_null() {
-                eglDestroyContext(self.display, self.context);
-            }
-            // The EGL display is shared by every Renderer in this process, because
-            // eglGetDisplay returns the same handle for one wl_display. Terminating it here
-            // would release the contexts and surfaces of every OTHER renderer too, which is
-            // exactly how one closed panel used to disable all visual output. It is released
-            // when the process exits.
+        if !self.window.is_null() {
+            // SAFETY: all EGL children referencing this owned native window have been released.
+            unsafe { wl_egl_window_destroy(self.window) };
         }
         crate::platform::log::line(
             crate::platform::log::Level::Debug,

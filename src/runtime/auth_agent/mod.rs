@@ -345,6 +345,7 @@ struct Output {
 }
 struct State {
     display: *mut wl_display,
+    egl: crate::render::EglSession,
     registry: *mut wl_registry,
     compositor: *mut wl_compositor,
     compositor_name: Option<u32>,
@@ -431,6 +432,7 @@ impl State {
     fn new(theme: Theme, uid: u32) -> Self {
         Self {
             display: ptr::null_mut(),
+            egl: crate::render::EglSession::default(),
             registry: ptr::null_mut(),
             compositor: ptr::null_mut(),
             compositor_name: None,
@@ -518,7 +520,7 @@ impl State {
             return Err("rhyven polkit requires an output and keyboard seat".into());
         }
         // Probe EGL before native registration, without creating or mapping an idle surface.
-        drop(unsafe { Renderer::new(self.display, ptr::null_mut()) }?);
+        drop(unsafe { Renderer::new(&mut self.egl, self.display) }?);
         self.agent = Some(Agent::start().map_err(str::to_owned)?);
         let deadline = Instant::now() + STARTUP_LIMIT;
         loop {
@@ -1271,6 +1273,7 @@ impl State {
         let prepared = unsafe {
             prepare_frame(
                 &mut self.surface,
+                &mut self.egl,
                 self.display,
                 &wayland::FRAME,
                 data,
@@ -1610,6 +1613,7 @@ impl Drop for State {
             proxy_destroy(self.shell.cast());
             proxy_destroy(self.compositor.cast());
             proxy_destroy(self.registry.cast());
+            self.egl.shutdown();
             if !self.display.is_null() {
                 wl_display_disconnect(self.display);
             }

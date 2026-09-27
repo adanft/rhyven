@@ -288,6 +288,7 @@ impl SurfaceMapping {
 pub(crate) struct OverlaySession<F> {
     feature: F,
     display: *mut wl_display,
+    egl: crate::render::EglSession,
     registry: *mut wl_registry,
     compositor: Bound<wl_compositor>,
     compositor_version: u32,
@@ -377,6 +378,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
         Self {
             feature,
             display: ptr::null_mut(),
+            egl: crate::render::EglSession::default(),
             registry: ptr::null_mut(),
             compositor: Bound::absent(),
             compositor_version: 0,
@@ -948,7 +950,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
         }
         if self.renderer.is_none() {
             // SAFETY: the display and surface are live until the session teardown drops the renderer.
-            match unsafe { Renderer::new(self.display, self.surface) } {
+            match unsafe { Renderer::new(&mut self.egl, self.display) } {
                 Ok(renderer) => self.renderer = Some(renderer),
                 Err(error) => {
                     self.fail(format!("EGL initialization failed: {error}"));
@@ -1895,6 +1897,7 @@ impl<F> Drop for OverlaySession<F> {
             proxy_destroy(self.layer_shell.proxy().cast());
             proxy_destroy(self.compositor.proxy().cast());
             proxy_destroy(self.registry.cast());
+            self.egl.shutdown();
             if !self.display.is_null() {
                 wl_display_disconnect(self.display);
             }

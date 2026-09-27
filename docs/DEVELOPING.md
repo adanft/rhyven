@@ -633,6 +633,61 @@ this regression does not establish the cause or resolution of the reported freez
 Rollback the layer-surface recovery/arming change, workspace admission call sites,
 wire fixture and regression tests as one unit. No protocol ABI or dependency changed.
 
+### Session-owned EGL and effective swap interval (MOTOR-06)
+
+Each resident, overlay, lock and polkit runtime owns one lazy `render::EglSession`
+for its Wayland connection. Renderers retain owner-thread `Rc` leases, with one
+context per surface as before. Closing a panel or removing the last output drops
+its context, **not** the shared display. Polkit's startup context probe also keeps
+that display initialized for the subsequent dialog.
+
+The destruction order is:
+
+1. Make the renderer's context current when deleting its GL objects.
+2. Unbind; destroy its EGL surface and context, then its `wl_egl_window`.
+3. Retire the associated Wayland surface through its existing runtime path.
+4. After all renderer leases are gone, unbind the session, call `eglTerminate`
+   once, then `eglReleaseThread`, before `wl_display_disconnect`.
+
+An initialized display remains owned even if API/configuration/context startup
+fails. Shutdown is idempotent and rejects outstanding renderer leases. The lock's
+drop path now also covers early returns, releasing graphics and local proxies
+before disconnecting; it never adds an unlock request. Its existing unlock policy
+and `finish` transaction are unchanged.
+
+**Native failures:** a failed unbind gets one `eglReleaseThread` fallback. If both
+fail, EGL says thread bindings are unknown; continuing to free their Wayland
+objects is unsafe. Failed child destruction or final termination/thread release
+is likewise diagnosed and contained by `_exit(70)` of this process, before further
+native destruction. This can happen during surface retirement, not just final
+shutdown. It neither signals other processes nor unlocks a failed lock, and may
+lose the resident's latest unpersisted history. It is not a timeout on a driver
+call; existing process shutdown deadlines retain their separate role.
+
+**Swap policy:** preserve the previously selected alpha/ES2 config, query its
+`EGL_MIN_SWAP_INTERVAL` and `EGL_MAX_SWAP_INTERVAL`, reject failed/invalid queries,
+and request the effective clamped interval explicitly. Zero is used when that
+config allows it; otherwise its minimum is logged and used, retaining existing
+compatibility rather than silently assuming zero. This does not search for a
+different pixel config. Even a successful zero interval is **not** a nonblocking
+guarantee: buffer availability and driver synchronization can still block swap.
+No pacing, sampling, UI or pixel-format changes are part of this work unit.
+
+`cargo test render::egl` injects only the native lifetime boundary. It covers
+startup failures/retries, multiple renderer leases, 100 zero-surface churn cycles,
+ordered child/session release, connection identity, swap limits, native failures
+and process containment in subprocesses. These tests do not run EGL on the user's
+display. Nested-compositor startup/multi-output/retirement and physical GPU tests
+remain pending when no disposable compositor is available; simulated order is not
+evidence that a driver releases resources correctly or that the freeze is fixed.
+
+Rollback the session owner, renderer construction/cleanup, runtime owner fields
+and shutdown wiring (including the lock drop path), containment entrypoint and
+their tests together. No new library or Rust crate is introduced. Semantics were
+checked against the Khronos references for [termination](https://registry.khronos.org/EGL/sdk/docs/man/html/eglTerminate.xhtml),
+[thread release](https://registry.khronos.org/EGL/sdk/docs/man/html/eglReleaseThread.xhtml)
+and [swap interval](https://registry.khronos.org/EGL/sdk/docs/man/html/eglSwapInterval.xhtml).
+
 ### Generation tags, concretely
 
 The request struct carries a `u64` the **main thread** owns and increments. The
