@@ -15,8 +15,9 @@
 //! all arrive by callback, and each is waited for by turning the context a bounded step at a time
 //! — the same bargain the rest of this shell makes with a reading it cannot draw without.
 
-// Nothing here runs under `cfg(test)`: the audio module closes the whole session path there, so
-// that a unit test cannot change the developer's own volume. What is unused in that build is
+// Ordinary tests close the audio session path so they cannot change the developer's volume.
+// The isolated startup fixture explicitly redirects PipeWire to a private, inert peer.
+// What is unused in that build is
 // unused because of that decision rather than because it was left behind.
 #![cfg_attr(test, allow(dead_code))]
 
@@ -71,7 +72,7 @@ const DRAIN_LIMIT: usize = 64;
 /// reading is what this exists to be correct for.
 const CONFIRM_TIMEOUT: Duration = Duration::from_millis(200);
 
-const READY_TIMEOUT: Duration = Duration::from_millis(1500);
+pub(super) const READY_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// One place sound can go or come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +141,8 @@ unsafe extern "C" {
 
 #[link(name = "gobject-2.0")]
 unsafe extern "C" {
+    #[cfg(test)]
+    fn g_object_ref(object: *mut c_void) -> *mut c_void;
     fn g_object_unref(object: *mut c_void);
     fn g_value_unset(value: *mut GValue);
     fn g_value_get_object(value: *const GValue) -> *mut c_void;
@@ -155,7 +158,10 @@ unsafe extern "C" {
         data: *mut c_void,
         destroy: *mut c_void,
         flags: c_int,
-    ) -> u64;
+    ) -> std::ffi::c_ulong;
+    fn g_signal_handler_disconnect(instance: *mut c_void, handler: std::ffi::c_ulong);
+    #[cfg(test)]
+    fn g_signal_handler_is_connected(instance: *mut c_void, handler: std::ffi::c_ulong) -> c_int;
 }
 
 #[link(name = "glib-2.0")]
@@ -219,6 +225,9 @@ pub(crate) struct Session {
     /// The module that says which device sound goes to when nothing else was chosen.
     defaults: *mut c_void,
     ready: Box<Ready>,
+    /// Emitter references outlive these connections. Remove callbacks before releasing Ready,
+    /// including when startup is cancelled while native object installation is still pending.
+    handlers: Vec<(*mut c_void, std::ffi::c_ulong)>,
 }
 
 impl Session {
@@ -230,6 +239,10 @@ impl Session {
     pub(crate) fn start() -> Option<Self> {
         let context = GlibContext::new()?;
         let mut session = Self::build(&context)?;
+        session.wait_until_ready(&context);
+        if !session.poll_ready() {
+            return None;
+        }
         session.owned = Some(context);
         Some(session)
     }
@@ -237,7 +250,8 @@ impl Session {
     /// Opens a session against a context the caller already turns.
     ///
     /// For a subscription living beside a poll cycle: the descriptors are already in that poll,
-    /// so this needs none of its own and must never turn the context itself.
+    /// so this needs none of its own and must never turn the context itself. Returns pending:
+    /// the caller checks poll_ready after dispatch and owns the readiness deadline and fallback.
     pub(crate) fn start_on(context: &GlibContext) -> Option<Self> {
         Self::build(context)
     }
@@ -276,18 +290,12 @@ impl Session {
                 mixer: ptr::null_mut(),
                 defaults: ptr::null_mut(),
                 ready: Box::default(),
+                handlers: Vec::new(),
             })?;
 
         session.watch_nodes(context);
         session.load_modules(context);
-        session.wait_until_ready(context);
-        // The mixer as well as the watches. Without it every level reads back full, and a mixer
-        // drawn at full for everything is a worse answer than the one `pactl` still gives: it
-        // does not look like a failure, it looks like the machine.
-        (session.ready.installed.get() == WATCHES
-            && !session.mixer.is_null()
-            && !session.defaults.is_null())
-        .then_some(session)
+        Some(session)
     }
 
     /// Asks to be told about every node, with the id and properties a row needs.
@@ -302,7 +310,7 @@ impl Session {
                 wp_global_proxy_get_type(),
                 FEATURES_MINIMAL,
             );
-            g_signal_connect_data(
+            let handler = g_signal_connect_data(
                 self.manager,
                 c"installed".as_ptr(),
                 on_installed as *mut c_void,
@@ -310,6 +318,7 @@ impl Session {
                 ptr::null_mut(),
                 0,
             );
+            self.handlers.push((self.manager, handler));
             let interest = wp_object_interest_new_type(wp_client_get_type());
             wp_object_manager_add_interest_full(self.clients, interest);
             wp_object_manager_request_object_features(
@@ -317,7 +326,7 @@ impl Session {
                 wp_global_proxy_get_type(),
                 FEATURES_MINIMAL,
             );
-            g_signal_connect_data(
+            let handler = g_signal_connect_data(
                 self.clients,
                 c"installed".as_ptr(),
                 on_installed as *mut c_void,
@@ -325,13 +334,14 @@ impl Session {
                 ptr::null_mut(),
                 0,
             );
+            self.handlers.push((self.clients, handler));
             // Both installed together, so neither is waited for while the other is still being
             // described.
             // What a subscription is for. A watch reports its own list changing, and the mixer
             // reports a level moving — between them that is every reason a reading would now say
             // something different.
             for manager in [self.manager, self.clients] {
-                g_signal_connect_data(
+                let handler = g_signal_connect_data(
                     manager,
                     c"objects-changed".as_ptr(),
                     on_objects_changed as *mut c_void,
@@ -339,6 +349,7 @@ impl Session {
                     ptr::null_mut(),
                     0,
                 );
+                self.handlers.push((manager, handler));
             }
             wp_core_install_object_manager(self.core, self.manager);
             wp_core_install_object_manager(self.core, self.clients);
@@ -388,7 +399,7 @@ impl Session {
                     ptr::null(),
                     ptr::null_mut(),
                     // No completion callback: what this wants to know is whether the plugin is
-                    // there, and the wait below asks the core that directly.
+                    // there, and poll_ready asks the core that directly after dispatch.
                     None,
                     ptr::null_mut(),
                 );
@@ -406,46 +417,52 @@ impl Session {
         let deadline = Instant::now() + READY_TIMEOUT;
         while Instant::now() < deadline {
             context.with_thread_default(|| context.iterate());
-            if self.mixer.is_null() {
-                self.mixer = unsafe { wp_plugin_find(self.core, c"mixer-api".as_ptr()) };
-                if !self.mixer.is_null() {
-                    unsafe {
-                        g_signal_connect_data(
-                            self.mixer,
-                            c"changed".as_ptr(),
-                            on_mixer_changed as *mut c_void,
-                            ptr::from_mut(self.ready.as_mut()).cast(),
-                            ptr::null_mut(),
-                            0,
-                        )
-                    };
-                    // The module answers on a linear amplitude scale by default, and every other
-                    // reading in this shell is the perceptual one — `pactl` reports 83% where the
-                    // linear value is 0.58, because 0.83 cubed is 0.58. Asking for cubic here is
-                    // what makes a level read back as the number that was written.
-                    unsafe {
-                        g_object_set(
-                            self.mixer,
-                            c"scale".as_ptr(),
-                            SCALE_CUBIC,
-                            ptr::null::<c_void>(),
-                        )
-                    };
-                }
-            }
-            if self.defaults.is_null() {
-                self.defaults = unsafe { wp_plugin_find(self.core, c"default-nodes-api".as_ptr()) };
-            }
-            if self.ready.installed.get() == WATCHES
-                && !self.mixer.is_null()
-                && !self.defaults.is_null()
-            {
+            if self.poll_ready() {
                 return;
             }
-            // A turn dispatches what is already ready and returns at once, so without this the
-            // wait would be a spin at full speed for as long as the budget lasts.
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Advances preparation without iterating the caller's context or waiting for the backend.
+    pub(crate) fn poll_ready(&mut self) -> bool {
+        if self.mixer.is_null() {
+            // SAFETY: core is our live owner-thread object; find returns an owned plugin ref.
+            self.mixer = unsafe { wp_plugin_find(self.core, c"mixer-api".as_ptr()) };
+            if !self.mixer.is_null() {
+                // SAFETY: the callback matches the plugin signal and Ready has a stable address.
+                // Drop disconnects this handler before either object or callback data is freed.
+                let handler = unsafe {
+                    g_signal_connect_data(
+                        self.mixer,
+                        c"changed".as_ptr(),
+                        on_mixer_changed as *mut c_void,
+                        ptr::from_mut(self.ready.as_mut()).cast(),
+                        ptr::null_mut(),
+                        0,
+                    )
+                };
+                self.handlers.push((self.mixer, handler));
+                // The module answers on a linear amplitude scale by default, and every other
+                // reading in this shell is the perceptual one — `pactl` reports 83% where the
+                // linear value is 0.58, because 0.83 cubed is 0.58. Asking for cubic here is
+                // what makes a level read back as the number that was written.
+                // SAFETY: mixer-api's scale property is an enum, followed by the null sentinel.
+                unsafe {
+                    g_object_set(
+                        self.mixer,
+                        c"scale".as_ptr(),
+                        SCALE_CUBIC,
+                        ptr::null::<c_void>(),
+                    )
+                };
+            }
+        }
+        if self.defaults.is_null() {
+            // SAFETY: as above; retain the returned reference until Session is dropped.
+            self.defaults = unsafe { wp_plugin_find(self.core, c"default-nodes-api".as_ptr()) };
+        }
+        self.ready.installed.get() == WATCHES && !self.mixer.is_null() && !self.defaults.is_null()
     }
 
     /// Whether anything has changed since this was last asked, clearing the answer.
@@ -849,7 +866,12 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // SAFETY: these emitters still have our references. Disconnect before releasing Ready:
+        // a pending installation may retain a manager beyond a cancelled startup's lifetime.
         unsafe {
+            for (object, handler) in self.handlers.drain(..) {
+                g_signal_handler_disconnect(object, handler);
+            }
             if !self.defaults.is_null() {
                 g_object_unref(self.defaults);
             }
@@ -895,6 +917,102 @@ unsafe extern "C" fn on_installed(_manager: *mut c_void, data: *mut c_void) {
 mod tests {
     use super::{INIT_FLAGS, WP_INIT_PIPEWIRE, WP_INIT_SPA_TYPES};
     use std::ffi::c_int;
+
+    #[test]
+    fn unresponsive_native_backend_returns_a_pending_session() {
+        use std::os::unix::net::UnixListener;
+        use std::time::{Duration, Instant};
+        let path =
+            std::env::temp_dir().join(format!("rhyven-audio-pending-{}", std::process::id()));
+        let listener = UnixListener::bind(&path).expect("private fake PipeWire socket");
+        listener.set_nonblocking(true).unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "platform::wireplumber::tests::pending_native_fixture",
+                "--nocapture",
+            ])
+            .env("RHYVEN_PENDING_AUDIO_FIXTURE", "1")
+            .env("PIPEWIRE_REMOTE", &path);
+        let result = crate::platform::process::status_until(
+            command,
+            Instant::now() + Duration::from_secs(5),
+        );
+        let connected = listener.accept().is_ok();
+        let reconnected = listener.accept().is_ok();
+        drop(listener);
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            connected && reconnected,
+            "both preparations must use the private peer"
+        );
+        assert!(
+            result
+                .unwrap()
+                .expect("fixture must not wait for readiness")
+                .success()
+        );
+    }
+
+    #[test]
+    fn pending_native_fixture() {
+        if std::env::var_os("RHYVEN_PENDING_AUDIO_FIXTURE").is_none() {
+            return;
+        }
+        let context = super::GlibContext::new().unwrap();
+        use crate::platform::audio::AudioEvents;
+        use crate::platform::process::Helpers;
+        use std::sync::{Arc, atomic::AtomicBool};
+        // No fallback process may contact the real machine if the controlled deadline expires.
+        let helpers = Helpers::new(Arc::new(AtomicBool::new(true)));
+        // The private peer accepts a connection but sends no protocol replies. The previous
+        // start_on waited 1500 ms and returned None here, stalling its caller all the while.
+        let mut events =
+            AudioEvents::start(&context, &helpers).expect("startup returns while pending");
+        assert!(matches!(events, AudioEvents::Preparing(..)));
+        let deadline_fd = events.fd().expect("pending startup has a deadline wake");
+        assert!(!crate::platform::wake::probe::is_woken(deadline_fd));
+        for _ in 0..4 {
+            context.with_thread_default(|| context.iterate());
+            assert_eq!(events.drain(&helpers), Some(false));
+            assert_eq!(events.fd(), Some(deadline_fd));
+        }
+        let mut retained_handlers = Vec::new();
+        if let AudioEvents::Preparing(session, _, deadline) = &mut events {
+            for &(object, handler) in &session.handlers {
+                // SAFETY: the session still owns every emitter. Retain them to model native
+                // callbacks keeping a manager alive beyond cancellation, without emitting a
+                // signal against potentially retired Rust data in a failing regression.
+                unsafe { super::g_object_ref(object) };
+                retained_handlers.push((object, handler));
+            }
+            *deadline = std::time::Instant::now();
+        }
+        assert_eq!(events.drain(&helpers), None);
+        assert!(matches!(events, AudioEvents::Ended));
+        assert!(events.fd().is_none());
+        assert!(!retained_handlers.is_empty());
+        let mut any_connected = false;
+        for (object, handler) in retained_handlers {
+            // SAFETY: the fixture owns one reference per entry, and releases each exactly once.
+            unsafe {
+                any_connected |= super::g_signal_handler_is_connected(object, handler) != 0;
+                super::g_object_unref(object);
+            }
+        }
+        assert!(
+            !any_connected,
+            "cancelled startup must retire every Rust callback"
+        );
+        // Queued native completions may outlive cancellation, but no longer point at Ready.
+        for _ in 0..4 {
+            context.with_thread_default(|| context.iterate());
+        }
+        // Cancellation does not poison the caller's context or leave a stale startup timer.
+        let retry = AudioEvents::start(&context, &helpers).expect("fresh preparation");
+        assert!(matches!(retry, AudioEvents::Preparing(..)));
+    }
 
     /// The upstream enum, kept in the tree so this check cannot depend on what a machine happens
     /// to have installed. The installed header is compared too where it exists.

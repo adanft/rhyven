@@ -391,6 +391,7 @@ pub(crate) struct ControlCenterFeature {
     /// and a poll interval short enough to feel the same would be a panel that spends its life
     /// asking questions whose answer has not changed.
     audio_events: Option<AudioEvents>,
+    audio_retry_at: Instant,
     audio_helpers: crate::platform::process::Helpers,
     /// Where the audio descriptor landed in what this cycle asked to watch, so its result is
     /// told apart from the bus's.
@@ -552,6 +553,7 @@ impl Default for ControlCenterFeature {
             audio_events: context
                 .as_ref()
                 .and_then(|context| AudioEvents::start(context, &audio_helpers)),
+            audio_retry_at: Instant::now() + Duration::from_secs(5),
             audio_helpers,
             bus_sources: 0,
             // Due immediately after the first cycle rather than on open: the values above were
@@ -967,13 +969,26 @@ impl ControlCenterFeature {
     /// cost this panel its levels for as long as it stays open, the same way a compositor
     /// restart does not cost the bar its workspaces.
     fn drain_audio(&mut self) -> OverlayEffect {
-        let relevant = match self.audio_events.as_mut().map(AudioEvents::drain) {
+        self.drain_audio_at(Instant::now())
+    }
+
+    fn drain_audio_at(&mut self, now: Instant) -> OverlayEffect {
+        if self.audio_events.is_none() && now >= self.audio_retry_at {
+            self.audio_retry_at = now + Duration::from_secs(5);
+            self.audio_events = self
+                .context
+                .as_ref()
+                .and_then(|context| AudioEvents::start(context, &self.audio_helpers));
+        }
+        let relevant = match self
+            .audio_events
+            .as_mut()
+            .map(|events| events.drain(&self.audio_helpers))
+        {
             Some(Some(relevant)) => relevant,
             Some(None) => {
-                self.audio_events = self
-                    .context
-                    .as_ref()
-                    .and_then(|context| AudioEvents::start(context, &self.audio_helpers));
+                self.audio_events = None;
+                self.audio_retry_at = now + Duration::from_secs(5);
                 true
             }
             None => return OverlayEffect::None,
@@ -1279,6 +1294,9 @@ impl ControlCenterFeature {
     /// How long this cycle may wait before something the panel polls falls due.
     fn until_due(&self, now: Instant) -> Duration {
         let mut due = self.next_network.min(self.next_uptime);
+        if self.audio_events.is_none() && self.context.is_some() {
+            due = due.min(self.audio_retry_at);
+        }
         if let Some((_, _, deadline)) = self.pending_wifi_attempt {
             due = due.min(deadline);
         }
@@ -2670,6 +2688,22 @@ mod tests {
         assert_eq!(top(&typed.scene(1920, 1080, false)), top(&resting));
     }
 
+    #[test]
+    fn failed_audio_subscription_retries_by_deadline_not_by_frame() {
+        let mut feature = fixture();
+        let now = Instant::now();
+        feature.context = GlibContext::new();
+        feature.audio_events = Some(AudioEvents::Ended);
+        feature.drain_audio_at(now);
+        assert!(feature.audio_events.is_none());
+        assert_eq!(feature.until_due(now), Duration::from_secs(5));
+        for offset in [0, 1, 2, 4] {
+            feature.drain_audio_at(now + Duration::from_secs(offset));
+            assert!(feature.audio_events.is_none());
+            assert_eq!(feature.audio_retry_at, now + Duration::from_secs(5));
+        }
+    }
+
     /// A feature with a known state and no bus, so nothing here can reach a real daemon.
     pub(super) fn fixture() -> ControlCenterFeature {
         let mut feature = ControlCenterFeature {
@@ -2686,6 +2720,7 @@ mod tests {
             // No subscription and no deadline that will ever come due: a unit test must not
             // spawn a PulseAudio client, and nothing here is measuring real time.
             audio_events: None,
+            audio_retry_at: Instant::now() + Duration::from_secs(5),
             audio_helpers: crate::platform::process::Helpers::default(),
             bus_sources: 0,
             next_network: Instant::now() + Duration::from_secs(3_600),

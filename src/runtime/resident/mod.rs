@@ -788,6 +788,10 @@ struct ResidentRuntime {
     #[cfg(test)]
     services_worker_start: Option<Box<dyn FnMut() -> Result<SystemServicesWorker, String>>>,
     services_generation: u64,
+    pending_radio: std::collections::VecDeque<(
+        ServicesDemand,
+        crate::platform::system_services_worker::RadioAction,
+    )>,
     pending_services: Option<ServicesDemand>,
     /// The session bus, used only for the tray. Separate from the system bus because the tray's
     /// protocol lives beside the user's own applications rather than beside the machine's
@@ -1383,6 +1387,7 @@ impl ResidentRuntime {
             #[cfg(test)]
             services_worker_start: None,
             services_generation: 0,
+            pending_radio: std::collections::VecDeque::new(),
             pending_services: None,
             services_dirty: Box::new(false),
             tray_dirty: Box::new(false),
@@ -2608,6 +2613,10 @@ impl ResidentRuntime {
         self.services_generation = self.services_generation.wrapping_add(1);
         self.pending_services = None;
         *self.services_dirty = false;
+        self.pending_radio.clear();
+        if let Some(worker) = self.services_worker.as_ref() {
+            worker.invalidate();
+        }
         self.services_worker_retry.healthy();
         self.services_snapshot_retry.healthy();
         self.bluetooth_agent = None;

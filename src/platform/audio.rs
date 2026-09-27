@@ -11,6 +11,7 @@
 //! compositor state: events trigger, a request resolves.
 
 use super::process::{Helper, Helpers};
+use super::timer::TimerFd;
 use crate::platform::glib_context::GlibContext;
 use crate::platform::wireplumber::Session;
 #[cfg(not(test))]
@@ -109,16 +110,46 @@ pub(crate) fn is_relevant(line: &str) -> bool {
 /// always — because a subscription is a client of the sound server, the server admits a fixed
 /// number of them, and every one not spawned is one that cannot be left behind holding a slot.
 pub(crate) enum AudioEvents {
+    /// The timer is a single deadline wake; GLib events, not a timer cadence, advance readiness.
+    Preparing(Session, TimerFd, Instant),
     Watched(Session),
     Subscribed(Subscription),
+    Ended,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PreparationStatus {
+    Waiting,
+    Ready,
+    Expired,
+}
+
+fn preparation_status(ready: bool, now: Instant, deadline: Instant) -> PreparationStatus {
+    if ready {
+        PreparationStatus::Ready
+    } else if now >= deadline {
+        PreparationStatus::Expired
+    } else {
+        PreparationStatus::Waiting
+    }
 }
 
 impl AudioEvents {
-    /// Subscribes, preferring the session manager and falling back to a child.
+    /// Starts preparation without waiting, preferring the session manager and falling back to a
+    /// child on failure or deadline. The caller continues driving GLib while it is pending.
     pub(crate) fn start(context: &GlibContext, helpers: &Helpers) -> Option<Self> {
-        Session::start_on(context)
-            .map(Self::Watched)
-            .or_else(|| Subscription::start(helpers).map(Self::Subscribed))
+        Self::prepare(context).or_else(|| Subscription::start(helpers).map(Self::Subscribed))
+    }
+
+    fn prepare(context: &GlibContext) -> Option<Self> {
+        let timer = TimerFd::new().ok()?;
+        let deadline = Instant::now() + super::wireplumber::READY_TIMEOUT;
+        timer.arm_after(super::wireplumber::READY_TIMEOUT).ok()?;
+        Some(Self::Preparing(
+            Session::start_on(context)?,
+            timer,
+            deadline,
+        ))
     }
 
     /// The descriptor this needs in the caller's poll, when it needs one at all.
@@ -127,6 +158,8 @@ impl AudioEvents {
     /// that poll and already turned by it.
     pub(crate) fn fd(&self) -> Option<RawFd> {
         match self {
+            Self::Preparing(_, timer, _) => Some(timer.fd()),
+            Self::Ended => None,
             Self::Watched(_) => None,
             Self::Subscribed(subscription) => Some(subscription.fd()),
         }
@@ -137,8 +170,30 @@ impl AudioEvents {
     /// `None` means the subscription ended and the caller should start again — a sound server
     /// restarting must not require restarting Rhyven, the same way a compositor restart does
     /// not.
-    pub(crate) fn drain(&mut self) -> Option<bool> {
+    pub(crate) fn drain(&mut self, helpers: &Helpers) -> Option<bool> {
+        if let Self::Preparing(session, _, deadline) = self {
+            let status = preparation_status(
+                session.poll_ready() && session.connected(),
+                Instant::now(),
+                *deadline,
+            );
+            if status == PreparationStatus::Ready {
+                if let Self::Preparing(session, _, _) = std::mem::replace(self, Self::Ended) {
+                    *self = Self::Watched(session);
+                }
+                return Some(true);
+            }
+            if status == PreparationStatus::Waiting {
+                return Some(false);
+            }
+            // Disconnect callbacks and retire the native watch before starting the fallback.
+            *self = Self::Ended;
+            *self = Subscription::start(helpers).map(Self::Subscribed)?;
+            return Some(true);
+        }
         match self {
+            Self::Preparing(..) => Some(false),
+            Self::Ended => None,
             Self::Watched(session) => session.connected().then(|| session.take_changed()),
             Self::Subscribed(subscription) => subscription.drain(),
         }
@@ -868,6 +923,45 @@ fn run(helpers: &Helpers, command: &str, target: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_preparation_is_pending_until_ready_or_its_single_deadline() {
+        let now = Instant::now();
+        let deadline = now + super::super::wireplumber::READY_TIMEOUT;
+        assert_eq!(
+            preparation_status(false, now, deadline),
+            PreparationStatus::Waiting
+        );
+        assert_eq!(
+            preparation_status(false, deadline - Duration::from_nanos(1), deadline),
+            PreparationStatus::Waiting
+        );
+        assert_eq!(
+            preparation_status(true, now, deadline),
+            PreparationStatus::Ready
+        );
+        assert_eq!(
+            preparation_status(false, deadline, deadline),
+            PreparationStatus::Expired
+        );
+        // If readiness and the timeout are observed on the same turn, usable audio wins.
+        assert_eq!(
+            preparation_status(true, deadline, deadline),
+            PreparationStatus::Ready
+        );
+    }
+
+    #[test]
+    fn ended_audio_has_no_ready_descriptor_or_repeated_fallback_attempt() {
+        let helpers = Helpers::new(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )));
+        let mut events = AudioEvents::Ended;
+        for _ in 0..3 {
+            assert!(events.fd().is_none());
+            assert_eq!(events.drain(&helpers), None);
+        }
+    }
 
     #[test]
     fn cancelled_owner_starts_no_further_reads_or_writes() {

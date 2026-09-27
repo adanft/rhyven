@@ -342,6 +342,16 @@ pub(crate) fn set_bluetooth_powered(bus: &SystemBus, powered: bool) -> bool {
     bus.set_bool(BLUETOOTH_POWERED, powered)
 }
 
+/// Resolve toggles where the serialized action executes, rather than against an old UI snapshot.
+pub(super) fn toggle_wireless(bus: &SystemBus) -> bool {
+    read_wireless_enabled(bus).is_some_and(|enabled| set_wireless_enabled(bus, !enabled))
+}
+
+pub(super) fn toggle_bluetooth(bus: &SystemBus) -> bool {
+    bus.bool(BLUETOOTH_POWERED)
+        .is_some_and(|powered| set_bluetooth_powered(bus, !powered))
+}
+
 /// Selects a power profile. Reports whether the daemon accepted it.
 pub(crate) fn set_power_profile(bus: &SystemBus, profile: PowerProfile) -> bool {
     bus.set_string(ACTIVE_PROFILE, profile.key())

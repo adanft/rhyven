@@ -42,7 +42,7 @@ use crate::platform::process;
 use crate::platform::retry::ServiceRetry;
 use crate::platform::system_bus::SystemBus;
 use crate::platform::system_services;
-use crate::platform::system_services_worker::Demand as ServicesDemand;
+use crate::platform::system_services_worker::{Demand as ServicesDemand, RadioAction};
 use crate::platform::tray;
 use crate::platform::tray::TrayItem;
 use crate::platform::tray_watcher::TrayWatcher;
@@ -90,7 +90,7 @@ fn audio_health(events: Option<&AudioEvents>) -> AudioHealth {
     match events {
         Some(AudioEvents::Watched(_)) => AudioHealth::Full,
         Some(AudioEvents::Subscribed(_)) => AudioHealth::Degraded,
-        None => AudioHealth::Absent,
+        Some(AudioEvents::Preparing(..) | AudioEvents::Ended) | None => AudioHealth::Absent,
     }
 }
 
@@ -844,9 +844,22 @@ impl ResidentRuntime {
         if self.audio_events.is_some() {
             return;
         }
+        self.audio_retry_at = Instant::now() + AUDIO_RETRY_INTERVAL;
         // On the loop's own context, so the signals arrive on the same turn as everything else
-        // GLib carries for it and the subscription needs no descriptor of its own.
+        // GLib carries for it. Preparation adds only a one-shot deadline descriptor.
         self.audio_events = AudioEvents::start(&self.glib, &self.audio_helpers);
+        self.report_audio_health();
+        if self.audio_events.is_some() {
+            self.audio_connection_epoch = self.audio_connection_epoch.wrapping_add(1);
+            self.request_audio_refresh();
+            self.ensure_audio_worker(self.now());
+        }
+    }
+
+    fn report_audio_health(&mut self) {
+        if matches!(self.audio_events, Some(AudioEvents::Preparing(..))) {
+            return;
+        }
         if let Some(health) = audio_news(
             audio_health(self.audio_events.as_ref()),
             self.audio_reported_health,
@@ -870,11 +883,6 @@ impl ResidentRuntime {
                     "the session manager answered; volume is live again",
                 ),
             }
-        }
-        if self.audio_events.is_some() {
-            self.audio_connection_epoch = self.audio_connection_epoch.wrapping_add(1);
-            self.request_audio_refresh();
-            self.ensure_audio_worker(self.now());
         }
     }
 
@@ -1107,10 +1115,18 @@ impl ResidentRuntime {
     }
 
     fn submit_pending_services(&mut self) {
-        let Some(demand) = self.pending_services else {
+        let Some(worker) = self.services_worker.as_ref() else {
             return;
         };
-        let Some(worker) = self.services_worker.as_ref() else {
+        while let Some(&(demand, action)) = self.pending_radio.front() {
+            if worker.submit_action(demand, action)
+                != crate::platform::system_services_worker::Admission::Accepted
+            {
+                return;
+            }
+            self.pending_radio.pop_front();
+        }
+        let Some(demand) = self.pending_services else {
             return;
         };
         if matches!(
@@ -1168,17 +1184,19 @@ impl ResidentRuntime {
         let Some(events) = self.audio_events.as_mut() else {
             return;
         };
-        match events.drain() {
+        match events.drain(&self.audio_helpers) {
             Some(true) => self.request_audio_refresh(),
             Some(false) => {}
             None => {
                 self.lose_audio_connection();
             }
         }
+        self.report_audio_health();
     }
 
     fn lose_audio_connection(&mut self) {
         self.audio_events = None;
+        self.audio_retry_at = Instant::now() + AUDIO_RETRY_INTERVAL;
         self.audio_connection_epoch = self.audio_connection_epoch.wrapping_add(1);
         self.audio_generation = self.audio_generation.wrapping_add(1);
         self.pending_audio_refresh = None;
@@ -1399,30 +1417,35 @@ impl ResidentRuntime {
     }
 
     fn toggle_bluetooth_radio(&mut self) {
-        let Some(state) = self.services.bluetooth else {
-            return;
-        };
-        let powered = state == crate::platform::system_services::BluetoothState::Powered;
-        let accepted = self
-            .system_bus
-            .as_ref()
-            .is_some_and(|bus| system_services::set_bluetooth_powered(bus, !powered));
-        if accepted {
-            self.refresh_services_now();
+        if self.services.bluetooth.is_some() && self.system_bus.is_some() {
+            self.queue_radio_action(RadioAction::Bluetooth);
         }
     }
 
     fn toggle_wireless_radio(&mut self) {
-        let Some(enabled) = self.services.wireless_enabled else {
-            return;
-        };
-        let accepted = self
-            .system_bus
-            .as_ref()
-            .is_some_and(|bus| system_services::set_wireless_enabled(bus, !enabled));
-        if accepted {
-            self.refresh_services_now();
+        if self.services.wireless_enabled.is_some() && self.system_bus.is_some() {
+            self.queue_radio_action(RadioAction::Wireless);
         }
+    }
+
+    fn queue_radio_action(&mut self, action: RadioAction) {
+        // Eight waiting user actions, plus the worker's single queued and executing requests.
+        // Reject overload explicitly; never replace a toggle or make input wait for capacity.
+        if self.pending_radio.len() == 8 {
+            self.log.error(
+                "system.radio",
+                "radio action queue full; click not admitted",
+            );
+            return;
+        }
+        self.services_generation = self.services_generation.wrapping_add(1);
+        let demand = ServicesDemand {
+            generation: self.services_generation,
+        };
+        self.pending_radio.push_back((demand, action));
+        self.pending_services = Some(demand);
+        self.ensure_services_worker(self.now(), self.system_bus.is_some());
+        self.submit_pending_services();
     }
 
     /// Flips Do Not Disturb from the bar, mirroring what the center's own control does.
@@ -2516,6 +2539,51 @@ mod tests {
                 .remaining(Duration::from_secs(1)),
             None
         );
+    }
+
+    #[test]
+    fn radio_backlog_is_bounded_and_bus_loss_retires_it_and_its_replies() {
+        use crate::platform::system_services_worker::{RadioAction, Result as Snapshot};
+        let mut runtime =
+            ResidentRuntime::new_with_notification_dbus(|_| Err("test".into())).unwrap();
+        for _ in 0..8 {
+            runtime.queue_radio_action(RadioAction::Wireless);
+        }
+        let generation = runtime.services_generation;
+        runtime.queue_radio_action(RadioAction::Bluetooth);
+        assert_eq!(runtime.pending_radio.len(), 8);
+        assert_eq!(
+            runtime.services_generation, generation,
+            "rejected input has no generation"
+        );
+        assert!(
+            runtime
+                .pending_radio
+                .iter()
+                .all(|(_, action)| *action == RadioAction::Wireless)
+        );
+        runtime.drop_system_bus();
+        assert!(runtime.pending_radio.is_empty());
+        runtime.apply_services_snapshot(Snapshot {
+            generation,
+            services: Ok(SystemServices {
+                wireless_enabled: Some(true),
+                ..SystemServices::default()
+            }),
+        });
+        assert_eq!(runtime.services.wireless_enabled, None);
+        assert!(runtime.pending_services.is_none());
+    }
+
+    #[test]
+    fn radio_clicks_without_a_bus_do_not_replay_on_a_future_connection() {
+        let mut runtime =
+            ResidentRuntime::new_with_notification_dbus(|_| Err("test".into())).unwrap();
+        runtime.services.wireless_enabled = Some(true);
+        runtime.services.bluetooth = Some(system_services::BluetoothState::Powered);
+        runtime.toggle_wireless_radio();
+        runtime.toggle_bluetooth_radio();
+        assert!(runtime.pending_radio.is_empty());
     }
 
     #[test]

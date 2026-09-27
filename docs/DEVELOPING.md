@@ -504,6 +504,42 @@ test processes with blocked saves/destructors; it does not stop the desktop or
 prove the Hyprland/GPU freeze fixed. Rollback is this work unit as a whole: helper
 ownership and its call-site plumbing must be reverted together.
 
+### Audio preparation and radio actions (MOTOR-02)
+
+Audio subscription preparation no longer runs a readiness wait on the graphical
+thread. `Session::start_on` returns pending; the resident and control center keep
+driving their own GLib context, and `AudioEvents::drain` checks progress without
+iterating that context recursively. Native objects stay on their original thread.
+
+| Boundary | Policy |
+|---|---|
+| Native audio preparation | One 1500 ms deadline timerfd, removed on readiness or failure; no periodic readiness timer |
+| Audio fallback | Retire the native watch and disconnect its callbacks before starting the bounded `pactl` subscription |
+| Subscription loss | Retry no sooner than five seconds later; the control center includes that deadline in its next wake |
+| Worker audio reads | `Session::start` still waits on its private context, off the graphical thread |
+| Bar Wi-Fi/Bluetooth clicks | Ordered actions on the existing `SystemServicesWorker`; eight waiting in the runtime, one queued and one executing in the worker |
+| Overload | Reject and log the extra click; never block input or replace an admitted toggle |
+| Bus loss | Clear waiting actions, invalidate the worker epoch, and reject obsolete snapshots by generation |
+
+The worker resolves each toggle against the daemon's current value, then reads
+the resulting state. Completion and service signals reconcile the bar through
+the existing snapshot path; workers never mutate UI state. An in-flight native
+call cannot be undone, but an old completion cannot restore retired state.
+Shutdown retains MOTOR-01's cancellation and process-level containment.
+
+Tests use gated radio backends, explicit times, and a subprocess whose
+`PIPEWIRE_REMOTE` names a private Unix socket that sends no replies. They cover
+pending native startup, timeout retirement, context reuse, backpressure, ordered
+toggles, cancellation, stale replies, and retry scheduling without touching real
+audio or radios. They do not validate graphical responsiveness on a physical GPU
+or establish that the compositor freeze is fixed. No UI layout, update cadence,
+or audio command-mailbox policy changes here; the latter remains MOTOR-03.
+
+Rollback is this work unit's audio preparation API and both callers, plus the
+radio worker protocol and resident queue together. Native constructors and
+helper spawn still depend on the OS; removing explicit waits is not a real-time
+guarantee for every syscall or library call.
+
 ### Generation tags, concretely
 
 The request struct carries a `u64` the **main thread** owns and increments. The
