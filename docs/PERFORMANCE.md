@@ -76,6 +76,61 @@ from 93,823 to 93,891 KiB. Resident, nested compositor and private bus then exit
 with status 0. This checks mapped-layer existence and retirement, not visual
 correctness, input latency or an absence of driver-side resource retention.
 
+## Active workload: CPU profile and unprofiled repeats
+
+At revision `82d5e13` (the same runtime source, with baseline documentation), a
+separate release build used `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only` and
+no other profile override. `perf` 7.2.7 worked as the ordinary user with
+`perf_event_paranoid=2`; no kernel permissions were changed.
+The symbol-bearing binary's SHA-256 was
+`d10a5e3b575dd18988434007514f96dabb29b664288d7488b5fc486983b80886`.
+
+The workload alternated workspaces 1 and 2 inside the nested compositor, with
+400 successful dispatches at a requested 10 Hz over approximately 40 seconds.
+The output was 947 × 1028 at scale 1, unlike the earlier idle pilot. The
+investigation threshold was 5% of one core; it is not a frame-time budget.
+
+One diagnostic capture attached only to the resident PID using `cpu-clock:u`,
+499 Hz and a 16,384-byte DWARF stack. It collected 1,860 samples with zero reported
+lost samples. Process accounting showed 9.58% of one core while instrumented.
+Self samples were primarily in `libnvidia-eglcore` (74.14%) and the vDSO clock
+routine (18.82%); Rhyven's binary accounted for 2.63%. Call chains reaching Rust
+identified `render.rs`'s `eglSwapBuffers` call as the dominant observed path.
+
+**Attribution limit:** the stacks are incomplete. Only 1,083 samples reached
+`Renderer::render`; none reached `__libc_start_main`, and NVIDIA's internal
+symbols were unavailable. These data localize an investigation to the EGL swap
+path; they do not establish the reason for that cost, a driver defect, a specific
+wait mechanism, or a connection to the historical freeze. A deeper or otherwise
+validated stack capture is required before trusting full call-path attribution.
+
+Three unprofiled repetitions used the same symbol-bearing release binary and
+workload. CPU consumption was **7.98%, 11.47% and 14.67% of one core**. Geometry
+matched the profiled run at the session's endpoints. All residents and the nested
+compositor/bus exited with status 0. FDs repeatedly returned to 72, with transient
+readings up to 75; the first run ended at 75, so endpoint subtraction alone would
+have misrepresented the observed pattern.
+
+The wide variation prevents a reliable performance comparison or an estimate of
+profiler overhead. Parent activity/occlusion and driver state were not controlled.
+No frame latencies or presentation timestamps were collected. Do not change
+shader caches, rendering cadence or driver settings based on these percentages
+alone: this experiment has not established a beneficial runtime change.
+
+## Virtual output probe: blocked, not passed
+
+A separate probe attempted five nested headless-output add/scale/remove cycles.
+The first cycle reached the layer-existence check, but requesting 1280 × 720 at
+scale 2 did not produce the expected monitor state within the 15-second deadline.
+Aquamarine logged repeated GBM allocation failures for that size/format. The
+harness aborted; no full cycle completed. Resident, nested compositor and private
+bus all then exited with status 0, without stopping the user's desktop.
+
+This is a failed test-environment path, **not validated output scaling or hotplug**
+and not proof of a Rhyven defect. Resolve that environment limitation before
+repeating output-lifecycle measurements; do not treat layer existence alone as
+successful pixel presentation.
+
 ## Measurement traps found
 
 - The initial pilot was invalidated: nested socket paths were 110/111 bytes,
