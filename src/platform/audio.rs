@@ -324,6 +324,49 @@ pub(crate) fn set_volume(
     written && target.available
 }
 
+/// Applies absolute endpoint fields for a coalesced bar intent. Check validity again after
+/// native session preparation and between fallback commands: connection loss may happen while
+/// a worker is inside either backend. A native call already issued remains irreversible.
+pub(crate) fn set_endpoint(
+    helpers: &Helpers,
+    kind: Direction,
+    percent: Option<u8>,
+    muted: Option<bool>,
+    current: impl Fn() -> bool,
+) -> bool {
+    let allowed = || !helpers.is_cancelled() && current();
+    if !allowed() || (percent.is_none() && muted.is_none()) {
+        return false;
+    }
+    let percent = percent.map(|percent| percent.min(100));
+    with_session(|session| {
+        allowed() && session.set_endpoint_state(kind.media_class(), percent, muted)
+    })
+    .unwrap_or_else(|| {
+        let volume_written = percent.is_none_or(|percent| {
+            allowed()
+                && run_command(
+                    helpers,
+                    kind.set_volume_command(),
+                    kind.name(),
+                    &format!("{percent}%"),
+                )
+                .is_some()
+        });
+        volume_written
+            && muted.is_none_or(|muted| {
+                allowed()
+                    && run_command(
+                        helpers,
+                        kind.set_mute_command(),
+                        kind.name(),
+                        if muted { "1" } else { "0" },
+                    )
+                    .is_some()
+            })
+    })
+}
+
 /// Flips an endpoint's mute state.
 ///
 /// Read and flipped rather than asked to toggle, because the session manager offers no toggle.
@@ -647,13 +690,21 @@ thread_local! {
 /// What this thread has found out about talking to the session manager.
 ///
 /// Three states and not two, because "no session" has to tell a first reading apart from a
-/// machine that has none: reconnecting on every reading would cost more than the answer, and a
-/// machine without a session manager will not grow one while a panel is open.
+/// machine that has none: reconnecting on every reading would cost more than the answer. An
+/// absent backend stays cached until the worker owner explicitly starts a new connection epoch.
 #[cfg(not(test))]
 enum Manager {
     Untried,
     Absent,
     Live(Session),
+}
+
+/// Forget this worker thread's native session after a connection epoch change. Do this on the
+/// owner thread, before the next read/write: retaining a disconnected core (or a cached Absent)
+/// would make a reconnected subscription keep reading a backend that can never recover.
+pub(crate) fn reset_session() {
+    #[cfg(not(test))]
+    SESSION.with_borrow_mut(|held| *held = Manager::Untried);
 }
 
 /// Runs `body` against this thread's session, or reports nothing when the machine has none.
@@ -925,6 +976,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn absolute_endpoint_fallback_clamps_volume_and_never_sends_toggle() {
+        super::super::machine_writes::taken();
+        let helpers = Helpers::default();
+        assert!(set_endpoint(
+            &helpers,
+            Direction::Output,
+            Some(255),
+            Some(false),
+            || true
+        ));
+        assert!(set_endpoint(
+            &helpers,
+            Direction::Input,
+            None,
+            Some(true),
+            || true
+        ));
+        assert_eq!(
+            super::super::machine_writes::taken(),
+            [
+                "pactl set-sink-volume @DEFAULT_SINK@ 100%",
+                "pactl set-sink-mute @DEFAULT_SINK@ 0",
+                "pactl set-source-mute @DEFAULT_SOURCE@ 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn invalidated_endpoint_work_stops_before_the_next_fallback_write() {
+        super::super::machine_writes::taken();
+        let helpers = Helpers::default();
+        let checks = std::cell::Cell::new(0);
+        let current = || {
+            checks.set(checks.get() + 1);
+            checks.get() < 3 // Initial check, volume write, then epoch lost before mute.
+        };
+        assert!(!set_endpoint(
+            &helpers,
+            Direction::Output,
+            Some(60),
+            Some(false),
+            current
+        ));
+        assert_eq!(
+            super::super::machine_writes::taken(),
+            ["pactl set-sink-volume @DEFAULT_SINK@ 60%"]
+        );
+        assert!(!set_endpoint(
+            &helpers,
+            Direction::Input,
+            None,
+            Some(true),
+            || false
+        ));
+        assert!(super::super::machine_writes::taken().is_empty());
+    }
+
+    #[test]
     fn native_preparation_is_pending_until_ready_or_its_single_deadline() {
         let now = Instant::now();
         let deadline = now + super::super::wireplumber::READY_TIMEOUT;
@@ -974,6 +1083,13 @@ mod tests {
             volume: 50,
             muted: false,
         };
+        assert!(!set_endpoint(
+            &helpers,
+            Direction::Output,
+            Some(70),
+            Some(false),
+            || true
+        ));
         assert!(!set_volume(&helpers, endpoint, Direction::Output, 75));
         assert!(!toggle_mute(&helpers, Direction::Input));
         assert!(!set_stream_volume(&helpers, 1, 75));

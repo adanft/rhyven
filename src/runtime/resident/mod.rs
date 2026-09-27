@@ -871,6 +871,8 @@ struct ResidentRuntime {
     /// While it is, the server'''s own announcements describe a machine part-way through what was
     /// asked of it, and a reading taken on one of them is older than the screen it would replace.
     audio_write_outstanding: bool,
+    /// Service invalidations arriving during a write owe one read after it settles.
+    audio_refresh_deferred: bool,
     audio_connection_epoch: u64,
     pending_audio_refresh: Option<AudioSnapshotDemand>,
     audio_worker_retry: ServiceRetry,
@@ -1399,6 +1401,7 @@ impl ResidentRuntime {
             audio_generation: 0,
             audio_intent: 0,
             audio_write_outstanding: false,
+            audio_refresh_deferred: false,
             audio_connection_epoch: 0,
             pending_audio_refresh: None,
             audio_worker_retry: ServiceRetry::default(),
@@ -8317,6 +8320,7 @@ mod tests {
                 request: AudioRequest::Sample,
             };
             let until = Instant::now() + Duration::from_secs(2);
+            worker.set_connection_epoch(demand.connection_epoch);
             while !worker.submit(demand) {
                 assert!(Instant::now() < until);
                 std::thread::yield_now();
@@ -9599,8 +9603,8 @@ mod tests {
     /// performs no act and inherits whatever intent is standing, so it looks newer than the screen
     /// it replaces. Measured on the machine before this: ten notches moved the volume by one.
     ///
-    /// Nothing is lost by ignoring it, because every act already brings back the reading that
-    /// followed it, taken by the same errand and after the write it belongs to.
+    /// Events coalesce while writing. After the latest act's reading, one trailing read covers
+    /// changes that arrived too late for that reading, without asking in the middle of a burst.
     #[test]
     fn the_servers_echo_does_not_undo_the_notches_behind_it() {
         let mut runtime = runtime_with_notification();
@@ -9615,10 +9619,7 @@ mod tests {
         for expected in 41..=43 {
             runtime.audio.sink.volume = expected;
             runtime.audio.sink.muted = false;
-            runtime.queue_audio_request(AudioRequest::Volume {
-                direction: audio::Direction::Output,
-                percent: expected,
-            });
+            runtime.queue_audio_request(AudioRequest::volume(audio::Direction::Output, expected));
         }
         assert!(
             runtime.audio_write_outstanding,

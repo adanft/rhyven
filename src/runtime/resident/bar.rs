@@ -1200,6 +1200,11 @@ impl ResidentRuntime {
         self.audio_connection_epoch = self.audio_connection_epoch.wrapping_add(1);
         self.audio_generation = self.audio_generation.wrapping_add(1);
         self.pending_audio_refresh = None;
+        self.audio_write_outstanding = false;
+        self.audio_refresh_deferred = false;
+        if let Some(worker) = self.audio_worker.as_ref() {
+            worker.set_connection_epoch(self.audio_connection_epoch);
+        }
         self.audio_worker_retry.cancel();
         self.adopt_audio(AudioState::default());
     }
@@ -1216,9 +1221,11 @@ impl ResidentRuntime {
         // the first notch left it — which is a wheel that climbs one step however far it is
         // turned. Measured before this: ten notches moved the volume by one.
         //
-        // Nothing is lost by skipping it. Every act already returns the reading that follows it,
-        // taken by the same errand, after the write it belongs to.
+        // Retain one invalidation rather than querying mid-write: an external change may arrive
+        // after the worker's final query but before its result is consumed. Its own post-write
+        // reading cannot cover that window, so after the latest act settles we read once more.
         if self.audio_write_outstanding {
+            self.audio_refresh_deferred = true;
             return;
         }
         self.queue_audio_request(AudioRequest::Sample);
@@ -1240,12 +1247,15 @@ impl ResidentRuntime {
             self.audio_intent = self.audio_intent.wrapping_add(1);
             self.audio_write_outstanding = true;
         }
-        self.pending_audio_refresh = Some(AudioSnapshotDemand {
-            generation: self.audio_generation,
-            connection_epoch: self.audio_connection_epoch,
-            intent: self.audio_intent,
-            request,
-        });
+        self.pending_audio_refresh = Some(
+            AudioSnapshotDemand {
+                generation: self.audio_generation,
+                connection_epoch: self.audio_connection_epoch,
+                intent: self.audio_intent,
+                request,
+            }
+            .after_pending(self.pending_audio_refresh),
+        );
         self.submit_audio_refresh();
     }
 
@@ -1253,6 +1263,9 @@ impl ResidentRuntime {
         let Some(demand) = self.pending_audio_refresh else {
             return;
         };
+        if let Some(worker) = self.audio_worker.as_ref() {
+            worker.set_connection_epoch(self.audio_connection_epoch);
+        }
         if self
             .audio_worker
             .as_ref()
@@ -1322,7 +1335,11 @@ impl ResidentRuntime {
             // The act this reading followed is the newest one asked for, so nothing of ours is
             // still in flight and an announcement from the server is worth listening to again.
             self.audio_write_outstanding = false;
+            self.pending_audio_refresh = None;
             self.adopt_audio(result.state);
+            if std::mem::take(&mut self.audio_refresh_deferred) {
+                self.request_audio_refresh();
+            }
         }
     }
 
@@ -1411,9 +1428,10 @@ impl ResidentRuntime {
         // control that does nothing for as long as the sound server takes to answer, which on a
         // control pressed to stop a noise is the wrong way round.
         endpoint.muted = !endpoint.muted;
+        let muted = endpoint.muted;
         self.bars.mark_all_dirty();
         self.try_render();
-        self.queue_audio_request(AudioRequest::Mute { direction });
+        self.queue_audio_request(AudioRequest::mute(direction, muted));
     }
 
     fn toggle_bluetooth_radio(&mut self) {
@@ -1505,10 +1523,7 @@ impl ResidentRuntime {
             self.bars.mark_all_dirty();
             self.try_render();
         }
-        self.queue_audio_request(AudioRequest::Volume {
-            direction,
-            percent: target,
-        });
+        self.queue_audio_request(AudioRequest::volume(direction, target));
     }
 
     /// Moves the screen's brightness by one step a notch.
@@ -3188,6 +3203,149 @@ mod tests {
             runtime.audio_worker_retry.remaining(Duration::from_secs(3)),
             Some(Duration::from_secs(1))
         );
+    }
+
+    #[test]
+    fn deferred_mute_clicks_keep_both_endpoints_and_ignore_older_feedback() {
+        use crate::platform::audio_worker::EndpointChange;
+        let mut runtime = ResidentRuntime::new().expect("test runtime");
+        runtime.audio.sink.available = true;
+        runtime.audio.source.available = true;
+        runtime.toggle_endpoint_mute(audio::Direction::Output);
+        assert!(runtime.audio.sink.muted, "feedback must be immediate");
+        let old = runtime.pending_audio_refresh.unwrap();
+        runtime.toggle_endpoint_mute(audio::Direction::Output);
+        runtime.toggle_endpoint_mute(audio::Direction::Input);
+        assert!(!runtime.audio.sink.muted);
+        assert!(runtime.audio.source.muted);
+        let latest = runtime.pending_audio_refresh.unwrap();
+        assert_eq!(
+            latest.request,
+            AudioRequest::Set {
+                output: EndpointChange {
+                    volume: None,
+                    muted: Some(false)
+                },
+                input: EndpointChange {
+                    volume: None,
+                    muted: Some(true)
+                },
+            }
+        );
+        runtime.apply_audio_snapshot(AudioSnapshotResult {
+            demand: old,
+            state: AudioState::default(),
+        });
+        assert!(runtime.audio_write_outstanding);
+        assert!(runtime.audio.source.muted);
+        assert_eq!(runtime.pending_audio_refresh, Some(latest));
+    }
+
+    #[test]
+    fn refused_backend_write_reconciles_and_reenables_external_updates() {
+        let mut runtime = ResidentRuntime::new().expect("test runtime");
+        let authoritative = AudioState {
+            sink: audio::Endpoint {
+                volume: 35,
+                muted: false,
+                available: true,
+            },
+            ..AudioState::default()
+        };
+        runtime.audio = authoritative;
+        runtime.toggle_endpoint_mute(audio::Direction::Output);
+        assert!(runtime.audio.sink.muted);
+        let admitted = runtime.pending_audio_refresh.take().unwrap();
+        // A failed setter is followed by an authoritative query, never assumed successful.
+        runtime.apply_audio_snapshot(AudioSnapshotResult {
+            demand: admitted,
+            state: authoritative,
+        });
+        assert_eq!(runtime.audio, authoritative);
+        assert!(!runtime.audio_write_outstanding);
+        runtime.request_audio_refresh();
+        assert!(matches!(
+            runtime.pending_audio_refresh.unwrap().request,
+            AudioRequest::Sample
+        ));
+    }
+
+    #[test]
+    fn invalidations_during_a_write_owe_one_trailing_authoritative_read() {
+        let mut runtime = ResidentRuntime::new().expect("test runtime");
+        runtime.queue_audio_request(AudioRequest::volume(audio::Direction::Output, 70));
+        let generation = runtime.audio_generation;
+        for _ in 0..10 {
+            runtime.request_audio_refresh();
+        }
+        assert_eq!(
+            runtime.audio_generation, generation,
+            "no query may race the writes"
+        );
+        assert!(runtime.audio_refresh_deferred);
+        let write = runtime.pending_audio_refresh.take().unwrap();
+        runtime.apply_audio_snapshot(AudioSnapshotResult {
+            demand: write,
+            state: AudioState::default(),
+        });
+        assert!(!runtime.audio_write_outstanding);
+        assert!(!runtime.audio_refresh_deferred);
+        let trailing = runtime
+            .pending_audio_refresh
+            .take()
+            .expect("deferred event must be read");
+        assert!(matches!(trailing.request, AudioRequest::Sample));
+        assert_eq!(trailing.generation, generation + 1);
+        let external = AudioState {
+            sink: audio::Endpoint {
+                volume: 70,
+                available: true,
+                muted: true,
+            },
+            ..AudioState::default()
+        };
+        runtime.apply_audio_snapshot(AudioSnapshotResult {
+            demand: trailing,
+            state: external,
+        });
+        assert_eq!(
+            runtime.audio, external,
+            "change after the write's query must not disappear"
+        );
+        assert!(
+            runtime.pending_audio_refresh.is_none(),
+            "no self-sustaining refresh loop"
+        );
+        runtime.apply_audio_snapshot(AudioSnapshotResult {
+            demand: write,
+            state: AudioState::default(),
+        });
+        assert_eq!(runtime.audio, external);
+        assert_eq!(runtime.audio_generation, trailing.generation);
+    }
+
+    #[test]
+    fn losing_audio_during_a_write_allows_a_fresh_authoritative_read() {
+        let mut runtime = ResidentRuntime::new().expect("test runtime");
+        runtime.queue_audio_request(AudioRequest::volume(audio::Direction::Output, 70));
+        let stale = runtime.pending_audio_refresh.expect("pending write");
+        assert!(runtime.audio_write_outstanding);
+        runtime.request_audio_refresh();
+        assert!(runtime.audio_refresh_deferred);
+        runtime.lose_audio_connection();
+        assert!(!runtime.audio_write_outstanding);
+        assert!(!runtime.audio_refresh_deferred);
+        runtime.request_audio_refresh();
+        let fresh = runtime
+            .pending_audio_refresh
+            .expect("reconnection can read again");
+        assert!(matches!(fresh.request, AudioRequest::Sample));
+        assert_ne!(fresh.connection_epoch, stale.connection_epoch);
+        runtime.apply_audio_snapshot(AudioSnapshotResult {
+            demand: stale,
+            state: AudioState::default(),
+        });
+        assert_eq!(runtime.pending_audio_refresh, Some(fresh));
     }
 
     #[test]

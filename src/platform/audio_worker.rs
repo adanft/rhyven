@@ -1,9 +1,9 @@
-//! Bounded off-thread audio snapshots for the resident runtime.
+//! Bounded off-thread audio intents and authoritative snapshots for the resident runtime.
 use super::audio::{self, AudioState};
 use super::process::Helpers;
 use super::wake::WakeChannel;
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, JoinHandle, Thread};
 
@@ -32,67 +32,160 @@ pub(crate) struct AudioSnapshotDemand {
 pub(crate) enum AudioRequest {
     #[default]
     Sample,
-    Volume {
-        direction: audio::Direction,
-        percent: u8,
+    Set {
+        output: EndpointChange,
+        input: EndpointChange,
     },
-    Mute {
-        direction: audio::Direction,
-    },
+}
+
+/// Independent absolute fields: a later mute does not erase an earlier volume change, nor
+/// does an input write erase an output write. Empty fields leave the server's value alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct EndpointChange {
+    pub(crate) volume: Option<u8>,
+    pub(crate) muted: Option<bool>,
+}
+
+impl EndpointChange {
+    fn followed_by(self, next: Self) -> Self {
+        Self {
+            volume: next.volume.or(self.volume),
+            muted: next.muted.or(self.muted),
+        }
+    }
+}
+
+impl AudioRequest {
+    pub(crate) fn volume(direction: audio::Direction, percent: u8) -> Self {
+        // Turning the wheel explicitly unmutes; a subsequent mute can override only that field.
+        Self::endpoint(
+            direction,
+            EndpointChange {
+                volume: Some(percent.min(100)),
+                muted: Some(false),
+            },
+        )
+    }
+
+    pub(crate) fn mute(direction: audio::Direction, muted: bool) -> Self {
+        Self::endpoint(
+            direction,
+            EndpointChange {
+                volume: None,
+                muted: Some(muted),
+            },
+        )
+    }
+
+    fn endpoint(direction: audio::Direction, change: EndpointChange) -> Self {
+        match direction {
+            audio::Direction::Output => Self::Set {
+                output: change,
+                input: EndpointChange::default(),
+            },
+            audio::Direction::Input => Self::Set {
+                output: EndpointChange::default(),
+                input: change,
+            },
+        }
+    }
+
+    fn followed_by(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::Sample, next) => next,
+            (previous, Self::Sample) => previous,
+            (
+                Self::Set { output, input },
+                Self::Set {
+                    output: next_output,
+                    input: next_input,
+                },
+            ) => Self::Set {
+                output: output.followed_by(next_output),
+                input: input.followed_by(next_input),
+            },
+        }
+    }
+}
+
+impl AudioSnapshotDemand {
+    /// Used at both admission boundaries, so mutex contention cannot lose intent in the caller
+    /// before it ever reaches the worker. No work is carried over a connection epoch boundary.
+    pub(crate) fn after_pending(mut self, previous: Option<Self>) -> Self {
+        if let Some(previous) =
+            previous.filter(|previous| previous.connection_epoch == self.connection_epoch)
+        {
+            if matches!(self.request, AudioRequest::Sample)
+                && !matches!(previous.request, AudioRequest::Sample)
+            {
+                self.intent = previous.intent;
+            }
+            self.request = previous.request.followed_by(self.request);
+        }
+        self
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AudioSnapshotResult {
     pub(crate) demand: AudioSnapshotDemand,
     pub(crate) state: AudioState,
 }
-type Reader = Box<dyn Fn(AudioSnapshotDemand, &Helpers) -> AudioState + Send>;
+type Reader = Box<dyn Fn(AudioSnapshotDemand, &Helpers, &AtomicU64) -> AudioState + Send>;
 
 pub(crate) struct AudioSnapshotWorker {
     demand: Arc<Mutex<Option<AudioSnapshotDemand>>>,
     result: Arc<Mutex<Option<AudioSnapshotResult>>>,
     wake: Arc<WakeChannel>,
     stopped: Arc<AtomicBool>,
+    connection_epoch: Arc<AtomicU64>,
     parker: Thread,
     thread: Option<JoinHandle<()>>,
 }
 impl AudioSnapshotWorker {
     pub(crate) fn new() -> Result<Self, String> {
-        Self::with_helper_reader(Box::new(|demand: AudioSnapshotDemand, helpers| {
-            match demand.request {
-                AudioRequest::Sample => {}
-                AudioRequest::Volume { direction, percent } => {
-                    // Read here rather than carried in the demand: the endpoint a write is aimed
-                    // at is whatever the server says it is now, and the caller's copy of it is one
-                    // reading old by the time this runs.
-                    let state = audio::query(helpers);
-                    let endpoint = match direction {
-                        audio::Direction::Output => state.sink,
-                        audio::Direction::Input => state.source,
-                    };
-                    if endpoint.muted {
-                        // Turning the wheel means "I want to hear the difference".
-                        audio::toggle_mute(helpers, direction);
+        Self::with_helper_reader(Box::new(|demand: AudioSnapshotDemand, helpers, epoch| {
+            let current = || {
+                demand.connection_epoch == epoch.load(Ordering::Acquire) && !helpers.is_cancelled()
+            };
+            if let AudioRequest::Set { output, input } = demand.request {
+                for (direction, change) in [
+                    (audio::Direction::Output, output),
+                    (audio::Direction::Input, input),
+                ] {
+                    if current() && change != EndpointChange::default() {
+                        audio::set_endpoint(
+                            helpers,
+                            direction,
+                            change.volume,
+                            change.muted,
+                            current,
+                        );
                     }
-                    audio::set_volume(helpers, endpoint, direction, percent);
-                }
-                AudioRequest::Mute { direction } => {
-                    audio::toggle_mute(helpers, direction);
                 }
             }
-            audio::query(helpers)
+            if current() {
+                audio::query(helpers)
+            } else {
+                AudioState::default()
+            }
         }))
     }
     #[cfg(test)]
     pub(crate) fn with_reader(
         reader: Box<dyn Fn(AudioSnapshotDemand) -> AudioState + Send>,
     ) -> Result<Self, String> {
-        Self::with_helper_reader(Box::new(move |demand, _| reader(demand)))
+        Self::with_helper_reader(Box::new(move |demand, _, _| reader(demand)))
     }
     fn with_helper_reader(reader: Reader) -> Result<Self, String> {
+        Self::with_backend(reader, Box::new(audio::reset_session))
+    }
+
+    fn with_backend(reader: Reader, reset_session: Box<dyn Fn() + Send>) -> Result<Self, String> {
         let wake = Arc::new(WakeChannel::new().map_err(|error| format!("audio worker {error}"))?);
         let demand = Arc::new(Mutex::new(None));
         let result = Arc::new(Mutex::new(None));
         let stopped = Arc::new(AtomicBool::new(false));
+        let connection_epoch = Arc::new(AtomicU64::new(0));
         let thread = thread::Builder::new()
             .name("rhyven-audio".into())
             .spawn({
@@ -100,7 +193,8 @@ impl AudioSnapshotWorker {
                 let result = Arc::clone(&result);
                 let wake = Arc::clone(&wake);
                 let stopped = Arc::clone(&stopped);
-                move || run(demand, result, wake, stopped, reader)
+                let epoch = Arc::clone(&connection_epoch);
+                move || run(demand, result, wake, stopped, epoch, reader, reset_session)
             })
             .map_err(|error| format!("unable to start audio worker: {error}"))?;
         let parker = thread.thread().clone();
@@ -109,6 +203,7 @@ impl AudioSnapshotWorker {
             result,
             wake,
             stopped,
+            connection_epoch,
             parker,
             thread: Some(thread),
         })
@@ -117,12 +212,14 @@ impl AudioSnapshotWorker {
         self.wake.as_raw_fd()
     }
     pub(crate) fn submit(&self, demand: AudioSnapshotDemand) -> bool {
-        if self.stopped.load(Ordering::Acquire) {
+        if self.stopped.load(Ordering::Acquire)
+            || demand.connection_epoch != self.connection_epoch.load(Ordering::Acquire)
+        {
             return false;
         }
         match self.demand.try_lock() {
             Ok(mut latest) => {
-                *latest = Some(demand);
+                *latest = Some(demand.after_pending(*latest));
                 self.parker.unpark();
                 true
             }
@@ -132,6 +229,12 @@ impl AudioSnapshotWorker {
             }
             Err(TryLockError::Poisoned(_)) => false,
         }
+    }
+    /// Nonblocking invalidation: queued old work is discarded by the owner thread, without
+    /// joining or recreating that thread. Already issued native operations cannot be undone.
+    /// A fresh worker starts at epoch zero; its owner sets the active epoch before admission.
+    pub(crate) fn set_connection_epoch(&self, epoch: u64) {
+        self.connection_epoch.store(epoch, Ordering::Release);
     }
     pub(crate) fn drain(&self) -> Option<AudioSnapshotResult> {
         self.wake.drain();
@@ -165,9 +268,12 @@ fn run(
     result: Arc<Mutex<Option<AudioSnapshotResult>>>,
     wake: Arc<WakeChannel>,
     stopped: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
     reader: Reader,
+    reset_session: Box<dyn Fn() + Send>,
 ) {
     let helpers = Helpers::new(Arc::clone(&stopped));
+    let mut active_epoch = None;
     loop {
         let next = demand.lock().ok().and_then(|mut latest| latest.take());
         let Some(next) = next else {
@@ -180,9 +286,28 @@ fn run(
         if stopped.load(Ordering::Acquire) {
             return;
         }
-        let state = reader(next, &helpers);
+        if next.connection_epoch != epoch.load(Ordering::Acquire) {
+            wake.signal();
+            continue;
+        }
+        if active_epoch != Some(next.connection_epoch) {
+            reset_session();
+            active_epoch = Some(next.connection_epoch);
+        }
         if stopped.load(Ordering::Acquire) {
             return;
+        }
+        if next.connection_epoch != epoch.load(Ordering::Acquire) {
+            wake.signal();
+            continue;
+        }
+        let state = reader(next, &helpers, &epoch);
+        if stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if next.connection_epoch != epoch.load(Ordering::Acquire) {
+            wake.signal();
+            continue;
         }
         if let Ok(mut result) = result.lock() {
             *result = Some(AudioSnapshotResult {
@@ -201,6 +326,225 @@ mod tests {
     use crate::platform::wake::probe::is_woken;
     use std::time::Duration;
 
+    fn demand(generation: u64, request: AudioRequest) -> AudioSnapshotDemand {
+        AudioSnapshotDemand {
+            generation,
+            connection_epoch: 1,
+            intent: generation,
+            request,
+        }
+    }
+
+    /// Hold one read in flight so every subsequent submission is deterministically pending.
+    fn blocked_backend() -> (AudioSnapshotWorker, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let state = Mutex::new(AudioState::default());
+        let worker = AudioSnapshotWorker::with_reader(Box::new(move |demand| {
+            if demand.generation == 1 {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            let mut state = state.lock().unwrap();
+            apply_request(&mut state, demand.request);
+            *state
+        }))
+        .unwrap();
+        worker.set_connection_epoch(1);
+        accepted(&worker, demand(1, AudioRequest::Sample));
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        (worker, release_tx)
+    }
+
+    #[test]
+    fn pending_mute_twice_and_volume_burst_preserve_final_intent() {
+        let (worker, release) = blocked_backend();
+        accepted(
+            &worker,
+            demand(2, AudioRequest::mute(audio::Direction::Input, true)),
+        );
+        accepted(
+            &worker,
+            demand(3, AudioRequest::mute(audio::Direction::Input, false)),
+        );
+        for generation in 4..=13 {
+            accepted(
+                &worker,
+                demand(
+                    generation,
+                    AudioRequest::volume(audio::Direction::Output, generation as u8),
+                ),
+            );
+        }
+        accepted(
+            &worker,
+            demand(14, AudioRequest::mute(audio::Direction::Output, true)),
+        );
+        // Even a newer snapshot request must not erase the queued writes.
+        accepted(&worker, demand(15, AudioRequest::Sample));
+        release.send(()).unwrap();
+        let result = result_for(&worker, 15);
+        assert!(!result.state.source.muted);
+        assert_eq!(result.state.sink.volume, 13);
+        assert!(result.state.sink.muted);
+        assert_eq!(result.demand.intent, 14);
+    }
+
+    #[test]
+    fn epoch_change_drops_queued_writes_and_old_completion_before_fresh_read() {
+        let (worker, release) = blocked_backend();
+        let old = demand(2, AudioRequest::volume(audio::Direction::Output, 70));
+        accepted(&worker, old);
+        worker.set_connection_epoch(2);
+        assert!(!worker.submit(old));
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        // Wait for the old queued write to be taken (and rejected), rather than replacing it
+        // with the fresh sample and accidentally testing only mailbox replacement.
+        while worker.demand.lock().unwrap().is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(worker.drain().is_none());
+        accepted(
+            &worker,
+            AudioSnapshotDemand {
+                connection_epoch: 2,
+                ..demand(3, AudioRequest::Sample)
+            },
+        );
+        let result = result_for(&worker, 3);
+        assert_eq!(
+            result.state.sink.volume, 0,
+            "old write must never reach backend"
+        );
+    }
+
+    #[test]
+    fn contended_admission_is_rejected_without_replacing_accepted_work() {
+        let (worker, release) = blocked_backend();
+        let old = demand(2, AudioRequest::mute(audio::Direction::Output, true));
+        accepted(&worker, old);
+        let guard = worker.demand.lock().unwrap();
+        assert!(!worker.submit(demand(3, AudioRequest::mute(audio::Direction::Input, true))));
+        assert_eq!(*guard, Some(old));
+        assert!(
+            is_woken(worker.fd()),
+            "caller must get a chance to retry admission"
+        );
+        drop(guard);
+        release.send(()).unwrap();
+        assert!(result_for(&worker, 2).state.sink.muted);
+    }
+
+    #[test]
+    fn coalescing_matches_sequential_absolute_updates_for_all_short_interleavings() {
+        let actions = [
+            AudioRequest::Sample,
+            AudioRequest::volume(audio::Direction::Output, 71),
+            AudioRequest::volume(audio::Direction::Input, 29),
+            AudioRequest::mute(audio::Direction::Output, true),
+            AudioRequest::mute(audio::Direction::Output, false),
+            AudioRequest::mute(audio::Direction::Input, true),
+            AudioRequest::mute(audio::Direction::Input, false),
+        ];
+        for a in actions {
+            for b in actions {
+                for c in actions {
+                    for d in actions {
+                        let sequence = [a, b, c, d];
+                        let mut expected = AudioState::default();
+                        let mut combined = AudioRequest::Sample;
+                        for action in sequence {
+                            apply_request(&mut expected, action);
+                            combined = combined.followed_by(action);
+                        }
+                        let mut actual = AudioState::default();
+                        apply_request(&mut actual, combined);
+                        assert_eq!(actual, expected, "{sequence:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reconnect_resets_cached_backend_once_on_its_owner_thread() {
+        let cache = Arc::new(Mutex::new((0_u8, false)));
+        let read_cache = Arc::clone(&cache);
+        let reset_cache = Arc::clone(&cache);
+        let (reset_tx, reset_rx) = std::sync::mpsc::channel();
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let worker = AudioSnapshotWorker::with_backend(
+            Box::new(move |demand, _, _| {
+                read_tx.send(thread::current().id()).unwrap();
+                let mut cache = read_cache.lock().unwrap();
+                if demand.generation == 2 {
+                    cache.1 = false;
+                } // Native core disconnected.
+                AudioState {
+                    sink: audio::Endpoint {
+                        volume: cache.0,
+                        available: cache.1,
+                        muted: false,
+                    },
+                    ..AudioState::default()
+                }
+            }),
+            Box::new(move || {
+                reset_tx.send(thread::current().id()).unwrap();
+                let mut cache = reset_cache.lock().unwrap();
+                cache.0 += 1;
+                cache.1 = true;
+            }),
+        )
+        .unwrap();
+        worker.set_connection_epoch(1);
+        accepted(&worker, demand(1, AudioRequest::Sample));
+        assert!(result_for(&worker, 1).state.sink.available);
+        let owner = read_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_ne!(owner, thread::current().id());
+        assert_eq!(
+            reset_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            owner
+        );
+        accepted(&worker, demand(2, AudioRequest::Sample));
+        assert!(!result_for(&worker, 2).state.sink.available);
+        assert!(
+            reset_rx.try_recv().is_err(),
+            "no reset for an ordinary snapshot"
+        );
+        worker.set_connection_epoch(2);
+        accepted(
+            &worker,
+            AudioSnapshotDemand {
+                connection_epoch: 2,
+                ..demand(3, AudioRequest::Sample)
+            },
+        );
+        let state = result_for(&worker, 3).state;
+        assert!(state.sink.available);
+        assert_eq!(
+            state.sink.volume, 2,
+            "fresh epoch must rebuild cached backend"
+        );
+        assert_eq!(
+            reset_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            owner
+        );
+        assert!(read_rx.try_iter().all(|reader| reader == owner));
+    }
+
+    #[test]
+    fn reconnect_demand_never_inherits_a_previous_epoch_write() {
+        let old = demand(1, AudioRequest::volume(audio::Direction::Output, 70));
+        let new = AudioSnapshotDemand {
+            connection_epoch: 2,
+            ..demand(2, AudioRequest::Sample)
+        };
+        assert_eq!(new.after_pending(Some(old)), new);
+    }
+
     /// Offers a demand until the worker takes it, which is the contract rather than a workaround.
     ///
     /// `submit` is nonblocking: it answers `false` whenever the worker thread happens to be
@@ -215,6 +559,74 @@ mod tests {
             }),
             "the worker never took the demand"
         );
+    }
+
+    #[test]
+    fn pending_input_and_output_writes_both_reach_the_backend() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let state = Arc::new(Mutex::new(AudioState::default()));
+        let simulated = Arc::clone(&state);
+        let worker = AudioSnapshotWorker::with_reader(Box::new(move |demand| {
+            if demand.generation == 1 {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            let mut state = simulated.lock().unwrap();
+            apply_request(&mut state, demand.request);
+            *state
+        }))
+        .unwrap();
+        worker.set_connection_epoch(1);
+        let demand = |generation, request| AudioSnapshotDemand {
+            generation,
+            connection_epoch: 1,
+            intent: generation,
+            request,
+        };
+        accepted(&worker, demand(1, AudioRequest::Sample));
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        accepted(
+            &worker,
+            demand(2, AudioRequest::volume(audio::Direction::Output, 70)),
+        );
+        accepted(
+            &worker,
+            demand(3, AudioRequest::volume(audio::Direction::Input, 30)),
+        );
+        release_tx.send(()).unwrap();
+        let result = result_for(&worker, 3);
+        assert_eq!(result.state.sink.volume, 70);
+        assert_eq!(result.state.source.volume, 30);
+    }
+
+    fn apply_request(state: &mut AudioState, request: AudioRequest) {
+        if let AudioRequest::Set { output, input } = request {
+            for (endpoint, change) in [(&mut state.sink, output), (&mut state.source, input)] {
+                if let Some(volume) = change.volume {
+                    endpoint.volume = volume;
+                }
+                if let Some(muted) = change.muted {
+                    endpoint.muted = muted;
+                }
+            }
+        }
+    }
+
+    fn result_for(worker: &AudioSnapshotWorker, generation: u64) -> AudioSnapshotResult {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(result) = worker.drain()
+                && result.demand.generation == generation
+            {
+                return result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing generation {generation}"
+            );
+            std::thread::yield_now();
+        }
     }
 
     #[test]
@@ -239,6 +651,7 @@ mod tests {
             intent: 0,
             request: AudioRequest::Sample,
         };
+        worker.set_connection_epoch(4);
         accepted(&worker, demand(1));
         entered_rx.recv().expect("query started");
         assert_eq!(seen_rx.recv().expect("first query"), 1);
@@ -285,6 +698,7 @@ mod tests {
             AudioState::default()
         }))
         .expect("worker");
+        worker.set_connection_epoch(1);
         accepted(
             &worker,
             AudioSnapshotDemand {
@@ -305,7 +719,7 @@ mod tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(0);
         let completed = Arc::new(AtomicBool::new(false));
         let reader_completed = Arc::clone(&completed);
-        let mut worker = AudioSnapshotWorker::with_helper_reader(Box::new(move |_, helpers| {
+        let mut worker = AudioSnapshotWorker::with_helper_reader(Box::new(move |_, helpers, _| {
             entered_tx.send(()).unwrap();
             let mut command = std::process::Command::new("sleep");
             command.arg("60");
@@ -329,6 +743,7 @@ mod tests {
             intent: 0,
             request: AudioRequest::Sample,
         };
+        worker.set_connection_epoch(1);
         accepted(&worker, demand);
         entered_rx.recv().unwrap();
         accepted(

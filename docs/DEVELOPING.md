@@ -540,6 +540,43 @@ radio worker protocol and resident queue together. Native constructors and
 helper spawn still depend on the OS; removing explicit waits is not a real-time
 guarantee for every syscall or library call.
 
+### Audio intent and reconnect recovery (MOTOR-03)
+
+The audio mailbox coalesces **absolute fields per endpoint**, not operations.
+Output volume/mute and input volume/mute are four independent optional fields.
+Only a newer value for the same field replaces an older one; a snapshot request
+cannot erase pending writes. This merge applies both to the worker's single slot
+and to the runtime's deferred slot when nonblocking admission is rejected.
+
+- A mute click sends the new value already painted by the UI. Two pending clicks
+  therefore restore the original value instead of turning into one toggle.
+- A wheel step includes `muted = false`. A later mute preserves the pending
+  volume, while a later wheel step explicitly unmutes again.
+- One worker executes writes and reads back authoritative state. Only the latest
+  generation, intent and connection epoch may replace optimistic UI state; backend
+  refusal reconciles to the reading rather than pretending the write succeeded.
+  Service events received during writes coalesce into one trailing read after the
+  latest completion: a change after its query must not be lost while the UI awaits
+  that reply. This is event-driven reconciliation, not another polling cadence.
+- Connection loss clears the outstanding-write gate and deferred demand, and
+  advances the worker epoch without waiting. Queued old work and old replies are
+  discarded. Before servicing a new epoch, the worker resets its own thread-local
+  native session, including cached absence, so reconnect does not reuse a dead core.
+
+There is still one executing request, one fixed-size worker mailbox, one deferred
+runtime request, and one result slot. No worker, periodic read, or UI cadence was
+added. Epoch checks also run after native preparation and between fallback writes;
+an already issued native call or helper command cannot be undone.
+
+Regression tests first reproduced lost input/output commands and refresh inhibition
+after losing a connection during a write. Controlled backends cover mute parity,
+wheel bursts, all short field interleavings, contended admission, stale work/results,
+owner-thread cache reset, and authoritative reconciliation after refusal. Audio
+writes in these tests are simulated or recorded, never sent to the user's devices.
+Graphical/service-restart validation remains separate; unit tests do not establish
+physical GPU reliability or measured latency. Rollback this work unit's request
+type, mailbox merge, epoch/cache reset, setters and resident call sites together.
+
 ### Generation tags, concretely
 
 The request struct carries a `u64` the **main thread** owns and increments. The

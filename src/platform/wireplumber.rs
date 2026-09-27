@@ -723,6 +723,17 @@ impl Session {
             .is_some_and(|id| self.write_level(id, Some(percent), None))
     }
 
+    /// Sets only the supplied absolute fields on the current default endpoint.
+    pub(crate) fn set_endpoint_state(
+        &self,
+        media_class: &CStr,
+        percent: Option<u8>,
+        muted: Option<bool>,
+    ) -> bool {
+        self.endpoint_bound(media_class)
+            .is_some_and(|id| self.write_level(id, percent, muted))
+    }
+
     /// Flips the mute of whatever sound is going to, or coming from.
     pub(crate) fn toggle_endpoint_mute(&self, media_class: &CStr) -> bool {
         self.endpoint_bound(media_class)
