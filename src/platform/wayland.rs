@@ -1656,6 +1656,9 @@ pub unsafe fn add_listener<T>(
 }
 
 #[cfg(test)]
+pub(crate) mod frame_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::platform::timer::{POLLIN, PollFd, poll};

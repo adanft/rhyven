@@ -48,6 +48,7 @@ pub(crate) struct LayerSurface {
     pub(crate) configured: bool,
     pub(crate) pacing: RenderPacing,
     pub(crate) frame: *mut wl_callback,
+    /// Some while this callback still has its one recovery allowance. None after use or done.
     pub(crate) frame_submitted_at: Option<Duration>,
 }
 
@@ -86,40 +87,24 @@ impl LayerSurface {
         !self.layer.is_null() && self.layer == layer
     }
 
-    /// Cancels one owned callback whose pacing feedback has been withheld.
-    ///
-    /// Immediately retires this surface's owned callback for interactive state changes.
-    ///
-    /// # Safety
-    /// `synthetic` is true only for test placeholders; otherwise the callback is live and owned.
-    pub(crate) unsafe fn cancel_pending_frame(&mut self, synthetic: bool) -> bool {
-        let frame = std::mem::replace(&mut self.frame, ptr::null_mut());
-        if frame.is_null() {
+    /// Preserves the existing responsiveness mitigation, but allows at most one extra commit
+    /// per outstanding callback. A compositor may legitimately withhold done while occluded.
+    /// Keep its proxy: destroying it locally does not cancel the server resource. Interactive
+    /// workspace changes and the timeout share this allowance; neither can replenish it.
+    pub(crate) fn grant_frame_recovery(&mut self) -> bool {
+        if self.frame.is_null() || self.frame_submitted_at.is_none() {
             return false;
         }
         self.frame_submitted_at = None;
         self.pacing.accept_frame_completion();
-        if !synthetic {
-            // SAFETY: this is the callback proxy submitted by this surface and still owned by it.
-            unsafe { proxy_destroy(frame.cast()) };
-        }
         true
     }
 
-    /// # Safety
-    /// `synthetic` is true only for test placeholders; otherwise the callback is live and owned.
-    pub(crate) unsafe fn recover_stale_frame(&mut self, now: Duration, synthetic: bool) -> bool {
+    pub(crate) fn recover_stale_frame(&mut self, now: Duration) -> bool {
         if !frame_is_starved(self.pacing.is_dirty(), self.frame_submitted_at, now) {
             return false;
         }
-        let frame = std::mem::replace(&mut self.frame, ptr::null_mut());
-        self.frame_submitted_at = None;
-        self.pacing.accept_frame_completion();
-        if !synthetic {
-            // SAFETY: this is the callback proxy submitted by this surface and still owned by it.
-            unsafe { proxy_destroy(frame.cast()) };
-        }
-        true
+        self.grant_frame_recovery()
     }
 
     /// # Safety
@@ -140,6 +125,36 @@ impl LayerSurface {
         self.frame = ptr::null_mut();
         self.frame_submitted_at = None;
         self.pacing.accept_frame_completion();
+        true
+    }
+
+    /// Registers the pacing feedback for a commit, independently of EGL preparation.
+    ///
+    /// # Safety
+    /// The surface is live; listener and data outlive the returned callback.
+    unsafe fn arm_frame(
+        &mut self,
+        listener: &CallbackListener,
+        data: *mut c_void,
+        now: Duration,
+    ) -> bool {
+        if !self.frame.is_null() {
+            // A recovery commit keeps the original feedback. In particular it must not start
+            // another deadline or request a second callback from an occluding compositor.
+            self.pacing.mark_frame_submitted();
+            return true;
+        }
+        // SAFETY: the caller owns the surface and keeps the listener data alive.
+        let callback = unsafe { surface_frame(self.surface) };
+        // SAFETY: a non-null callback is owned here and listener storage outlives registration.
+        if callback.is_null() || unsafe { add_listener(callback.cast(), listener, data) }.is_err() {
+            // SAFETY: consumes the failed callback, or a null pointer (explicitly allowed).
+            unsafe { proxy_destroy(callback.cast()) };
+            return false;
+        }
+        self.frame = callback;
+        self.frame_submitted_at = Some(now);
+        self.pacing.mark_frame_submitted();
         true
     }
 
@@ -223,21 +238,174 @@ pub(crate) unsafe fn prepare_frame(
     let Some((width, height)) = surface.physical_size() else {
         return FramePrep::Skip;
     };
-    // SAFETY: the surface is live and this client owns the returned callback.
-    let callback = unsafe { surface_frame(surface.surface) };
-    if callback.is_null() || unsafe { add_listener(callback.cast(), listener, data) }.is_err() {
-        unsafe { proxy_destroy(callback.cast()) };
+    // SAFETY: the runtime owns the surface and outlives its listener registration.
+    if !unsafe { surface.arm_frame(listener, data, now) } {
         return FramePrep::Skip;
     }
-    surface.frame = callback;
-    surface.frame_submitted_at = Some(now);
-    surface.pacing.mark_frame_submitted();
     FramePrep::Ready { width, height }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn withheld_wire_frames_bound_commits_and_resume_with_latest_state() {
+        use crate::platform::wayland::frame_fixture::FramePeer;
+        use std::cell::Cell;
+        unsafe extern "C" fn done(data: *mut c_void, callback: *mut wl_callback, _: u32) {
+            // SAFETY: the test retains this Cell through dispatch and never unwinds in C.
+            if let Some(completed) = unsafe { data.cast::<Cell<*mut wl_callback>>().as_ref() } {
+                completed.set(callback);
+            }
+        }
+        for interactive in [false, true] {
+            let mut peer = FramePeer::new();
+            let mut surface = LayerSurface {
+                surface: peer.surface,
+                configured: true,
+                width: 100,
+                height: 30,
+                ..LayerSurface::default()
+            };
+            let completed = Cell::new(ptr::null_mut());
+            let listener = CallbackListener { done };
+            let mut painted = 0;
+            for model in 1..=100 {
+                let now = Duration::from_millis(model * 150);
+                surface.pacing.mark_dirty();
+                // SAFETY: these are live fixture proxies, not synthetic addresses.
+                unsafe {
+                    if interactive {
+                        surface.grant_frame_recovery();
+                    } else {
+                        surface.recover_stale_frame(now);
+                    }
+                    if surface.can_render() {
+                        assert!(surface.arm_frame(
+                            &listener,
+                            (&raw const completed).cast_mut().cast(),
+                            now
+                        ));
+                        surface_commit(surface.surface);
+                        surface.pacing.mark_render_succeeded();
+                        painted = model;
+                    }
+                }
+                peer.collect();
+            }
+            assert!(
+                peer.commits <= 2,
+                "withheld frames caused {} commits (interactive={interactive})",
+                peer.commits
+            );
+            assert_eq!(
+                peer.requests, 1,
+                "a local proxy drop does not cancel a server callback"
+            );
+            assert_eq!(peer.pending.len(), 1);
+            assert!(surface.pacing.is_dirty());
+            assert!(painted < 100);
+            assert_eq!(
+                frame_recovery_deadline(true, surface.frame_submitted_at, Duration::from_secs(60)),
+                None
+            );
+            peer.reveal();
+            assert_eq!(completed.get(), surface.frame);
+            assert!(surface.retire_frame(completed.get()));
+            // SAFETY: completion retired the still-owned proxy; no more events target it.
+            unsafe { proxy_destroy(completed.get().cast()) };
+            assert!(
+                surface.can_render(),
+                "reveal must render the accumulated current model"
+            );
+            // SAFETY: same live fixture surface, listener and callback storage.
+            unsafe {
+                assert!(surface.arm_frame(
+                    &listener,
+                    (&raw const completed).cast_mut().cast(),
+                    Duration::from_secs(60)
+                ));
+                surface_commit(surface.surface);
+            }
+            painted = 100;
+            surface.pacing.mark_render_succeeded();
+            peer.collect();
+            assert_eq!(painted, 100);
+            assert_eq!(peer.requests, 2);
+            assert_eq!(peer.pending.len(), 1);
+            peer.reveal();
+            assert!(surface.retire_frame(completed.get()));
+            // SAFETY: this is the owned proxy whose done was just dispatched.
+            unsafe { proxy_destroy(completed.get().cast()) };
+            assert!(
+                !surface.can_render(),
+                "a clean reveal must not create a render loop"
+            );
+            assert!(surface.frame.is_null());
+        }
+    }
+
+    #[test]
+    fn removing_a_surface_with_exhausted_recovery_discards_old_feedback() {
+        let callback = std::ptr::NonNull::<wl_callback>::dangling().as_ptr();
+        let mut surface = LayerSurface {
+            surface: std::ptr::NonNull::dangling().as_ptr(),
+            frame: callback,
+            frame_submitted_at: Some(Duration::ZERO),
+            configured: true,
+            width: 100,
+            height: 30,
+            ..LayerSurface::default()
+        };
+        surface.pacing.mark_dirty();
+        surface.pacing.mark_frame_submitted();
+        assert!(surface.grant_frame_recovery());
+        // SAFETY: synthetic proxies, with no native renderer attached.
+        unsafe { surface.destroy(true) };
+        assert!(!surface.retire_frame(callback));
+        assert!(surface.frame.is_null());
+        assert!(surface.frame_submitted_at.is_none());
+        assert!(!surface.pacing.is_dirty());
+        assert!(!surface.can_render());
+    }
+
+    #[test]
+    fn resize_scale_and_repeated_dirty_updates_do_not_replenish_recovery() {
+        let callback = std::ptr::NonNull::<wl_callback>::dangling().as_ptr();
+        let mut surface = LayerSurface {
+            surface: std::ptr::NonNull::dangling().as_ptr(),
+            frame: callback,
+            frame_submitted_at: Some(Duration::ZERO),
+            configured: true,
+            width: 100,
+            height: 30,
+            ..LayerSurface::default()
+        };
+        surface.pacing.mark_dirty();
+        surface.pacing.mark_frame_submitted();
+        assert!(surface.recover_stale_frame(FRAME_STARVATION_THRESHOLD));
+        surface.pacing.mark_frame_submitted();
+        surface.pacing.mark_render_succeeded();
+        // Configure and scale update geometry but cannot imply visibility or done. Once revealed,
+        // the latest size is used; if the surface is removed first, its successor starts fresh.
+        surface.width = 200;
+        surface.scale = SurfaceScale::Integer(2);
+        for _ in 0..100 {
+            surface.pacing.mark_dirty();
+            assert!(!surface.grant_frame_recovery());
+        }
+        assert!(!surface.can_render());
+        assert!(surface.retire_frame(callback));
+        assert!(surface.can_render());
+        assert_eq!(surface.physical_size(), Some((400, 60)));
+        // SAFETY: all proxies above are explicitly synthetic and there is no renderer.
+        unsafe { surface.destroy(true) };
+        assert!(!surface.can_render());
+        assert!(!surface.retire_frame(callback));
+        assert!(surface.frame_submitted_at.is_none());
+        assert!(surface.frame.is_null());
+    }
 
     #[test]
     fn no_submission_timestamp_has_no_deadline_or_starvation() {
@@ -296,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn interactive_cancellation_clears_owned_callback_and_restores_readiness() {
+    fn interactive_recovery_keeps_callback_and_consumes_shared_allowance() {
         let mut surface = LayerSurface {
             frame: std::ptr::NonNull::<wl_callback>::dangling().as_ptr(),
             frame_submitted_at: Some(Duration::from_millis(21)),
@@ -305,11 +473,13 @@ mod tests {
         surface.pacing.mark_dirty();
         surface.pacing.mark_frame_submitted();
 
-        assert!(unsafe { surface.cancel_pending_frame(true) });
-        assert!(surface.frame.is_null());
+        let callback = surface.frame;
+        assert!(surface.grant_frame_recovery());
+        assert_eq!(surface.frame, callback);
         assert!(surface.frame_submitted_at.is_none());
         assert!(surface.pacing.can_render(1, 1));
-        assert!(!unsafe { surface.cancel_pending_frame(true) });
+        assert!(!surface.grant_frame_recovery());
+        assert!(!surface.recover_stale_frame(Duration::from_secs(60)));
     }
 
     #[test]

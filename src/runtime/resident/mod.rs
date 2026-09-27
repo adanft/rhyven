@@ -5585,13 +5585,8 @@ impl ResidentRuntime {
 
     fn render_center(&mut self) {
         let now = self.now();
-        // The same recovery the bar has. A frame callback the compositor never answers left
-        // `frame_ready` false for good, and the center — which stays open until somebody closes
-        // it — showed its last frame for as long as that was. The bar's recovery was written for
-        // exactly this and applied to the bar alone.
-        let synthetic = self.uses_synthetic_proxies();
-        // SAFETY: production callbacks are live and owned by this layer surface.
-        unsafe { self.center.recover_stale_frame(now, synthetic) };
+        // One bounded recovery commit, sharing the same retained callback as the bar.
+        self.center.recover_stale_frame(now);
         let data = (self as *mut Self).cast();
         // SAFETY: the display owns this surface and the runtime outlives its frame listener.
         let (width, height) = match unsafe {

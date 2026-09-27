@@ -420,8 +420,7 @@ impl ResidentRuntime {
                     "lost the compositor event stream; workspaces are empty until it returns",
                 );
                 if self.bars.clear_workspaces() {
-                    // SAFETY: production callbacks are live and owned by each bar surface.
-                    unsafe { self.bars.mark_workspaces_dirty(false) };
+                    self.bars.mark_workspaces_dirty();
                     self.try_render();
                 }
             }
@@ -470,8 +469,7 @@ impl ResidentRuntime {
                     );
                     self.refresh_workspaces();
                 } else if changed {
-                    // SAFETY: production callbacks are live and owned by each bar surface.
-                    unsafe { self.bars.mark_workspaces_dirty(false) };
+                    self.bars.mark_workspaces_dirty();
                     self.try_render();
                 }
             }
@@ -2250,12 +2248,12 @@ impl ResidentRuntime {
         let data = (self as *mut Self).cast();
         let listener = &self.frame_listener;
         let display = self.display;
+        #[cfg(test)]
         let synthetic = self.uses_synthetic_proxies();
         let Some(bar) = self.bars.bars_mut().get_mut(index) else {
             return;
         };
-        // SAFETY: callbacks are owned by this surface, or are marked test placeholders.
-        unsafe { bar.surface.recover_stale_frame(now, synthetic) };
+        bar.surface.recover_stale_frame(now);
         #[cfg(test)]
         let prepared = if let Some(prepare) = self.bar_render_probe.prepare {
             self.bar_render_probe.before_frame = Some((
@@ -2937,9 +2935,14 @@ mod tests {
                     surface.can_render(),
                     "stale recovery must precede preparation"
                 );
-                assert!(surface.frame.is_null());
+                assert!(
+                    surface.frame_submitted_at.is_none(),
+                    "recovery must consume its deadline"
+                );
                 surface.pacing.mark_frame_submitted();
-                surface.frame_submitted_at = Some(now);
+                if surface.frame.is_null() {
+                    surface.frame_submitted_at = Some(now);
+                }
                 FramePrep::Ready {
                     width: 1920,
                     height: 42,
@@ -2949,6 +2952,11 @@ mod tests {
             assert_eq!(runtime.bar_render_probe.before_frame, Some((0, 0)));
             assert_eq!(runtime.bar_render_probe.preparations.get(), 1);
             assert_eq!(runtime.bar_render_probe.measurements, 3);
+            assert_eq!(
+                !runtime.bars.bars()[0].surface.frame.is_null(),
+                starved,
+                "a recovery must retain its outstanding callback"
+            );
             // The synthetic seam stops before GPU submission; only a successful draw clears dirt.
             assert!(runtime.bars.bars()[0].surface.pacing.is_dirty());
         }

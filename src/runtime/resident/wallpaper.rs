@@ -500,8 +500,7 @@ impl ResidentRuntime {
         let Some(wallpaper) = self.wallpapers.at_mut(index) else {
             return;
         };
-        // SAFETY: production callbacks are live and owned by this layer surface.
-        unsafe { wallpaper.surface.recover_stale_frame(now, false) };
+        wallpaper.surface.recover_stale_frame(now);
         // SAFETY: the display owns this surface and the runtime outlives its frame listener.
         let (width, height) =
             match unsafe { prepare_frame(&mut wallpaper.surface, display, listener, data, now) } {

@@ -373,20 +373,20 @@ can_render(w, h) == dirty && frame_ready && w > 0 && h > 0   // pacing.rs:22
 `LayerSurface::can_render()` (`layer_surface.rs:73`) adds `!surface.is_null()
 && self.configured`.
 
-`prepare_frame` (`layer_surface.rs:181`) is the **single arming point**. It
+`prepare_frame` in `layer_surface.rs` is the **single render preparation point**. It
 returns `FramePrep::Skip` when it cannot render or has no physical size,
 `RendererLost` when `Renderer::new` fails, and otherwise `Ready { width,
-height }` after submitting exactly one `wl_surface.frame` callback and
-recording `frame_submitted_at`.
+height }`. Its `arm_frame` helper submits a `wl_surface.frame` callback only
+when none is pending, recording `frame_submitted_at` for its recovery allowance.
 
 At most one pending callback is enforced two ways:
 
 - `retire_frame(callback)` (`layer_surface.rs:135`) ignores foreign callbacks.
-- Starvation recovery: `FRAME_STARVATION_THRESHOLD = 150 ms`
-  (`layer_surface.rs:15`); `frame_is_starved` (`:33`) and
-  `frame_recovery_deadline` (`:17`) feed `bounded_timeout`, and
-  `recover_stale_frame` (`:110`) destroys the stuck proxy and restores
-  `frame_ready`. Called on every bar render at `resident/bar.rs:1811`.
+- Bounded recovery: `FRAME_STARVATION_THRESHOLD = 150 ms`;
+  `frame_recovery_deadline` feeds `bounded_timeout`. Recovery admits one extra
+  commit while **retaining** the original callback, clears the recovery deadline,
+  and never requests another callback until `done`. Workspace updates share this
+  same allowance, rather than cancelling the callback. See MOTOR-05 below.
 
 Layout stays in **logical** coordinates. `render` converts to physical using
 the active integer output scale, and applies that scale to buffer dimensions,
@@ -592,6 +592,46 @@ and rejection through both consumers. Excess-row tests are run only after the
 guard is in place: reproducing an out-of-allocation Rust slice is itself undefined
 behavior, not a safe way to obtain a failing test. Rollback this row-bound unit
 and its regression tests together; no Wayland/EGL lifecycle changes are involved.
+
+### Bounded frame recovery under occlusion (MOTOR-05)
+
+An unanswered frame callback is not proof of compositor failure. Core Wayland
+recommends withholding it for fully obscured surfaces; destroying a local proxy
+does not cancel its server resource. Replacing callbacks every 150 ms, or on every
+workspace update, therefore bypassed pacing and could accumulate server callbacks.
+
+The existing responsiveness mitigation remains, **bounded to one extra commit per
+pending callback**. Timeout and interactive workspace updates share that budget.
+The extra commit retains the original callback and does not restart its deadline.
+Further updates keep the model dirty but cannot redraw or schedule more recovery
+wakeups. Real `done` restores normal pacing, allowing the accumulated current state
+and geometry to be drawn. Configure, scale changes and repeated invalidations do
+not replenish the allowance. Surface teardown retains its normal cleanup.
+
+This applies to existing layer-surface recovery users (bar, notification center,
+wallpaper); overlay and lock pacing, sampling cadences, pixel format and UI layout
+are unchanged. If a broken compositor **never** supplies `done`, the extra commit
+is the end of this workaround, not a promise of continued rendering. Any stronger
+Hyprland-specific recovery needs evidence rather than another repeating timeout.
+
+Run the controlled wire-peer regression with:
+
+```sh
+cargo test withheld_wire_frames_bound_commits
+```
+
+It uses real libwayland client proxies on a private socket pair. Before the fix,
+100 dirty updates with withheld callbacks produced 100 commits. Afterward both
+timeout and interactive paths produce at most two commits and one outstanding
+callback, stop scheduling recovery deadlines, and resume when the peer sends
+`done`. Pure tests also cover the shared budget and updated geometry on completion.
+The peer models frame resources; it is not a compositor and does not attach pixel
+buffers or exercise EGL, GPU drivers, physical hotplug or actual visibility.
+Nested-compositor smoke and physical Hyprland/NVIDIA validation remain pending;
+this regression does not establish the cause or resolution of the reported freeze.
+
+Rollback the layer-surface recovery/arming change, workspace admission call sites,
+wire fixture and regression tests as one unit. No protocol ABI or dependency changed.
 
 ### Generation tags, concretely
 

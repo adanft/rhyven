@@ -493,15 +493,11 @@ impl Bars {
         had
     }
 
-    /// Marks compositor-confirmed workspace state interactive by retiring each bar's pending
-    /// callback before admitting exactly one replacement through the normal render path.
-    ///
-    /// # Safety
-    /// `synthetic` is true only for test placeholders; otherwise callbacks are live and owned.
-    pub(crate) unsafe fn mark_workspaces_dirty(&mut self, synthetic: bool) {
+    /// Workspace updates may spend the surface's single recovery allowance early. Repeated
+    /// updates still coalesce behind the same callback instead of cancelling compositor pacing.
+    pub(crate) fn mark_workspaces_dirty(&mut self) {
         for bar in &mut self.bars {
-            // SAFETY: each callback belongs to this bar's layer surface.
-            unsafe { bar.surface.cancel_pending_frame(synthetic) };
+            bar.surface.grant_frame_recovery();
             bar.surface.pacing.mark_dirty();
         }
     }
@@ -1177,6 +1173,33 @@ mod tests {
 
         // A later bar reusing this output global must not inherit stale hover from before.
         assert_eq!(bars.hover_for(7), None);
+    }
+
+    #[test]
+    fn repeated_workspace_updates_cannot_rearm_the_shared_recovery_budget() {
+        let mut bars = Bars::default();
+        let callback = std::ptr::NonNull::<wl_callback>::dangling().as_ptr();
+        let mut surface = LayerSurface {
+            frame: callback,
+            frame_submitted_at: Some(Duration::ZERO),
+            ..LayerSurface::default()
+        };
+        surface.pacing.mark_frame_submitted();
+        bars.push(Bar {
+            output_global: 1,
+            surface,
+        });
+        bars.mark_workspaces_dirty();
+        assert!(bars.bars[0].surface.pacing.can_render(1, 1));
+        bars.bars[0].surface.pacing.mark_frame_submitted();
+        for _ in 0..100 {
+            bars.mark_workspaces_dirty();
+        }
+        assert!(!bars.bars[0].surface.pacing.can_render(1, 1));
+        assert_eq!(bars.bars[0].surface.frame, callback);
+        assert_eq!(bars.frame_recovery_remaining(Duration::from_secs(60)), None);
+        assert!(bars.retire_frame(callback));
+        assert!(bars.bars[0].surface.pacing.can_render(1, 1));
     }
 
     #[test]
