@@ -710,6 +710,12 @@ and monotonic order; it does not suspend the machine or generate network traffic
 Rollback the sampler timestamp, BOOTTIME accessor and no-argument runtime call
 together with their tests; no timer cadence or rendering lifecycle is changed.
 
+### Measurement before optimization (MOTOR-08)
+
+[PERFORMANCE.md](PERFORMANCE.md) records the release idle pilot, its environment,
+invalidated first attempt and remaining measurement limits. This is a baseline,
+not evidence of a before/after improvement; runtime optimization remains pending.
+
 ### Generation tags, concretely
 
 The request struct carries a `u64` the **main thread** owns and increments. The
