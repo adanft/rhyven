@@ -8,7 +8,7 @@
 //! So the loop asks and carries on. What comes back is tagged with the output it was decoded for
 //! and the size it was decoded at, because both can have moved on by the time it arrives.
 
-use super::icon::{IconPixels, decode_wallpaper, probe_dimensions};
+use super::icon::{IconPixels, decode_wallpaper_bytes, probe_dimensions, read_bounded};
 use super::wake::WakeChannel;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
@@ -191,16 +191,125 @@ fn run(
 }
 
 fn decode(request: &WallpaperRequest) -> Result<IconPixels, String> {
-    let bytes = std::fs::read(&request.path)
-        .map_err(|error| format!("cannot read {}: {error}", request.path.display()))?;
-    let (width, height) = request_size(probe_dimensions(&bytes), &request.outputs)
-        .ok_or("there is no output to cover")?;
-    decode_wallpaper(&request.path, width, height)
+    let bytes = read_input(&request.path)?;
+    decode_input(&bytes, &request.outputs)
+}
+
+fn decode_input(bytes: &[u8], outputs: &[(i32, i32)]) -> Result<IconPixels, String> {
+    let (width, height) =
+        request_size(probe_dimensions(bytes), outputs).ok_or("there is no output to cover")?;
+    decode_wallpaper_bytes(bytes, width, height)
+}
+
+fn read_input(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    read_bounded(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallpaper_input_rejects_an_oversized_sparse_file() {
+        let path =
+            std::env::temp_dir().join(format!("rhyven-wallpaper-oversized-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(8 * 1024 * 1024 + 1).unwrap();
+        let result = read_input(&path);
+        let decoded = decode(&WallpaperRequest {
+            path: path.clone(),
+            outputs: vec![(16, 9)],
+        });
+        std::fs::remove_file(&path).unwrap();
+        assert!(result.is_err(), "oversized input was read before admission");
+        assert!(decoded.unwrap_err().contains("file limit"));
+    }
+
+    fn test_directory(name: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("rhyven-wallpaper-{name}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 9"><rect width="16" height="9" fill="red"/></svg>"#;
+
+    #[test]
+    fn wallpaper_path_rejects_special_files() {
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn mkfifo(path: *const std::ffi::c_char, mode: std::ffi::c_uint) -> std::ffi::c_int;
+        }
+        let root = test_directory("special");
+        let socket_path = root.join("socket");
+        let socket = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        let fifo_path = root.join("fifo");
+        let name = std::ffi::CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is NUL-terminated and lives through the call; mode is valid mode_t.
+        assert_eq!(unsafe { mkfifo(name.as_ptr(), 0o600) }, 0);
+        // No FIFO writer: the shared nonblocking open must reject its descriptor before reading.
+        for path in [&root, &socket_path, &fifo_path] {
+            assert!(
+                decode(&WallpaperRequest {
+                    path: path.clone(),
+                    outputs: vec![(16, 9)],
+                })
+                .is_err()
+            );
+        }
+        drop(socket);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wallpaper_path_rejects_file_and_directory_symlinks() {
+        let root = test_directory("symlinks");
+        let source = root.join("source.svg");
+        std::fs::write(&source, SVG).unwrap();
+        let alias = root.join("alias.svg");
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        let directory_alias = root.join("directory");
+        std::os::unix::fs::symlink(&root, &directory_alias).unwrap();
+        for path in [alias, directory_alias.join("source.svg")] {
+            assert!(
+                decode(&WallpaperRequest {
+                    path,
+                    outputs: vec![(16, 9)],
+                })
+                .is_err()
+            );
+        }
+        assert!(
+            decode(&WallpaperRequest {
+                path: source,
+                outputs: vec![(16, 9)],
+            })
+            .is_ok()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wallpaper_snapshot_survives_path_replacement() {
+        let root = test_directory("snapshot");
+        let path = root.join("source.svg");
+        std::fs::write(&path, SVG).unwrap();
+        let bytes = read_input(&path).unwrap();
+        let replacement = root.join("replacement");
+        std::fs::write(&replacement, b"not an image").unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        let pixels = decode_input(&bytes, &[(16, 9)]).unwrap();
+        assert_eq!((pixels.width, pixels.height), (16, 16));
+        assert!(pixels.pixels.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+        assert!(
+            decode(&WallpaperRequest {
+                path,
+                outputs: vec![(16, 9)],
+            })
+            .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// The three this session actually has, in the order they are laid out.
     const THREE: [(i32, i32); 3] = [(2560, 1440), (1920, 1080), (1440, 2560)];

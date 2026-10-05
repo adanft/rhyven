@@ -282,25 +282,32 @@ pub fn decode_local_image(
         return Err("image path is not a regular file".into());
     }
     let bytes = read_bounded(path)?;
+    decode_local_image_bytes(path, &bytes, requested_width, requested_height)
+}
+
+fn decode_local_image_bytes(
+    path: &Path,
+    bytes: &[u8],
+    requested_width: u32,
+    requested_height: u32,
+) -> Result<IconPixels, String> {
     match path.extension().and_then(|extension| extension.to_str()) {
-        Some(extension) if extension.eq_ignore_ascii_case("png") => decode_raster_preview(
-            decode_png_source(&bytes)?,
-            requested_width,
-            requested_height,
-        ),
+        Some(extension) if extension.eq_ignore_ascii_case("png") => {
+            decode_raster_preview(decode_png_source(bytes)?, requested_width, requested_height)
+        }
         Some(extension)
             if extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg") =>
         {
-            decode_jpeg_preview(&bytes, requested_width, requested_height)
+            decode_jpeg_preview(bytes, requested_width, requested_height)
         }
         Some(extension) if extension.eq_ignore_ascii_case("webp") => {
-            decode_webp_preview(&bytes, requested_width, requested_height)
+            decode_webp_preview(bytes, requested_width, requested_height)
         }
         Some(extension) if extension.eq_ignore_ascii_case("svg") => {
-            decode_svg(&bytes, requested_width, requested_height)
+            decode_svg(bytes, requested_width, requested_height)
         }
         Some(extension) if extension.eq_ignore_ascii_case("bmp") => decode_raster_preview(
-            super::bmp::decode_bmp_source(&bytes)?,
+            super::bmp::decode_bmp_source(bytes)?,
             requested_width,
             requested_height,
         ),
@@ -311,14 +318,12 @@ pub fn decode_local_image(
         // wallpaper decoder already reads it. AccountsService hands out `~/.face`, which is how
         // most machines name their avatar, and refusing it by its name kept every avatar blank.
         _ if bytes.starts_with(&JPEG_SIGNATURE) => {
-            decode_jpeg_preview(&bytes, requested_width, requested_height)
+            decode_jpeg_preview(bytes, requested_width, requested_height)
         }
-        _ if bytes.starts_with(&PNG_SIGNATURE) => decode_raster_preview(
-            decode_png_source(&bytes)?,
-            requested_width,
-            requested_height,
-        ),
-        _ if is_webp(&bytes) => decode_webp_preview(&bytes, requested_width, requested_height),
+        _ if bytes.starts_with(&PNG_SIGNATURE) => {
+            decode_raster_preview(decode_png_source(bytes)?, requested_width, requested_height)
+        }
+        _ if is_webp(bytes) => decode_webp_preview(bytes, requested_width, requested_height),
         _ => Err("image format is unsupported".into()),
     }
 }
@@ -448,13 +453,24 @@ fn probe_bmp(bytes: &[u8]) -> Option<(u32, u32)> {
 /// The same readers as the thumbnail below — the difference is only what target size is
 /// admitted. A preview is bounded by what a card can show; a wallpaper is bounded by the
 /// monitor it has to cover, which is an order of magnitude more pixels and still one texture.
-pub fn decode_wallpaper(
+#[cfg(test)]
+fn decode_wallpaper(
     path: &Path,
     requested_width: u32,
     requested_height: u32,
 ) -> Result<IconPixels, String> {
     validate_wallpaper_size(requested_width, requested_height)?;
     let bytes = read_bounded(path)?;
+    decode_wallpaper_bytes(&bytes, requested_width, requested_height)
+}
+
+/// Decodes the same admitted snapshot used to choose the wallpaper's target size.
+pub(crate) fn decode_wallpaper_bytes(
+    bytes: &[u8],
+    requested_width: u32,
+    requested_height: u32,
+) -> Result<IconPixels, String> {
+    validate_wallpaper_size(requested_width, requested_height)?;
     // JPEG reaches a size by scaling while it decompresses, and only at the fractions libjpeg
     // knows. Demanding an exact one means it gets close and a gamma-correct box filter finishes
     // the job over every pixel it produced: measured at 2290ms for a 6600x3600 photograph, where
@@ -463,7 +479,7 @@ pub fn decode_wallpaper(
     // A background does not need an exact size. `cover` frames whatever arrives, so the nearest
     // size at or above the target is the same picture with none of that work.
     if bytes.starts_with(&JPEG_SIGNATURE) {
-        return decode_jpeg_unresampled(&bytes, requested_width, requested_height);
+        return decode_jpeg_unresampled(bytes, requested_width, requested_height);
     }
     // Everything else reaches exactly one size on its own: the one the file is. A PNG cannot
     // scale while it inflates, so asking it for anything smaller runs the same box filter over
@@ -472,14 +488,14 @@ pub fn decode_wallpaper(
     //
     // The cost is the difference between the file and what covers, which is bounded: the request
     // is already capped to the source, so this is never more than that cap gave back.
-    if let Some((width, height)) = probe_dimensions(&bytes) {
-        return decode_wallpaper_at(path, width, height);
+    if let Some((width, height)) = probe_dimensions(bytes) {
+        return decode_wallpaper_at_bytes(bytes, width, height);
     }
     // A vector has no size of its own to reach; it draws at whichever one it is given. Handed to
     // the reader directly because the shared path below validates against the icon limit, and a
     // wallpaper asks for five times it — which is why an SVG chosen as a background used to be
     // refused outright rather than drawn.
-    decode_svg(&bytes, requested_width, requested_height)
+    decode_svg(bytes, requested_width, requested_height)
 }
 
 /// Decodes a wallpaper preview, streaming PNG rows into the requested thumbnail.
@@ -502,26 +518,43 @@ fn decode_wallpaper_at(
         return Err("image path is not a regular file".into());
     }
     let bytes = read_bounded(path)?;
+    if bytes.starts_with(&PNG_SIGNATURE)
+        || bytes.starts_with(&JPEG_SIGNATURE)
+        || is_webp(&bytes)
+        || is_gif(&bytes)
+        || bytes.starts_with(&BMP_SIGNATURE)
+    {
+        return decode_wallpaper_at_bytes(&bytes, requested_width, requested_height);
+    }
+    validate_requested_size(requested_width, requested_height)?;
+    decode_local_image_bytes(path, &bytes, requested_width, requested_height)
+}
+
+fn decode_wallpaper_at_bytes(
+    bytes: &[u8],
+    requested_width: u32,
+    requested_height: u32,
+) -> Result<IconPixels, String> {
     if bytes.starts_with(&PNG_SIGNATURE) {
-        return decode_png_thumbnail(&bytes, requested_width, requested_height);
+        return decode_png_thumbnail(bytes, requested_width, requested_height);
     }
     if bytes.starts_with(&JPEG_SIGNATURE) {
-        return decode_jpeg_thumbnail(&bytes, requested_width, requested_height);
+        return decode_jpeg_thumbnail(bytes, requested_width, requested_height);
     }
-    if is_webp(&bytes) {
-        return decode_webp_thumbnail(&bytes, requested_width, requested_height);
+    if is_webp(bytes) {
+        return decode_webp_thumbnail(bytes, requested_width, requested_height);
     }
-    if is_gif(&bytes) {
-        return decode_gif_thumbnail(&bytes, requested_width, requested_height);
+    if is_gif(bytes) {
+        return decode_gif_thumbnail(bytes, requested_width, requested_height);
     }
     if bytes.starts_with(&BMP_SIGNATURE) {
         return decode_raster_preview(
-            super::bmp::decode_bmp_source(&bytes)?,
+            super::bmp::decode_bmp_source(bytes)?,
             requested_width,
             requested_height,
         );
     }
-    decode_local_image(path, requested_width, requested_height)
+    Err("image format is unsupported".into())
 }
 
 /// The largest edge and pixel count a wallpaper target may ask for.
@@ -589,7 +622,8 @@ fn path_without_directory_symlinks(path: &Path) -> bool {
     })
 }
 
-fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
+/// Reads one no-symlink, descriptor-validated snapshot under the existing 8 MiB policy.
+pub(crate) fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
     let mut file = super::super::secure_dir::open_read_no_symlinks(path)
         .map_err(|error| format!("cannot open icon {}: {error}", path.display()))?;
     // Inspect the descriptor, not a pathname that may have been replaced since admission.
@@ -2314,6 +2348,71 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn wallpaper_snapshot_keeps_raster_dimensions_and_pixels_after_replacement() {
+        let root = temporary_directory("wallpaper-snapshot");
+        let path = root.join("source.png");
+        let (original, expected) = varied_png(3, 2, true, 4);
+        fs::write(&path, original).unwrap();
+        let bytes = read_bounded(&path).unwrap();
+        let replacement = root.join("replacement.png");
+        fs::write(&replacement, varied_png(7, 5, false, 4).0).unwrap();
+        fs::rename(replacement, &path).unwrap();
+        assert_eq!(probe_dimensions(&bytes), Some((3, 2)));
+        let pixels = decode_wallpaper_bytes(&bytes, 1, 1).unwrap();
+        assert_eq!((pixels.width, pixels.height), (3, 2));
+        assert_eq!(pixels.pixels, expected);
+        assert_eq!(
+            probe_dimensions(&read_bounded(&path).unwrap()),
+            Some((7, 5))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wallpaper_snapshot_preserves_supported_raster_formats_and_natural_sizes() {
+        let mut bmp = vec![0_u8; 54];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&58_u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54_u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40_u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1_i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1_i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1_u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24_u16.to_le_bytes());
+        bmp.extend([0x30, 0x20, 0x10, 0]);
+        let gif = gif_fixture(
+            2,
+            1,
+            &[[255, 0, 0], [0, 255, 0]],
+            &[0, 1],
+            None,
+            false,
+            true,
+        );
+        let root = temporary_directory("wallpaper-formats");
+        let path = root.join("mislabelled.png");
+        for (name, bytes, expected_size) in [
+            ("PNG", varied_png(3, 2, false, 4).0, (3, 2)),
+            ("WebP", WEBP_LOSSLESS_HEAD.to_vec(), (37, 19)),
+            ("BMP", bmp, (1, 1)),
+            ("GIF", gif, (2, 1)),
+        ] {
+            fs::write(&path, &bytes).unwrap();
+            let pixels = decode_wallpaper_bytes(&bytes, 1, 1).unwrap();
+            assert_eq!((pixels.width, pixels.height), expected_size, "{name}");
+            assert_eq!(pixels, decode_wallpaper(&path, 1, 1).unwrap(), "{name}");
+        }
+        let jpeg = base64_fixture(GENERATED_JPEG);
+        fs::write(&path, &jpeg).unwrap();
+        let pixels = decode_wallpaper_bytes(&jpeg, 2, 1).unwrap();
+        assert_eq!((pixels.width, pixels.height), (2, 1));
+        assert_eq!(pixels, decode_wallpaper(&path, 2, 1).unwrap());
+        assert!(decode_wallpaper_bytes(&jpeg, 0, 1).is_err());
+        assert!(decode_wallpaper_bytes(&jpeg, 8193, 1).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

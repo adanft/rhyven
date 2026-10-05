@@ -5,9 +5,9 @@ mod decode;
 mod theme;
 
 pub use decode::{
-    decode, decode_local_image, decode_wallpaper, decode_wallpaper_thumbnail, fit_rgba,
-    probe_dimensions,
+    decode, decode_local_image, decode_wallpaper_thumbnail, fit_rgba, probe_dimensions,
 };
+pub(crate) use decode::{decode_wallpaper_bytes, read_bounded};
 pub use theme::{check_theme_changed, resolve, resolve_in_dir};
 
 /// Straight-alpha RGBA8 pixels ready to upload for application icon rendering.
