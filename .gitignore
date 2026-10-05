@@ -4,5 +4,6 @@
 /.codegraph/
 /.atl/
 /noctalia/
+/odd/
 # Local Pi runtime state
 .atl/

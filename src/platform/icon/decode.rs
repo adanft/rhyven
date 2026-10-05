@@ -31,7 +31,8 @@ const GIF89A_SIGNATURE: [u8; 6] = *b"GIF89a";
 const GIF_MAX_COLOR_MAP_ENTRIES: usize = 256;
 const GIF_MAX_LZW_CODE: u16 = 4095;
 
-type PngRowCallback = unsafe extern "C" fn(*mut c_void, u32, u32, u32, *const u8) -> c_int;
+type PngRowCallback =
+    unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u32, *const u8) -> c_int;
 
 #[link(name = "gobject-2.0")]
 unsafe extern "C" {
@@ -722,8 +723,13 @@ struct PngThumbnail {
     source_height: u32,
     target_width: u32,
     target_height: u32,
+    // Adam7 samples go straight into these same target accumulators, never a
+    // full-source staging image. For T target pixels and W source columns, decode
+    // retains 32*T + 4*W bytes here/in the C row (or 4*T + 4*W in direct mode).
+    // finish needs 36*T while producing output, after the C row has been freed.
+    // Input bytes and libpng's internal allocations are additional and unchanged.
     accumulators: Vec<RgbaAccumulator>,
-    /// Rows copied straight through, when the target is the source's own size.
+    /// Samples copied straight through, when the target is the source's own size.
     ///
     /// The filter below is a gamma-correct box: every source pixel is converted out of sRGB,
     /// summed into a 32-byte accumulator per target pixel, divided by the area it covers, and
@@ -758,6 +764,7 @@ impl PngThumbnail {
         source_width: u32,
         source_height: u32,
         y: u32,
+        columns: (u32, u32),
         row: &[u8],
     ) -> Result<(), String> {
         if self.source_width == 0 {
@@ -787,7 +794,10 @@ impl PngThumbnail {
                     .resize(pixel_count, RgbaAccumulator::default());
             }
         }
+        let (first_x, x_step) = columns;
         if (source_width, source_height) != (self.source_width, self.source_height)
+            || first_x >= source_width
+            || !matches!(x_step, 1 | 2 | 4 | 8)
             || y >= source_height
             || row.len() != rgba_byte_len(source_width, 1)?
         {
@@ -800,10 +810,16 @@ impl PngThumbnail {
             let end = offset
                 .checked_add(row.len())
                 .ok_or("icon row offset overflows")?;
-            pixels
+            let destination = pixels
                 .get_mut(offset..end)
-                .ok_or("PNG row falls outside its image")?
-                .copy_from_slice(row);
+                .ok_or("PNG row falls outside its image")?;
+            if columns == (0, 1) {
+                destination.copy_from_slice(row);
+            } else {
+                for x in (first_x as usize..source_width as usize).step_by(x_step as usize) {
+                    destination[x * 4..x * 4 + 4].copy_from_slice(&row[x * 4..x * 4 + 4]);
+                }
+            }
             return Ok(());
         }
 
@@ -825,6 +841,11 @@ impl PngThumbnail {
                 )
                 .map_err(|_| "icon accumulator offset overflows")?];
                 for source_x in (x_start.floor() as u32)..(x_end.ceil() as u32).min(source_width) {
+                    // Adam7 passes partition the source pixels. Ignore stale/expanded
+                    // neighbours; each real sample contributes its usual box-filter weight.
+                    if source_x < first_x || !(source_x - first_x).is_multiple_of(x_step) {
+                        continue;
+                    }
                     let weight = y_weight
                         * (x_end.min(f64::from(source_x + 1)) - x_start.max(f64::from(source_x)))
                             .max(0.0);
@@ -873,6 +894,8 @@ unsafe extern "C" fn accumulate_png_thumbnail_row(
     width: u32,
     height: u32,
     y: u32,
+    x_start: u32,
+    x_step: u32,
     pixels: *const u8,
 ) -> c_int {
     let Ok(row_length) = rgba_byte_len(width, 1) else {
@@ -885,7 +908,10 @@ unsafe extern "C" fn accumulate_png_thumbnail_row(
     let thumbnail = unsafe { &mut *context.cast::<PngThumbnail>() };
     // SAFETY: the C shim owns a row allocation of the supplied RGBA row length for the duration of this call.
     let row = unsafe { std::slice::from_raw_parts(pixels, row_length) };
-    if thumbnail.add_row(width, height, y, row).is_err() {
+    if thumbnail
+        .add_row(width, height, y, (x_start, x_step), row)
+        .is_err()
+    {
         return 1;
     }
     0
@@ -2408,6 +2434,193 @@ mod tests {
         assert!(rgba_byte_len(u32::MAX, u32::MAX).is_err());
     }
 
+    // Small PNG fixtures: filter None, one uncompressed DEFLATE block, no encoder dependency.
+    // Pass coordinates are the PNG specification's seven Adam7 subimages.
+    fn varied_png(
+        width: u32,
+        height: u32,
+        interlaced: bool,
+        channels: usize,
+    ) -> (Vec<u8>, Vec<u8>) {
+        fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            png.extend_from_slice(kind);
+            png.extend_from_slice(data);
+            let mut crc = !0_u32;
+            for byte in kind.iter().chain(data) {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb88320 & 0_u32.wrapping_sub(crc & 1));
+                }
+            }
+            png.extend_from_slice(&(!crc).to_be_bytes());
+        }
+        let mut pixels = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let gray = ((x * 37 + y * 19) % 256) as u8;
+                pixels.extend_from_slice(&[
+                    gray,
+                    if channels == 1 { gray } else { (y * 29) as u8 },
+                    if channels == 1 {
+                        gray
+                    } else {
+                        (x * 11 + y * 7) as u8
+                    },
+                    if channels == 4 {
+                        ((x + y) * 51 % 256) as u8
+                    } else {
+                        255
+                    },
+                ]);
+            }
+        }
+        let passes = if interlaced {
+            &[
+                (0, 0, 8, 8),
+                (4, 0, 8, 8),
+                (0, 4, 4, 8),
+                (2, 0, 4, 4),
+                (0, 2, 2, 4),
+                (1, 0, 2, 2),
+                (0, 1, 1, 2),
+            ][..]
+        } else {
+            &[(0, 0, 1, 1)][..]
+        };
+        let mut raw = Vec::new();
+        for &(x0, y0, dx, dy) in passes {
+            if x0 >= width {
+                continue;
+            }
+            for y in (y0..height).step_by(dy) {
+                raw.push(0);
+                for x in (x0..width).step_by(dx) {
+                    let offset = ((y * width + x) * 4) as usize;
+                    raw.extend_from_slice(&pixels[offset..offset + channels]);
+                }
+            }
+        }
+        let length = u16::try_from(raw.len()).unwrap();
+        let mut zlib = vec![0x78, 0x01, 0x01];
+        zlib.extend_from_slice(&length.to_le_bytes());
+        zlib.extend_from_slice(&(!length).to_le_bytes());
+        zlib.extend_from_slice(&raw);
+        let (mut a, mut b) = (1_u32, 0_u32);
+        for byte in raw {
+            a = (a + u32::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        let mut png = PNG_SIGNATURE.to_vec();
+        let mut header = width.to_be_bytes().to_vec();
+        header.extend_from_slice(&height.to_be_bytes());
+        header.extend_from_slice(&[
+            8,
+            match channels {
+                1 => 0,
+                3 => 2,
+                4 => 6,
+                _ => unreachable!(),
+            },
+            0,
+            0,
+            u8::from(interlaced),
+        ]);
+        chunk(&mut png, b"IHDR", &header);
+        chunk(&mut png, b"IDAT", &zlib);
+        chunk(&mut png, b"IEND", &[]);
+        (png, pixels)
+    }
+
+    #[test]
+    fn png_adam7_preserves_varied_pixels() {
+        for interlaced in [false, true] {
+            let (png, expected) = varied_png(8, 8, interlaced, 4);
+            let decoded = decode_png_thumbnail(&png, 8, 8).unwrap();
+            let wrong = decoded
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(expected.as_chunks::<4>().0)
+                .filter(|(actual, expected)| actual != expected)
+                .count();
+            assert_eq!(wrong, 0, "interlaced={interlaced}: wrong pixels out of 64");
+        }
+    }
+
+    #[test]
+    fn png_adam7_small_odd_and_downscaled_images_match_normal_encoding() {
+        for (width, height) in [(1, 1), (1, 9), (9, 1), (2, 3), (3, 2), (5, 7), (9, 11)] {
+            for channels in [1, 3, 4] {
+                let (normal, expected) = varied_png(width, height, false, channels);
+                let (adam7, _) = varied_png(width, height, true, channels);
+                for bytes in [&normal, &adam7] {
+                    let full = decode_png_thumbnail(bytes, width, height).unwrap();
+                    assert_eq!(
+                        full.pixels, expected,
+                        "{width}x{height}, channels={channels}"
+                    );
+                }
+                let normal = decode_png_thumbnail(&normal, 2, 2).unwrap();
+                let interlaced = decode_png_thumbnail(&adam7, 2, 2).unwrap();
+                assert_eq!(
+                    (normal.width, normal.height),
+                    (interlaced.width, interlaced.height)
+                );
+                // Accumulation order differs across passes; allow one quantization unit.
+                assert!(
+                    normal
+                        .pixels
+                        .iter()
+                        .zip(&interlaced.pixels)
+                        .all(|(a, b)| a.abs_diff(*b) <= 1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn png_adam7_errors_and_callback_rejection_do_not_poison_the_next_decode() {
+        unsafe extern "C" fn reject(
+            _: *mut c_void,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: *const u8,
+        ) -> c_int {
+            1
+        }
+        let (png, expected) = varied_png(9, 11, true, 4);
+        for _ in 0..3 {
+            // An incomplete IDAT and a missing IEND exercise longjmp before and after rows.
+            for length in [png.len() / 2, png.len() - 12] {
+                assert!(decode_png_thumbnail(&png[..length], 2, 2).is_err());
+            }
+            for (row_limit, pixel_limit) in [(35, 99), (36, 98), (36, 99)] {
+                // SAFETY: bytes stay live; reject neither reads nor retains any pointer.
+                // The first two cases fail admission, the last aborts at the first callback.
+                assert_eq!(
+                    unsafe {
+                        rhyven_png_read_rows(
+                            png.as_ptr(),
+                            png.len(),
+                            row_limit,
+                            pixel_limit,
+                            reject,
+                            std::ptr::null_mut(),
+                        )
+                    },
+                    0
+                );
+            }
+            assert_eq!(decode_png_thumbnail(&png, 9, 11).unwrap().pixels, expected);
+        }
+    }
+
     #[test]
     fn png_thumbnail_rows_accumulate_into_contained_dimensions() {
         let source = vec![
@@ -2415,8 +2628,8 @@ mod tests {
             0, 255, 0, 128, 0, 0, 255, 128, 0, 0, 0, 0,
         ];
         let mut thumbnail = PngThumbnail::new(2, 1);
-        thumbnail.add_row(4, 2, 0, &source[..16]).unwrap();
-        thumbnail.add_row(4, 2, 1, &source[16..]).unwrap();
+        thumbnail.add_row(4, 2, 0, (0, 1), &source[..16]).unwrap();
+        thumbnail.add_row(4, 2, 1, (0, 1), &source[16..]).unwrap();
 
         assert_eq!((thumbnail.target_width, thumbnail.target_height), (2, 1));
         let icon = thumbnail.finish().unwrap();
@@ -2431,7 +2644,9 @@ mod tests {
         // Cover, not contain: the renderer crops these into the card, and a thumbnail smaller
         // than the card would be scaled back up into a blur.
         let mut thumbnail = PngThumbnail::new(48, 48);
-        thumbnail.add_row(200, 100, 0, &vec![0; 200 * 4]).unwrap();
+        thumbnail
+            .add_row(200, 100, 0, (0, 1), &vec![0; 200 * 4])
+            .unwrap();
 
         assert_eq!((thumbnail.target_width, thumbnail.target_height), (96, 48));
     }

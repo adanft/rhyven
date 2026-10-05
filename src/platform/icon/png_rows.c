@@ -5,7 +5,8 @@
 #include <string.h>
 
 typedef int (*rhyven_png_row_callback)(void *context, uint32_t width,
-    uint32_t height, uint32_t row, const uint8_t *pixels);
+    uint32_t height, uint32_t row, uint32_t x_start, uint32_t x_step,
+    const uint8_t *pixels);
 
 struct memory_reader {
     const uint8_t *bytes;
@@ -91,9 +92,18 @@ int rhyven_png_read_rows(const uint8_t *bytes, size_t length,
         goto cleanup;
     }
     for (int pass = 0; pass < passes; ++pass) {
+        uint32_t x_start = passes == 1 ? 0 : PNG_PASS_START_COL(pass);
+        uint32_t x_step = passes == 1 ? 1 : PNG_PASS_COL_OFFSET(pass);
         for (png_uint_32 y = 0; y < height; ++y) {
             png_read_row(png, row, NULL);
-            if (pass == passes - 1 && callback(context, width, height, y, row) != 0) {
+            /* libpng expands this pass into full-width coordinates. Only its
+             * actual samples are valid: the other bytes may belong to another
+             * row, not this row's previous pass. Consume each source pixel once
+             * instead of retaining a full source image for libpng to combine.
+             * Empty passes and synthetic rows contribute nothing. */
+            if (x_start < width &&
+                (passes == 1 || PNG_ROW_IN_INTERLACE_PASS(y, pass)) &&
+                callback(context, width, height, y, x_start, x_step, row) != 0) {
                 goto cleanup;
             }
         }
