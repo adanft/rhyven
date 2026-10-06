@@ -3570,16 +3570,22 @@ impl ResidentRuntime {
         requests: Vec<DbusRequest>,
         mut reject: impl FnMut(*mut c_void),
     ) {
-        if requests
+        let transport_lost = requests
             .iter()
-            .any(|request| matches!(request, DbusRequest::FeatureLost))
+            .any(|request| matches!(request, DbusRequest::TransportLost));
+        if transport_lost
+            || requests
+                .iter()
+                .any(|request| matches!(request, DbusRequest::FeatureLost))
         {
             for invocation in requests.iter().filter_map(DbusRequest::invocation) {
                 reject(invocation);
             }
-            self.disable_notifications(
-                "notification D-Bus object registration was lost; rebuilding the service",
-            );
+            self.disable_notifications(if transport_lost {
+                "notification session bus was lost; rebuilding the service"
+            } else {
+                "notification D-Bus object registration was lost; rebuilding the service"
+            });
             self.reconcile_toast_hover();
             return;
         }
@@ -3658,7 +3664,7 @@ impl ResidentRuntime {
                     );
                 }
                 // Handled by the pre-admission gate above.
-                DbusRequest::FeatureLost => {}
+                DbusRequest::FeatureLost | DbusRequest::TransportLost => {}
             }
         }
         // A new arrival can evict an active record at the cap, and a D-Bus close can remove one
@@ -5980,31 +5986,43 @@ impl ResidentRuntime {
     /// the rebuilt service reloads it from the store. What is lost is anything a save still owed
     /// when the service went down.
     fn ensure_notification_service(&mut self, now: Duration) {
+        if self.attempt_notification_service(now, NotificationDbus::new) {
+            self.store = open_store();
+            self.restore_history();
+            self.start_store_worker();
+        }
+    }
+
+    /// The asynchronous admission gate, separate from history/storage effects so deterministic
+    /// tests can inject an inert owner without reading or writing notification history.
+    fn attempt_notification_service(
+        &mut self,
+        now: Duration,
+        create: impl FnOnce(&GlibContext) -> Result<NotificationDbus, String>,
+    ) -> bool {
         // Holding the name with the object exported is the proof this service works. Creating it
         // proves only that GLib took the request, and name acquisition happens later and
         // asynchronously — so this, and not a successful constructor, is what clears the backoff.
         if self.dbus.as_ref().is_some_and(NotificationDbus::owns_name) {
             self.notification_service_retry.healthy();
-            return;
+            return false;
         }
         // A service that exists but does not hold the name is queued behind another notification
         // daemon. That is someone else's name to give up, not a failure to recover from.
         if self.dbus.is_some() || !self.notification_service_retry.ready(now) {
-            return;
+            return false;
         }
         // Before the attempt, so a failure arms a fresh deadline rather than finding the expired
         // one already set and leaving this to be retried every turn.
         self.notification_service_retry.cancel();
-        match NotificationDbus::new(&self.glib) {
+        match create(&self.glib) {
             Ok(dbus) => {
                 self.dbus = Some(dbus);
-                self.store = open_store();
-                self.restore_history();
-                self.start_store_worker();
                 self.log.state(
                     "notifications.dbus",
                     "notifications are being exported again",
                 );
+                true
             }
             Err(error) => {
                 self.notification_service_retry.failed(now);
@@ -6012,6 +6030,7 @@ impl ResidentRuntime {
                     "notifications.dbus",
                     &format!("notifications could not be exported; retrying: {error}"),
                 );
+                false
             }
         }
     }
@@ -8213,6 +8232,337 @@ unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _
 
 #[cfg(test)]
 mod tests {
+    /// Every native/reducer recovery scenario runs in a spawned test process with private
+    /// HOME/XDG and bus addresses. The parent never constructs a resident or bus owner.
+    #[test]
+    fn notification_recovery_isolated() {
+        use std::fs;
+        use std::os::unix::fs::DirBuilderExt;
+        use std::process::{Command, Stdio};
+        const TEST: &str = "runtime::resident::tests::notification_recovery_isolated";
+        struct OwnedChild(std::process::Child);
+        impl Drop for OwnedChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        fn until(context: Option<&GlibContext>, deadline: Instant, mut done: impl FnMut() -> bool) {
+            loop {
+                if let Some(context) = context {
+                    context.iterate();
+                }
+                if done() {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "isolated recovery deadline expired"
+                );
+                std::thread::yield_now();
+            }
+        }
+        fn dispose(owner: NotificationDbus, context: &GlibContext, deadline: Instant) {
+            let disposed = owner.test_lifetime();
+            drop(owner);
+            until(Some(context), deadline, disposed);
+        }
+        fn private_home(command: &mut Command, directory: &std::path::Path) {
+            for key in [
+                "HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_STATE_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_RUNTIME_DIR",
+            ] {
+                let path = directory.join(key);
+                fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+                command.env(key, path);
+            }
+        }
+        fn wait(child: &mut OwnedChild, deadline: Instant) {
+            loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    assert!(status.success(), "isolated child failed: {status}");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "isolated child deadline expired");
+                std::thread::yield_now();
+            }
+        }
+        fn test_command() -> Command {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", TEST, "--nocapture"]);
+            command
+        }
+        let role = std::env::var("RHYVEN_RECOVERY_ROLE").unwrap_or_default();
+        if role.is_empty() {
+            let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+            let metadata = fs::symlink_metadata(&target).unwrap();
+            assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+            let root = target.join("notification-dbus-recovery-fixture");
+            match fs::symlink_metadata(&root) {
+                Ok(metadata) => assert!(metadata.is_dir() && !metadata.file_type().is_symlink()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+                }
+                Err(error) => panic!("fixture root: {error}"),
+            }
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let run = root.join(format!("{}-{nonce}", std::process::id()));
+            // create, never create_all: a collision (including a symlink) is refused.
+            fs::DirBuilder::new().mode(0o700).create(&run).unwrap();
+            struct OwnedRun(std::path::PathBuf);
+            impl Drop for OwnedRun {
+                fn drop(&mut self) {
+                    fs::remove_dir_all(&self.0).expect("owned fixture cleanup");
+                }
+            }
+            let run = OwnedRun(run);
+            let mut command = test_command();
+            command
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("RHYVEN_RECOVERY_ROLE", "scenario")
+                .env("RHYVEN_RECOVERY_RUN", &run.0);
+            private_home(&mut command, &run.0);
+            // Abstract sockets avoid sockaddr_un's pathname limit without another output path.
+            let address = format!(
+                "unix:abstract=rhyven-recovery-{}-{nonce}",
+                std::process::id()
+            );
+            command
+                .env("DBUS_SESSION_BUS_ADDRESS", &address)
+                .env("DBUS_SYSTEM_BUS_ADDRESS", &address);
+            let mut child = OwnedChild(command.spawn().unwrap());
+            // The child has one ten-second deadline for its entire scenario, leaving time
+            // for descendant cleanup before the parent resorts to killing it.
+            wait(&mut child, Instant::now() + Duration::from_secs(30));
+            return;
+        }
+        let run = std::path::PathBuf::from(std::env::var_os("RHYVEN_RECOVERY_RUN").unwrap());
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/notification-dbus-recovery-fixture");
+        assert!(run.starts_with(fixture));
+        let context = GlibContext::new().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        if role == "contender" {
+            let owner = NotificationDbus::new(&context).unwrap();
+            until(Some(&context), deadline, || owner.owns_name());
+            fs::write(run.join("contender-ready"), b"ready").unwrap();
+            until(Some(&context), deadline, || {
+                run.join("release-contender").exists()
+            });
+            dispose(owner, &context, deadline);
+            return;
+        }
+        assert_eq!(role, "scenario");
+        // This constructor cannot acquire any native name; private HOME also isolates theme reads.
+        let mut runtime =
+            ResidentRuntime::new_with_notification_dbus(|_| Err("inert startup".into())).unwrap();
+        runtime.dbus = Some(NotificationDbus::inert());
+        runtime.reduce_dbus_requests(vec![DbusRequest::NameReleased]);
+        assert!(
+            !runtime.attempt_notification_service(Duration::ZERO, |_| panic!("contended owner"))
+        );
+        runtime
+            .state
+            .receive(arriving_request(), Duration::ZERO, TEST_WALL_CLOCK);
+        runtime.state.set_dnd_enabled(true, Duration::ZERO);
+        assert!(!runtime.state.history().is_empty());
+        runtime.tray_generation = 17;
+        runtime.hypr_connection_epoch = 23;
+        runtime.bars.push(crate::runtime::bar::Bar {
+            output_global: 91,
+            surface: LayerSurface::default(),
+        });
+        let mut tokens = [0u8; 4];
+        let pointers: Vec<_> = tokens
+            .iter_mut()
+            .map(|token| (token as *mut u8).cast::<c_void>())
+            .collect();
+        let mut rejected = Vec::new();
+        runtime.reduce_dbus_requests_with(
+            vec![
+                DbusRequest::Capabilities {
+                    invocation: pointers[0],
+                },
+                DbusRequest::NameReleased,
+                DbusRequest::TransportLost,
+                DbusRequest::Notify {
+                    invocation: pointers[3],
+                    request: Box::new(arriving_request()),
+                },
+                DbusRequest::ServerInformation {
+                    invocation: pointers[1],
+                },
+                DbusRequest::FeatureLost,
+                DbusRequest::Close {
+                    invocation: pointers[2],
+                    id: 1,
+                },
+                DbusRequest::TransportLost,
+            ],
+            |invocation| rejected.push(invocation),
+        );
+        assert_eq!(
+            rejected,
+            vec![pointers[0], pointers[3], pointers[1], pointers[2]]
+        );
+        assert!(runtime.dbus.is_none());
+        assert!(runtime.state.records().is_empty());
+        assert!(runtime.bars.has_output(91));
+        assert!(runtime.state.history().is_empty());
+        assert!(!runtime.state.dnd_enabled());
+        assert_eq!(
+            (runtime.tray_generation, runtime.hypr_connection_epoch),
+            (17, 23)
+        );
+        runtime.reduce_dbus_requests_with(vec![], |_| panic!("duplicate rejection"));
+        runtime.notification_service_retry.healthy();
+        runtime.notification_service_retry.failed(Duration::ZERO);
+        let mut attempts = 0;
+        let mut now = Duration::ZERO;
+        for delay in [1, 2, 4, 8, 16, 30, 30] {
+            let due = now + Duration::from_secs(delay);
+            let early = due - Duration::from_nanos(1);
+            assert!(!runtime.attempt_notification_service(early, |_| panic!("early attempt")));
+            assert!(!runtime.attempt_notification_service(due, |_| {
+                attempts += 1;
+                Err("unavailable".into())
+            }));
+            now = due;
+        }
+        assert_eq!(attempts, 7);
+        now += Duration::from_secs(30);
+        assert!(runtime.attempt_notification_service(now, |_| {
+            attempts += 1;
+            Ok(NotificationDbus::inert())
+        }));
+        assert!(!runtime.attempt_notification_service(now, |_| panic!("duplicate owner")));
+        assert_eq!(attempts, 8);
+        // Constructor admission did not reset the delay; confirmed ownership does.
+        assert_eq!(runtime.notification_service_retry.remaining(now), None);
+        runtime.notification_service_retry.failed(now);
+        assert_eq!(
+            runtime.notification_service_retry.remaining(now),
+            Some(Duration::from_secs(30))
+        );
+        runtime.dbus.as_ref().unwrap().confirm_inert_ownership();
+        assert!(!runtime.attempt_notification_service(now, |_| panic!("healthy owner")));
+        runtime.notification_service_retry.failed(now);
+        assert_eq!(
+            runtime.notification_service_retry.remaining(now),
+            Some(Duration::from_secs(1))
+        );
+        drop(runtime);
+
+        // Real GIO: absent bus produces transport failure, with no ambient bus fallback.
+        let owner = NotificationDbus::new(&context).unwrap();
+        until(Some(&context), deadline, || {
+            owner
+                .take_requests()
+                .iter()
+                .any(|r| matches!(r, DbusRequest::TransportLost))
+        });
+        dispose(owner, &context, deadline);
+        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
+        for cycle in 0..3 {
+            let ready = run.join("bus-ready");
+            let mut daemon = OwnedChild(
+                Command::new("/usr/bin/dbus-daemon")
+                    .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+                    .arg(format!("--address={address}"))
+                    .stdout(fs::File::create(&ready).unwrap())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .unwrap(),
+            );
+            until(None, deadline, || !fs::read(&ready).unwrap().is_empty());
+            let mut contender = if cycle == 0 {
+                let mut command = test_command();
+                command.env("RHYVEN_RECOVERY_ROLE", "contender");
+                let home = run.join("contender-home");
+                fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+                private_home(&mut command, &home);
+                let child = OwnedChild(command.spawn().unwrap());
+                until(None, deadline, || run.join("contender-ready").exists());
+                Some(child)
+            } else {
+                None
+            };
+            let owner = NotificationDbus::new(&context).unwrap();
+            if let Some(contender) = contender.as_mut() {
+                until(Some(&context), deadline, || {
+                    owner
+                        .take_requests()
+                        .iter()
+                        .any(|r| matches!(r, DbusRequest::NameReleased))
+                });
+                assert!(!owner.owns_name());
+                assert!(owner.test_registered());
+                fs::write(run.join("release-contender"), b"release").unwrap();
+                wait(contender, deadline);
+            }
+            until(Some(&context), deadline, || owner.owns_name());
+            assert!(owner.test_registered());
+            let mut call = OwnedChild(
+                Command::new("/usr/bin/gdbus")
+                    .args([
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.freedesktop.Notifications",
+                    ])
+                    .args(["--object-path", "/org/freedesktop/Notifications"])
+                    .args(["--method", "org.freedesktop.Notifications.Notify", "--"])
+                    .args(["fixture", "0", "", "recovered", "body", "[]", "{}", "-1"])
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            until(Some(&context), deadline, || {
+                owner
+                    .take_requests()
+                    .into_iter()
+                    .any(|request| match request {
+                        DbusRequest::Notify {
+                            invocation,
+                            request,
+                        } => {
+                            assert_eq!(request.summary, "recovered");
+                            owner.return_notification_id(invocation, 42);
+                            true
+                        }
+                        _ => false,
+                    })
+            });
+            wait(&mut call, deadline);
+            use std::io::Read;
+            let mut reply = String::new();
+            call.0
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut reply)
+                .unwrap();
+            assert!(reply.contains("42"), "actual Notify reply: {reply}");
+            daemon.0.kill().unwrap();
+            daemon.0.wait().unwrap();
+            until(Some(&context), deadline, || {
+                owner
+                    .take_requests()
+                    .iter()
+                    .any(|r| matches!(r, DbusRequest::TransportLost))
+            });
+            dispose(owner, &context, deadline);
+            eprintln!("isolated cycle {cycle}: acquired, Notify replied, disconnected, disposed");
+        }
+    }
     #[test]
     fn repeated_service_loss_retains_one_blocked_writer_instead_of_detaching_it() {
         let mut runtime = runtime_with_notification();

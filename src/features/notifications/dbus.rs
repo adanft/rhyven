@@ -105,6 +105,8 @@ unsafe extern "C" {
         user_data_free: Option<unsafe extern "C" fn(*mut c_void)>,
         error: *mut *mut c_void,
     ) -> c_uint;
+    // gio/gdbusconnection.h: gboolean is a C int.
+    fn g_dbus_connection_set_exit_on_close(connection: *mut c_void, exit_on_close: c_int);
     fn g_dbus_connection_unregister_object(
         connection: *mut c_void,
         registration_id: c_uint,
@@ -146,6 +148,7 @@ pub(crate) enum DbusRequest {
         invocation: *mut c_void,
     },
     NameReleased,
+    TransportLost,
     FeatureLost,
 }
 
@@ -156,7 +159,7 @@ impl DbusRequest {
             | Self::Close { invocation, .. }
             | Self::Capabilities { invocation }
             | Self::ServerInformation { invocation } => Some(*invocation),
-            Self::NameReleased | Self::FeatureLost => None,
+            Self::NameReleased | Self::TransportLost | Self::FeatureLost => None,
         }
     }
 }
@@ -167,9 +170,10 @@ struct CallbackState {
     connection: Cell<*mut c_void>,
     registration: Cell<c_uint>,
     feature_lost: Cell<bool>,
+    transport_lost: Cell<bool>,
     owned: Cell<bool>,
-    /// Set whenever the session-bus name is unavailable or has been taken over. The request
-    /// remains queued, so this reports a degraded feature rather than a lost one.
+    /// Set when a connected bus refuses the name or another server takes it over. The request
+    /// remains queued, so this reports a degraded feature rather than a lost transport.
     name_released: Cell<bool>,
     /// When each kind of refusal was last reported. A client that retries in a loop must not be
     /// able to turn the diagnostic into the flood it is describing.
@@ -274,6 +278,7 @@ impl NotificationDbus {
             connection: Cell::new(ptr::null_mut()),
             registration: Cell::new(0),
             feature_lost: Cell::new(false),
+            transport_lost: Cell::new(false),
             owned: Cell::new(false),
             name_released: Cell::new(false),
         });
@@ -302,6 +307,42 @@ impl NotificationDbus {
         Ok(Self { owner_id, state })
     }
 
+    /// No native ownership, connection, or object registration: safe for reducer tests.
+    #[cfg(test)]
+    pub(crate) fn inert() -> Self {
+        Self {
+            owner_id: 0,
+            state: Rc::new(CallbackState {
+                mailbox: Rc::new(RefCell::new(VecDeque::new())),
+                node: ptr::null_mut(),
+                connection: Cell::new(ptr::null_mut()),
+                registration: Cell::new(0),
+                feature_lost: Cell::new(false),
+                transport_lost: Cell::new(false),
+                owned: Cell::new(false),
+                name_released: Cell::new(false),
+                refused_at: [Cell::new(None), Cell::new(None)],
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confirm_inert_ownership(&self) {
+        assert_eq!(self.owner_id, 0);
+        self.state.owned.set(true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_lifetime(&self) -> impl Fn() -> bool + use<> {
+        let weak = Rc::downgrade(&self.state);
+        move || weak.upgrade().is_none()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_registered(&self) -> bool {
+        self.state.registration.get() != 0
+    }
+
     pub(crate) fn take_requests(&self) -> Vec<DbusRequest> {
         let mut requests: Vec<_> = self.state.mailbox.borrow_mut().drain(..).collect();
         if self.state.name_released.replace(false) {
@@ -309,6 +350,9 @@ impl NotificationDbus {
         }
         if self.state.feature_lost.replace(false) {
             requests.push(DbusRequest::FeatureLost);
+        }
+        if self.state.transport_lost.replace(false) {
+            requests.push(DbusRequest::TransportLost);
         }
         requests
     }
@@ -452,6 +496,9 @@ unsafe extern "C" fn bus_acquired(connection: *mut c_void, _: *const c_char, dat
     let Some(state) = (unsafe { data.cast::<CallbackState>().as_ref() }) else {
         return;
     };
+    // SAFETY: GBus supplies a live connection. Disable GIO's process-exit policy before
+    // exporting anything; this shared connection is never closed by notification cleanup.
+    unsafe { g_dbus_connection_set_exit_on_close(connection, 0) };
     // SAFETY: Node-info is owned by CallbackState and remains alive while this callback is registered.
     let interface = unsafe { g_dbus_node_info_lookup_interface(state.node, INTERFACE.as_ptr()) };
     if interface.is_null() {
@@ -488,12 +535,16 @@ unsafe extern "C" fn name_acquired(_: *mut c_void, _: *const c_char, data: *mut 
     }
 }
 
-/// Another server owns the name, or it was taken over. The exported object stays registered and
-/// the name request stays queued, so ownership is acquired later if that server unregisters.
-unsafe extern "C" fn name_lost(_: *mut c_void, _: *const c_char, data: *mut c_void) {
+/// GIO's GBusNameLostCallback supplies NULL for unavailable/disconnected transport;
+/// only a connected refusal keeps the name request queued behind another server.
+unsafe extern "C" fn name_lost(connection: *mut c_void, _: *const c_char, data: *mut c_void) {
     if let Some(state) = unsafe { data.cast::<CallbackState>().as_ref() } {
         state.owned.set(false);
-        state.name_released.set(true);
+        if connection.is_null() {
+            state.transport_lost.set(true);
+        } else {
+            state.name_released.set(true);
+        }
     }
 }
 
@@ -922,6 +973,60 @@ mod tests {
     use crate::platform::gvariant::Variant;
 
     #[test]
+    fn null_name_loss_is_not_connected_contention() {
+        let state = CallbackState {
+            mailbox: std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new())),
+            node: ptr::null_mut(),
+            connection: Cell::new(ptr::null_mut()),
+            registration: Cell::new(0),
+            feature_lost: Cell::new(false),
+            transport_lost: Cell::new(false),
+            owned: Cell::new(true),
+            name_released: Cell::new(false),
+            refused_at: [Cell::new(None), Cell::new(None)],
+        };
+        // SAFETY: The callback only reads this live state, not the NULL connection.
+        unsafe {
+            super::name_lost(
+                ptr::null_mut(),
+                ptr::null(),
+                (&state as *const CallbackState).cast_mut().cast(),
+            );
+        }
+        assert!(!state.owned.get());
+        assert!(
+            !state.name_released.get(),
+            "transport failure must not be reported as contention"
+        );
+        assert!(state.transport_lost.get());
+    }
+
+    #[test]
+    fn connected_contention_retains_the_owner_and_transport_loss_is_coalesced() {
+        let dbus = super::NotificationDbus::inert();
+        let data = std::rc::Rc::as_ptr(&dbus.state).cast_mut().cast();
+        // SAFETY: name_lost tests the connection for NULL but never dereferences it;
+        // data points to the live inert state throughout these calls.
+        unsafe { super::name_lost(ptr::dangling_mut(), ptr::null(), data) };
+        assert!(matches!(
+            dbus.take_requests().as_slice(),
+            [super::DbusRequest::NameReleased]
+        ));
+        assert!(!dbus.state.transport_lost.get());
+        assert!(!dbus.owns_name());
+        // SAFETY: Same state lifetime; neither callback dereferences the NULL connection.
+        unsafe {
+            super::name_lost(ptr::null_mut(), ptr::null(), data);
+            super::name_lost(ptr::null_mut(), ptr::null(), data);
+        }
+        assert!(matches!(
+            dbus.take_requests().as_slice(),
+            [super::DbusRequest::TransportLost]
+        ));
+        assert!(dbus.take_requests().is_empty());
+    }
+
+    #[test]
     fn capabilities_are_the_exact_end_to_end_set() {
         assert_eq!(
             CAPABILITIES.map(|capability| capability.to_str().expect("capability is UTF-8")),
@@ -1228,6 +1333,7 @@ mod tests {
             connection: Cell::new(ptr::null_mut()),
             registration: Cell::new(0),
             feature_lost: Cell::new(false),
+            transport_lost: Cell::new(false),
             owned: Cell::new(false),
             name_released: Cell::new(false),
             refused_at: [Cell::new(None), Cell::new(None)],
