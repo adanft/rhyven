@@ -556,13 +556,26 @@ fn helper_with(
         .stdout
         .take()
         .ok_or_else(|| HelperError::Failed(format!("unable to capture {program} output")))?;
-    let reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        output
-            .take((MAX_HELPER_OUTPUT + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes)
-    });
+    let started = thread::Builder::new()
+        .name("rhyven-screenshot-reader".into())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            output
+                .take((MAX_HELPER_OUTPUT + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map(|_| bytes)
+        });
+    let reader = match started {
+        Ok(reader) => reader,
+        Err(error) => {
+            // The refused reader took the pipe's read end with it, but the helper is already
+            // running and nothing else would ever wait for it.
+            terminate_and_wait(&mut child);
+            return Err(HelperError::Failed(format!(
+                "unable to start {program} output reader: {error}"
+            )));
+        }
+    };
     let status = wait_child_until(&mut child, cancelled, deadline)?;
     let bytes = reader
         .join()

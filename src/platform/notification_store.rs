@@ -515,11 +515,16 @@ impl NotificationStoreWorker {
         let s = Arc::clone(&stop);
         let w = Arc::clone(&wake);
         let saver = Arc::new(saver);
-        let thread = thread::spawn(move || {
-            let current = thread::current();
-            thread_sender.send(current.clone()).ok();
-            run_store_worker(r, o, s, w, saver);
-        });
+        // A refused thread drops this closure with every handle it took, so returning the error
+        // closes the wake channel with the rest of this frame, as the startup failure below does.
+        let thread = thread::Builder::new()
+            .name("rhyven-notification-store".into())
+            .spawn(move || {
+                let current = thread::current();
+                thread_sender.send(current.clone()).ok();
+                run_store_worker(r, o, s, w, saver);
+            })
+            .map_err(|error| format!("unable to start notification store worker: {error}"))?;
         let parker = thread_receiver
             .recv()
             .map_err(|_| "notification store worker exited during startup".to_string())?;
@@ -1189,6 +1194,7 @@ fn unescape(value: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::platform::wake::probe::{is_woken, woken_within};
+    use std::ffi::{c_int, c_ulong};
     use std::fs;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::PermissionsExt;
@@ -1352,6 +1358,154 @@ mod tests {
             worker.submit(1, Snapshot::default()),
             SaveAdmission::Disabled
         );
+    }
+
+    /// A worker thread the kernel refuses is the constructor's `Err`, never a panic.
+    ///
+    /// The resident builds this worker on its main thread, at startup and on every rebuild of the
+    /// notification service, and keeps history in memory when the constructor answers `Err`.
+    /// `thread::spawn` made a refusal a panic instead, with nothing above it to catch one: the
+    /// resident exited 101 and the bar, the tray and the lock supervisor went with it. The refusal
+    /// is staged in a re-executed copy of this binary, so no limit is ever lowered on the process
+    /// running the rest of the suite.
+    #[test]
+    fn a_refused_worker_thread_is_an_error_rather_than_a_panic() {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "platform::notification_store::tests::thread_refusal_fixture",
+                "--nocapture",
+            ])
+            .env(THREAD_REFUSAL_FIXTURE, "1");
+        // Stderr is where the fixture reports, and where a panic in it says what went wrong.
+        let output = crate::platform::process::Helpers::default()
+            .stderr_until(
+                command,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+                64 * 1024,
+            )
+            .unwrap()
+            .expect("the thread refusal fixture did not exit");
+        let report = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "the thread refusal fixture failed with {}:\n{report}",
+            output.status
+        );
+        if let Some(skip) = report
+            .lines()
+            .find(|line| line.starts_with(THREAD_REFUSAL_SKIPPED))
+        {
+            // Not a pass: nothing was refused, so nothing was tested.
+            eprintln!("{skip}");
+            return;
+        }
+        assert!(
+            report.contains(THREAD_REFUSAL_ASSERTED),
+            "the thread refusal fixture never reached its assertion:\n{report}"
+        );
+    }
+
+    /// The child half of `a_refused_worker_thread_is_an_error_rather_than_a_panic`, inert unless
+    /// that test started it: its process may create no thread while the constructor runs.
+    #[test]
+    fn thread_refusal_fixture() {
+        if std::env::var_os(THREAD_REFUSAL_FIXTURE).is_none() {
+            return;
+        }
+        let Some(resource) = RLIMIT_NPROC else {
+            eprintln!("{THREAD_REFUSAL_SKIPPED}: no RLIMIT_NPROC number for this architecture");
+            return;
+        };
+        let _refusal = ThreadRefusal::lower(resource);
+        // Root, CAP_SYS_RESOURCE and CAP_SYS_ADMIN are exempt from the limit. Where nothing is
+        // refused there is nothing to observe, and saying so is not the same as passing.
+        if let Ok(probe) = std::thread::Builder::new().spawn(|| {}) {
+            let _ = probe.join();
+            eprintln!("{THREAD_REFUSAL_SKIPPED}: this process may create threads past its limit");
+            return;
+        }
+        let before = open_descriptors();
+        let error = NotificationStoreWorker::new_with_saver(|snapshot| Ok(snapshot.records.len()))
+            .expect_err("a refused worker thread is reported, not assumed");
+        assert!(
+            error.starts_with("unable to start notification store worker"),
+            "{error}"
+        );
+        assert_eq!(
+            open_descriptors(),
+            before,
+            "nothing the constructor opened may outlive the thread it could not start"
+        );
+        eprintln!("{THREAD_REFUSAL_ASSERTED}");
+    }
+
+    const THREAD_REFUSAL_FIXTURE: &str = "RHYVEN_STORE_THREAD_REFUSAL_FIXTURE";
+    const THREAD_REFUSAL_ASSERTED: &str = "thread refusal fixture: the constructor returned Err";
+    const THREAD_REFUSAL_SKIPPED: &str = "thread refusal fixture skipped";
+
+    /// `<asm-generic/resource.h>` numbers RLIMIT_NPROC 6, and x86_64 and aarch64 both use it.
+    /// Architectures that number their limits otherwise get no number, and the fixture skips.
+    const RLIMIT_NPROC: Option<c_int> =
+        if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+            Some(6)
+        } else {
+            None
+        };
+
+    #[repr(C)]
+    struct Rlimit {
+        current: c_ulong,
+        maximum: c_ulong,
+    }
+
+    unsafe extern "C" {
+        fn getrlimit(resource: c_int, limit: *mut Rlimit) -> c_int;
+        fn setrlimit(resource: c_int, limit: *const Rlimit) -> c_int;
+    }
+
+    /// This process's soft RLIMIT_NPROC held at zero, put back when dropped. The limit counts
+    /// threads as well as processes, so the kernel refuses every thread this process asks for.
+    struct ThreadRefusal {
+        resource: c_int,
+        previous: Rlimit,
+    }
+
+    impl ThreadRefusal {
+        fn lower(resource: c_int) -> Self {
+            let mut previous = Rlimit {
+                current: 0,
+                maximum: 0,
+            };
+            // SAFETY: `previous` is a live, writable `struct rlimit` for the whole call.
+            let read = unsafe { getrlimit(resource, &mut previous) };
+            assert_eq!(read, 0, "getrlimit: {}", std::io::Error::last_os_error());
+            let refusing = Rlimit {
+                current: 0,
+                maximum: previous.maximum,
+            };
+            // SAFETY: `refusing` is a live `struct rlimit`. Lowering the soft limit alone needs no
+            // privilege and leaves the hard limit where it was.
+            let lowered = unsafe { setrlimit(resource, &refusing) };
+            assert_eq!(lowered, 0, "setrlimit: {}", std::io::Error::last_os_error());
+            Self { resource, previous }
+        }
+    }
+
+    impl Drop for ThreadRefusal {
+        fn drop(&mut self) {
+            // SAFETY: `previous` is the `struct rlimit` getrlimit filled in. Its hard limit is
+            // still the one in force, so restoring the soft limit under it needs no privilege.
+            let _ = unsafe { setrlimit(self.resource, &self.previous) };
+        }
+    }
+
+    /// How many descriptors this process holds, the directory stream listing them included.
+    fn open_descriptors() -> usize {
+        fs::read_dir("/proc/self/fd")
+            .expect("this process's descriptor table")
+            .count()
     }
 
     fn temporary_root(label: &str) -> std::path::PathBuf {
