@@ -13,12 +13,16 @@ const PROT_READ: i32 = 0x1;
 const MAP_PRIVATE: i32 = 0x02;
 const MAP_FAILED: *mut c_void = (-1_isize) as *mut c_void;
 const XKB_EVDEV_OFFSET: u32 = 8;
-const XKB_STATE_MODS_EFFECTIVE: u32 = 1;
+/// `XKB_STATE_MODS_EFFECTIVE`: a modifier in force however it is held — pressed, latched or
+/// locked. It and the two state components after it are bits of `enum xkb_state_component` in
+/// xkbcommon.h, written as the header writes them; `1` is `XKB_STATE_MODS_DEPRESSED`, a finger
+/// on the key and no more.
+const XKB_STATE_MODS_EFFECTIVE: u32 = 1 << 3;
 /// `XKB_STATE_MODS_LOCKED`: a modifier held by its lock rather than by a finger, which is the
 /// state Caps Lock is in when an indicator should say so.
-const XKB_STATE_MODS_LOCKED: u32 = 4;
+const XKB_STATE_MODS_LOCKED: u32 = 1 << 2;
 /// `XKB_STATE_LAYOUT_EFFECTIVE`: the layout keys currently translate through.
-const XKB_STATE_LAYOUT_EFFECTIVE: u32 = 128;
+const XKB_STATE_LAYOUT_EFFECTIVE: u32 = 1 << 7;
 const XKB_COMPOSE_COMPILE_NO_FLAGS: u32 = 0;
 const XKB_COMPOSE_STATE_NO_FLAGS: u32 = 0;
 #[cfg(test)]
@@ -791,12 +795,13 @@ mod tests {
         let text = format!(
             "xkb_keymap {{\n\
              xkb_keycodes {{ minimum = 8; maximum = 255; <AD01> = 24; <RTRN> = 36; \
-             <KPEN> = 104; }};\n\
+             <KPEN> = 104; <AB03> = 54; <LEFT> = 113; }};\n\
              xkb_types {{ type \"ONE_LEVEL\" {{ modifiers = none; map[none] = Level1; \
              level_name[Level1] = \"Any\"; }}; }};\n\
              xkb_compat {{ }};\n\
              xkb_symbols {{ name[Group1] = \"{name}\"; key <AD01> {{ [ q ] }}; \
-             key <RTRN> {{ [ Return ] }}; key <KPEN> {{ [ KP_Enter ] }}; }};\n\
+             key <RTRN> {{ [ Return ] }}; key <KPEN> {{ [ KP_Enter ] }}; \
+             key <AB03> {{ [ c ] }}; key <LEFT> {{ [ Left ] }}; }};\n\
              }};\n"
         );
         let path = std::env::temp_dir().join(format!(
@@ -865,6 +870,117 @@ mod tests {
         assert!(keyboard.caps_lock_active());
         keyboard.update_modifiers(0, 0, 0, 0);
         assert!(!keyboard.caps_lock_active());
+    }
+
+    /// Control is active however the compositor reports it. A latched or locked Control makes
+    /// the decision a held one does — no text in the open field, nothing into the protected one —
+    /// or a chord typed with it arrives as its control character instead.
+    #[test]
+    fn control_types_no_text_whether_held_latched_or_locked() {
+        let mut keyboard = keyboard_with_named_layout("Control text fixture");
+        // `Control` is the third real modifier in every keymap xkbcommon compiles: bit 2.
+        const CONTROL_MASK: u32 = 1 << 2;
+        // The evdev code behind the fixture's `<AD01>`, which types `q`.
+        const Q: u32 = 24 - XKB_EVDEV_OFFSET;
+
+        let decisions = [
+            ("none", 0, 0, 0),
+            ("held", CONTROL_MASK, 0, 0),
+            ("latched", 0, CONTROL_MASK, 0),
+            ("locked", 0, 0, CONTROL_MASK),
+        ]
+        .map(|(control, depressed, latched, locked)| {
+            keyboard.update_modifiers(depressed, latched, locked, 0);
+            let typed = keyboard.input_for_key(Q);
+            let mut protected = Vec::new();
+            let action = keyboard.private_input(Q, |text| protected.extend(text.chars()));
+            (control, typed, action, protected)
+        });
+
+        assert_eq!(
+            decisions,
+            [
+                ("none", Some(KeyInput::Text("q".into())), None, vec!['q']),
+                ("held", None, None, vec![]),
+                ("latched", None, None, vec![]),
+                ("locked", None, None, vec![]),
+            ]
+        );
+    }
+
+    /// A latched or locked Control is still a shortcut: Control+C copies however Control is held
+    /// instead of typing the control character the chord would otherwise produce.
+    #[test]
+    fn control_c_copies_whether_control_is_held_latched_or_locked() {
+        let mut keyboard = keyboard_with_named_layout("Control shortcut fixture");
+        // `Control` is the third real modifier in every keymap xkbcommon compiles: bit 2.
+        const CONTROL_MASK: u32 = 1 << 2;
+        // The evdev code behind the fixture's `<AB03>`, which types `c`.
+        const C: u32 = 54 - XKB_EVDEV_OFFSET;
+
+        let decisions = [
+            ("none", 0, 0, 0),
+            ("held", CONTROL_MASK, 0, 0),
+            ("latched", 0, CONTROL_MASK, 0),
+            ("locked", 0, 0, CONTROL_MASK),
+        ]
+        .map(|(control, depressed, latched, locked)| {
+            keyboard.update_modifiers(depressed, latched, locked, 0);
+            (control, keyboard.input_for_key(C))
+        });
+
+        let copy = || Some(KeyInput::Action(KeyAction::Copy));
+        assert_eq!(
+            decisions,
+            [
+                ("none", Some(KeyInput::Text("c".into()))),
+                ("held", copy()),
+                ("latched", copy()),
+                ("locked", copy()),
+            ]
+        );
+    }
+
+    /// Shift extends a selection however it is held, so a Shift Lock (`caps:shiftlock`) selects
+    /// with the arrows the way a held Shift does. Caps Lock is the `Lock` modifier, not Shift,
+    /// and leaves the arrows moving the caret.
+    #[test]
+    fn shift_extends_a_selection_whether_held_latched_or_locked() {
+        let mut keyboard = keyboard_with_named_layout("Shift selection fixture");
+        // The first two real modifiers in every keymap xkbcommon compiles: bits 0 and 1.
+        const SHIFT_MASK: u32 = 1 << 0;
+        const LOCK_MASK: u32 = 1 << 1;
+        // The evdev code behind the fixture's `<LEFT>`.
+        const LEFT: u32 = 113 - XKB_EVDEV_OFFSET;
+
+        let decisions = [
+            ("none", 0, 0, 0),
+            ("held", SHIFT_MASK, 0, 0),
+            ("latched", 0, SHIFT_MASK, 0),
+            ("locked", 0, 0, SHIFT_MASK),
+            ("caps lock", 0, 0, LOCK_MASK),
+        ]
+        .map(|(shift, depressed, latched, locked)| {
+            keyboard.update_modifiers(depressed, latched, locked, 0);
+            (shift, keyboard.input_for_key(LEFT))
+        });
+
+        let left = |extend| {
+            Some(KeyInput::Action(KeyAction::Left {
+                extend,
+                by_word: false,
+            }))
+        };
+        assert_eq!(
+            decisions,
+            [
+                ("none", left(false)),
+                ("held", left(true)),
+                ("latched", left(true)),
+                ("locked", left(true)),
+                ("caps lock", left(false)),
+            ]
+        );
     }
 
     /// Both Returns act. They are separate keysyms, so a mapping that names only the main one
