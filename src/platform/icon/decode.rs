@@ -486,9 +486,17 @@ pub(crate) fn decode_wallpaper_bytes(
     // every pixel it produced — measured at 2700ms for a 5120x2880 source, where the file's own
     // size takes the copy-through path instead.
     //
-    // The cost is the difference between the file and what covers, which is bounded: the request
-    // is already capped to the source, so this is never more than that cap gave back.
+    // Only while the file's own size is one a wallpaper may be. The request is capped to the
+    // source, but the source only to the readers' work limit, which an 8192-pixel square meets,
+    // and a PNG that compresses well holds one in a few hundred kilobytes: decoded whole, a
+    // texture almost twice the cap. Past the cap the request is decoded instead, through each
+    // reader's own scaling — slower, and no more than covers the outputs.
     if let Some((width, height)) = probe_dimensions(bytes) {
+        let (width, height) = if within_wallpaper_cap(width, height) {
+            (width, height)
+        } else {
+            (requested_width, requested_height)
+        };
         return decode_wallpaper_at_bytes(bytes, width, height);
     }
     // A vector has no size of its own to reach; it draws at whichever one it is given. Handed to
@@ -557,7 +565,7 @@ fn decode_wallpaper_at_bytes(
     Err("image format is unsupported".into())
 }
 
-/// The largest edge and pixel count a wallpaper target may ask for.
+/// The largest edge and pixel count a wallpaper may be decoded at, whoever asked for it.
 ///
 /// Wide enough for an eight-thousand-pixel output plus the overflow a crop leaves when the
 /// image and the monitor disagree about their proportions, and no wider: this bounds one
@@ -565,19 +573,49 @@ fn decode_wallpaper_at_bytes(
 const MAX_WALLPAPER_DIMENSION: u32 = 8192;
 const MAX_WALLPAPER_TARGET_PIXELS: u32 = 8192 * 4320;
 
+/// Whether a picture this size fits in one wallpaper texture.
+fn within_wallpaper_cap(width: u32, height: u32) -> bool {
+    width <= MAX_WALLPAPER_DIMENSION
+        && height <= MAX_WALLPAPER_DIMENSION
+        && u64::from(width) * u64::from(height) <= u64::from(MAX_WALLPAPER_TARGET_PIXELS)
+}
+
 fn validate_wallpaper_size(width: u32, height: u32) -> Result<(), String> {
-    let pixels = width
-        .checked_mul(height)
-        .ok_or("requested wallpaper dimensions overflow")?;
-    if width == 0
-        || height == 0
-        || width > MAX_WALLPAPER_DIMENSION
-        || height > MAX_WALLPAPER_DIMENSION
-        || pixels > MAX_WALLPAPER_TARGET_PIXELS
-    {
+    if width == 0 || height == 0 || !within_wallpaper_cap(width, height) {
         return Err("requested wallpaper dimensions exceed the decoder limit".into());
     }
     Ok(())
+}
+
+/// The size a picture scales down to so that it fits one wallpaper texture, in the same
+/// proportions; unchanged when it already fits.
+///
+/// Readers allocate whatever their target asks for, and a target is worked out from the
+/// source as much as from the request, so it is bounded where it is decided rather than
+/// trusted to whoever asked.
+fn fit_wallpaper_cap(width: u32, height: u32) -> Result<(u32, u32), String> {
+    let (width, height) = if width > MAX_WALLPAPER_DIMENSION || height > MAX_WALLPAPER_DIMENSION {
+        contain_size(
+            width,
+            height,
+            MAX_WALLPAPER_DIMENSION,
+            MAX_WALLPAPER_DIMENSION,
+        )?
+    } else {
+        (width, height)
+    };
+    if within_wallpaper_cap(width, height) {
+        return Ok((width, height));
+    }
+    // Inside the edge, past the area. The widest width whose proportional height keeps the
+    // product within the cap: w * (w * height / width) <= cap, so w <= sqrt(cap * width / height).
+    let cap = u64::from(MAX_WALLPAPER_TARGET_PIXELS);
+    let fitted_width = (cap * u64::from(width) / u64::from(height)).isqrt();
+    let fitted_height = (u64::from(height) * fitted_width / u64::from(width)).max(1);
+    Ok((
+        u32::try_from(fitted_width).map_err(|_| "wallpaper width overflows")?,
+        u32::try_from(fitted_height).map_err(|_| "wallpaper height overflows")?,
+    ))
 }
 
 fn validate_requested_size(width: u32, height: u32) -> Result<(), String> {
@@ -1487,7 +1525,10 @@ fn jpeg_decode_size(
     }
     // SAFETY: TurboJPEG returned `count` contiguous scaling factors as documented.
     let factors = unsafe { std::slice::from_raw_parts(factors, count) };
-    factors
+    // Only the sizes one wallpaper texture holds. A target near the cap can sit just past one
+    // eighth of its source and short of the next, and the next can be the whole file: a
+    // 9000-pixel photograph asked to cover an 8K output reaches 8100 columns only at full size.
+    let reachable = factors
         .iter()
         .filter_map(|factor| {
             let numerator = u32::try_from(factor.numerator).ok()?;
@@ -1497,9 +1538,16 @@ fn jpeg_decode_size(
         .filter_map(|(numerator, denominator)| {
             let width = source_width.checked_mul(numerator)?.div_ceil(denominator);
             let height = source_height.checked_mul(numerator)?.div_ceil(denominator);
-            (width >= target_width && height >= target_height).then_some((width, height))
-        })
-        .min_by_key(|(width, height)| u64::from(*width) * u64::from(*height))
+            within_wallpaper_cap(width, height).then_some((width, height))
+        });
+    let area = |&(width, height): &(u32, u32)| u64::from(width) * u64::from(height);
+    // The smallest that covers the target; failing that, the largest the cap allows, a step
+    // short of the target, which whoever frames it scales up the rest of the way.
+    reachable
+        .clone()
+        .filter(|&(width, height)| width >= target_width && height >= target_height)
+        .min_by_key(area)
+        .or_else(|| reachable.max_by_key(area))
         .ok_or_else(|| "libjpeg has no usable scaling factor".into())
 }
 
@@ -1664,7 +1712,9 @@ fn cover_size(
 /// The renderer places these with a cover crop. A thumbnail decoded to fit inside the card —
 /// which is what every other preview wants — arrives smaller than the card in one direction and
 /// is scaled back up at draw time, which is how a portrait wallpaper turned into a blur. Capped
-/// at the source's own size, because upscaling in the decode buys no sharpness either.
+/// at the source's own size, because upscaling in the decode buys no sharpness either, and
+/// fitted to one wallpaper texture, because every reader allocates what this answers and a
+/// panorama covering a narrow box is otherwise bounded by nothing but its file.
 fn thumbnail_target_size(
     source_width: u32,
     source_height: u32,
@@ -1677,7 +1727,7 @@ fn thumbnail_target_size(
         requested_width,
         requested_height,
     )?;
-    Ok((width.min(source_width), height.min(source_height)))
+    fit_wallpaper_cap(width.min(source_width), height.min(source_height))
 }
 
 pub(super) fn validate_source_size(width: u32, height: u32) -> Result<(), String> {
@@ -2415,6 +2465,191 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// The lossless WebP above with its size rewritten. Every pixel of it is one colour, which
+    /// lossless coding spends no bits on, so its ten bytes of image data describe a picture of
+    /// whatever size its header says.
+    fn uniform_webp(width: u32, height: u32) -> Vec<u8> {
+        let mut webp = WEBP_LOSSLESS_HEAD.to_vec();
+        // Fourteen bits each of width and height less one, then the alpha hint and the version.
+        let packed = u32::from_le_bytes(webp[21..25].try_into().unwrap());
+        let packed = packed & !0x0fff_ffff | (width - 1) | (height - 1) << 14;
+        webp[21..25].copy_from_slice(&packed.to_le_bytes());
+        webp
+    }
+
+    fn bilevel_gif(width: u16, height: u16) -> Vec<u8> {
+        let indices: Vec<u8> = (0..usize::from(width) * usize::from(height))
+            .map(|index| (index % 2) as u8)
+            .collect();
+        gif_fixture(
+            width,
+            height,
+            &[[0, 0, 0], [255, 255, 255]],
+            &indices,
+            None,
+            false,
+            true,
+        )
+    }
+
+    /// What the wallpaper worker asks for: the size covering `output`, from the file's header.
+    fn wallpaper_request(bytes: &[u8], output: (i32, i32)) -> (u32, u32) {
+        crate::platform::wallpaper_worker::request_size(probe_dimensions(bytes), &[output])
+            .expect("an output to cover")
+    }
+
+    fn dimensions(pixels: &IconPixels) -> (u32, u32) {
+        (pixels.width as u32, pixels.height as u32)
+    }
+
+    /// One wallpaper texture: the edge and the area together, spelled out here rather than asked
+    /// of the decoder, so the decoder cannot agree with itself.
+    fn assert_within_wallpaper_cap((width, height): (u32, u32), what: &str) {
+        assert!(
+            width <= MAX_WALLPAPER_DIMENSION
+                && height <= MAX_WALLPAPER_DIMENSION
+                && u64::from(width) * u64::from(height) <= u64::from(MAX_WALLPAPER_TARGET_PIXELS),
+            "{what} came back at {width}x{height}, past what one wallpaper texture may hold"
+        );
+    }
+
+    #[test]
+    fn a_png_past_the_wallpaper_cap_is_decoded_at_the_size_its_outputs_need() {
+        // One column past the cap's edge. The file's own size used to be the size it was decoded
+        // at, whatever that was, so a source the input limit admits came back past the texture
+        // the cap exists to bound. Ten rows covering a small output rather than a photograph's
+        // thousand covering a monitor: the same path, for a fraction of the filter's work.
+        let png = bilevel_png(8193, 10);
+        let request = wallpaper_request(&png, (16, 9));
+
+        let pixels = decode_wallpaper_bytes(&png, request.0, request.1)
+            .expect("a source past the cap is scaled, not refused");
+
+        assert_within_wallpaper_cap(dimensions(&pixels), "an 8193x10 PNG");
+        // Scaled to what covers the output rather than merely shrunk: `cover` frames whatever
+        // arrives, but it cannot invent pixels that are not there.
+        let (width, height) = dimensions(&pixels);
+        assert!(
+            width >= request.0 && height >= request.1,
+            "{width}x{height} does not cover {request:?}"
+        );
+        // And no more than that, give or take the pixel `cover` rounds up: past the cap it is the
+        // request that is decoded, not the file squeezed into the cap, whose extra columns the
+        // outputs never show.
+        assert!(
+            width <= request.0 + 1 && height <= request.1 + 1,
+            "{width}x{height} is more than covering {request:?} needs"
+        );
+    }
+
+    #[test]
+    fn a_webp_past_the_wallpaper_area_is_decoded_at_the_size_its_outputs_need() {
+        // Inside the edge and past the area: six thousand square is thirty-six million pixels.
+        let webp = uniform_webp(6000, 6000);
+        let request = wallpaper_request(&webp, (1920, 1080));
+
+        let pixels = decode_wallpaper_bytes(&webp, request.0, request.1)
+            .expect("a source past the cap is scaled, not refused");
+
+        assert_within_wallpaper_cap(dimensions(&pixels), "a 6000x6000 WebP");
+        let (width, height) = dimensions(&pixels);
+        assert!(
+            width >= request.0 && height >= request.1,
+            "{width}x{height} does not cover {request:?}"
+        );
+    }
+
+    #[test]
+    fn a_gif_past_the_wallpaper_cap_is_decoded_at_the_size_its_outputs_need() {
+        // The GIF reader builds its whole frame before anything scales, a buffer only its own
+        // work limit bounds; what it hands on is held to the cap like every other reader's.
+        let gif = bilevel_gif(8193, 10);
+        let request = wallpaper_request(&gif, (16, 9));
+
+        let pixels = decode_wallpaper_bytes(&gif, request.0, request.1)
+            .expect("a source past the cap is scaled, not refused");
+
+        assert_within_wallpaper_cap(dimensions(&pixels), "an 8193x10 GIF");
+    }
+
+    #[test]
+    fn a_jpeg_never_takes_a_scale_past_the_wallpaper_cap() {
+        // libjpeg reaches only eighths of its source. A 9000x4800 photograph asked to cover an 8K
+        // output needs 8100 columns, and the smallest eighth reaching that is the whole file.
+        let size = jpeg_decode_size(9000, 4800, 8100, 4320).expect("a scale libjpeg reaches");
+
+        assert_within_wallpaper_cap(size, "a 9000x4800 JPEG asked for 8100x4320");
+    }
+
+    #[test]
+    fn each_reader_bounds_what_it_allocates_whatever_size_it_is_asked_for() {
+        // The probe is a header read; the reader is what allocates. Handed a size past the cap —
+        // by a header the probe and the decoder read differently, or by any other caller — a
+        // reader still must not size its buffer to it.
+        let png = bilevel_png(8193, 10);
+        let webp = uniform_webp(8193, 10);
+        let gif = bilevel_gif(8193, 10);
+        for (name, decoded) in [
+            ("PNG", decode_png_thumbnail(&png, 8193, 10)),
+            ("WebP", decode_webp_thumbnail(&webp, 8193, 10)),
+            ("GIF", decode_gif_thumbnail(&gif, 8193, 10)),
+        ] {
+            let pixels = decoded.unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_within_wallpaper_cap(dimensions(&pixels), name);
+        }
+    }
+
+    #[test]
+    fn a_wallpaper_thumbnail_stays_within_one_texture() {
+        // A thumbnail covers its card and was capped only at its source, so a panorama covering a
+        // 512x288 card came back at its whole width: a texture past the cap, for a card that
+        // shows a sliver of it.
+        let root = temporary_directory("thumbnail-panorama");
+        let path = root.join("panorama.png");
+        fs::write(&path, bilevel_png(16384, 128)).unwrap();
+
+        let thumbnail = decode_wallpaper_thumbnail(&path, 512, 288);
+
+        fs::remove_dir_all(root).unwrap();
+        let thumbnail = thumbnail.expect("a panorama's thumbnail is bounded, not refused");
+        assert_within_wallpaper_cap(dimensions(&thumbnail), "a 16384x128 panorama's thumbnail");
+    }
+
+    #[test]
+    fn a_wallpaper_at_the_cap_keeps_its_natural_size() {
+        // The cap's own edge is inside it: such a source is still decoded at its own size, which
+        // every reader reaches without resampling.
+        let png = bilevel_png(8192, 10);
+        let request = wallpaper_request(&png, (16, 9));
+
+        let pixels = decode_wallpaper_bytes(&png, request.0, request.1).unwrap();
+
+        assert_eq!(dimensions(&pixels), (8192, 10));
+    }
+
+    #[test]
+    fn a_target_past_the_cap_is_fitted_to_one_texture_in_its_own_proportions() {
+        // Within the cap, its edge and its area included, nothing moves.
+        assert_eq!(fit_wallpaper_cap(8192, 4320), Ok((8192, 4320)));
+        assert_eq!(fit_wallpaper_cap(4320, 8192), Ok((4320, 8192)));
+        assert_eq!(fit_wallpaper_cap(37, 19), Ok((37, 19)));
+        // Past the edge, the long side lands on it and the short one follows.
+        assert_eq!(fit_wallpaper_cap(16384, 4096), Ok((8192, 2048)));
+        assert_eq!(fit_wallpaper_cap(1090, 8193), Ok((1089, 8192)));
+        // Past the area alone, both sides give way together until the product fits.
+        assert_eq!(fit_wallpaper_cap(6000, 6000), Ok((5948, 5948)));
+        assert_eq!(fit_wallpaper_cap(8192, 4321), Ok((8191, 4320)));
+    }
+
+    #[test]
+    fn a_jpeg_takes_the_smallest_eighth_that_covers_or_else_the_largest_the_cap_allows() {
+        // Within the cap, as it always was: seventy per cent of 6600x3600 is six eighths.
+        assert_eq!(jpeg_decode_size(6600, 3600, 4620, 2520), Ok((4950, 2700)));
+        // Past it, the eighth below, a little short of the target: the renderer's `cover` scales
+        // what it frames the rest of the way, which costs some sharpness rather than a texture.
+        assert_eq!(jpeg_decode_size(9000, 4800, 8100, 4320), Ok((7875, 4200)));
+    }
+
     #[test]
     fn decoder_rejects_invalid_requested_dimensions() {
         assert!(validate_requested_size(0, 1).is_err());
@@ -2533,7 +2768,7 @@ mod tests {
         assert!(rgba_byte_len(u32::MAX, u32::MAX).is_err());
     }
 
-    // Small PNG fixtures: filter None, one uncompressed DEFLATE block, no encoder dependency.
+    // Small PNG fixtures: filter None, uncompressed DEFLATE blocks, no encoder dependency.
     // Pass coordinates are the PNG specification's seven Adam7 subimages.
     fn varied_png(
         width: u32,
@@ -2541,19 +2776,6 @@ mod tests {
         interlaced: bool,
         channels: usize,
     ) -> (Vec<u8>, Vec<u8>) {
-        fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-            png.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            png.extend_from_slice(kind);
-            png.extend_from_slice(data);
-            let mut crc = !0_u32;
-            for byte in kind.iter().chain(data) {
-                crc ^= u32::from(*byte);
-                for _ in 0..8 {
-                    crc = (crc >> 1) ^ (0xedb88320 & 0_u32.wrapping_sub(crc & 1));
-                }
-            }
-            png.extend_from_slice(&(!crc).to_be_bytes());
-        }
         let mut pixels = Vec::new();
         for y in 0..height {
             for x in 0..width {
@@ -2600,36 +2822,83 @@ mod tests {
                 }
             }
         }
-        let length = u16::try_from(raw.len()).unwrap();
-        let mut zlib = vec![0x78, 0x01, 0x01];
-        zlib.extend_from_slice(&length.to_le_bytes());
-        zlib.extend_from_slice(&(!length).to_le_bytes());
-        zlib.extend_from_slice(&raw);
+        let color_type = match channels {
+            1 => 0,
+            3 => 2,
+            4 => 6,
+            _ => unreachable!(),
+        };
+        (
+            png_file(width, height, 8, color_type, interlaced, &raw),
+            pixels,
+        )
+    }
+
+    /// A one-bit greyscale PNG: the cheapest a large fixture can be stored uncompressed. A row
+    /// 8193 pixels wide is 1025 bytes, so a source past the wallpaper cap still fits the input
+    /// limit in about a megabyte, as a well-compressed photograph would.
+    fn bilevel_png(width: u32, height: u32) -> Vec<u8> {
+        let row_bytes = width.div_ceil(8);
+        let mut raw = Vec::new();
+        for y in 0..height {
+            raw.push(0);
+            raw.extend((0..row_bytes).map(|x| (x ^ y) as u8));
+        }
+        png_file(width, height, 1, 0, false, &raw)
+    }
+
+    fn png_file(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        color_type: u8,
+        interlaced: bool,
+        raw: &[u8],
+    ) -> Vec<u8> {
+        let mut header = width.to_be_bytes().to_vec();
+        header.extend_from_slice(&height.to_be_bytes());
+        header.extend_from_slice(&[bit_depth, color_type, 0, 0, u8::from(interlaced)]);
+        let mut png = PNG_SIGNATURE.to_vec();
+        png_chunk(&mut png, b"IHDR", &header);
+        png_chunk(&mut png, b"IDAT", &stored_zlib(raw));
+        png_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    fn png_chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        png.extend_from_slice(kind);
+        png.extend_from_slice(data);
+        let mut crc = !0_u32;
+        for byte in kind.iter().chain(data) {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb88320 & 0_u32.wrapping_sub(crc & 1));
+            }
+        }
+        png.extend_from_slice(&(!crc).to_be_bytes());
+    }
+
+    /// A stored DEFLATE block holds at most 65,535 bytes, so a larger fixture takes several,
+    /// only the last of them marked final.
+    fn stored_zlib(raw: &[u8]) -> Vec<u8> {
+        let mut zlib = vec![0x78, 0x01];
+        let blocks = raw.chunks(usize::from(u16::MAX));
+        let last = blocks.len() - 1;
+        for (index, block) in blocks.enumerate() {
+            let length = u16::try_from(block.len()).unwrap();
+            zlib.push(u8::from(index == last));
+            zlib.extend_from_slice(&length.to_le_bytes());
+            zlib.extend_from_slice(&(!length).to_le_bytes());
+            zlib.extend_from_slice(block);
+        }
         let (mut a, mut b) = (1_u32, 0_u32);
         for byte in raw {
-            a = (a + u32::from(byte)) % 65521;
+            a = (a + u32::from(*byte)) % 65521;
             b = (b + a) % 65521;
         }
         zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
-        let mut png = PNG_SIGNATURE.to_vec();
-        let mut header = width.to_be_bytes().to_vec();
-        header.extend_from_slice(&height.to_be_bytes());
-        header.extend_from_slice(&[
-            8,
-            match channels {
-                1 => 0,
-                3 => 2,
-                4 => 6,
-                _ => unreachable!(),
-            },
-            0,
-            0,
-            u8::from(interlaced),
-        ]);
-        chunk(&mut png, b"IHDR", &header);
-        chunk(&mut png, b"IDAT", &zlib);
-        chunk(&mut png, b"IEND", &[]);
-        (png, pixels)
+        zlib
     }
 
     #[test]
@@ -2880,9 +3149,12 @@ mod tests {
         bytes.extend_from_slice(&height.to_le_bytes());
         bytes.push(if interlaced { 0x40 } else { 0 });
         bytes.push(2);
-        let lzw = gif_lzw_literals(indices, lzw_end);
-        bytes.push(u8::try_from(lzw.len()).unwrap());
-        bytes.extend(lzw);
+        // A data sub-block holds at most 255 bytes; a frame wider than a few hundred pixels
+        // takes several.
+        for block in gif_lzw_literals(indices, lzw_end).chunks(255) {
+            bytes.push(u8::try_from(block.len()).unwrap());
+            bytes.extend_from_slice(block);
+        }
         bytes.extend([0, 0x3b]);
         bytes
     }
