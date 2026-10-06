@@ -901,6 +901,9 @@ struct ResidentRuntime {
     wallpaper_reveal_last: crate::render::ImageReveal,
     /// What has been asked of the worker and not yet come back.
     wallpaper_awaiting: Option<(std::path::PathBuf, Vec<(i32, i32)>)>,
+    /// The last request that came back undecodable, kept from being asked for again until its
+    /// backoff runs out.
+    wallpaper_retry: wallpaper::DecodeRetry,
     /// When the choice was seen to have moved, so the wait from picking to seeing has a number.
     wallpaper_changed_at: Option<Instant>,
     /// What each surface cost this turn, and what they cost together.
@@ -1151,6 +1154,9 @@ struct ResidentRuntime {
     bar_render_probe: bar::BarRenderProbe,
     #[cfg(test)]
     bar_buffer_scale_requests: Vec<(*mut wl_surface, i32)>,
+    /// How many decodes were handed to the wallpaper worker, so a test can tell one from two.
+    #[cfg(test)]
+    wallpaper_requests: usize,
     // Last: containment stays armed through every worker/native field destructor.
     exit_deadline: Option<crate::platform::shutdown::ExitDeadline>,
 }
@@ -1416,6 +1422,7 @@ impl ResidentRuntime {
             wallpaper_fade: None,
             wallpaper_reveal_last: crate::render::ImageReveal::Whole,
             wallpaper_awaiting: None,
+            wallpaper_retry: wallpaper::DecodeRetry::default(),
             wallpaper_changed_at: None,
             render_cost: [Duration::ZERO; RENDER_TARGETS.len()],
             render_elapsed: Duration::ZERO,
@@ -1548,6 +1555,8 @@ impl ResidentRuntime {
             bar_render_probe: bar::BarRenderProbe::default(),
             #[cfg(test)]
             bar_buffer_scale_requests: Vec::new(),
+            #[cfg(test)]
+            wallpaper_requests: 0,
             exit_deadline: None,
         })
     }
@@ -1932,7 +1941,7 @@ impl ResidentRuntime {
                 self.drain_hypr_snapshots();
             }
             if wallpaper_worker_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
-                self.drain_wallpaper_worker();
+                self.drain_wallpaper_worker(self.now());
             }
             if tray_index.is_some_and(|index| fds[index].revents & POLLIN != 0) {
                 self.drain_tray();
@@ -2246,6 +2255,9 @@ impl ResidentRuntime {
                     .as_ref()
                     .and_then(|fade| fade.remaining(Instant::now())),
             )
+            // A picture that failed to decode is asked for again when its backoff runs out, and
+            // nothing else is going to wake the loop to do it.
+            .chain(self.wallpaper_retry.remaining(self.now()))
             .chain(self.audio_worker_retry.remaining(self.now()))
             .chain(self.backlight_worker_retry.remaining(self.now()))
             .chain(self.hypr_worker_retry.remaining(self.now()))
@@ -2487,12 +2499,20 @@ impl ResidentRuntime {
         if !self.wallpaper_settle.take_due(now) {
             return;
         }
-        let chosen = preferences::wallpaper();
+        self.adopt_wallpaper(preferences::wallpaper());
+    }
+
+    /// Takes the choice a re-read produced, and repaints only if it moved.
+    ///
+    /// A different picture is a different request, so whatever the last one's failures built up
+    /// goes with it: the first attempt at a new choice never waits out another one's backoff.
+    fn adopt_wallpaper(&mut self, chosen: Option<std::path::PathBuf>) {
         if chosen == self.wallpaper_chosen {
             return;
         }
         self.wallpaper_chosen = chosen;
         self.wallpaper_changed_at = Some(Instant::now());
+        self.wallpaper_retry.forget();
         self.wallpapers.mark_all_dirty();
     }
 

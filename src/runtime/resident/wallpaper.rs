@@ -12,6 +12,7 @@
 // `use super::*` pulled in here, two were the runtime's; the rest were Wayland, the render
 // scene, the layer surface — reached through the parent because the glob made that free.
 use super::{LAYER_BACKGROUND, ResidentRuntime};
+use crate::platform::retry::ServiceRetry;
 use crate::platform::wayland::{
     add_listener, compositor_create_surface, layer_set_anchor, layer_set_exclusive_zone,
     layer_set_keyboard_interactivity, layer_set_margin, layer_set_size, layer_shell_get_surface,
@@ -114,6 +115,66 @@ impl Fade {
     pub(super) fn remaining(&self, now: Instant) -> Option<Duration> {
         FADE.checked_sub(now.saturating_duration_since(self.started))
             .filter(|left| !left.is_zero())
+    }
+}
+
+/// The last request the worker could not decode, and when it may be asked for again.
+///
+/// A failure is an answer, and the same request would get the same one. Asking again on the
+/// next frame is what turned one unreadable picture into a hundred thousand decodes a second:
+/// the answer's wake brought the loop round, the loop asked again, and the next answer woke it
+/// once more. So the identical request waits out a backoff, while anything else — another
+/// picture, another set of outputs — is asked for at once, because nothing is known about it.
+///
+/// Retried rather than given up on, because a path can be mended in place: a picture replaced by
+/// one this shell can read still appears, within the backoff's ceiling.
+#[derive(Default)]
+pub(super) struct DecodeRetry {
+    request: Option<(std::path::PathBuf, Vec<(i32, i32)>)>,
+    retry: ServiceRetry,
+}
+
+impl DecodeRetry {
+    /// Whether this exact request failed and its wait has not yet run out.
+    fn holds_back(&self, path: &std::path::Path, outputs: &[(i32, i32)], now: Duration) -> bool {
+        !self.retry.ready(now)
+            && self
+                .request
+                .as_ref()
+                .is_some_and(|(failed, sized_for)| failed == path && sized_for == outputs)
+    }
+
+    /// Notes a request handed to the worker.
+    ///
+    /// Its deadline goes with it, so a failure that follows arms a fresh one instead of finding
+    /// this one expired and still set — which would let every later failure straight through —
+    /// and so the poll is not woken for a request whose answer is already on its way.
+    fn submitted(&mut self) {
+        self.retry.cancel();
+    }
+
+    /// Remembers a request the worker could not decode, and starts the wait before it may be
+    /// asked for again.
+    fn failed(&mut self, path: std::path::PathBuf, outputs: Vec<(i32, i32)>, now: Duration) {
+        self.request = Some((path, outputs));
+        self.retry.failed(now);
+    }
+
+    /// Forgets the failure and the backoff it built up: a decode worked, or the choice moved.
+    pub(super) fn forget(&mut self) {
+        self.request = None;
+        self.retry.healthy();
+    }
+
+    /// How long until a held-back request may be asked for again, for the poll to sleep no
+    /// further than.
+    ///
+    /// Only while that moment is still ahead. A request that has come due is asked for by the
+    /// next render pass, and that pass can be a while coming — no surface to draw on, or the
+    /// picture from before still covering every output — so reporting it as owed now would hold
+    /// the poll at zero until something else changed.
+    pub(super) fn remaining(&self, now: Duration) -> Option<Duration> {
+        self.retry.remaining(now).filter(|left| !left.is_zero())
     }
 }
 
@@ -253,6 +314,319 @@ mod tests {
         assert!(fade.remaining(started + FADE / 2).is_some());
         assert!(fade.remaining(started + FADE).is_none());
         assert!(fade.remaining(started + FADE * 2).is_none());
+    }
+
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 9"><rect width="16" height="9" fill="red"/></svg>"#;
+
+    /// A file under the system's temporary directory, named for the test that owns it and
+    /// removed when that test ends, whichever way it ends.
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn new(name: &str) -> Self {
+            Self(std::env::temp_dir().join(format!(
+                "rhyven-resident-wallpaper-{name}-{}",
+                std::process::id()
+            )))
+        }
+
+        fn oversized(name: &str) -> Self {
+            let file = Self::new(name);
+            file.oversize();
+            file
+        }
+
+        fn picture(name: &str) -> Self {
+            let file = Self::new(name);
+            file.draw();
+            file
+        }
+
+        /// One byte past what the worker will read, and sparse, so no disk is spent on it: the
+        /// failure every picture over the limit meets, the same however often it is asked.
+        fn oversize(&self) {
+            std::fs::File::create(&self.0)
+                .unwrap()
+                .set_len(8 * 1024 * 1024 + 1)
+                .unwrap();
+        }
+
+        /// A picture this shell can decode.
+        fn draw(&self) {
+            std::fs::write(&self.0, SVG).unwrap();
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// A runtime that reaches nothing outside this process — no bus name, no compositor, and
+    /// placeholders for every proxy — with one background per size and `chosen` as the picture.
+    fn runtime_covering(sizes: &[(i32, i32)], chosen: &std::path::Path) -> ResidentRuntime {
+        let mut runtime =
+            ResidentRuntime::new_with_notification_dbus(|_| Err("synthetic test".into())).unwrap();
+        runtime.synthetic_proxies = true;
+        for (output_global, (width, height)) in (1..).zip(sizes) {
+            runtime.wallpapers.push(Wallpaper {
+                output_global,
+                surface: LayerSurface {
+                    width: *width,
+                    height: *height,
+                    ..LayerSurface::default()
+                },
+            });
+        }
+        runtime.wallpaper_chosen = Some(chosen.to_path_buf());
+        runtime
+    }
+
+    /// Waits for the worker to answer the one request it holds, and takes the answer at `now`.
+    fn answer(runtime: &mut ResidentRuntime, now: Duration) {
+        let fd = runtime.wallpaper_worker.as_ref().expect("worker").fd();
+        assert!(
+            crate::platform::wake::probe::woken_within(fd, Duration::from_secs(5)),
+            "the worker never answered"
+        );
+        runtime.drain_wallpaper_worker(now);
+        assert!(runtime.wallpaper_awaiting.is_none(), "no answer was taken");
+    }
+
+    /// One more attempt at the same request, failed at `now`.
+    fn failed_once(retry: &mut DecodeRetry, now: Duration) {
+        retry.submitted();
+        retry.failed("/failed.png".into(), vec![(1920, 1080)], now);
+    }
+
+    #[test]
+    fn a_failed_decode_is_not_asked_for_again_by_the_next_render_pass() {
+        let picture = TempFile::oversized("not-asked-again");
+        let mut runtime = runtime_covering(&[(1920, 1080)], &picture.0);
+        // Held still throughout, so nothing but the answer itself can bring about another ask.
+        let now = Duration::ZERO;
+
+        runtime.wallpaper_ready(now);
+        assert!(runtime.wallpaper_awaiting.is_some(), "never asked at all");
+        answer(&mut runtime, now);
+
+        // The worker's wake is what brought the loop round, and nothing else has happened.
+        for _ in 0..1000 {
+            runtime.wallpaper_ready(now);
+        }
+        assert!(
+            runtime.wallpaper_awaiting.is_none(),
+            "the request that just failed was asked for again with nothing changed: {:?}",
+            runtime.wallpaper_awaiting
+        );
+        assert_eq!(runtime.wallpaper_requests, 1);
+    }
+
+    #[test]
+    fn a_failed_decode_is_asked_for_once_each_time_its_backoff_runs_out() {
+        let picture = TempFile::oversized("backoff");
+        let mut runtime = runtime_covering(&[(1920, 1080)], &picture.0);
+        let mut now = Duration::ZERO;
+        runtime.wallpaper_ready(now);
+        answer(&mut runtime, now);
+
+        for (asked, wait) in (1..).zip([1, 2, 4, 8, 16, 30, 30]) {
+            let due = now + Duration::from_secs(wait);
+            runtime.wallpaper_ready(due - Duration::from_nanos(1));
+            assert_eq!(
+                runtime.wallpaper_requests, asked,
+                "asked before {wait}s were up"
+            );
+            // Once, however many frames ask while the answer is outstanding, and however late.
+            runtime.wallpaper_ready(due);
+            runtime.wallpaper_ready(due);
+            runtime.wallpaper_ready(due + Duration::from_secs(3600));
+            assert_eq!(
+                runtime.wallpaper_requests,
+                asked + 1,
+                "not asked once after {wait}s"
+            );
+            answer(&mut runtime, due);
+            now = due;
+        }
+    }
+
+    #[test]
+    fn a_new_choice_is_asked_for_at_once_and_backs_off_from_the_start() {
+        let first = TempFile::oversized("first-choice");
+        let second = TempFile::oversized("second-choice");
+        let mut runtime = runtime_covering(&[(1920, 1080)], &first.0);
+        runtime.wallpaper_ready(Duration::ZERO);
+        answer(&mut runtime, Duration::ZERO);
+        let now = Duration::from_secs(1);
+        runtime.wallpaper_ready(now);
+        answer(&mut runtime, now);
+        assert_eq!(
+            runtime.wallpaper_retry.remaining(now),
+            Some(Duration::from_secs(2))
+        );
+
+        runtime.adopt_wallpaper(Some(second.0.clone()));
+        assert_eq!(runtime.wallpaper_retry.remaining(now), None);
+        runtime.wallpaper_ready(now);
+        assert_eq!(
+            runtime.wallpaper_requests, 3,
+            "waited out another's backoff"
+        );
+        answer(&mut runtime, now);
+        assert_eq!(
+            runtime.wallpaper_retry.remaining(now),
+            Some(Duration::from_secs(1)),
+            "inherited another's backoff"
+        );
+    }
+
+    #[test]
+    fn a_decode_that_works_clears_the_failure_and_its_backoff() {
+        let picture = TempFile::oversized("mended");
+        let mut runtime = runtime_covering(&[(16, 9)], &picture.0);
+        runtime.wallpaper_ready(Duration::ZERO);
+        answer(&mut runtime, Duration::ZERO);
+        let mut now = Duration::from_secs(1);
+        runtime.wallpaper_ready(now);
+        answer(&mut runtime, now);
+
+        // Mended in place: the same path, now a picture this shell can read.
+        picture.draw();
+        now += Duration::from_secs(2);
+        assert!(!runtime.wallpaper_ready(now));
+        answer(&mut runtime, now);
+        assert!(
+            runtime.wallpaper_ready(now),
+            "the mended picture is not ready"
+        );
+        assert_eq!(runtime.wallpaper_retry.remaining(now), None);
+
+        // Broken again and asked for again, for a monitor that arrived: one second, not four.
+        picture.oversize();
+        runtime.wallpapers.push(Wallpaper {
+            output_global: 2,
+            surface: LayerSurface {
+                width: 9,
+                height: 16,
+                ..LayerSurface::default()
+            },
+        });
+        runtime.wallpaper_ready(now);
+        answer(&mut runtime, now);
+        assert_eq!(
+            runtime.wallpaper_retry.remaining(now),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn a_picture_that_decodes_is_asked_for_at_once_and_fades_in_as_before() {
+        let first = TempFile::picture("first-picture");
+        let second = TempFile::picture("second-picture");
+        let mut runtime = runtime_covering(&[(16, 9)], &first.0);
+        let now = Duration::ZERO;
+
+        assert!(!runtime.wallpaper_ready(now));
+        assert_eq!(
+            runtime.wallpaper_requests, 1,
+            "not asked for on the first pass"
+        );
+        answer(&mut runtime, now);
+        assert!(runtime.wallpaper_ready(now));
+        // The first picture of a session has nothing to fade from.
+        assert!(runtime.wallpaper_fade.is_none());
+
+        runtime.adopt_wallpaper(Some(second.0.clone()));
+        assert!(!runtime.wallpaper_ready(now));
+        assert_eq!(
+            runtime.wallpaper_requests, 2,
+            "not asked for on the first pass"
+        );
+        answer(&mut runtime, now);
+        assert!(runtime.wallpaper_ready(now));
+        assert_eq!(
+            runtime
+                .wallpaper_fade
+                .as_ref()
+                .map(|fade| fade.source.as_path()),
+            Some(first.0.as_path())
+        );
+        assert_eq!(runtime.wallpaper_retry.remaining(now), None);
+    }
+
+    #[test]
+    fn only_the_request_that_failed_is_held_back() {
+        let path = std::path::Path::new("/failed.png");
+        let outputs = [(1920, 1080)];
+        let mut retry = DecodeRetry::default();
+        assert!(!retry.holds_back(path, &outputs, Duration::ZERO));
+
+        failed_once(&mut retry, Duration::ZERO);
+        assert!(retry.holds_back(path, &outputs, Duration::ZERO));
+        // Another picture, or the same one for a monitor that came or went, is a question that
+        // has not been asked yet.
+        let other = std::path::Path::new("/other.png");
+        assert!(!retry.holds_back(other, &outputs, Duration::ZERO));
+        assert!(!retry.holds_back(path, &[(1920, 1080), (1440, 2560)], Duration::ZERO));
+        assert!(!retry.holds_back(path, &outputs, Duration::from_secs(1)));
+
+        retry.forget();
+        assert!(!retry.holds_back(path, &outputs, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_retry_wakes_the_poll_only_while_it_is_still_ahead() {
+        let mut retry = DecodeRetry::default();
+        assert_eq!(retry.remaining(Duration::ZERO), None);
+
+        failed_once(&mut retry, Duration::ZERO);
+        assert_eq!(
+            retry.remaining(Duration::from_millis(400)),
+            Some(Duration::from_millis(600))
+        );
+        // Due, and asked for by whichever pass comes next. Until one comes there is nothing to
+        // wake for: a zero here would spin the loop for as long as nothing could be drawn.
+        assert_eq!(retry.remaining(Duration::from_secs(1)), None);
+        assert_eq!(retry.remaining(Duration::from_secs(60)), None);
+        // Asked for: the answer wakes the loop by itself.
+        retry.submitted();
+        assert_eq!(retry.remaining(Duration::from_secs(60)), None);
+
+        failed_once(&mut retry, Duration::from_secs(60));
+        assert_eq!(
+            retry.remaining(Duration::from_secs(60)),
+            Some(Duration::from_secs(2))
+        );
+        retry.forget();
+        assert_eq!(retry.remaining(Duration::from_secs(60)), None);
+    }
+
+    #[test]
+    fn a_pending_retry_bounds_the_resident_poll_and_a_due_one_does_not_hold_it_at_zero() {
+        let mut runtime = runtime_covering(&[], std::path::Path::new("/failed.png"));
+        // Everything else that bounds the poll, quietened the way the bar's own poll tests do.
+        runtime.notification_service_retry.cancel();
+        runtime.clock.arm(Duration::ZERO, Duration::from_secs(600));
+        runtime
+            .stats_timer
+            .arm(Duration::ZERO, Duration::from_secs(600));
+        runtime.hypr_retry_at = Instant::now() + Duration::from_secs(600);
+        assert_eq!(runtime.bounded_timeout(60_000), 60_000);
+
+        // Backed off to its ceiling, which is where a picture that will never decode stays, and
+        // far enough ahead that this test cannot outrun it.
+        let now = runtime.now();
+        for _ in 0..6 {
+            failed_once(&mut runtime.wallpaper_retry, now);
+        }
+        let timeout = runtime.bounded_timeout(60_000);
+        assert!((1..=30_000).contains(&timeout), "not bounded: {timeout}");
+
+        // Come due without being asked for, which is what no surface to draw on looks like.
+        runtime.started -= Duration::from_secs(31);
+        assert_eq!(runtime.bounded_timeout(60_000), 60_000);
     }
 }
 
@@ -484,7 +858,7 @@ impl ResidentRuntime {
         // Nothing is copied to get here. The settled choice is a field, and the decoded image
         // holds the path it was decoded from, so drawing needs neither the file it came from nor
         // a copy of its name — both of which this asked for once a frame.
-        if !self.wallpaper_ready() {
+        if !self.wallpaper_ready(self.now()) {
             return;
         }
         for index in 0..self.wallpapers.len() {
@@ -614,7 +988,7 @@ impl ResidentRuntime {
     /// One image for every output. The framing is per output and happens while drawing, so
     /// decoding per output read the same file once per monitor to produce pictures that differ
     /// only in how much of each is shown.
-    fn wallpaper_ready(&mut self) -> bool {
+    fn wallpaper_ready(&mut self, now: Duration) -> bool {
         let Some(path) = self.wallpaper_chosen.as_deref() else {
             return false;
         };
@@ -641,6 +1015,12 @@ impl ResidentRuntime {
         {
             return false;
         }
+        // Nor while this same request's last answer was a failure and its wait has not run out.
+        // That answer is what brought the loop round to ask, so asking straight back is a loop
+        // that needs nothing else to keep it turning.
+        if self.wallpaper_retry.holds_back(path, &outputs, now) {
+            return false;
+        }
         let Some(worker) = self.wallpaper_worker.as_ref() else {
             return false;
         };
@@ -649,6 +1029,11 @@ impl ResidentRuntime {
             outputs: outputs.clone(),
         }) {
             self.wallpaper_awaiting = Some((path.to_path_buf(), outputs));
+            self.wallpaper_retry.submitted();
+            #[cfg(test)]
+            {
+                self.wallpaper_requests += 1;
+            }
         }
         false
     }
@@ -661,7 +1046,9 @@ impl ResidentRuntime {
     }
 
     /// Takes whatever the worker finished and gives every background a frame to draw it in.
-    pub(super) fn drain_wallpaper_worker(&mut self) {
+    ///
+    /// A failure among them is dated `now`, and its retry counts from there.
+    pub(super) fn drain_wallpaper_worker(&mut self, now: Duration) {
         let Some(worker) = self.wallpaper_worker.as_ref() else {
             return;
         };
@@ -669,6 +1056,9 @@ impl ResidentRuntime {
             self.wallpaper_awaiting = None;
             match result.pixels {
                 Ok(pixels) => {
+                    // Whatever failed before, decoding works now, so a later failure backs off
+                    // from one second rather than from wherever the last one had got to.
+                    self.wallpaper_retry.forget();
                     crate::platform::log::slow(
                         "wallpaper.decode",
                         result.spent,
@@ -694,10 +1084,14 @@ impl ResidentRuntime {
                     });
                     self.wallpapers.mark_all_dirty();
                 }
-                Err(error) => self.log.error(
-                    "wallpaper.decode",
-                    &format!("{:?} is unusable: {error}", result.path),
-                ),
+                Err(error) => {
+                    self.log.error(
+                        "wallpaper.decode",
+                        &format!("{:?} is unusable: {error}", result.path),
+                    );
+                    self.wallpaper_retry
+                        .failed(result.path, result.outputs, now);
+                }
             }
         }
     }
