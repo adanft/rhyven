@@ -1715,12 +1715,17 @@ pub(super) fn fallback_user_name() -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Identity;
     use super::{
-        AfterFailure, Ending, FRAME_DEADLINE, LetGo, MAX_STALL_SHIFT, WallpaperRequest,
-        WallpaperWorker, after_failure, decode_size, fallback_user_name, finished_means,
-        frame_recovery_due, let_go, may_decorate, settle_portrait, stall_wait,
+        AfterFailure, Authenticator, Ending, FRAME_DEADLINE, Layout, LetGo, LockOutput,
+        LockSession, Lockscreen, MAX_STALL_SHIFT, Theme, WallpaperRequest, WallpaperWorker,
+        after_failure, decode_size, fallback_user_name, finished_means, frame_recovery_due, let_go,
+        may_decorate, scene, settle_portrait, stall_wait,
     };
     use std::path::{Path, PathBuf};
+    use std::ptr;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -2044,5 +2049,214 @@ mod tests {
             decode_size((f32::NAN, f32::INFINITY), 2.0, (800, 600)),
             (1, 1)
         );
+    }
+
+    /// Every path the session tests' decoder was asked to read, in the order it read them.
+    static READS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// Numbers each settling request, so no two tests share one.
+    static SETTLED: AtomicUsize = AtomicUsize::new(0);
+
+    const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" fill="red"/></svg>"#;
+
+    /// The session tests' reader: no file system, every read counted, and a file named `refused`
+    /// refused the way an unreadable picture is.
+    fn picture(path: &Path) -> Result<Vec<u8>, String> {
+        READS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(path.to_path_buf());
+        if path.ends_with("refused") {
+            return Err("not an image".into());
+        }
+        Ok(SVG.to_vec())
+    }
+
+    fn reads_of(path: &Path) -> usize {
+        READS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|read| read.as_path() == path)
+            .count()
+    }
+
+    /// A session as it stands once the screen is covered and a frame has reached it: the point
+    /// the account is read. Its checker was never forked and there is no Wayland connection;
+    /// its decoder is real, reading through [`picture`].
+    fn covered_session(wallpaper: Option<&Path>, decorate: fn() -> Identity) -> LockSession {
+        let model = Lockscreen::new("ada", None, wallpaper.map(Path::to_path_buf)).unwrap();
+        let mut session = LockSession::new(
+            model,
+            Authenticator::gone().unwrap(),
+            Theme::DEFAULT,
+            decorate,
+            None,
+            false,
+        );
+        session.images = Some(WallpaperWorker::reading_with(picture).unwrap());
+        session.locked = true;
+        session.painted = true;
+        session
+    }
+
+    /// What `try_render` does for a screen once its frame callback and renderer are in place:
+    /// composes the scene, resolves its pictures and asks for the waiting portrait. What comes
+    /// before needs a live surface and EGL, and nothing after it touches the decoder.
+    fn compose_frame(session: &mut LockSession) {
+        let (width, height) = (1920, 1080);
+        let layout = Layout::for_surface(width, height);
+        let mut composed = scene(&session.model, &layout, &session.theme);
+        session.resolve_images(&mut composed, 1.0, width, height);
+        session.request_portrait(
+            (layout.avatar.width, layout.avatar.height),
+            1.0,
+            width,
+            height,
+        );
+    }
+
+    /// Takes the decoder's answers the way the loop does — when its descriptor says so — until
+    /// `path` has been decoded.
+    fn drain_until_decoded(session: &mut LockSession, path: &Path) {
+        use crate::platform::timer::{POLLIN, PollFd, poll};
+        let due = Instant::now() + Duration::from_secs(10);
+        while !session.decoded.iter().any(|decoded| decoded.source == path) {
+            assert!(Instant::now() < due, "the decoder never answered");
+            let mut ready = PollFd {
+                fd: session.images.as_ref().unwrap().fd(),
+                events: POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one writable PollFd on the worker's own wake descriptor, bounded wait.
+            unsafe { poll(&mut ready, 1, 100) };
+            session.drain_images();
+        }
+    }
+
+    /// Waits until the decoder has answered everything asked of it so far. Its one thread takes
+    /// requests in order, so once a request made after them has been answered, they all have.
+    fn settle(session: &mut LockSession) {
+        let marker = PathBuf::from(format!(
+            "/rhyven-test/lock-session/settled-{}",
+            SETTLED.fetch_add(1, Ordering::SeqCst)
+        ));
+        assert!(session.images.as_ref().unwrap().submit(WallpaperRequest {
+            path: marker.clone(),
+            outputs: vec![(16, 16)],
+        }));
+        drain_until_decoded(session, &marker);
+    }
+
+    const ASKED_ONCE: &str = "/rhyven-test/lock-session/asked-once/portrait";
+    const SHARED: &str = "/rhyven-test/lock-session/shared/wallpaper";
+    const HANDED_OVER: &str = "/rhyven-test/lock-session/handed-over/portrait";
+    const SHARED_REFUSED: &str = "/rhyven-test/lock-session/shared-refused/refused";
+
+    fn greeting_with(avatar: &str) -> Identity {
+        Identity {
+            name: None,
+            avatar: Some(PathBuf::from(avatar)),
+        }
+    }
+
+    fn asked_once() -> Identity {
+        greeting_with(ASKED_ONCE)
+    }
+
+    fn shared() -> Identity {
+        greeting_with(SHARED)
+    }
+
+    fn handed_over() -> Identity {
+        greeting_with(HANDED_OVER)
+    }
+
+    fn shared_refused() -> Identity {
+        greeting_with(SHARED_REFUSED)
+    }
+
+    /// Every frame asks for the portrait still waiting, and the decoder reads it once: a
+    /// request per frame would be a photograph decoded sixty times a second.
+    #[test]
+    fn the_waiting_portrait_is_read_once_however_many_frames_ask_for_it() {
+        let portrait = Path::new(ASKED_ONCE);
+        let mut session = covered_session(None, asked_once);
+        session.decorate_once();
+        assert_eq!(session.portrait.as_deref(), Some(portrait));
+        assert!(
+            session.model.avatar().is_none(),
+            "not the model's before its decode"
+        );
+
+        for _ in 0..3 {
+            compose_frame(&mut session);
+        }
+        settle(&mut session);
+
+        assert_eq!(reads_of(portrait), 1);
+    }
+
+    /// A portrait that is the wallpaper's own file was decoded before the account was read, so
+    /// it is the model's the moment the reading names it — not after a decode nobody asks for.
+    #[test]
+    fn a_portrait_already_decoded_as_the_wallpaper_is_the_models_at_once() {
+        let path = Path::new(SHARED);
+        let mut session = covered_session(Some(path), shared);
+        compose_frame(&mut session);
+        drain_until_decoded(&mut session, path);
+        assert!(session.model.avatar().is_none());
+
+        session.decorate_once();
+
+        assert_eq!(session.model.avatar(), Some(path));
+        assert_eq!(session.portrait, None, "nothing left waiting");
+        compose_frame(&mut session);
+        settle(&mut session);
+        assert_eq!(reads_of(path), 1, "read once, as the wallpaper");
+    }
+
+    /// The loop's drain is what hands a decoded portrait over, and every screen is told it has
+    /// something new to show.
+    #[test]
+    fn a_decoded_portrait_is_handed_to_the_model_and_every_screen_redrawn() {
+        let path = Path::new(HANDED_OVER);
+        let mut session = covered_session(None, handed_over);
+        session.decorate_once();
+        // A screen without its surface yet: a redraw marks it and draws nothing, which is all a
+        // test without a compositor can see of one.
+        session.outputs.push(LockOutput::new(1, ptr::null_mut()));
+        assert!(!session.outputs[0].pacing.is_dirty());
+
+        compose_frame(&mut session);
+        drain_until_decoded(&mut session, path);
+
+        assert_eq!(session.model.avatar(), Some(path));
+        assert_eq!(session.portrait, None);
+        assert!(
+            session.outputs[0].pacing.is_dirty(),
+            "the screen was not redrawn"
+        );
+    }
+
+    /// A portrait that is the wallpaper's own file, after that file was already refused: the
+    /// refusal it would wait for has come and gone, and nothing asks again. The placeholder
+    /// stays, and the frames that follow do not turn into a decode per frame.
+    #[test]
+    fn a_portrait_sharing_a_refused_wallpaper_keeps_the_placeholder_and_is_not_asked_again() {
+        let path = Path::new(SHARED_REFUSED);
+        let mut session = covered_session(Some(path), shared_refused);
+        compose_frame(&mut session);
+        settle(&mut session);
+        assert_eq!(reads_of(path), 1, "the wallpaper was asked for");
+
+        session.decorate_once();
+        for _ in 0..3 {
+            compose_frame(&mut session);
+        }
+        settle(&mut session);
+
+        assert_eq!(reads_of(path), 1, "the refused file was asked for again");
+        assert!(session.model.avatar().is_none(), "the placeholder stays");
     }
 }

@@ -59,6 +59,20 @@ pub(crate) struct WallpaperWorker {
     /// Disconnected when the thread has ended, however it ended: its only sender is dropped with
     /// the thread's closure. What lets teardown wait for the end with a bound, which a join cannot.
     ended: Option<Receiver<()>>,
+    /// How the last shutdown let the thread go, so a test can tell a thread that ended when its
+    /// queue closed from one that was waited out and left to the process's exit.
+    #[cfg(test)]
+    stopped: Option<Stopped>,
+}
+
+/// How a shutdown let the thread go.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stopped {
+    /// The thread ended inside [`SHUTDOWN_WAIT`] and was joined.
+    Joined,
+    /// The wait ran out with the thread still going, and it was left behind.
+    Detached,
 }
 
 /// How a request's bytes are read. Always [`read_input`] outside tests; a test hands in a read
@@ -95,7 +109,16 @@ impl WallpaperWorker {
             cancelled,
             thread: Some(thread),
             ended: Some(ended),
+            #[cfg(test)]
+            stopped: None,
         })
+    }
+
+    /// A worker whose bytes come from `read` rather than the file system, so a test can count
+    /// what was asked for and answer it without a file.
+    #[cfg(test)]
+    pub(crate) fn reading_with(read: fn(&Path) -> Result<Vec<u8>, String>) -> Result<Self, String> {
+        Self::spawn(read)
     }
 
     pub(crate) fn fd(&self) -> RawFd {
@@ -141,8 +164,17 @@ impl WallpaperWorker {
             .ended
             .take()
             .map(|ended| ended.recv_timeout(SHUTDOWN_WAIT));
-        if matches!(ended, Some(Err(RecvTimeoutError::Disconnected))) {
+        let joined = matches!(ended, Some(Err(RecvTimeoutError::Disconnected)));
+        if joined {
             let _ = thread.join();
+        }
+        #[cfg(test)]
+        {
+            self.stopped = Some(if joined {
+                Stopped::Joined
+            } else {
+                Stopped::Detached
+            });
         }
     }
 }
@@ -279,12 +311,14 @@ mod tests {
         let (finished, shut_down) = mpsc::channel();
         thread::spawn(move || {
             worker.shutdown();
-            let _ = finished.send(());
+            let _ = finished.send(worker.stopped);
         });
+        let stopped = shut_down.recv_timeout(Duration::from_secs(2));
         assert!(
-            shut_down.recv_timeout(Duration::from_secs(2)).is_ok(),
+            stopped.is_ok(),
             "shutdown waited on a read that never returns"
         );
+        assert_eq!(stopped.ok().flatten(), Some(Stopped::Detached));
     }
 
     /// Sparse, so the file is past the limit without a byte of it written. The message is the
@@ -432,11 +466,15 @@ mod tests {
     }
 
     /// The ordinary path through the thread: a readable file comes back decoded, and an idle
-    /// worker's shutdown is what ends the thread.
+    /// worker's shutdown is what ends the thread — at once, by closing the queue it sleeps on,
+    /// rather than by outlasting [`SHUTDOWN_WAIT`] and being left behind.
     ///
-    /// Asserted by what the thread lets go of when it ends rather than by how long shutdown
-    /// took: its run holds a handle on the wake channel and the cancellation until it returns,
-    /// and a stopwatch around shutdown measured the machine's load as much as the worker.
+    /// Asserted by which way shutdown let the thread go, and by what the thread lets go of when
+    /// it ends, rather than by how long shutdown took: its run holds a handle on the wake channel
+    /// and the cancellation until it returns, and a stopwatch around shutdown measured the
+    /// machine's load as much as the worker. A thread that only ended once the wait was over is
+    /// detached, never joined, so a shutdown that sat out the whole wait cannot pass for one that
+    /// woke it.
     #[test]
     fn a_worker_delivers_its_decode_and_its_shutdown_ends_the_thread() {
         let root = test_directory("delivers");
@@ -463,11 +501,14 @@ mod tests {
         assert_eq!(Arc::strong_count(&worker.wake), 2, "the thread is running");
         worker.shutdown();
         assert!(worker.thread.is_none() && worker.ended.is_none());
-        let due = Instant::now() + Duration::from_secs(10);
-        while Arc::strong_count(&worker.wake) > 1 || Arc::strong_count(&worker.cancelled) > 1 {
-            assert!(Instant::now() < due, "the thread outlived its shutdown");
-            thread::sleep(Duration::from_millis(1));
-        }
+        assert_eq!(
+            worker.stopped,
+            Some(Stopped::Joined),
+            "an idle worker's thread was not woken by its queue closing"
+        );
+        // Joined, so its run has already returned and dropped both.
+        assert_eq!(Arc::strong_count(&worker.wake), 1);
+        assert_eq!(Arc::strong_count(&worker.cancelled), 1);
     }
 
     /// The three this session actually has, in the order they are laid out.

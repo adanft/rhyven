@@ -402,6 +402,23 @@ impl Authenticator {
         })
     }
 
+    /// A checker that is already gone, made without a fork: no child to reap, no request pipe to
+    /// write to, and a reply pipe whose writer is closed. `submit` refuses it as it refuses any
+    /// checker that has exited, so a test can hold a session that cannot be opened.
+    #[cfg(test)]
+    pub(crate) fn gone() -> Option<Self> {
+        let (reply, _writer) = pipe()?;
+        Some(Self {
+            request: None,
+            reply,
+            child: 0,
+            next: 0,
+            pending: VecDeque::new(),
+            buffered: Vec::new(),
+            exited: true,
+        })
+    }
+
     /// Asks the child about `password`, numbering the question.
     ///
     /// `None` when the child is gone or the pipe refuses the frame; the caller then has no
