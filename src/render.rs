@@ -17,7 +17,7 @@ use crate::shared::ui::{
     Tint, cover_placement,
 };
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -51,6 +51,8 @@ const GL_TEXTURE_WRAP_S: u32 = 0x2802;
 const GL_TEXTURE_WRAP_T: u32 = 0x2803;
 const GL_LINEAR: i32 = 0x2601;
 const GL_LINEAR_MIPMAP_LINEAR: i32 = 0x2703;
+const GL_VERSION: u32 = 0x1F02;
+const GL_EXTENSIONS: u32 = 0x1F03;
 const GL_CLAMP_TO_EDGE: i32 = 0x812F;
 const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
 const GL_LUMINANCE: u32 = 0x1909;
@@ -188,6 +190,7 @@ unsafe extern "C" {
         pixels: *const c_void,
     );
     fn glGenerateMipmap(target: u32);
+    fn glGetString(name: u32) -> *const u8;
     fn glActiveTexture(texture: u32);
 }
 
@@ -389,6 +392,9 @@ pub struct Renderer {
     icons: HashMap<IconTextureKey, Option<IconTexture>>,
     images: HashMap<ImageTextureKey, Option<ImageTexture>>,
     icon_cache_invalidated: bool,
+    /// What this context answered about mipmapping non-power-of-two textures. Asked once, the
+    /// first time the context is current, since a context cannot answer before then.
+    npot_mipmaps: Option<NpotMipmaps>,
 }
 
 /// Ordered render layers for one physical buffer.
@@ -469,6 +475,7 @@ impl Renderer {
             icons: HashMap::new(),
             images: HashMap::new(),
             icon_cache_invalidated: false,
+            npot_mipmaps: None,
         })
     }
 
@@ -505,6 +512,10 @@ impl Renderer {
         self.height = height;
         if unsafe { eglMakeCurrent(self.display, self.surface, self.surface, self.context) } == 0 {
             return Err("eglMakeCurrent failed".into());
+        }
+        if self.npot_mipmaps.is_none() {
+            // SAFETY: this renderer's context was made current just above.
+            self.npot_mipmaps = Some(unsafe { query_npot_mipmaps() });
         }
         // Prefer zero, but EGL silently clamps requests. The session queried this config's
         // bounds and reported its effective policy. Even zero does not guarantee a nonblocking
@@ -1257,6 +1268,12 @@ impl Renderer {
         Ok(())
     }
 
+    /// What `render` learned from this context once it was current; the ES 2 floor before then,
+    /// which no upload reaches since every upload happens inside `render`.
+    fn npot_mipmaps(&self) -> NpotMipmaps {
+        self.npot_mipmaps.unwrap_or(NpotMipmaps::Unsupported)
+    }
+
     unsafe fn draw_icon(
         &mut self,
         surface_width: i32,
@@ -1276,6 +1293,7 @@ impl Renderer {
         // and released after it — they live on the item that published them and change only
         // when it does, which already forces a redraw, so a cache entry would save nothing and
         // could go stale under a fixed key.
+        let npot = self.npot_mipmaps();
         let (texture, cached) = match icon.bitmap {
             Some(bitmap) => {
                 let key = IconTextureKey::new(bitmap);
@@ -1283,7 +1301,7 @@ impl Renderer {
                     if self.icons.len() >= 64 {
                         unsafe { self.clear_icon_textures() };
                     }
-                    match unsafe { upload_icon_texture(pixels) } {
+                    match unsafe { upload_icon_texture(pixels, npot) } {
                         Ok(texture) => {
                             self.icons.insert(key.clone(), Some(texture));
                         }
@@ -1298,7 +1316,7 @@ impl Renderer {
                 };
                 (texture.texture, true)
             }
-            None => (unsafe { upload_icon_texture(pixels) }?.texture, false),
+            None => (unsafe { upload_icon_texture(pixels, npot) }?.texture, false),
         };
         // Released on every path out, including the error ones: a texture uploaded for one draw
         // and left behind is a leak that grows with every frame the icon is on screen.
@@ -1437,10 +1455,11 @@ impl Renderer {
             return Ok(());
         };
         if !self.images.contains_key(&key) {
+            let npot = self.npot_mipmaps();
             let texture = match image.pixels {
-                Some(pixels) => unsafe { upload_image_texture(pixels) },
+                Some(pixels) => unsafe { upload_image_texture(pixels, npot) },
                 None => decode_local_image(image.source, key.width, key.height)
-                    .and_then(|pixels| unsafe { upload_image_texture(&pixels) }),
+                    .and_then(|pixels| unsafe { upload_image_texture(&pixels, npot) }),
             };
             self.images.insert(key.clone(), texture.ok());
         }
@@ -1977,21 +1996,24 @@ unsafe fn upload_text_run_texture(text_run: RasterizedText) -> Result<TextRunTex
     })
 }
 
-unsafe fn upload_icon_texture(icon: &IconPixels) -> Result<IconTexture, String> {
+unsafe fn upload_icon_texture(icon: &IconPixels, npot: NpotMipmaps) -> Result<IconTexture, String> {
     Ok(IconTexture {
-        texture: unsafe { upload_rgba_texture(icon)? },
+        texture: unsafe { upload_rgba_texture(icon, npot)? },
     })
 }
 
-unsafe fn upload_image_texture(image: &IconPixels) -> Result<ImageTexture, String> {
+unsafe fn upload_image_texture(
+    image: &IconPixels,
+    npot: NpotMipmaps,
+) -> Result<ImageTexture, String> {
     Ok(ImageTexture {
-        texture: unsafe { upload_rgba_texture(image)? },
+        texture: unsafe { upload_rgba_texture(image, npot)? },
         width: image.width,
         height: image.height,
     })
 }
 
-unsafe fn upload_rgba_texture(icon: &IconPixels) -> Result<u32, String> {
+unsafe fn upload_rgba_texture(icon: &IconPixels, npot: NpotMipmaps) -> Result<u32, String> {
     if icon.width <= 0 || icon.height <= 0 {
         return Err("decoded icon has invalid dimensions".into());
     }
@@ -2007,6 +2029,11 @@ unsafe fn upload_rgba_texture(icon: &IconPixels) -> Result<u32, String> {
     if icon.pixels.len() != expected_size {
         return Err("decoded icon data has an unexpected size".into());
     }
+    let filter = texture_filter(icon.width, icon.height, npot);
+    let min_filter = match filter {
+        TextureFilter::Mipmapped => GL_LINEAR_MIPMAP_LINEAR,
+        TextureFilter::Linear => GL_LINEAR,
+    };
     let mut texture = 0;
     // SAFETY: The caller has made this renderer's EGL context current. The pixel data length was
     // validated above, and `texture` is writable for GL to return one texture name.
@@ -2015,11 +2042,7 @@ unsafe fn upload_rgba_texture(icon: &IconPixels) -> Result<u32, String> {
         glGenTextures(1, &mut texture);
         glBindTexture(GL_TEXTURE_2D, texture);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexParameteri(
-            GL_TEXTURE_2D,
-            GL_TEXTURE_MIN_FILTER,
-            GL_LINEAR_MIPMAP_LINEAR,
-        );
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
@@ -2034,8 +2057,11 @@ unsafe fn upload_rgba_texture(icon: &IconPixels) -> Result<u32, String> {
             GL_UNSIGNED_BYTE,
             icon.pixels.as_ptr().cast(),
         );
-        // SAFETY: level zero is defined above for the currently bound 2D icon texture.
-        glGenerateMipmap(GL_TEXTURE_2D);
+        if filter == TextureFilter::Mipmapped {
+            // SAFETY: level zero is defined above for the currently bound 2D icon texture, and
+            // the context either mipmaps any size or this one is a power of two on both sides.
+            glGenerateMipmap(GL_TEXTURE_2D);
+        }
     }
     // SAFETY: The caller's renderer context remains current after the texture upload.
     if let Err(error) = unsafe { icon_gl_error("texture upload") } {
@@ -2049,6 +2075,92 @@ unsafe fn upload_rgba_texture(icon: &IconPixels) -> Result<u32, String> {
         return Err("texture upload failure: OpenGL ES did not create an icon texture".into());
     }
     Ok(texture)
+}
+
+/// Whether a context may build a mipmap chain for a texture whose sides are not powers of two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NpotMipmaps {
+    Supported,
+    Unsupported,
+}
+
+/// How one RGBA upload is filtered when it is drawn smaller than it was decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextureFilter {
+    Mipmapped,
+    Linear,
+}
+
+/// Reads what the driver said about itself into the one answer an upload needs.
+///
+/// The context is asked for ES 2, and an ES 2 context may refuse `glGenerateMipmap` on a texture
+/// whose sides are not powers of two (`GL_INVALID_OPERATION`) unless it names
+/// `GL_OES_texture_npot`; ES 3.0 made that a core guarantee. Anything this cannot read is taken
+/// as the ES 2 floor without the extension, because the cost of guessing wrong the other way is
+/// an image that never appears.
+fn npot_mipmaps(version: Option<&str>, extensions: Option<&str>) -> NpotMipmaps {
+    let core = version
+        .and_then(es_major_version)
+        .is_some_and(|major| major >= 3);
+    let extension = extensions.is_some_and(|names| {
+        names
+            .split_ascii_whitespace()
+            .any(|name| name == "GL_OES_texture_npot")
+    });
+    if core || extension {
+        NpotMipmaps::Supported
+    } else {
+        NpotMipmaps::Unsupported
+    }
+}
+
+/// The major number of an ES `GL_VERSION`, which the spec words as `OpenGL ES N.M` followed by
+/// whatever the vendor adds.
+fn es_major_version(version: &str) -> Option<u32> {
+    let numbers = version.strip_prefix("OpenGL ES ")?;
+    let (major, rest) = numbers.split_once('.')?;
+    let minor_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if major.is_empty() || !major.bytes().all(|byte| byte.is_ascii_digit()) || minor_digits == 0 {
+        return None;
+    }
+    major.parse().ok()
+}
+
+/// Power-of-two textures mipmap everywhere; the rest only where the context said they may.
+fn texture_filter(width: i32, height: i32, npot: NpotMipmaps) -> TextureFilter {
+    let power_of_two = |side: i32| u32::try_from(side).is_ok_and(|side| side.is_power_of_two());
+    if npot == NpotMipmaps::Supported || (power_of_two(width) && power_of_two(height)) {
+        TextureFilter::Mipmapped
+    } else {
+        TextureFilter::Linear
+    }
+}
+
+/// Asks the current context for its version and extensions.
+///
+/// # Safety
+/// This renderer's EGL context must be current on the calling thread.
+unsafe fn query_npot_mipmaps() -> NpotMipmaps {
+    // SAFETY: the context is current; both names are valid `glGetString` enums, and the strings
+    // it returns are static, NUL-terminated and owned by the context, read before any other call.
+    let (version, extensions) = unsafe { (gl_string(GL_VERSION), gl_string(GL_EXTENSIONS)) };
+    npot_mipmaps(version.as_deref(), extensions.as_deref())
+}
+
+/// One `glGetString` answer, or `None` when the driver returned nothing readable.
+///
+/// # Safety
+/// An EGL context must be current on the calling thread and `name` a valid string name.
+unsafe fn gl_string(name: u32) -> Option<String> {
+    // SAFETY: forwarded caller contract.
+    let raw = unsafe { glGetString(name) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null `glGetString` result is a NUL-terminated string that lives as long as
+    // the context, which stays current for this copy.
+    let text = unsafe { CStr::from_ptr(raw.cast()) };
+    text.to_str().ok().map(str::to_owned)
 }
 
 unsafe fn clear_gl_errors() {
@@ -2445,6 +2557,108 @@ const fn should_evict_text_run_cache(entry_count: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_es2_context_without_the_npot_extension_filters_npot_textures_linearly() {
+        use super::*;
+        let npot = npot_mipmaps(
+            Some("OpenGL ES 2.0 Mesa 24.1.0"),
+            Some("GL_EXT_texture_format_BGRA8888 GL_OES_rgb8_rgba8"),
+        );
+        assert_eq!(npot, NpotMipmaps::Unsupported);
+        assert_eq!(texture_filter(300, 200, npot), TextureFilter::Linear);
+        assert_eq!(texture_filter(256, 255, npot), TextureFilter::Linear);
+        assert_eq!(texture_filter(256, 128, npot), TextureFilter::Mipmapped);
+        assert_eq!(texture_filter(1, 1, npot), TextureFilter::Mipmapped);
+    }
+
+    #[test]
+    fn an_es2_context_naming_the_npot_extension_keeps_mipmaps() {
+        use super::*;
+        let npot = npot_mipmaps(
+            Some("OpenGL ES 2.0 Mesa 24.1.0"),
+            Some("GL_EXT_blend_minmax GL_OES_texture_npot GL_OES_rgb8_rgba8"),
+        );
+        assert_eq!(npot, NpotMipmaps::Supported);
+        assert_eq!(texture_filter(300, 200, npot), TextureFilter::Mipmapped);
+        assert_eq!(
+            npot_mipmaps(Some("OpenGL ES 2.0"), Some("GL_OES_texture_npot")),
+            NpotMipmaps::Supported
+        );
+    }
+
+    #[test]
+    fn an_es3_context_keeps_mipmaps_whatever_it_lists() {
+        use super::*;
+        for version in [
+            "OpenGL ES 3.2 NVIDIA 580.95.05",
+            "OpenGL ES 3.0 Mesa 24.1.0",
+            "OpenGL ES 3.1",
+            "OpenGL ES 10.0 future",
+        ] {
+            let npot = npot_mipmaps(Some(version), None);
+            assert_eq!(npot, NpotMipmaps::Supported, "{version}");
+            assert_eq!(texture_filter(1920, 1080, npot), TextureFilter::Mipmapped);
+            assert_eq!(texture_filter(48, 48, npot), TextureFilter::Mipmapped);
+        }
+    }
+
+    #[test]
+    fn the_npot_extension_is_matched_as_a_whole_token_only() {
+        use super::*;
+        for extensions in [
+            "GL_OES_texture_npot_foo",
+            "XGL_OES_texture_npot",
+            "GL_OES_texture_npot2 GL_EXT_other",
+            "GL_OES_TEXTURE_NPOT",
+            "GL_ARB_texture_non_power_of_two",
+            "",
+        ] {
+            assert_eq!(
+                npot_mipmaps(Some("OpenGL ES 2.0 Mesa"), Some(extensions)),
+                NpotMipmaps::Unsupported,
+                "{extensions:?}"
+            );
+        }
+        assert_eq!(
+            npot_mipmaps(Some("OpenGL ES 2.0"), Some("\tGL_OES_texture_npot\n")),
+            NpotMipmaps::Supported
+        );
+    }
+
+    #[test]
+    fn a_version_this_shell_cannot_read_is_treated_as_es2() {
+        use super::*;
+        for version in [
+            None,
+            Some(""),
+            Some("OpenGL ES"),
+            Some("OpenGL ES "),
+            Some("OpenGL ES 3"),
+            Some("OpenGL ES 3."),
+            Some("OpenGL ES .0"),
+            Some("OpenGL ES x.y"),
+            Some("OpenGL ES -3.0"),
+            Some("OpenGL ES-CM 3.0"),
+            Some("OpenGL 4.6.0 NVIDIA"),
+            Some("3.2 OpenGL ES"),
+            Some("OpenGL ES 99999999999999999999.0"),
+        ] {
+            let npot = npot_mipmaps(version, None);
+            assert_eq!(npot, NpotMipmaps::Unsupported, "{version:?}");
+            assert_eq!(texture_filter(300, 200, npot), TextureFilter::Linear);
+        }
+    }
+
+    #[test]
+    fn texture_sizes_this_shell_would_refuse_are_never_mipmapped_on_es2() {
+        use super::*;
+        let npot = NpotMipmaps::Unsupported;
+        assert_eq!(texture_filter(0, 64, npot), TextureFilter::Linear);
+        assert_eq!(texture_filter(64, -64, npot), TextureFilter::Linear);
+        assert_eq!(texture_filter(i32::MIN, 64, npot), TextureFilter::Linear);
+        assert_eq!(texture_filter(1 << 30, 1, npot), TextureFilter::Mipmapped);
+    }
+
     #[test]
     fn authentication_cache_retirement_removes_text_keys_and_deletes_each_texture() {
         use super::*;
