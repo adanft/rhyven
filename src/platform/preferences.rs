@@ -254,9 +254,10 @@ pub(crate) fn set_wallpaper(path: &Path) -> Option<()> {
 }
 
 // Each preference is read and written against a directory it is handed, and only the public
-// functions above go looking for the user's real one. That is what lets the tests below exercise
-// the atomic rename, the descriptor-relative open, and the parse against a scratch directory they
-// own — rather than against the config of whoever is running them. They used to use the real one,
+// functions above go looking for the user's real one — which a test build never finds, because
+// `config_root` resolves nothing there. That is what lets the tests below exercise the atomic
+// rename, the descriptor-relative open, and the parse against a scratch directory they own —
+// rather than against the config of whoever is running them. They used to use the real one,
 // restoring it afterwards, and two of them running at once was enough to leave a machine on a
 // theme its owner never picked.
 
@@ -340,18 +341,25 @@ fn config_root_from(config_home: Option<&str>, home: Option<&str>) -> Option<Con
 /// drifting apart. Nothing is created or opened here — a directory that does not exist yet is
 /// still the right one to watch for, because that is where it will appear.
 pub(crate) fn directory_path() -> Option<PathBuf> {
-    let root = config_root_from(
-        env::var("XDG_CONFIG_HOME").ok().as_deref(),
-        env::var("HOME").ok().as_deref(),
-    )?;
-    let config = match root {
+    let config = match config_root()? {
         ConfigRoot::Explicit(path) => PathBuf::from(path),
         ConfigRoot::HomeRelative(home) => PathBuf::from(home).join(CONFIG_HOME_FALLBACK),
     };
     Some(config.join(RHYVEN_DIRECTORY))
 }
 
+/// The config root this process's environment names: the one place every ambient read, write
+/// and watch above starts from.
+///
+/// A test build resolves nothing. Its binary runs inside the developer's own session, where this
+/// names their configuration: a test runtime built from it ran against their bar and theme,
+/// watched their directory, and wrote into it. Tests exercise selection through
+/// [`config_root_from`] and the files through a directory they hand in, and every ambient reader
+/// answers with the shell's own default.
 fn config_root() -> Option<ConfigRoot> {
+    if cfg!(test) {
+        return None;
+    }
     config_root_from(
         env::var("XDG_CONFIG_HOME").ok().as_deref(),
         env::var("HOME").ok().as_deref(),
@@ -544,6 +552,16 @@ mod tests {
         // Neither available means nothing can be stored, which is a real environment.
         assert_eq!(config_root_from(None, None), None);
         assert_eq!(config_root_from(Some(""), Some("")), None);
+    }
+
+    #[test]
+    fn a_test_build_has_no_ambient_configuration_directory() {
+        // Whatever this process's environment names is the configuration of whoever is running
+        // the tests. Reading it would test their arrangement rather than the shell's, and writing
+        // or watching it would reach into their session.
+        assert_eq!(config_root(), None);
+        assert_eq!(directory_path(), None);
+        assert!(open_existing_directory().is_none());
     }
 
     #[test]

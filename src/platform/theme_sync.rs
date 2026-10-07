@@ -108,7 +108,15 @@ fn request_reload() {
 }
 
 /// Opens the compositor's config directory, creating it when it is not there.
+///
+/// A test build opens nothing, for the reason `preferences` resolves no config root there: its
+/// binary runs inside the developer's own session, and the directory the environment names is
+/// the one their compositor reads its theme from. Publishing from a test would rewrite that and
+/// reload their session.
 fn open_hypr_directory() -> Option<OwnedFd> {
+    if cfg!(test) {
+        return None;
+    }
     let config_home = env::var("XDG_CONFIG_HOME").ok().filter(|p| !p.is_empty());
     let config = match config_home {
         Some(path) => open_root_path("XDG_CONFIG_HOME", &path, DirectoryAccess::Owned).ok()?,

@@ -8716,6 +8716,8 @@ mod tests {
     /// and runtime directory, a `PATH` with nothing on it, and both bus addresses naming a socket
     /// nobody listens on. One that inherited this process's environment would reach the bus, the
     /// compositor and the notification history of the session the tests were started from.
+    /// `envs` is applied last, so a caller can hand the child a private location of its own in
+    /// place of one of those.
     fn run_in_private_session(test: &str, envs: &[(&str, &str)]) -> PrivateRun {
         use std::os::unix::fs::DirBuilderExt;
         struct OwnedRoot(std::path::PathBuf);
@@ -8744,8 +8746,7 @@ mod tests {
         command
             .args(["--exact", test, "--nocapture"])
             .env_clear()
-            .env(PRIVATE_SESSION, "1")
-            .envs(envs.iter().copied());
+            .env(PRIVATE_SESSION, "1");
         for key in [
             "HOME",
             "XDG_CONFIG_HOME",
@@ -8762,7 +8763,8 @@ mod tests {
         let bus = format!("unix:path={}", root.0.join("no-bus").display());
         command
             .env("DBUS_SESSION_BUS_ADDRESS", &bus)
-            .env("DBUS_SYSTEM_BUS_ADDRESS", &bus);
+            .env("DBUS_SYSTEM_BUS_ADDRESS", &bus)
+            .envs(envs.iter().copied());
         // Into a file rather than a pipe, so a talkative child never blocks on a reader and what
         // it said is still there to explain a failure.
         let output = root.0.join("output");
@@ -8810,6 +8812,162 @@ mod tests {
             run.output
         );
         true
+    }
+
+    /// Set in the child [`a_test_runtime_neither_reads_watches_nor_writes_the_ambient_configuration`]
+    /// starts, so [`ambient_configuration_fixture`] does nothing anywhere else.
+    const AMBIENT_FIXTURE: &str = "RHYVEN_RESIDENT_AMBIENT_FIXTURE";
+
+    /// A test build leaves the configuration of whoever runs it alone.
+    ///
+    /// The resident's test runtimes are built by the same constructor the service is, and that
+    /// constructor reads the theme, `bar.toml`, `rhyven.toml` and the wallpaper choice and watches
+    /// the directory holding them. Under a test that directory was the developer's own: a test of
+    /// the default bar ran against their arrangement, and a write through the ambient path landed
+    /// in their dotfiles. So the child here is handed a configuration directory that says
+    /// something distinctive about every one of those, and must see none of it, watch none of it
+    /// and change none of it.
+    #[test]
+    fn a_test_runtime_neither_reads_watches_nor_writes_the_ambient_configuration() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        struct OwnedRoot(std::path::PathBuf);
+        impl Drop for OwnedRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let config = std::env::temp_dir().join(format!(
+            "rhyven-ambient-config-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&config)
+            .expect("a private configuration root");
+        let config = OwnedRoot(config);
+        let rhyven = config.0.join("rhyven");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&rhyven)
+            .expect("a private rhyven directory");
+        let catalogue = crate::theme::Catalogue::built_in();
+        let standard = catalogue.resolve(None).theme();
+        let marker = catalogue
+            .themes()
+            .iter()
+            .find(|entry| entry.theme() != standard)
+            .expect("the built-in catalogue holds another theme");
+        let marked_wallpaper = rhyven.join("bar.toml");
+        for (name, contents) in [
+            (
+                "bar.toml",
+                "[bar]\nleft = [\"clock\"]\ncenter = []\nright = []\n",
+            ),
+            (
+                "rhyven.toml",
+                "[session]\nidle_lock_minutes = 3\nlock_before_suspend = false\n",
+            ),
+            ("theme", marker.key()),
+            ("wallpaper", marked_wallpaper.to_str().unwrap()),
+        ] {
+            let path = rhyven.join(name);
+            std::fs::write(&path, format!("{contents}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let snapshot = || {
+            let mut entries = Vec::new();
+            for entry in std::fs::read_dir(&config.0)
+                .unwrap()
+                .chain(std::fs::read_dir(&rhyven).unwrap())
+            {
+                let path = entry.unwrap().path();
+                entries.push((path.clone(), std::fs::read(&path).ok()));
+            }
+            entries.sort();
+            entries
+        };
+        let before = snapshot();
+
+        let run = run_in_private_session(
+            "runtime::resident::tests::ambient_configuration_fixture",
+            &[
+                ("XDG_CONFIG_HOME", config.0.to_str().unwrap()),
+                (AMBIENT_FIXTURE, "1"),
+            ],
+        );
+
+        assert!(
+            run.status.is_some_and(|status| status.success()),
+            "the child picked up or changed the configuration it was handed ({:?}):\n{}",
+            run.status,
+            run.output
+        );
+        assert!(
+            run.output.contains("ambient configuration: nothing seen"),
+            "the fixture did not run in the child:\n{}",
+            run.output
+        );
+        assert_eq!(snapshot(), before, "the child wrote into its configuration");
+    }
+
+    /// The child half of the test above: builds a test runtime against the configuration it was
+    /// handed and says what reached it.
+    #[test]
+    fn ambient_configuration_fixture() {
+        if std::env::var_os(PRIVATE_SESSION).is_none()
+            || std::env::var_os(AMBIENT_FIXTURE).is_none()
+        {
+            return;
+        }
+        let catalogue = crate::theme::Catalogue::built_in();
+        let standard = catalogue.resolve(None);
+        let runtime = ResidentRuntime::isolated();
+        let mut seen = Vec::new();
+        if runtime.bar_config != crate::features::bar::config::BarConfig::standard() {
+            seen.push("bar.toml arranged the bar".to_owned());
+        }
+        if runtime.session_config != SessionConfig::standard() {
+            seen.push("rhyven.toml set the session policy".to_owned());
+        }
+        if runtime.theme != standard.theme() || runtime.theme_from_catalogue_file {
+            seen.push("the stored theme was adopted".to_owned());
+        }
+        if let Some(path) = &runtime.wallpaper_chosen {
+            seen.push(format!(
+                "the stored wallpaper {} was adopted",
+                path.display()
+            ));
+        }
+        if runtime.theme_watch.is_some() {
+            seen.push("the configuration directory is watched".to_owned());
+        }
+        // The readers the overlays and the lock screen go through, besides the resident's own.
+        if let Some(key) = preferences::theme_key() {
+            seen.push(format!("the theme key {key} was read"));
+        }
+        if preferences::current_theme() != standard.theme() {
+            seen.push("the current theme is not the standard one".to_owned());
+        }
+        if let Some(path) = preferences::wallpaper() {
+            seen.push(format!("the wallpaper {} was read", path.display()));
+        }
+        if preferences::set_wallpaper(std::path::Path::new("/nonexistent/written.png")).is_some() {
+            seen.push("a wallpaper choice was written".to_owned());
+        }
+        // Storing a theme and publishing it to the compositor's configuration beside this one.
+        if preferences::apply_theme(standard) != Err("unable to write or publish the theme".into())
+        {
+            seen.push("a theme was written or published".to_owned());
+        }
+        assert!(
+            seen.is_empty(),
+            "ambient configuration reached the test: {seen:#?}"
+        );
+        println!("ambient configuration: nothing seen");
     }
 
     #[test]
@@ -10310,7 +10468,7 @@ mod tests {
             toast.surface.pacing.mark_render_succeeded();
         }
         let before = runtime.theme;
-        let catalogue = preferences::catalogue();
+        let catalogue = crate::theme::Catalogue::built_in();
         let other = catalogue
             .themes()
             .iter()
@@ -10335,7 +10493,7 @@ mod tests {
     #[test]
     fn a_preference_that_does_not_parse_leaves_the_panels_on_the_one_that_did() {
         let mut runtime = runtime_with_notification();
-        let catalogue = preferences::catalogue();
+        let catalogue = crate::theme::Catalogue::built_in();
         let chosen = catalogue
             .themes()
             .iter()
