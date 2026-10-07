@@ -3065,7 +3065,7 @@ mod tests {
     /// a full reading owes, so letting it clear that debt would strand them for good.
     #[test]
     fn an_unanswered_reading_is_owed_until_a_reading_that_covers_it_arrives() {
-        let mut runtime = ResidentRuntime::new().expect("test runtime");
+        let mut runtime = ResidentRuntime::isolated();
         runtime.hypr_sockets = Some(SocketPaths {
             request: "/nonexistent/.socket.sock".into(),
             event: "/nonexistent/.socket2.sock".into(),
@@ -3125,7 +3125,7 @@ mod tests {
     /// worker owns its own bounded recovery, and the reading raised meanwhile waits for it.
     #[test]
     fn a_failed_compositor_worker_recovers_and_takes_the_queued_reading() {
-        let mut runtime = ResidentRuntime::new().expect("test runtime");
+        let mut runtime = ResidentRuntime::isolated();
         runtime.hypr_sockets = Some(SocketPaths {
             request: "/nonexistent/.socket.sock".into(),
             event: "/nonexistent/.socket2.sock".into(),
@@ -3183,7 +3183,7 @@ mod tests {
 
     #[test]
     fn worker_creation_retries_once_per_deadline_and_submits_latest_demand() {
-        let mut runtime = ResidentRuntime::new().expect("test runtime");
+        let mut runtime = ResidentRuntime::isolated();
         let attempts = Arc::new(AtomicUsize::new(0));
         let (seen_tx, seen_rx) = mpsc::channel();
         runtime.audio_worker_start = Some(Box::new({
@@ -3234,7 +3234,7 @@ mod tests {
     #[test]
     fn deferred_mute_clicks_keep_both_endpoints_and_ignore_older_feedback() {
         use crate::platform::audio_worker::EndpointChange;
-        let mut runtime = ResidentRuntime::new().expect("test runtime");
+        let mut runtime = ResidentRuntime::isolated();
         runtime.audio.sink.available = true;
         runtime.audio.source.available = true;
         runtime.toggle_endpoint_mute(audio::Direction::Output);
@@ -3269,7 +3269,7 @@ mod tests {
 
     #[test]
     fn refused_backend_write_reconciles_and_reenables_external_updates() {
-        let mut runtime = ResidentRuntime::new().expect("test runtime");
+        let mut runtime = ResidentRuntime::isolated();
         let authoritative = AudioState {
             sink: audio::Endpoint {
                 volume: 35,
@@ -3298,7 +3298,7 @@ mod tests {
 
     #[test]
     fn invalidations_during_a_write_owe_one_trailing_authoritative_read() {
-        let mut runtime = ResidentRuntime::new().expect("test runtime");
+        let mut runtime = ResidentRuntime::isolated();
         runtime.queue_audio_request(AudioRequest::volume(audio::Direction::Output, 70));
         let generation = runtime.audio_generation;
         for _ in 0..10 {
@@ -3352,7 +3352,7 @@ mod tests {
 
     #[test]
     fn losing_audio_during_a_write_allows_a_fresh_authoritative_read() {
-        let mut runtime = ResidentRuntime::new().expect("test runtime");
+        let mut runtime = ResidentRuntime::isolated();
         runtime.queue_audio_request(AudioRequest::volume(audio::Direction::Output, 70));
         let stale = runtime.pending_audio_refresh.expect("pending write");
         assert!(runtime.audio_write_outstanding);
@@ -3376,7 +3376,7 @@ mod tests {
 
     #[test]
     fn service_loss_cancels_retry_and_rejects_stale_result() {
-        let mut runtime = ResidentRuntime::new().expect("test runtime");
+        let mut runtime = ResidentRuntime::isolated();
         runtime.audio_worker_start = Some(Box::new(|| Err("injected".into())));
         runtime.request_audio_refresh();
         runtime.ensure_audio_worker(Duration::ZERO);

@@ -58,6 +58,21 @@ pub(crate) struct NavigationWorker {
 }
 impl NavigationWorker {
     pub(crate) fn new(service: String, menu: String) -> Result<Self, String> {
+        Self::spawn(service, menu, SystemBus::connect_session)
+    }
+
+    /// A worker whose thread never connects, so every level it is asked for comes back as a bus
+    /// that is not there. For tests, which run inside the developer's own session.
+    #[cfg(test)]
+    pub(crate) fn without_bus(service: String, menu: String) -> Result<Self, String> {
+        Self::spawn(service, menu, || None)
+    }
+
+    fn spawn(
+        service: String,
+        menu: String,
+        connect: fn() -> Option<SystemBus>,
+    ) -> Result<Self, String> {
         let wake =
             Arc::new(WakeChannel::new().map_err(|error| format!("tray navigation {error}"))?);
         let state = Arc::new((
@@ -78,7 +93,7 @@ impl NavigationWorker {
                 let results = Arc::clone(&results);
                 let wake = Arc::clone(&wake);
                 let cancelled = Arc::clone(&cancelled);
-                move || run(state, results, wake, cancelled, service, menu)
+                move || run(state, results, wake, cancelled, service, menu, connect)
             })
             .map_err(|e| format!("unable to start tray navigation worker: {e}"))?;
         Ok(Self {
@@ -182,6 +197,7 @@ fn run(
     cancelled: Arc<AtomicBool>,
     service: String,
     menu: String,
+    connect: fn() -> Option<SystemBus>,
 ) {
     // Declared before the bus on purpose: the bus unsubscribes on drop, and the subscriptions
     // point at both the context and the flag, so those two have to outlive it.
@@ -189,8 +205,8 @@ fn run(
     let mut dirty = Box::new(false);
     let flag: *mut std::ffi::c_void = std::ptr::from_mut::<bool>(&mut dirty).cast();
     let mut bus = match context.as_ref() {
-        Some(context) => context.with_thread_default(SystemBus::connect_session),
-        None => SystemBus::connect_session(),
+        Some(context) => context.with_thread_default(connect),
+        None => connect(),
     };
     if let (Some(context), Some(bus)) = (context.as_ref(), bus.as_mut()) {
         // Subscribed under the context this thread iterates: a GDBus subscription delivers to

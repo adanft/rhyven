@@ -1561,6 +1561,25 @@ impl ResidentRuntime {
         })
     }
 
+    /// A runtime that reaches nothing outside the test process.
+    ///
+    /// Built the way a failed export leaves one — no notification name requested on the session
+    /// bus, no history store opened — and then handed an inert owner, so the notification paths
+    /// run as they do under a working service. The tray reader is let go before it is asked for
+    /// anything, because its thread connects to the session bus on the first snapshot; a test
+    /// that needs a real one runs in a private session and starts its own. Hyprland needs nothing
+    /// here: a test build never resolves its sockets.
+    #[cfg(test)]
+    fn isolated() -> Self {
+        let mut runtime = Self::new_with_notification_dbus(|_| {
+            Err("an isolated test runtime exports nothing".into())
+        })
+        .expect("an isolated runtime needs only its own GLib context");
+        runtime.dbus = Some(NotificationDbus::inert());
+        runtime.tray_worker = None;
+        runtime
+    }
+
     fn run(&mut self, shutdown: &crate::platform::shutdown::Shutdown) -> Result<(), String> {
         self.restore_history();
         self.start_store_worker();
@@ -8631,27 +8650,134 @@ mod tests {
         assert!(runtime.retired_store_worker.is_none());
     }
 
+    /// Set in every child [`run_in_private_session`] starts.
+    const PRIVATE_SESSION: &str = "RHYVEN_RESIDENT_PRIVATE_SESSION";
+
+    /// What one child in a private session did.
+    struct PrivateRun {
+        /// How it exited, or `None` when it had not within ten seconds and was killed.
+        status: Option<std::process::ExitStatus>,
+        /// Everything it wrote, for the message that explains a failure.
+        output: String,
+    }
+
+    /// Runs one test of this binary in a session of its own.
+    ///
+    /// The child starts from an empty environment: a private home, configuration, state, cache
+    /// and runtime directory, a `PATH` with nothing on it, and both bus addresses naming a socket
+    /// nobody listens on. One that inherited this process's environment would reach the bus, the
+    /// compositor and the notification history of the session the tests were started from.
+    fn run_in_private_session(test: &str, envs: &[(&str, &str)]) -> PrivateRun {
+        use std::os::unix::fs::DirBuilderExt;
+        struct OwnedRoot(std::path::PathBuf);
+        impl Drop for OwnedRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        // `create`, never `create_all`: a collision, a planted symlink included, is refused
+        // rather than shared — and only a directory this test created is one it removes.
+        let create = |path: &std::path::Path| {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(path)
+                .expect("a private session directory");
+        };
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("rhyven-session-{}-{nonce}", std::process::id()));
+        create(&root);
+        let root = OwnedRoot(root);
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", test, "--nocapture"])
+            .env_clear()
+            .env(PRIVATE_SESSION, "1")
+            .envs(envs.iter().copied());
+        for key in [
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_RUNTIME_DIR",
+            "PATH",
+        ] {
+            let path = root.0.join(key);
+            create(&path);
+            command.env(key, path);
+        }
+        let bus = format!("unix:path={}", root.0.join("no-bus").display());
+        command
+            .env("DBUS_SESSION_BUS_ADDRESS", &bus)
+            .env("DBUS_SYSTEM_BUS_ADDRESS", &bus);
+        // Into a file rather than a pipe, so a talkative child never blocks on a reader and what
+        // it said is still there to explain a failure.
+        let output = root.0.join("output");
+        let log = std::fs::File::create(&output).expect("a private session log");
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone().expect("a second handle on the log"))
+            .stderr(log);
+        let mut child = command.spawn().expect("the private session starts");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .expect("the private session can be waited on")
+            {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        PrivateRun {
+            status,
+            output: std::fs::read_to_string(&output).unwrap_or_default(),
+        }
+    }
+
+    /// Runs the calling test again in a private session, and says whether this process is the one
+    /// that did: the caller then returns, so its body runs only where it can reach nothing real.
+    fn rerun_in_private_session(test: &str) -> bool {
+        if std::env::var_os(PRIVATE_SESSION).is_some() {
+            return false;
+        }
+        let run = run_in_private_session(test, &[]);
+        let outcome = run.status.map_or_else(
+            || "no exit within ten seconds".to_owned(),
+            |status| status.to_string(),
+        );
+        assert!(
+            run.status.is_some_and(|status| status.success()),
+            "{test} failed in its private session ({outcome}):\n{}",
+            run.output
+        );
+        true
+    }
+
     #[test]
     fn shutdown_contains_a_blocked_save_and_a_blocked_field_destructor() {
         for mode in ["save", "field", "clean"] {
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command
-                .args([
-                    "--exact",
-                    "runtime::resident::tests::shutdown_containment_fixture",
-                    "--nocapture",
-                ])
-                .env("RHYVEN_RESIDENT_SHUTDOWN_FIXTURE", mode);
-            let status = crate::platform::process::status_until(
-                command,
-                Instant::now() + Duration::from_secs(10),
-            )
-            .unwrap()
-            .expect("resident teardown did not exit");
+            let run = run_in_private_session(
+                "runtime::resident::tests::shutdown_containment_fixture",
+                &[("RHYVEN_RESIDENT_SHUTDOWN_FIXTURE", mode)],
+            );
+            let status = run
+                .status
+                .unwrap_or_else(|| panic!("resident teardown did not exit:\n{}", run.output));
             assert_eq!(
                 status.code(),
                 Some(if mode == "clean" { 0 } else { 70 }),
-                "{mode}"
+                "{mode}:\n{}",
+                run.output
             );
         }
     }
@@ -11134,7 +11260,7 @@ mod tests {
     }
 
     fn runtime_with_notification() -> ResidentRuntime {
-        let mut runtime = ResidentRuntime::new().expect("test runtime should initialize");
+        let mut runtime = ResidentRuntime::isolated();
         runtime.synthetic_proxies = true;
         runtime.toasts.push(Toast {
             output_global: TOAST_OUTPUT_GLOBAL,
@@ -11535,7 +11661,14 @@ mod tests {
     /// published an item several times a second to ask about an icon that had not changed.
     #[test]
     fn the_tray_is_read_when_the_bus_says_so_and_not_on_a_clock() {
+        // A read is a request to the real reader, whose thread connects to the session bus.
+        if rerun_in_private_session(
+            "runtime::resident::tests::the_tray_is_read_when_the_bus_says_so_and_not_on_a_clock",
+        ) {
+            return;
+        }
         let mut runtime = runtime_with_notification();
+        runtime.tray_worker = Some(TrayWorker::new().expect("a tray reader"));
         let before = runtime.tray_generation;
 
         // A turn with nothing announced reads nothing. This is the ordinary turn.
@@ -11648,7 +11781,7 @@ mod tests {
     /// with nothing in it is a transparent rectangle costing megabytes per monitor.
     #[test]
     fn a_column_exists_only_while_it_has_something_to_present() {
-        let mut runtime = ResidentRuntime::new().expect("test runtime should initialize");
+        let mut runtime = ResidentRuntime::isolated();
         runtime.synthetic_proxies = true;
         let output = std::ptr::NonNull::<wl_output>::dangling().as_ptr();
         runtime.display = std::ptr::NonNull::<wl_display>::dangling().as_ptr();
@@ -11793,6 +11926,12 @@ mod tests {
     /// Losing the exported object used to be permanent, alone among this loop's subsystems.
     #[test]
     fn a_lost_notification_service_is_rebuilt_rather_than_gone_for_the_session() {
+        // Rebuilding runs the real export and opens the real store.
+        if rerun_in_private_session(
+            "runtime::resident::tests::a_lost_notification_service_is_rebuilt_rather_than_gone_for_the_session",
+        ) {
+            return;
+        }
         let mut runtime = runtime_with_notification();
         assert!(runtime.dbus.is_some(), "the fixture exports a service");
 
@@ -11833,6 +11972,12 @@ mod tests {
     /// The same lesson the expiry timer taught, on the subsystem where it costs the most.
     #[test]
     fn rebuilding_the_service_does_not_by_itself_clear_the_accumulated_backoff() {
+        // Rebuilding runs the real export and opens the real store.
+        if rerun_in_private_session(
+            "runtime::resident::tests::rebuilding_the_service_does_not_by_itself_clear_the_accumulated_backoff",
+        ) {
+            return;
+        }
         let mut runtime = runtime_with_notification();
 
         runtime.reduce_dbus_requests(vec![DbusRequest::FeatureLost]);
@@ -14250,7 +14395,7 @@ mod tests {
 
     #[test]
     fn losing_the_grab_protocol_forgets_its_manager_and_the_name_it_was_bound_under() {
-        let mut runtime = ResidentRuntime::new().expect("test runtime should initialize");
+        let mut runtime = ResidentRuntime::isolated();
         runtime.synthetic_proxies = true;
         runtime.focus_grab_manager =
             std::ptr::NonNull::<hyprland_focus_grab_manager_v1>::dangling().as_ptr();

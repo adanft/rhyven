@@ -98,7 +98,15 @@ pub(crate) enum HyprEvent {
 /// not, the remaining instances are searched — the one whose lock file names the display this
 /// process draws on first, because the compositor painting these surfaces is by definition the
 /// one whose workspaces belong on this bar.
+///
+/// A test build resolves nothing. Its binary runs inside the developer's own session, where the
+/// search below finds — and connects to — the compositor they are working in; and the runtime
+/// directory and `/tmp` are not the test's to replace. Tests exercise resolution through
+/// [`resolve_paths`] and hand a runtime the paths they want.
 pub(crate) fn socket_paths() -> Option<SocketPaths> {
+    if cfg!(test) {
+        return None;
+    }
     let signature =
         env::var_os("HYPRLAND_INSTANCE_SIGNATURE").and_then(|raw| raw.into_string().ok());
     let runtime = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);

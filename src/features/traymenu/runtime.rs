@@ -838,7 +838,8 @@ mod tests {
     #[test]
     fn ascend_keeps_the_shortened_trail_for_pending_navigation() {
         let mut feature = detached(Vec::new());
-        feature.worker = NavigationWorker::new("missing.service".into(), "/missing".into()).ok();
+        feature.worker =
+            NavigationWorker::without_bus("missing.service".into(), "/missing".into()).ok();
         feature.trail = vec![7, 42];
 
         feature.ascend();
@@ -1057,7 +1058,8 @@ mod tests {
     fn navigating_retires_the_booked_re_ask() {
         // The user moved; whatever level was being re-asked about is no longer on screen.
         let mut feature = detached(walkable_menu());
-        feature.worker = NavigationWorker::new("missing.service".into(), "/missing".into()).ok();
+        feature.worker =
+            NavigationWorker::without_bus("missing.service".into(), "/missing".into()).ok();
         feature.apply_navigation_result(answer(0, vec![9], Ok(Vec::new())));
         assert!(feature.retry.is_some());
 
