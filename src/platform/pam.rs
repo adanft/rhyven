@@ -1293,6 +1293,7 @@ mod tests {
     /// proves the fork, both pipes, the conversation and the frame without touching the
     /// user's own stack — and without a failure counted against their account.
     #[test]
+    #[ignore = "live host: real PAM `other` stack logs to the journal; cargo test -- --ignored"]
     fn the_child_answers_a_bogus_password_without_hanging() {
         let mut authenticator = Authenticator::spawn_for(c"rhyven-no-such-service").unwrap();
         let mut secret = Secret::new().unwrap();
@@ -1324,6 +1325,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "live host: real PAM `other` stack logs to the journal; cargo test -- --ignored"]
     fn a_child_that_left_fails_every_pending_question_once() {
         let mut authenticator = Authenticator::spawn_for(c"rhyven-no-such-service").unwrap();
         let secret = Secret::new().unwrap();

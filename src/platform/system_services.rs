@@ -541,6 +541,7 @@ mod live_probe {
     /// power-profiles daemon, and no Bluetooth. What it does prove is that the variant decoding
     /// and the object walk do not crash, which is the part no synthetic test can cover.
     #[test]
+    #[ignore = "live session: reads the host system bus; cargo test -- --ignored"]
     fn reading_the_live_system_bus_does_not_crash() {
         let Some(bus) = SystemBus::connect() else {
             return;

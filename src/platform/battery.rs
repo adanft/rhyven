@@ -505,6 +505,7 @@ mod live_probe {
     /// answers `None` for. What it proves is that the attribute names match what the kernel
     /// actually publishes — a typo in one would read as "no battery" rather than as an error.
     #[test]
+    #[ignore = "live host: reads /sys/class/power_supply; cargo test -- --ignored"]
     fn reading_the_live_batteries_does_not_crash() {
         let cells = system_batteries(Path::new(POWER_SUPPLY_ROOT));
         println!("{} system batteries", cells.len());

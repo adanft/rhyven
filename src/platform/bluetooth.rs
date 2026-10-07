@@ -517,6 +517,7 @@ mod live_probe {
     /// proves is that the four property reads name properties BlueZ actually publishes — a typo
     /// in one would read as "off" rather than as an error.
     #[test]
+    #[ignore = "live session: reads BlueZ on the system bus; cargo test -- --ignored"]
     fn reading_the_live_adapter_does_not_crash() {
         let Some(bus) = SystemBus::connect() else {
             return;

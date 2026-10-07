@@ -515,6 +515,7 @@ mod live_probe {
     /// What it proves is that the watcher lookup, the entry split, and the per-item property
     /// reads survive real data, which is the part no synthetic test can cover.
     #[test]
+    #[ignore = "live session: reads the tray watcher on the session bus; cargo test -- --ignored"]
     fn reading_the_live_tray_does_not_crash() {
         let Some(bus) = SystemBus::connect_session() else {
             return;

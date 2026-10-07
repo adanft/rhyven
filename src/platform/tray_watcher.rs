@@ -791,6 +791,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "live session: exports on the session bus in a child; cargo test -- --ignored"]
     fn the_watcher_outlives_the_bus_it_was_exported_on() {
         // Struct fields drop in declaration order, and the resident runtime declares its session
         // bus above this watcher — so the bus goes first and every teardown call below would run
@@ -831,6 +832,8 @@ mod tests {
         )
         .arg("--exact")
         .arg("platform::tray_watcher::tests::the_watcher_outlives_the_bus_it_was_exported_on")
+        // The test is ignored by default; without this the child would run nothing.
+        .arg("--include-ignored")
         .arg("--nocapture")
         .env(ORDERING_CHILD, "1")
         .env("G_DEBUG", "fatal-criticals")

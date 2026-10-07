@@ -1194,6 +1194,7 @@ mod live_probe {
     /// are ordinary. What it proves is that the device walk and the per-access-point reads match
     /// what NetworkManager actually publishes.
     #[test]
+    #[ignore = "live session: reads NetworkManager and runs nmcli; cargo test -- --ignored"]
     fn listing_the_live_networks_does_not_crash() {
         let Some(bus) = SystemBus::connect() else {
             return;

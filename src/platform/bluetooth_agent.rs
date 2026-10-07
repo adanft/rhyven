@@ -607,6 +607,7 @@ mod tests {
     const ORDERING_CHILD: &str = "RHYVEN_TEST_BLUETOOTH_AGENT_ORDERING_CHILD";
 
     #[test]
+    #[ignore = "live session: exports on the system bus in a child; cargo test -- --ignored"]
     fn the_agent_outlives_the_bus_it_was_exported_on() {
         // Struct fields drop in declaration order, and the resident runtime declares its system
         // bus above this agent — so the bus goes first and the unregister below would run against
@@ -646,6 +647,8 @@ mod tests {
         )
         .arg("--exact")
         .arg("platform::bluetooth_agent::tests::the_agent_outlives_the_bus_it_was_exported_on")
+        // The test is ignored by default; without this the child would run nothing.
+        .arg("--include-ignored")
         .arg("--nocapture")
         .env(ORDERING_CHILD, "1")
         .env("G_DEBUG", "fatal-criticals")

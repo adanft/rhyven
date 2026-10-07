@@ -614,6 +614,7 @@ mod live_probe {
     /// what a real application publishes, which is four levels of shape that nothing synthetic
     /// can stand in for.
     #[test]
+    #[ignore = "live session: reads tray menus on the session bus; cargo test -- --ignored"]
     fn reading_the_live_tray_menus_does_not_crash() {
         let Some(bus) = SystemBus::connect_session() else {
             return;

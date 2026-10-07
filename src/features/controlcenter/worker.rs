@@ -800,9 +800,11 @@ mod tests {
         let mut wired = WiredMemory::default();
         let helpers = Helpers::default();
         let taken = std::sync::atomic::AtomicUsize::new(0);
-        let reader = |scope: SnapshotScope| {
+        // Counted, not read: the real reading reaches the system bus and the sound server, and
+        // what is asserted here is only how often the actions ask for one.
+        let reader = |_scope: SnapshotScope| {
             taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            read_snapshot(scope, &Helpers::default())
+            empty_snapshot()
         };
 
         let reported = apply_actions(
@@ -1033,7 +1035,10 @@ mod tests {
 
     #[test]
     fn busy_submit_wakes_event_loop_and_retries_after_contention() {
-        let w = RefreshWorker::new().expect("worker starts");
+        // An accepted demand is read on the worker's thread, so the reader is a stub: the real
+        // one would reach the system bus and the sound server once this test admits a demand.
+        let w = RefreshWorker::new_inner(None, Arc::new(|_scope| empty_snapshot()))
+            .expect("worker starts");
         let g = w.state.0.lock().expect("mailbox lock");
         assert_eq!(w.submit(SnapshotScope::default()), RefreshAdmission::Busy);
         // A submit that could not take the mailbox still wakes the loop, so the panel comes back

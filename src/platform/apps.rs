@@ -573,6 +573,7 @@ mod live_probe {
     /// the key real entries actually use, which no synthetic file can show — a shell that read
     /// the wrong key would simply find nothing and look like a search that does not work.
     #[test]
+    #[ignore = "live host: reads the installed desktop entries; cargo test -- --ignored"]
     fn searching_the_live_applications_by_description_finds_something() {
         let apps = discover();
         if apps.is_empty() {

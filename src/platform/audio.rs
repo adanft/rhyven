@@ -1382,6 +1382,7 @@ mod live_probe {
     /// the verbose listing this parser reads still has the shape it expects, which is the part a
     /// fixture cannot keep honest as PulseAudio changes.
     #[test]
+    #[ignore = "live session: runs pactl against the sound server; cargo test -- --ignored"]
     fn listing_the_live_devices_does_not_crash() {
         for kind in [Direction::Output, Direction::Input] {
             for device in devices(&Helpers::default(), kind) {
@@ -1403,6 +1404,7 @@ mod stream_probe {
     /// Asserts nothing — a session may be silent. What it proves is that the section walk still
     /// matches the shape PulseAudio actually emits, which a fixture cannot keep honest.
     #[test]
+    #[ignore = "live session: runs pactl against the sound server; cargo test -- --ignored"]
     fn listing_the_live_streams_does_not_crash() {
         for stream in streams(&Helpers::default()) {
             println!(

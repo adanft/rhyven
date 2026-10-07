@@ -344,6 +344,12 @@ mod tests {
         assert_eq!(calls, 1);
         assert!(results.lock().unwrap().is_none());
     }
+    /// A worker whose operator answers at once without a bus: these tests exercise admission,
+    /// publishing and the wake, and the real operator connects to the system bus on a demand.
+    fn inert_worker() -> SystemServicesWorker {
+        SystemServicesWorker::with_operator(|| |_request: Request| Ok(SystemServices::default()))
+            .expect("worker")
+    }
     fn failure(generation: u64) -> Result {
         Result {
             generation,
@@ -352,7 +358,7 @@ mod tests {
     }
     #[test]
     fn latest_publish_overwrites_undrained_result_and_wakes() {
-        let worker = SystemServicesWorker::new().expect("worker");
+        let worker = inert_worker();
         publish(&worker.results, failure(1), &worker.wake);
         publish(&worker.results, failure(2), &worker.wake);
         assert!(
@@ -366,7 +372,7 @@ mod tests {
     }
     #[test]
     fn busy_drain_retains_wake() {
-        let worker = SystemServicesWorker::new().expect("worker");
+        let worker = inert_worker();
         let guard = worker.results.lock().expect("lock");
         assert!(matches!(
             worker.results.try_lock(),
@@ -380,13 +386,13 @@ mod tests {
     }
     #[test]
     fn eventfd_drain_and_shutdown_are_safe() {
-        let mut worker = SystemServicesWorker::new().expect("worker");
+        let mut worker = inert_worker();
         assert!(worker.fd() >= 0);
         worker.shutdown();
     }
     #[test]
     fn demand_is_bounded_and_busy_is_reported() {
-        let worker = SystemServicesWorker::new().expect("worker");
+        let worker = inert_worker();
         assert_eq!(worker.submit(Demand { generation: 1 }), Admission::Accepted);
         assert!(matches!(
             worker.submit(Demand { generation: 2 }),

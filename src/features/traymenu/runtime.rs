@@ -1271,6 +1271,7 @@ mod live_probe {
     /// and the layout walk agree with a real application end to end — two reads against two
     /// different interfaces on one item.
     #[test]
+    #[ignore = "live session: reads a tray item's menu on the session bus; cargo test -- --ignored"]
     fn building_a_menu_for_a_live_tray_item_does_not_crash() {
         let Some(bus) = SystemBus::connect_session() else {
             return;

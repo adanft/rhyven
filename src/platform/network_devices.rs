@@ -699,6 +699,7 @@ mod live_probe {
     /// walk through a method reply agrees with what NetworkManager stores, which is the one read
     /// on this client that is not a property.
     #[test]
+    #[ignore = "live session: reads NetworkManager on the system bus; cargo test -- --ignored"]
     fn reading_the_live_profiles_does_not_crash() {
         let Some(bus) = SystemBus::connect() else {
             return;
@@ -715,6 +716,7 @@ mod live_probe {
     }
 
     #[test]
+    #[ignore = "live session: reads NetworkManager on the system bus; cargo test -- --ignored"]
     fn reading_the_live_adapters_does_not_crash() {
         let Some(bus) = SystemBus::connect() else {
             return;

@@ -396,6 +396,7 @@ mod live_probe {
     /// unwrapping here expects. No synthetic test can cover that, and getting it wrong is a lock
     /// button that silently does nothing.
     #[test]
+    #[ignore = "live session: asks logind on the system bus; cargo test -- --ignored"]
     fn resolving_the_live_session_does_not_crash() {
         let Some(bus) = SystemBus::connect() else {
             return;

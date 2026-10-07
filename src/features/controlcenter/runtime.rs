@@ -5757,39 +5757,6 @@ mod tests {
         // Nothing is due yet, so being woken costs no repaint.
         assert!(matches!(feature.sources_ready(&[]), OverlayEffect::None));
     }
-}
-
-#[cfg(test)]
-mod live_probe {
-    use super::tests::fixture;
-    use super::*;
-
-    /// Prepares and completes one real cycle against the real bus.
-    ///
-    /// Asserts nothing about what is on the machine — a container has no system bus, and that is
-    /// an ordinary environment. What it proves is that the acquisition, the query, and the
-    /// completion agree with each other, which nothing synthetic can show.
-    #[test]
-    fn one_poll_cycle_against_the_real_bus_balances() {
-        let Some(context) = GlibContext::new() else {
-            return;
-        };
-        let Some(_bus) = context.with_thread_default(SystemBus::connect) else {
-            return;
-        };
-        let mut feature = fixture();
-        feature.context = Some(context);
-
-        let requested = feature.prepare_sources();
-        // A live connection always watches at least its own socket.
-        assert!(!requested.fds.is_empty());
-
-        let quiet = vec![0i16; requested.fds.len()];
-        assert!(matches!(feature.sources_ready(&quiet), OverlayEffect::None));
-        // The plan is consumed, so the next cycle acquires cleanly rather than finding it held.
-        assert!(feature.plan.is_none());
-        assert!(!feature.prepare_sources().fds.is_empty());
-    }
 
     #[test]
     fn wifi_scan_eligibility_only_opens_one_burst() {
@@ -5907,5 +5874,39 @@ mod live_probe {
         retained.clear();
         displayed.clear();
         assert!(retained.is_empty() && displayed.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod live_probe {
+    use super::tests::fixture;
+    use super::*;
+
+    /// Prepares and completes one real cycle against the real bus.
+    ///
+    /// Asserts nothing about what is on the machine — a container has no system bus, and that is
+    /// an ordinary environment. What it proves is that the acquisition, the query, and the
+    /// completion agree with each other, which nothing synthetic can show.
+    #[test]
+    #[ignore = "live session: polls the host system bus; cargo test -- --ignored"]
+    fn one_poll_cycle_against_the_real_bus_balances() {
+        let Some(context) = GlibContext::new() else {
+            return;
+        };
+        let Some(_bus) = context.with_thread_default(SystemBus::connect) else {
+            return;
+        };
+        let mut feature = fixture();
+        feature.context = Some(context);
+
+        let requested = feature.prepare_sources();
+        // A live connection always watches at least its own socket.
+        assert!(!requested.fds.is_empty());
+
+        let quiet = vec![0i16; requested.fds.len()];
+        assert!(matches!(feature.sources_ready(&quiet), OverlayEffect::None));
+        // The plan is consumed, so the next cycle acquires cleanly rather than finding it held.
+        assert!(feature.plan.is_none());
+        assert!(!feature.prepare_sources().fds.is_empty());
     }
 }
