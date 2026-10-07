@@ -7,7 +7,7 @@
 use super::preferences;
 use crate::platform::icon::{IconPixels, InputLimit, decode_wallpaper_thumbnail, readable_length};
 use crate::platform::wake::WakeChannel;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::RawFd;
@@ -112,14 +112,30 @@ impl ImageFormat {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Entry {
+    /// The picture itself, resolved: what its card previews, what choosing it stores, and what
+    /// the applied choice is compared with.
     pub(crate) path: PathBuf,
     pub(crate) format: ImageFormat,
     /// How long the file was when the directory was listed. It decides only what the gallery
     /// shows: applying reads the length again.
     pub(crate) bytes: u64,
+    /// The name of the link the picture was listed through, when it was listed through one
+    /// rather than under its own name.
+    pub(crate) listed_as: Option<OsString>,
 }
 
 impl Entry {
+    /// What the card calls this picture: the name it has in the gallery's own directory.
+    ///
+    /// A path with no final component falls back to the whole path rather than to nothing, so a
+    /// card never has an empty label.
+    pub(crate) fn name(&self) -> &OsStr {
+        self.listed_as
+            .as_deref()
+            .or_else(|| self.path.file_name())
+            .unwrap_or(self.path.as_os_str())
+    }
+
     /// Whether the file was past the wallpaper input limit when it was listed, so its card can
     /// say so rather than wait on a picture that can never decode.
     pub(crate) fn too_large(&self) -> bool {
@@ -1273,33 +1289,56 @@ fn discover_in_with(
         entries,
         |entry| {
             let path = entry.path();
-            let is_file = entry
+            let file_type = entry
                 .file_type()
-                .map_err(|error| format!("cannot inspect wallpaper {}: {error}", path.display()))?
-                .is_file();
+                .map_err(|error| format!("cannot inspect wallpaper {}: {error}", path.display()))?;
             // Held to the rule every other acceptance of a wallpaper asks, so a card is listed
             // only for a file its preview and its choice can open. One that went away since the
             // directory was read is not listed at all.
-            let readable = if is_file {
-                readable_length(&path)
+            let kind = if file_type.is_file() {
+                readable_length(&path).map_or(Scanned::Unlisted, |bytes| Scanned::File { bytes })
+            } else if file_type.is_symlink() {
+                scan_link(&path)
             } else {
-                None
+                Scanned::Unlisted
             };
-            Ok(ScannedDirectoryEntry {
-                path,
-                is_file: readable.is_some(),
-                bytes: readable.unwrap_or(0),
-            })
+            Ok(ScannedDirectoryEntry { path, kind })
         },
         is_current,
     )
 }
 
+/// What a link in the gallery's directory lists as: the picture it names, by its resolved path,
+/// so its preview and its choice are read where the no-link reader can open them.
+///
+/// Admitted exactly as choosing it would be — a regular file reached by a path with no link left
+/// in it, and within the wallpaper limit — so a link to nothing, to a directory, or to a picture
+/// no surface could paint is passed over like any other entry that is not a wallpaper.
+fn scan_link(link: &Path) -> Scanned {
+    fs::canonicalize(link)
+        .ok()
+        .and_then(|target| readable_length(&target).map(|bytes| (target, bytes)))
+        .filter(|&(_, bytes)| !exceeds_wallpaper_limit(bytes))
+        .map_or(Scanned::Unlisted, |(target, bytes)| Scanned::Link {
+            target,
+            bytes,
+        })
+}
+
 struct ScannedDirectoryEntry {
+    /// The entry's own path in the directory. Its name is what is listed and what decides the
+    /// format, whatever it names.
     path: PathBuf,
+    kind: Scanned,
+}
+
+enum Scanned {
+    /// Nothing the gallery lists: not a wallpaper's kind of file, gone, or not admissible.
+    Unlisted,
     /// A regular file the bounded reader can open by this path, whatever its length.
-    is_file: bool,
-    bytes: u64,
+    File { bytes: u64 },
+    /// A link naming a picture the bounded reader can open by `target`.
+    Link { target: PathBuf, bytes: u64 },
 }
 
 fn discover_entries_with<T>(
@@ -1313,22 +1352,34 @@ fn discover_entries_with<T>(
             return Ok(None);
         }
         let entry = inspect(entry?)?;
-        if !entry.is_file {
-            continue;
-        }
         let Some(format) = ImageFormat::from_path(&entry.path) else {
             continue;
         };
+        let (path, bytes, listed_as) = match entry.kind {
+            Scanned::Unlisted => continue,
+            Scanned::File { bytes } => (entry.path, bytes, None),
+            Scanned::Link { target, bytes } => {
+                (target, bytes, entry.path.file_name().map(OsStr::to_owned))
+            }
+        };
         accepted.push(Entry {
-            path: entry.path,
+            path,
             format,
-            bytes: entry.bytes,
+            bytes,
+            listed_as,
         });
         if accepted.len() == MAX_DISCOVERED_WALLPAPERS {
             break;
         }
     }
-    accepted.sort_by(|left, right| left.path.cmp(&right.path));
+    // One card per picture. Every card previews, stores and outlines its picture by the resolved
+    // path, so two cards for one picture would be the same card twice. The one kept is the
+    // picture's own entry when the directory holds it — `None` orders first — and otherwise the
+    // link whose name sorts first.
+    accepted
+        .sort_by(|left, right| (&left.path, &left.listed_as).cmp(&(&right.path, &right.listed_as)));
+    accepted.dedup_by(|later, kept| later.path == kept.path);
+    accepted.sort_by(|left, right| left.name().cmp(right.name()));
     Ok(Some(accepted))
 }
 
@@ -1544,14 +1595,16 @@ mod tests {
         let unsupported = (0..MAX_SCANNED_DIRECTORY_ENTRIES).map(|index| {
             Ok(ScannedDirectoryEntry {
                 path: PathBuf::from(format!("/wallpapers/unsupported-{index}.txt")),
-                is_file: index % 2 == 0,
-                bytes: 0,
+                kind: if index % 2 == 0 {
+                    Scanned::File { bytes: 0 }
+                } else {
+                    Scanned::Unlisted
+                },
             })
         });
         let supported = std::iter::once(Ok(ScannedDirectoryEntry {
             path: PathBuf::from("/wallpapers/after-budget.png"),
-            is_file: true,
-            bytes: 0,
+            kind: Scanned::File { bytes: 0 },
         }));
 
         let entries = discover_entries_with(
@@ -1705,6 +1758,98 @@ mod tests {
         let preview = thumbnail_from_cache_or_decode(None, &entries[0].path, 32, 32);
         assert!(preview.is_ok(), "the card has no preview: {preview:?}");
         assert_eq!(entries[0].path, picture);
+    }
+
+    /// A gallery `gallery/` beside `real/Walls/a.svg` and the link `gallery/linked.svg` naming
+    /// it. Returns the scratch directory, the gallery and the picture's own path.
+    fn gallery_with_linked_picture(name: &str) -> (Scratch, PathBuf, PathBuf) {
+        let (scratch, picture) = linked_collection(name);
+        let gallery = scratch.0.join("gallery");
+        fs::create_dir(&gallery).unwrap();
+        std::os::unix::fs::symlink(&picture, gallery.join("linked.svg")).unwrap();
+        (scratch, gallery, picture)
+    }
+
+    #[test]
+    fn a_linked_picture_is_listed_under_its_link_and_previewed_from_the_picture() {
+        let (_scratch, gallery, picture) = gallery_with_linked_picture("discover-linked-file");
+
+        let entries = discover_in_with(&gallery, || true).unwrap().unwrap();
+
+        assert_eq!(entries.len(), 1, "the linked picture is not listed");
+        assert_eq!(entries[0].name(), "linked.svg");
+        assert_eq!(entries[0].format, ImageFormat::Svg);
+        // Previewed, chosen and outlined by the picture itself, which the no-link reader opens.
+        assert_eq!(entries[0].path, picture);
+        let preview = thumbnail_from_cache_or_decode(None, &entries[0].path, 32, 32);
+        assert!(preview.is_ok(), "the card has no preview: {preview:?}");
+    }
+
+    #[test]
+    fn a_link_beside_its_picture_is_one_card_under_the_picture_s_own_name() {
+        let scratch = Scratch(temporary_directory("discover-link-beside"));
+        fs::write(scratch.0.join("b.svg"), SMALL_SVG).unwrap();
+        // Sorts before the picture, and is still not the card that is kept.
+        std::os::unix::fs::symlink(scratch.0.join("b.svg"), scratch.0.join("a.svg")).unwrap();
+
+        let entries = discover_in_with(&scratch.0, || true).unwrap().unwrap();
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name(), "b.svg");
+        assert_eq!(entries[0].listed_as, None);
+        assert_eq!(entries[0].path, scratch.0.join("b.svg"));
+    }
+
+    #[test]
+    fn two_links_to_one_picture_are_one_card_under_the_first_name() {
+        let (_scratch, gallery, picture) = gallery_with_linked_picture("discover-two-links");
+        std::os::unix::fs::symlink(&picture, gallery.join("another.svg")).unwrap();
+        // A link to the link is one more name for the same picture.
+        std::os::unix::fs::symlink(gallery.join("linked.svg"), gallery.join("zz.svg")).unwrap();
+
+        let entries = discover_in_with(&gallery, || true).unwrap().unwrap();
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name(), "another.svg");
+        assert_eq!(entries[0].path, picture);
+    }
+
+    #[test]
+    fn links_to_nothing_a_directory_or_an_unpaintable_picture_are_passed_over() {
+        let (scratch, gallery, picture) = gallery_with_linked_picture("discover-bad-links");
+        fs::remove_file(gallery.join("linked.svg")).unwrap();
+        let huge = sparse_wallpaper(&scratch.0, "huge.png", InputLimit::Wallpaper.bytes() + 1);
+        let link = |target: &Path, name: &str| {
+            std::os::unix::fs::symlink(target, gallery.join(name)).unwrap();
+        };
+        link(&scratch.0.join("missing.png"), "dangling.png");
+        link(&scratch.0.join("real"), "directory.png");
+        link(&huge, "huge.png");
+        // The link's own name decides whether it is a wallpaper, as a file's does.
+        link(&picture, "notes.txt");
+        sparse_wallpaper(&gallery, "plain.png", 0);
+
+        let entries = discover_in_with(&gallery, || true).unwrap().unwrap();
+
+        let names: Vec<_> = entries.iter().map(Entry::name).collect();
+        assert_eq!(names, ["plain.png"]);
+        assert_eq!(entries[0].listed_as, None);
+    }
+
+    #[test]
+    fn a_linked_card_chosen_is_stored_as_its_picture_and_outlined_as_applied() {
+        let (_scratch, gallery, picture) = gallery_with_linked_picture("applied-linked-file");
+        let entries = discover_in_with(&gallery, || true).unwrap().unwrap();
+
+        // What the gallery hands the store when the card is chosen, and what the link itself
+        // would store if it were named instead.
+        for chosen in [entries[0].path.clone(), gallery.join("linked.svg")] {
+            let (result, stored) = remembered(&chosen);
+
+            assert_eq!(result, Ok(()));
+            assert_eq!(stored.as_deref(), Some(picture.as_path()));
+            assert_eq!(as_listed(stored), Some(entries[0].path.clone()));
+        }
     }
 
     #[test]

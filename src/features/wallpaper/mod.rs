@@ -310,7 +310,7 @@ impl WallpaperFeature {
             .discovered()
             .iter()
             .filter(|entry| formats.is_empty() || formats.contains(&entry.format))
-            .filter(|entry| needle.is_empty() || matches_query(&entry.path, &needle))
+            .filter(|entry| needle.is_empty() || matches_query(entry, &needle))
             .cloned()
             .collect();
         // The same wallpaper stays selected when it survives the change. Narrowing a gallery
@@ -960,7 +960,7 @@ impl OverlayFeature for WallpaperFeature {
                     // tail off would take the one part that says what kind of file it is.
                     let label = layout.label(slot);
                     scene.text.push(OverlayText {
-                        content: file_name(&entry.path),
+                        content: card_name(entry),
                         baseline: (label.x, label.y + CARD_LABEL_HEIGHT * 0.5 + 5.0),
                         style: TextStyle::new(FontStack::UI, CARD_LABEL_SIZE, colors.text),
                         constraint: Some(TextConstraint {
@@ -1185,23 +1185,17 @@ fn message(content: &str, bounds: Rect, colors: Colors) -> OverlayText {
 
 /// Whether one wallpaper answers what has been typed.
 ///
-/// Matched against the file's own name rather than its whole path: every wallpaper here shares
+/// Matched against the name its card shows rather than its whole path: every wallpaper here shares
 /// the same directory, so including it would mean every entry matches the moment someone types a
 /// letter that happens to appear in it. `needle` is expected already lower-cased.
-fn matches_query(path: &std::path::Path, needle: &str) -> bool {
-    file_name(path).to_lowercase().contains(needle)
+fn matches_query(entry: &Entry, needle: &str) -> bool {
+    card_name(entry).to_lowercase().contains(needle)
 }
 
-/// What a card calls the wallpaper it shows: the file's own name, directory stripped.
-///
-/// A path with no final component is not a wallpaper anyone can name, so it falls back to the
-/// whole path rather than to an empty label — a card with no text under it reads as a rendering
-/// fault, while an over-long path reads as the odd file it is.
-fn file_name(path: &std::path::Path) -> String {
-    path.file_name().map_or_else(
-        || path.to_string_lossy().into_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    )
+/// What a card calls the wallpaper it shows: the name it has in the gallery's directory — a
+/// link's own name when it was listed through one — directory stripped.
+fn card_name(entry: &Entry) -> String {
+    entry.name().to_string_lossy().into_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1429,6 +1423,7 @@ mod tests {
             path: path.clone(),
             format: ImageFormat::Png,
             bytes: 0,
+            listed_as: None,
         }]));
         let mut launched = Vec::new();
 
@@ -1521,11 +1516,13 @@ mod tests {
                 path: root.join("fits.png"),
                 format: ImageFormat::Png,
                 bytes: limit,
+                listed_as: None,
             },
             Entry {
                 path: huge,
                 format: ImageFormat::Png,
                 bytes: limit + 1,
+                listed_as: None,
             },
         ]));
         feature.type_into_query("huge");
@@ -1573,11 +1570,13 @@ mod tests {
                 path: std::path::PathBuf::from("/forest.png"),
                 format: ImageFormat::Png,
                 bytes: 0,
+                listed_as: None,
             },
             Entry {
                 path: std::path::PathBuf::from("/ocean.png"),
                 format: ImageFormat::Png,
                 bytes: 0,
+                listed_as: None,
             },
         ]));
 
@@ -1599,6 +1598,60 @@ mod tests {
                 .any(|text| text.content == "No Wallpapers")
         );
         assert!(!scene.text.iter().any(|text| text.content == "forest.png"));
+    }
+
+    #[test]
+    fn a_card_listed_through_a_link_shows_the_link_and_chooses_the_picture() {
+        let picture = std::path::PathBuf::from("/srv/pictures/a.png");
+        let mut feature = feature();
+        feature.resized(1920, 1080);
+        feature.adopt_entries(Ok(vec![
+            Entry {
+                path: std::path::PathBuf::from("/home/someone/Wallpapers/forest.png"),
+                format: ImageFormat::Png,
+                bytes: 0,
+                listed_as: None,
+            },
+            Entry {
+                path: picture.clone(),
+                format: ImageFormat::Png,
+                bytes: 0,
+                listed_as: Some("linked.png".into()),
+            },
+        ]));
+        feature.applied = Some(picture.clone());
+
+        // Labelled by the link, and recognised as the choice already in use by the picture.
+        let scene = feature.scene(1920, 1080, false);
+        assert!(scene.text.iter().any(|text| text.content == "linked.png"));
+        assert!(!scene.text.iter().any(|text| text.content == "a.png"));
+        let applied = scene
+            .overlays
+            .iter()
+            .filter(|outline| {
+                outline
+                    .border
+                    .is_some_and(|border| border.color == COLORS.applied)
+            })
+            .count();
+        assert_eq!(applied, 1);
+
+        // Searched by the name it is listed under, not by the picture's own.
+        assert!(!matches_query(&feature.entries()[1], "a.png"));
+        feature.type_into_query("link");
+        assert_eq!(visible_names(&feature), ["linked.png"]);
+
+        // Chosen as the picture, which is what the store resolves the link to anyway.
+        let mut launched = Vec::new();
+        feature.select_with(
+            0,
+            |path| {
+                launched.push(path);
+                Ok(())
+            },
+            |_| {},
+        );
+        assert_eq!(launched, [picture]);
     }
 
     #[test]
@@ -1671,6 +1724,7 @@ mod tests {
             path: std::path::PathBuf::from("/wallpaper.png"),
             format: ImageFormat::Png,
             bytes: 0,
+            listed_as: None,
         }]));
         let layout = feature.layout();
 
@@ -1744,6 +1798,7 @@ mod tests {
                 path: std::path::PathBuf::from("/wallpaper.png"),
                 format: ImageFormat::Png,
                 bytes: 0,
+                listed_as: None,
             };
             128
         ]));
@@ -1790,6 +1845,7 @@ mod tests {
                 path: std::path::PathBuf::from("/wallpaper.png"),
                 format: ImageFormat::Png,
                 bytes: 0,
+                listed_as: None,
             };
             PAGE_SIZE + COLUMNS * 4
         ]));
@@ -2169,11 +2225,13 @@ mod tests {
                 path: std::path::PathBuf::from("/home/someone/Wallpapers/fits.png"),
                 format: ImageFormat::Png,
                 bytes: crate::platform::icon::InputLimit::Wallpaper.bytes(),
+                listed_as: None,
             },
             Entry {
                 path: std::path::PathBuf::from("/home/someone/Wallpapers/huge.png"),
                 format: ImageFormat::Png,
                 bytes: crate::platform::icon::InputLimit::Wallpaper.bytes() + 1,
+                listed_as: None,
             },
         ]));
         feature
@@ -2498,16 +2556,19 @@ mod tests {
                 path: "/w/a.png".into(),
                 format: ImageFormat::Png,
                 bytes: 0,
+                listed_as: None,
             },
             Entry {
                 path: "/w/b.jpg".into(),
                 format: ImageFormat::Jpeg,
                 bytes: 0,
+                listed_as: None,
             },
             Entry {
                 path: "/w/c.png".into(),
                 format: ImageFormat::Png,
                 bytes: 0,
+                listed_as: None,
             },
         ]));
         feature
@@ -2565,11 +2626,13 @@ mod tests {
                 path: "/w/a.png".into(),
                 format: ImageFormat::Png,
                 bytes: 0,
+                listed_as: None,
             },
             Entry {
                 path: "/w/b.png".into(),
                 format: ImageFormat::Png,
                 bytes: 0,
+                listed_as: None,
             },
         ]));
 
@@ -2610,6 +2673,7 @@ mod tests {
             path: "/w/only.png".into(),
             format: ImageFormat::Png,
             bytes: 0,
+            listed_as: None,
         }]));
 
         // Chips that could only ever say what the gallery already shows are not controls.
@@ -2650,17 +2714,14 @@ mod tests {
                 path: std::path::PathBuf::from(format!("/home/someone/Wallpapers/{name}")),
                 format: ImageFormat::Png,
                 bytes: 0,
+                listed_as: None,
             })
             .collect()));
         feature
     }
 
     fn visible_names(feature: &WallpaperFeature) -> Vec<String> {
-        feature
-            .entries()
-            .iter()
-            .map(|e| file_name(&e.path))
-            .collect()
+        feature.entries().iter().map(card_name).collect()
     }
 
     #[test]
@@ -2698,16 +2759,19 @@ mod tests {
                 path: std::path::PathBuf::from("/w/sunset.png"),
                 format: ImageFormat::Png,
                 bytes: 0,
+                listed_as: None,
             },
             Entry {
                 path: std::path::PathBuf::from("/w/sunset.jpg"),
                 format: ImageFormat::Jpeg,
                 bytes: 0,
+                listed_as: None,
             },
             Entry {
                 path: std::path::PathBuf::from("/w/city.png"),
                 format: ImageFormat::Png,
                 bytes: 0,
+                listed_as: None,
             },
         ]));
 

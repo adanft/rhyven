@@ -440,7 +440,13 @@ RHYVEN_WALLPAPERS_DIR=/path/to/wallpapers rhyven wallpaper
 ```
 
 The gallery reads local files directly in that directory, not subdirectories.
-It recognizes PNG, JPG/JPEG, WebP, GIF, SVG and BMP. Search by filename or use
+It recognizes PNG, JPG/JPEG, WebP, GIF, SVG and BMP by the name in that
+directory. A symbolic link there is shown under the link's own name with a
+preview of the image it points to; one card stands for each image, so a link
+beside its target, or two links to one image, show once — under the image's own
+name when it is in the directory, otherwise under the first link name. A link
+to nothing, to a directory or to an image over the size limit below is not
+shown. Search by filename or use
 format filters. Tab switches search/grid focus, arrows navigate, the wheel
 scrolls, and clicking a card or pressing Enter applies it and closes the gallery.
 Animated formats are used as still images, not live wallpapers.
