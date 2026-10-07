@@ -1096,15 +1096,14 @@ impl FontDescription {
         let description = font_stack.families().join(", ");
         let description =
             std::ffi::CString::new(description).map_err(|_| "font stack contains a NUL byte")?;
+        // Everything fallible is settled before Pango allocates, so no early return can leave the
+        // description without the owner that frees it.
+        let size = pango_absolute_size(pixel_size)?;
         // SAFETY: Pango parses the copied comma-separated description and returns owned memory.
         let raw = unsafe { pango_font_description_from_string(description.as_ptr()) };
         if raw.is_null() {
             return Err("Pango could not create a font description".into());
         }
-        let size = pixel_size
-            .checked_mul(PANGO_SCALE as u32)
-            .ok_or("font size is too large")?;
-        let size = c_double::from(i32::try_from(size).map_err(|_| "font size is too large")?);
         // SAFETY: `raw` is live and Pango updates only this owned description.
         unsafe {
             pango_font_description_set_weight(raw, weight.pango_weight() as c_int);
@@ -1121,6 +1120,15 @@ impl Drop for FontDescription {
             unsafe { pango_font_description_free(self.raw) };
         }
     }
+}
+
+/// A pixel size in Pango units, refused when it does not fit the `int` Pango keeps sizes in.
+fn pango_absolute_size(pixel_size: u32) -> Result<c_double, String> {
+    let size = pixel_size
+        .checked_mul(PANGO_SCALE as u32)
+        .ok_or("font size is too large")?;
+    let size = i32::try_from(size).map_err(|_| "font size is too large")?;
+    Ok(c_double::from(size))
 }
 
 fn pango_width(maximum_width: Option<i32>) -> Result<i32, String> {
@@ -1223,7 +1231,7 @@ mod tests {
     use super::{
         FontRasterizer, PANGO_ANALYSIS_FLAG_IS_ELLIPSIS, PANGO_ANALYSIS_FLAG_NEED_HYPHEN,
         TextPixelFormat, TextRunRequest, analysis_run_is_visible, convert_argb32_rows_to_rgba,
-        is_color_promoted, pango_alignment, pango_lines, pango_width,
+        is_color_promoted, pango_absolute_size, pango_alignment, pango_lines, pango_width,
     };
     use crate::shared::ui::{Color, FontStack, FontWeight, TextAlignment, TextOverflow, Tint};
 
@@ -1248,6 +1256,23 @@ mod tests {
         assert_eq!(pango_width(Some(88)), Ok(88 * 1024));
         assert_eq!(pango_width(None), Ok(-1));
         assert!(pango_width(Some(0)).is_err());
+    }
+
+    #[test]
+    fn a_pixel_size_converts_to_pango_units_up_to_the_i32_boundary() {
+        assert_eq!(
+            pango_absolute_size(2_097_151),
+            Ok(f64::from(2_097_151 * 1024))
+        );
+        assert!(pango_absolute_size(2_097_152).is_err());
+        assert!(pango_absolute_size(u32::MAX).is_err());
+    }
+
+    #[test]
+    fn an_oversized_font_description_is_refused() {
+        use super::FontDescription;
+        assert!(FontDescription::new(FontStack::UI, 2_097_152, FontWeight::default()).is_err());
+        assert!(FontDescription::new(FontStack::UI, 16, FontWeight::default()).is_ok());
     }
 
     #[test]
