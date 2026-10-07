@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
 const MAX_ICON_DIMENSION: u32 = 512;
 const MAX_TARGET_PIXELS: u32 = 512 * 512;
 const MAX_SOURCE_ICON_DIMENSION: u32 = 4096;
@@ -244,6 +244,47 @@ struct WebPDecoderConfig {
 const WEBP_DECODER_ABI_VERSION: c_int = 0x0210;
 const WEBP_MODE_RGBA: c_int = 1;
 const WEBP_STATUS_OK: c_int = 0;
+
+/// What a bounded read admits a file as, and so how large that file may be.
+///
+/// The decoders bound what they produce by pixels; this bounds the one snapshot each of them
+/// holds whole while it decodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputLimit {
+    /// Application icons and the small local images decoded beside them, at most 512 pixels a
+    /// side: nothing an icon theme ships comes near 8 MiB.
+    Icon,
+    /// Wallpapers are photographs, and a camera's own file or an 8K frame runs well past an
+    /// icon's limit. What they decode to is already bounded by the wallpaper pixel caps.
+    Wallpaper,
+}
+
+impl InputLimit {
+    /// The largest file admitted, in bytes.
+    pub(crate) const fn bytes(self) -> u64 {
+        match self {
+            Self::Icon => 8 * MIB,
+            Self::Wallpaper => 64 * MIB,
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Icon => "icon",
+            Self::Wallpaper => "wallpaper",
+        }
+    }
+
+    /// Says which limit a file exceeded, rather than calling it something other than a file.
+    fn exceeded(self) -> String {
+        format!(
+            "{} file exceeds the {} MiB limit",
+            self.noun(),
+            self.bytes() / MIB
+        )
+    }
+}
+
 /// Decodes an already-resolved regular application icon to the requested physical size.
 pub fn decode(
     path: &Path,
@@ -251,10 +292,10 @@ pub fn decode(
     requested_height: u32,
 ) -> Result<IconPixels, String> {
     validate_requested_size(requested_width, requested_height)?;
-    if !regular_icon_file(path) {
+    if regular_file(path).is_none() {
         return Err("icon path is not a regular file".into());
     }
-    let bytes = read_bounded(path)?;
+    let bytes = read_bounded(path, InputLimit::Icon)?;
     match path.extension().and_then(|extension| extension.to_str()) {
         Some(extension) if extension.eq_ignore_ascii_case("png") => {
             decode_png(&bytes, requested_width, requested_height)
@@ -278,10 +319,10 @@ pub fn decode_local_image(
     requested_height: u32,
 ) -> Result<IconPixels, String> {
     validate_requested_size(requested_width, requested_height)?;
-    if !regular_icon_file(path) {
+    if regular_file(path).is_none() {
         return Err("image path is not a regular file".into());
     }
-    let bytes = read_bounded(path)?;
+    let bytes = read_bounded(path, InputLimit::Icon)?;
     decode_local_image_bytes(path, &bytes, requested_width, requested_height)
 }
 
@@ -460,7 +501,7 @@ fn decode_wallpaper(
     requested_height: u32,
 ) -> Result<IconPixels, String> {
     validate_wallpaper_size(requested_width, requested_height)?;
-    let bytes = read_bounded(path)?;
+    let bytes = read_bounded(path, InputLimit::Wallpaper)?;
     decode_wallpaper_bytes(&bytes, requested_width, requested_height)
 }
 
@@ -522,10 +563,10 @@ fn decode_wallpaper_at(
     requested_width: u32,
     requested_height: u32,
 ) -> Result<IconPixels, String> {
-    if !regular_icon_file(path) {
+    if regular_file(path).is_none() {
         return Err("image path is not a regular file".into());
     }
-    let bytes = read_bounded(path)?;
+    let bytes = read_bounded(path, InputLimit::Wallpaper)?;
     if bytes.starts_with(&PNG_SIGNATURE)
         || bytes.starts_with(&JPEG_SIGNATURE)
         || is_webp(&bytes)
@@ -633,11 +674,22 @@ fn validate_requested_size(width: u32, height: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// A regular file reached through no symbolic link, judged by its pathname.
+///
+/// Only an early refusal by name: the bounded read checks the descriptor it opens again, and it
+/// is the one that says which size limit a file exceeded.
+fn regular_file(path: &Path) -> Option<fs::Metadata> {
+    if !path.parent().is_some_and(path_without_directory_symlinks) {
+        return None;
+    }
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|metadata| metadata.file_type().is_file())
+}
+
+/// A regular file an icon may be read from, so theme lookup passes over one too large to use.
 pub(super) fn regular_icon_file(path: &Path) -> bool {
-    path.parent().is_some_and(path_without_directory_symlinks)
-        && fs::symlink_metadata(path).is_ok_and(|metadata| {
-            metadata.file_type().is_file() && metadata.len() <= MAX_FILE_BYTES
-        })
+    regular_file(path).is_some_and(|metadata| metadata.len() <= InputLimit::Icon.bytes())
 }
 
 /// Resolves theme aliases before admitting a bounded local regular file.
@@ -660,29 +712,37 @@ fn path_without_directory_symlinks(path: &Path) -> bool {
     })
 }
 
-/// Reads one no-symlink, descriptor-validated snapshot under the existing 8 MiB policy.
-pub(crate) fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
+/// Reads one no-symlink, descriptor-validated snapshot of a regular file within `limit`.
+///
+/// The buffer is reserved at the file's own length, never at the limit, so the limit bounds
+/// what one file may cost rather than what every file does.
+pub(crate) fn read_bounded(path: &Path, limit: InputLimit) -> Result<Vec<u8>, String> {
+    let noun = limit.noun();
     let mut file = super::super::secure_dir::open_read_no_symlinks(path)
-        .map_err(|error| format!("cannot open icon {}: {error}", path.display()))?;
+        .map_err(|error| format!("cannot open {noun} {}: {error}", path.display()))?;
     // Inspect the descriptor, not a pathname that may have been replaced since admission.
     let metadata = file
         .metadata()
-        .map_err(|error| format!("cannot inspect icon {}: {error}", path.display()))?;
-    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
-        return Err("icon file exceeds the file limit or is not regular".into());
+        .map_err(|error| format!("cannot inspect {noun} {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("{noun} file is not regular"));
     }
-    let capacity =
-        usize::try_from(metadata.len()).map_err(|_| "icon file length overflows memory size")?;
+    if metadata.len() > limit.bytes() {
+        return Err(limit.exceeded());
+    }
+    let capacity = usize::try_from(metadata.len())
+        .map_err(|_| format!("{noun} file length overflows memory size"))?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(capacity)
-        .map_err(|_| "cannot allocate icon input buffer")?;
+        .map_err(|_| format!("cannot allocate {noun} input buffer"))?;
     file.by_ref()
-        .take(MAX_FILE_BYTES + 1)
+        .take(limit.bytes() + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read icon {}: {error}", path.display()))?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err("icon file exceeds the file limit".into());
+        .map_err(|error| format!("cannot read {noun} {}: {error}", path.display()))?;
+    // A file that grew after its descriptor was inspected.
+    if bytes.len() as u64 > limit.bytes() {
+        return Err(format!("{} while it was read", limit.exceeded()));
     }
     Ok(bytes)
 }
@@ -2097,7 +2157,9 @@ mod tests {
         assert!(regular_icon_file(&path));
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&target, &path).unwrap();
-        assert!(read_bounded(&path).is_err());
+        for limit in [InputLimit::Icon, InputLimit::Wallpaper] {
+            assert!(read_bounded(&path, limit).is_err(), "{limit:?}");
+        }
     }
 
     #[test]
@@ -2111,21 +2173,85 @@ mod tests {
         assert!(regular_icon_file(&path));
         fs::rename(&directory, &moved).unwrap();
         std::os::unix::fs::symlink(&moved, &directory).unwrap();
-        assert!(read_bounded(&path).is_err());
+        for limit in [InputLimit::Icon, InputLimit::Wallpaper] {
+            assert!(read_bounded(&path, limit).is_err(), "{limit:?}");
+        }
     }
 
     #[test]
     fn bounded_input_reads_regular_files_and_enforces_size() {
         let root = InputDirectory::new("regular");
         let path = root.0.join("icon");
+        let limit = InputLimit::Icon.bytes();
         fs::write(&path, b"image bytes").unwrap();
-        assert_eq!(read_bounded(&path).unwrap(), b"image bytes");
+        assert_eq!(
+            read_bounded(&path, InputLimit::Icon).unwrap(),
+            b"image bytes"
+        );
         let file = File::create(&path).unwrap();
-        file.set_len(MAX_FILE_BYTES).unwrap();
-        assert_eq!(read_bounded(&path).unwrap().len() as u64, MAX_FILE_BYTES);
-        file.set_len(MAX_FILE_BYTES + 1).unwrap();
-        assert!(read_bounded(&path).is_err());
-        assert!(read_bounded(&root.0).is_err());
+        file.set_len(limit).unwrap();
+        assert_eq!(
+            read_bounded(&path, InputLimit::Icon).unwrap().len() as u64,
+            limit
+        );
+        file.set_len(limit + 1).unwrap();
+        assert_eq!(
+            read_bounded(&path, InputLimit::Icon).unwrap_err(),
+            "icon file exceeds the 8 MiB limit"
+        );
+        assert!(read_bounded(&root.0, InputLimit::Icon).is_err());
+    }
+
+    /// The buffer is the file's own length whichever limit admitted it: a 64 MiB ceiling must
+    /// not make every wallpaper cost 64 MiB.
+    #[test]
+    fn a_bounded_read_reserves_the_file_and_not_its_limit() {
+        let root = InputDirectory::new("reservation");
+        let path = root.0.join("image");
+        fs::write(&path, b"image bytes").unwrap();
+        for limit in [InputLimit::Icon, InputLimit::Wallpaper] {
+            let bytes = read_bounded(&path, limit).unwrap();
+            assert_eq!(bytes, b"image bytes", "{limit:?}");
+            assert_eq!(bytes.capacity(), bytes.len(), "{limit:?}");
+        }
+    }
+
+    /// Sparse, so the file is past the limit without a byte of it written. The message is the
+    /// descriptor check's own, which refuses before any buffer is reserved or byte read.
+    #[test]
+    fn a_wallpaper_past_its_own_file_limit_is_refused_before_it_is_read() {
+        let root = InputDirectory::new("wallpaper-limit");
+        let path = root.0.join("photograph.png");
+        File::create(&path)
+            .unwrap()
+            .set_len(InputLimit::Wallpaper.bytes() + 1)
+            .unwrap();
+        let refused = "wallpaper file exceeds the 64 MiB limit";
+
+        assert_eq!(
+            read_bounded(&path, InputLimit::Wallpaper).unwrap_err(),
+            refused
+        );
+        assert_eq!(decode_wallpaper(&path, 16, 9).unwrap_err(), refused);
+        assert_eq!(
+            decode_wallpaper_thumbnail(&path, 16, 9).unwrap_err(),
+            refused
+        );
+    }
+
+    /// The same picture a wallpaper may be is still too large to be an icon: the wallpaper
+    /// limit is the wallpaper's alone, and theme lookup still passes such a file over.
+    #[test]
+    fn an_icon_past_its_file_limit_is_still_refused() {
+        let root = InputDirectory::new("icon-past-limit");
+        let path = root.0.join("photograph.png");
+        write_padded_png(&path, &varied_png(3, 2, false, 4).0, 9);
+        let refused = "icon file exceeds the 8 MiB limit";
+
+        assert_eq!(decode(&path, 3, 2).unwrap_err(), refused);
+        assert_eq!(decode_local_image(&path, 3, 2).unwrap_err(), refused);
+        assert!(!regular_icon_file(&path));
+        assert!(decode_wallpaper(&path, 3, 2).is_ok());
     }
 
     #[test]
@@ -2148,7 +2274,7 @@ mod tests {
             // Exercise the actual open even though a pathname precheck could reject this FIFO.
             let file = super::super::super::secure_dir::open_read_no_symlinks(&path).unwrap();
             assert!(file.metadata().unwrap().file_type().is_fifo());
-            let result = read_bounded(&path);
+            let result = read_bounded(&path, InputLimit::Icon);
             sender.send(result).unwrap();
         });
         let result = receiver
@@ -2406,7 +2532,7 @@ mod tests {
         let path = root.join("source.png");
         let (original, expected) = varied_png(3, 2, true, 4);
         fs::write(&path, original).unwrap();
-        let bytes = read_bounded(&path).unwrap();
+        let bytes = read_bounded(&path, InputLimit::Wallpaper).unwrap();
         let replacement = root.join("replacement.png");
         fs::write(&replacement, varied_png(7, 5, false, 4).0).unwrap();
         fs::rename(replacement, &path).unwrap();
@@ -2415,7 +2541,7 @@ mod tests {
         assert_eq!((pixels.width, pixels.height), (3, 2));
         assert_eq!(pixels.pixels, expected);
         assert_eq!(
-            probe_dimensions(&read_bounded(&path).unwrap()),
+            probe_dimensions(&read_bounded(&path, InputLimit::Wallpaper).unwrap()),
             Some((7, 5))
         );
         fs::remove_dir_all(root).unwrap();
@@ -2879,6 +3005,25 @@ mod tests {
         png.extend_from_slice(&(!crc).to_be_bytes());
     }
 
+    /// Writes `png` with `megabytes` private ancillary chunks after its header, each a zeroed
+    /// megabyte: the metadata a camera or an editor leaves in a photograph, which makes the file
+    /// large while the picture stays a few pixels. One chunk stays well under the eight million
+    /// bytes libpng admits for one, and every chunk is the same, so its checksum is worked once.
+    fn write_padded_png(path: &Path, png: &[u8], megabytes: usize) {
+        use std::io::Write;
+        // The signature, then the header chunk that has to come first: thirteen bytes of data
+        // between a length, a type and a checksum.
+        let (head, rest) = png.split_at(PNG_SIGNATURE.len() + 4 + 4 + 13 + 4);
+        let mut padding = Vec::new();
+        png_chunk(&mut padding, b"paDd", &vec![0; 1024 * 1024]);
+        let mut file = File::create(path).unwrap();
+        file.write_all(head).unwrap();
+        for _ in 0..megabytes {
+            file.write_all(&padding).unwrap();
+        }
+        file.write_all(rest).unwrap();
+    }
+
     /// A stored DEFLATE block holds at most 65,535 bytes, so a larger fixture takes several,
     /// only the last of them marked final.
     fn stored_zlib(raw: &[u8]) -> Vec<u8> {
@@ -3023,14 +3168,47 @@ mod tests {
     fn bounded_input_read_rejects_files_over_the_limit() {
         let root = temporary_directory("bounded-read");
         let file = root.join("oversized.png");
-        fs::write(
-            &file,
-            vec![0_u8; usize::try_from(MAX_FILE_BYTES + 1).unwrap()],
-        )
-        .unwrap();
+        // Sparse: past the icon limit without a byte of it written.
+        File::create(&file)
+            .unwrap()
+            .set_len(InputLimit::Icon.bytes() + 1)
+            .unwrap();
 
-        assert!(read_bounded(&file).is_err());
+        assert!(read_bounded(&file, InputLimit::Icon).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A photograph is routinely larger than any icon, and a wallpaper's memory is bounded by
+    /// the pixel caps rather than by its file. Held to an icon's 8 MiB, a picture past it was
+    /// listed by the picker and never became a background.
+    #[test]
+    fn a_wallpaper_past_the_icon_file_limit_is_decoded() {
+        let root = InputDirectory::new("wallpaper-past-icon-limit");
+        let path = root.0.join("photograph.png");
+        let (png, expected) = varied_png(3, 2, false, 4);
+        write_padded_png(&path, &png, 9);
+        assert!(fs::metadata(&path).unwrap().len() > 8 * 1024 * 1024);
+
+        let pixels =
+            decode_wallpaper(&path, 3, 2).expect("a wallpaper past the icon limit decodes");
+
+        assert_eq!((pixels.width, pixels.height), (3, 2));
+        assert_eq!(pixels.pixels, expected);
+    }
+
+    /// The picker's card is the same picture: refusing it there left an empty card for a file
+    /// the background would show.
+    #[test]
+    fn a_wallpaper_thumbnail_past_the_icon_file_limit_is_decoded() {
+        let root = InputDirectory::new("thumbnail-past-icon-limit");
+        let path = root.0.join("photograph.png");
+        write_padded_png(&path, &varied_png(3, 2, false, 4).0, 9);
+        assert!(fs::metadata(&path).unwrap().len() > 8 * 1024 * 1024);
+
+        let thumbnail = decode_wallpaper_thumbnail(&path, 3, 2)
+            .expect("a wallpaper thumbnail past the icon limit decodes");
+
+        assert_eq!((thumbnail.width, thumbnail.height), (3, 2));
     }
 
     #[test]

@@ -342,12 +342,13 @@ mod tests {
             file
         }
 
-        /// One byte past what the worker will read, and sparse, so no disk is spent on it: the
-        /// failure every picture over the limit meets, the same however often it is asked.
+        /// One byte past what the worker will read for a wallpaper, and sparse, so no disk is
+        /// spent on it: the failure every picture over the limit meets, the same however often
+        /// it is asked.
         fn oversize(&self) {
             std::fs::File::create(&self.0)
                 .unwrap()
-                .set_len(8 * 1024 * 1024 + 1)
+                .set_len(crate::platform::icon::InputLimit::Wallpaper.bytes() + 1)
                 .unwrap();
         }
 

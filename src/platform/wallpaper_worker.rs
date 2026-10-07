@@ -8,7 +8,7 @@
 //! So the loop asks and carries on. What comes back is tagged with the output it was decoded for
 //! and the size it was decoded at, because both can have moved on by the time it arrives.
 
-use super::icon::{IconPixels, decode_wallpaper_bytes, probe_dimensions, read_bounded};
+use super::icon::{IconPixels, InputLimit, decode_wallpaper_bytes, probe_dimensions, read_bounded};
 use super::wake::WakeChannel;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
@@ -201,28 +201,32 @@ fn decode_input(bytes: &[u8], outputs: &[(i32, i32)]) -> Result<IconPixels, Stri
     decode_wallpaper_bytes(bytes, width, height)
 }
 
+/// Everything this worker decodes is read as a wallpaper, the lock's included.
 fn read_input(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    read_bounded(path)
+    read_bounded(path, InputLimit::Wallpaper)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Sparse, so the file is past the limit without a byte of it written. The message is the
+    /// descriptor check's own, which refuses before any buffer is reserved or byte read.
     #[test]
     fn wallpaper_input_rejects_an_oversized_sparse_file() {
         let path =
             std::env::temp_dir().join(format!("rhyven-wallpaper-oversized-{}", std::process::id()));
         let file = std::fs::File::create(&path).unwrap();
-        file.set_len(8 * 1024 * 1024 + 1).unwrap();
+        file.set_len(InputLimit::Wallpaper.bytes() + 1).unwrap();
         let result = read_input(&path);
         let decoded = decode(&WallpaperRequest {
             path: path.clone(),
             outputs: vec![(16, 9)],
         });
         std::fs::remove_file(&path).unwrap();
-        assert!(result.is_err(), "oversized input was read before admission");
-        assert!(decoded.unwrap_err().contains("file limit"));
+        let refused = "wallpaper file exceeds the 64 MiB limit";
+        assert_eq!(result.unwrap_err(), refused, "read before admission");
+        assert_eq!(decoded.unwrap_err(), refused);
     }
 
     fn test_directory(name: &str) -> PathBuf {
@@ -233,6 +237,45 @@ mod tests {
     }
 
     const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 9"><rect width="16" height="9" fill="red"/></svg>"#;
+
+    /// A one-pixel BMP whose pixels begin `offset` bytes in, behind the gap the format allows
+    /// between its headers and its pixel array. Written sparse, so the gap costs no disk.
+    fn distant_bmp(path: &std::path::Path, offset: u32) {
+        use std::os::unix::fs::FileExt;
+        let mut header = [0_u8; 54];
+        header[0..2].copy_from_slice(b"BM");
+        header[2..6].copy_from_slice(&(offset + 4).to_le_bytes());
+        header[10..14].copy_from_slice(&offset.to_le_bytes());
+        header[14..18].copy_from_slice(&40_u32.to_le_bytes());
+        header[18..22].copy_from_slice(&1_i32.to_le_bytes());
+        header[22..26].copy_from_slice(&1_i32.to_le_bytes());
+        header[26..28].copy_from_slice(&1_u16.to_le_bytes());
+        header[28..30].copy_from_slice(&24_u16.to_le_bytes());
+        let file = std::fs::File::create(path).unwrap();
+        file.write_all_at(&header, 0).unwrap();
+        file.write_all_at(&[0x30, 0x20, 0x10, 0], u64::from(offset))
+            .unwrap();
+    }
+
+    /// The resident's background and the lock's veil both decode here, and a photograph is
+    /// routinely larger than the 8 MiB an icon is held to. Refused, the background never changed
+    /// and the lock showed its floor.
+    #[test]
+    fn a_wallpaper_past_the_icon_file_limit_is_decoded_by_the_worker() {
+        let root = test_directory("past-icon-limit");
+        let path = root.join("photograph.bmp");
+        distant_bmp(&path, 9 * 1024 * 1024);
+        let decoded = decode(&WallpaperRequest {
+            path,
+            outputs: vec![(16, 9)],
+        });
+        std::fs::remove_dir_all(root).unwrap();
+
+        let pixels = decoded.expect("a wallpaper past the icon limit decodes");
+
+        assert_eq!((pixels.width, pixels.height), (1, 1));
+        assert_eq!(pixels.pixels, [0x10, 0x20, 0x30, 255]);
+    }
 
     #[test]
     fn wallpaper_path_rejects_special_files() {
