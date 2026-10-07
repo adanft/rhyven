@@ -14,8 +14,8 @@ const MAX_PNG_THUMBNAIL_ROW_BYTES: usize = 16 * 1024 * 1024;
 /// Wallpapers are camera-sized: an 8K frame or a plain photograph runs well past the icon
 /// decoder's own ceiling, and rejecting one leaves a silent empty card in the gallery. The
 /// budget can afford this because none of these decoders materialize the source at full size —
-/// JPEG and WebP scale while decoding, and PNG streams row by row into target-sized
-/// accumulators.
+/// JPEG and WebP scale while decoding, and PNG streams row by row into accumulators no larger
+/// than its target: a couple of its rows, or the whole of it for an interlaced file.
 const MAX_WALLPAPER_THUMBNAIL_SOURCE_PIXELS: u64 = 8192 * 8192;
 /// The GIF decoder is the exception: it materializes the whole first frame before anything
 /// scales, so its budget stays at the icon ceiling rather than the wallpaper one.
@@ -829,7 +829,11 @@ fn decode_png_thumbnail(
     requested_width: u32,
     requested_height: u32,
 ) -> Result<IconPixels, String> {
-    let mut thumbnail = PngThumbnail::new(requested_width, requested_height);
+    stream_png_rows(bytes, PngThumbnail::new(requested_width, requested_height))?.finish()
+}
+
+/// Feeds every row libpng decodes from `bytes` into `thumbnail`, in the order it delivers them.
+fn stream_png_rows(bytes: &[u8], mut thumbnail: PngThumbnail) -> Result<PngThumbnail, String> {
     // SAFETY: the callback only borrows `thumbnail` for this synchronous call; the C shim validates
     // libpng dimensions before allocating a row and never retains either pointer.
     if unsafe {
@@ -845,7 +849,7 @@ fn decode_png_thumbnail(
     {
         return Err("libpng could not decode icon image".into());
     }
-    thumbnail.finish()
+    Ok(thumbnail)
 }
 
 struct PngThumbnail {
@@ -855,12 +859,18 @@ struct PngThumbnail {
     source_height: u32,
     target_width: u32,
     target_height: u32,
-    // Adam7 samples go straight into these same target accumulators, never a
-    // full-source staging image. For T target pixels and W source columns, decode
-    // retains 32*T + 4*W bytes here/in the C row (or 4*T + 4*W in direct mode).
-    // finish needs 36*T while producing output, after the C row has been freed.
-    // Input bytes and libpng's internal allocations are additional and unchanged.
-    accumulators: Vec<RgbaAccumulator>,
+    samples: PngSamples,
+}
+
+/// Where a PNG's samples go, chosen when its first row arrives.
+///
+/// Nothing here stages the source: for T target pixels and W source columns, the C shim holds
+/// one 4*W-byte row, and this holds the 4*T-byte output plus whichever accumulators the order
+/// the rows arrive in requires. Input bytes and libpng's internal allocations are additional and
+/// unchanged.
+enum PngSamples {
+    /// No row has arrived, so nothing is sized yet.
+    Unsized,
     /// Samples copied straight through, when the target is the source's own size.
     ///
     /// The filter below is a gamma-correct box: every source pixel is converted out of sRGB,
@@ -868,7 +878,15 @@ struct PngThumbnail {
     /// converted back. At a scale of one that whole round trip is the identity, and it is not
     /// cheap — a wallpaper-sized target spends two `pow` per channel each way and asks for a
     /// hundred and thirty megabytes of accumulators to do it.
-    direct: Option<Vec<u8>>,
+    Direct(Vec<u8>),
+    /// A PNG that is not interlaced, whose rows libpng hands over once each, top to bottom: the
+    /// accumulators held are the target rows the next source row can still reach.
+    InOrder(OpenRows),
+    /// An Adam7 PNG. Its seven passes each sweep the frame from the top again, and the last one
+    /// alone carries the odd source rows: until it begins, every target row covering one of them
+    /// is still open, so however they were held the accumulators would peak at the whole target.
+    /// These cover it, 32*T bytes, and finishing needs another 4*T for the output beside them.
+    Interlaced(Vec<RgbaAccumulator>),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -877,102 +895,152 @@ struct RgbaAccumulator {
     rgb: [f64; 3],
 }
 
-impl PngThumbnail {
-    fn new(requested_width: u32, requested_height: u32) -> Self {
-        Self {
-            requested_width,
-            requested_height,
-            source_width: 0,
-            source_height: 0,
-            target_width: 0,
-            target_height: 0,
+/// The target rows a non-interlaced PNG's coming source rows can still reach.
+///
+/// Source row `y` overlaps the target rows from `floor(y / scale)` up to `ceil((y + 1) / scale)`,
+/// and both ends only grow with `y`. Every target row above the first one a source row reaches
+/// is therefore finished and resolved into the output there and then, and what is held is the
+/// rows that one source row overlaps — at most two while the picture shrinks vertically. Held
+/// for the whole target instead, the accumulators cost 281 MB for an 8193x1090 picture covering
+/// 1080p, where these cost half a megabyte.
+struct OpenRows {
+    filter: BoxFilter,
+    /// The output, written one target row at a time as each is finished.
+    pixels: Vec<u8>,
+    /// The target row `accumulators` starts at.
+    first: u32,
+    /// Accumulators for the open target rows from `first` on, a target width each.
+    accumulators: Vec<RgbaAccumulator>,
+}
+
+impl OpenRows {
+    fn new(filter: BoxFilter) -> Result<Self, String> {
+        Ok(Self {
+            filter,
+            pixels: allocate_zeroed(rgba_byte_len(filter.target_width, filter.target_height)?)?,
+            first: 0,
             accumulators: Vec::new(),
-            direct: None,
-        }
+        })
     }
 
-    fn add_row(
-        &mut self,
-        source_width: u32,
-        source_height: u32,
-        y: u32,
-        columns: (u32, u32),
-        row: &[u8],
-    ) -> Result<(), String> {
-        if self.source_width == 0 {
-            validate_png_thumbnail_source_size(source_width, source_height)?;
-            let (target_width, target_height) = thumbnail_target_size(
-                source_width,
-                source_height,
-                self.requested_width,
-                self.requested_height,
-            )?;
-            self.source_width = source_width;
-            self.source_height = source_height;
-            self.target_width = target_width;
-            self.target_height = target_height;
-            let pixel_count = usize::try_from(u64::from(target_width) * u64::from(target_height))
-                .map_err(|_| "icon pixel buffer length overflows")?;
-            if (target_width, target_height) == (source_width, source_height) {
-                self.direct = Some(allocate_zeroed(rgba_byte_len(
-                    target_width,
-                    target_height,
-                )?)?);
-            } else {
-                self.accumulators
-                    .try_reserve_exact(pixel_count)
-                    .map_err(|_| "cannot allocate PNG thumbnail accumulator")?;
-                self.accumulators
-                    .resize(pixel_count, RgbaAccumulator::default());
-            }
+    /// Makes the target rows from `start` to `end` the ones held, returning them: every row
+    /// above `start` is finished, since rows arrive in order and no later one starts above it.
+    fn reach(&mut self, start: u32, end: u32) -> Result<&mut [RgbaAccumulator], String> {
+        if start < self.first {
+            return Err("PNG rows arrived out of order".into());
         }
-        let (first_x, x_step) = columns;
-        if (source_width, source_height) != (self.source_width, self.source_height)
-            || first_x >= source_width
-            || !matches!(x_step, 1 | 2 | 4 | 8)
-            || y >= source_height
-            || row.len() != rgba_byte_len(source_width, 1)?
-        {
-            return Err("PNG row dimensions are invalid".into());
+        self.finish_rows_above(start)?;
+        let length = usize::try_from(
+            u64::from(end.saturating_sub(self.first)) * u64::from(self.filter.target_width),
+        )
+        .map_err(|_| "icon accumulator length overflows")?;
+        if let Some(additional) = length.checked_sub(self.accumulators.len()) {
+            self.accumulators
+                .try_reserve_exact(additional)
+                .map_err(|_| "cannot allocate PNG thumbnail accumulator")?;
+            self.accumulators.resize(length, RgbaAccumulator::default());
         }
+        Ok(&mut self.accumulators)
+    }
 
-        if let Some(pixels) = self.direct.as_mut() {
-            let offset = usize::try_from(u64::from(y) * u64::from(self.target_width) * 4)
-                .map_err(|_| "icon row offset overflows")?;
-            let end = offset
-                .checked_add(row.len())
-                .ok_or("icon row offset overflows")?;
-            let destination = pixels
-                .get_mut(offset..end)
-                .ok_or("PNG row falls outside its image")?;
-            if columns == (0, 1) {
-                destination.copy_from_slice(row);
-            } else {
-                for x in (first_x as usize..source_width as usize).step_by(x_step as usize) {
-                    destination[x * 4..x * 4 + 4].copy_from_slice(&row[x * 4..x * 4 + 4]);
-                }
-            }
-            return Ok(());
-        }
+    /// Resolves every open target row above `row` into the output and lets its accumulators go.
+    /// A row nothing reached stays transparent black, which is what an untouched accumulator
+    /// resolves to.
+    fn finish_rows_above(&mut self, row: u32) -> Result<(), String> {
+        let width = self.filter.target_width;
+        let open = u32::try_from(self.accumulators.len() / width as usize)
+            .map_err(|_| "icon accumulator length overflows")?;
+        let finished = row.saturating_sub(self.first).min(open);
+        let finished_end = self.first + finished;
+        let pixels = self
+            .pixels
+            .get_mut(rgba_offset(0, self.first, width)?..rgba_offset(0, finished_end, width)?)
+            .ok_or("PNG target row falls outside its image")?;
+        let finished_accumulators = finished as usize * width as usize;
+        resolve_accumulators(
+            &self.accumulators[..finished_accumulators],
+            self.filter.area(),
+            pixels,
+        );
+        self.accumulators.drain(..finished_accumulators);
+        self.first = self.first.max(row);
+        Ok(())
+    }
 
-        let x_scale = f64::from(source_width) / f64::from(self.target_width);
-        let y_scale = f64::from(source_height) / f64::from(self.target_height);
+    fn finish(mut self) -> Result<Vec<u8>, String> {
+        self.finish_rows_above(self.filter.target_height)?;
+        Ok(self.pixels)
+    }
+}
+
+/// The gamma-correct box filter's geometry: a source scaled to a target no larger in either
+/// direction.
+#[derive(Clone, Copy)]
+struct BoxFilter {
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+}
+
+impl BoxFilter {
+    fn x_scale(self) -> f64 {
+        f64::from(self.source_width) / f64::from(self.target_width)
+    }
+
+    fn y_scale(self) -> f64 {
+        f64::from(self.source_height) / f64::from(self.target_height)
+    }
+
+    /// The source area one target pixel covers.
+    fn area(self) -> f64 {
+        f64::from(self.source_width) / f64::from(self.target_width) * f64::from(self.source_height)
+            / f64::from(self.target_height)
+    }
+
+    /// The target rows source row `y` overlaps, from the first up to the last.
+    fn target_rows(self, y: u32) -> (u32, u32) {
+        let y_scale = self.y_scale();
         let source_y_start = f64::from(y);
         let source_y_end = source_y_start + 1.0;
-        let target_y_start = (source_y_start / y_scale).floor() as u32;
-        let target_y_end = (source_y_end / y_scale).ceil() as u32;
-        for target_y in target_y_start..target_y_end.min(self.target_height) {
+        (
+            (source_y_start / y_scale).floor() as u32,
+            ((source_y_end / y_scale).ceil() as u32).min(self.target_height),
+        )
+    }
+
+    /// Adds source row `y` — its samples from column `first_x`, one every `x_step` — to the
+    /// target rows it overlaps, which `rows` holds from target row `first_row` on.
+    fn accumulate(
+        self,
+        rows: &mut [RgbaAccumulator],
+        first_row: u32,
+        y: u32,
+        (first_x, x_step): (u32, u32),
+        row: &[u8],
+    ) -> Result<(), String> {
+        let (x_scale, y_scale) = (self.x_scale(), self.y_scale());
+        let source_y_start = f64::from(y);
+        let source_y_end = source_y_start + 1.0;
+        let (target_y_start, target_y_end) = self.target_rows(y);
+        let width = self.target_width as usize;
+        for target_y in target_y_start..target_y_end {
             let y_start = f64::from(target_y) * y_scale;
             let y_end = f64::from(target_y + 1) * y_scale;
             let y_weight = (y_end.min(source_y_end) - y_start.max(source_y_start)).max(0.0);
-            for target_x in 0..self.target_width {
+            let offset = target_y
+                .checked_sub(first_row)
+                .and_then(|row| usize::try_from(u64::from(row) * u64::from(self.target_width)).ok())
+                .ok_or("PNG row reaches a target row no longer held")?;
+            let accumulators = rows
+                .get_mut(offset..offset + width)
+                .ok_or("PNG row reaches a target row no longer held")?;
+            for (target_x, accumulator) in (0_u32..).zip(accumulators) {
                 let x_start = f64::from(target_x) * x_scale;
                 let x_end = f64::from(target_x + 1) * x_scale;
-                let accumulator = &mut self.accumulators[usize::try_from(
-                    u64::from(target_y) * u64::from(self.target_width) + u64::from(target_x),
-                )
-                .map_err(|_| "icon accumulator offset overflows")?];
-                for source_x in (x_start.floor() as u32)..(x_end.ceil() as u32).min(source_width) {
+                for source_x in
+                    (x_start.floor() as u32)..(x_end.ceil() as u32).min(self.source_width)
+                {
                     // Adam7 passes partition the source pixels. Ignore stale/expanded
                     // neighbours; each real sample contributes its usual box-filter weight.
                     if source_x < first_x || !(source_x - first_x).is_multiple_of(x_step) {
@@ -994,29 +1062,167 @@ impl PngThumbnail {
         }
         Ok(())
     }
+}
+
+/// Resolves accumulated boxes into straight sRGB pixels, one pixel per accumulator: each sum is
+/// divided by the `area` its box covers, and its color by the coverage it carries.
+fn resolve_accumulators(accumulators: &[RgbaAccumulator], area: f64, pixels: &mut [u8]) {
+    for (accumulator, pixel) in accumulators.iter().zip(pixels.as_chunks_mut::<4>().0) {
+        let alpha = accumulator.alpha / area;
+        if alpha > 0.0 {
+            for (component, sum) in pixel.iter_mut().zip(accumulator.rgb) {
+                *component = linear_to_srgb(sum / (area * alpha));
+            }
+        }
+        pixel[3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+impl PngThumbnail {
+    fn new(requested_width: u32, requested_height: u32) -> Self {
+        Self {
+            requested_width,
+            requested_height,
+            source_width: 0,
+            source_height: 0,
+            target_width: 0,
+            target_height: 0,
+            samples: PngSamples::Unsized,
+        }
+    }
+
+    fn filter(&self) -> BoxFilter {
+        BoxFilter {
+            source_width: self.source_width,
+            source_height: self.source_height,
+            target_width: self.target_width,
+            target_height: self.target_height,
+        }
+    }
+
+    /// Sizes the target from the first row's image and chooses where samples go.
+    fn size(
+        &mut self,
+        source_width: u32,
+        source_height: u32,
+        columns: (u32, u32),
+    ) -> Result<(), String> {
+        validate_png_thumbnail_source_size(source_width, source_height)?;
+        let (target_width, target_height) = thumbnail_target_size(
+            source_width,
+            source_height,
+            self.requested_width,
+            self.requested_height,
+        )?;
+        let filter = BoxFilter {
+            source_width,
+            source_height,
+            target_width,
+            target_height,
+        };
+        let samples = if (target_width, target_height) == (source_width, source_height) {
+            PngSamples::Direct(allocate_zeroed(rgba_byte_len(
+                target_width,
+                target_height,
+            )?)?)
+        } else if columns == (0, 1) {
+            // Only a PNG that is not interlaced begins with a whole row: Adam7's first pass is
+            // one column in eight, and the shim hands that pass over before any other.
+            PngSamples::InOrder(OpenRows::new(filter)?)
+        } else {
+            let pixel_count = usize::try_from(u64::from(target_width) * u64::from(target_height))
+                .map_err(|_| "icon pixel buffer length overflows")?;
+            let mut accumulators = Vec::new();
+            accumulators
+                .try_reserve_exact(pixel_count)
+                .map_err(|_| "cannot allocate PNG thumbnail accumulator")?;
+            accumulators.resize(pixel_count, RgbaAccumulator::default());
+            PngSamples::Interlaced(accumulators)
+        };
+        self.source_width = source_width;
+        self.source_height = source_height;
+        self.target_width = target_width;
+        self.target_height = target_height;
+        self.samples = samples;
+        Ok(())
+    }
+
+    fn add_row(
+        &mut self,
+        source_width: u32,
+        source_height: u32,
+        y: u32,
+        columns: (u32, u32),
+        row: &[u8],
+    ) -> Result<(), String> {
+        if matches!(self.samples, PngSamples::Unsized) {
+            self.size(source_width, source_height, columns)?;
+        }
+        let (first_x, x_step) = columns;
+        if (source_width, source_height) != (self.source_width, self.source_height)
+            || first_x >= source_width
+            || !matches!(x_step, 1 | 2 | 4 | 8)
+            || y >= source_height
+            || row.len() != rgba_byte_len(source_width, 1)?
+        {
+            return Err("PNG row dimensions are invalid".into());
+        }
+
+        let filter = self.filter();
+        match &mut self.samples {
+            PngSamples::Unsized => Err("PNG row arrived before its image was sized".into()),
+            PngSamples::Direct(pixels) => {
+                let offset = usize::try_from(u64::from(y) * u64::from(self.target_width) * 4)
+                    .map_err(|_| "icon row offset overflows")?;
+                let end = offset
+                    .checked_add(row.len())
+                    .ok_or("icon row offset overflows")?;
+                let destination = pixels
+                    .get_mut(offset..end)
+                    .ok_or("PNG row falls outside its image")?;
+                if columns == (0, 1) {
+                    destination.copy_from_slice(row);
+                } else {
+                    for x in (first_x as usize..source_width as usize).step_by(x_step as usize) {
+                        destination[x * 4..x * 4 + 4].copy_from_slice(&row[x * 4..x * 4 + 4]);
+                    }
+                }
+                Ok(())
+            }
+            PngSamples::InOrder(open) => {
+                let (start, end) = filter.target_rows(y);
+                let rows = open.reach(start, end)?;
+                filter.accumulate(rows, start, y, columns, row)
+            }
+            PngSamples::Interlaced(accumulators) => {
+                filter.accumulate(accumulators, 0, y, columns, row)
+            }
+        }
+    }
+
+    /// The accumulators allocated, which never shrink: the most this held at once.
+    #[cfg(test)]
+    fn peak_accumulators(&self) -> usize {
+        match &self.samples {
+            PngSamples::Unsized | PngSamples::Direct(_) => 0,
+            PngSamples::InOrder(open) => open.accumulators.capacity(),
+            PngSamples::Interlaced(accumulators) => accumulators.capacity(),
+        }
+    }
 
     fn finish(self) -> Result<IconPixels, String> {
-        if self.source_width == 0 {
-            return Err("PNG did not contain image rows".into());
-        }
-        if let Some(pixels) = self.direct {
-            return icon_from_straight_rgba(self.target_width, self.target_height, pixels);
-        }
-        let area = f64::from(self.source_width) / f64::from(self.target_width)
-            * f64::from(self.source_height)
-            / f64::from(self.target_height);
-        let mut pixels = allocate_zeroed(rgba_byte_len(self.target_width, self.target_height)?)?;
-        for (index, accumulator) in self.accumulators.into_iter().enumerate() {
-            let alpha = accumulator.alpha / area;
-            let offset = index.checked_mul(4).ok_or("icon pixel offset overflows")?;
-            if alpha > 0.0 {
-                for channel in 0..3 {
-                    pixels[offset + channel] =
-                        linear_to_srgb(accumulator.rgb[channel] / (area * alpha));
-                }
+        let filter = self.filter();
+        let pixels = match self.samples {
+            PngSamples::Unsized => return Err("PNG did not contain image rows".into()),
+            PngSamples::Direct(pixels) => pixels,
+            PngSamples::InOrder(open) => open.finish()?,
+            PngSamples::Interlaced(accumulators) => {
+                let mut pixels =
+                    allocate_zeroed(rgba_byte_len(self.target_width, self.target_height)?)?;
+                resolve_accumulators(&accumulators, filter.area(), &mut pixels);
+                pixels
             }
-            pixels[offset + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
-        }
+        };
         icon_from_straight_rgba(self.target_width, self.target_height, pixels)
     }
 }
@@ -3006,6 +3212,18 @@ mod tests {
         assert!(rgba_byte_len(u32::MAX, u32::MAX).is_err());
     }
 
+    /// The PNG specification's seven Adam7 subimages, in the order they are stored: first
+    /// column, first row, column step, row step.
+    const ADAM7_PASSES: [(u32, u32, usize, usize); 7] = [
+        (0, 0, 8, 8),
+        (4, 0, 8, 8),
+        (0, 4, 4, 8),
+        (2, 0, 4, 4),
+        (0, 2, 2, 4),
+        (1, 0, 2, 2),
+        (0, 1, 1, 2),
+    ];
+
     // Small PNG fixtures: filter None, uncompressed DEFLATE blocks, no encoder dependency.
     // Pass coordinates are the PNG specification's seven Adam7 subimages.
     fn varied_png(
@@ -3035,15 +3253,7 @@ mod tests {
             }
         }
         let passes = if interlaced {
-            &[
-                (0, 0, 8, 8),
-                (4, 0, 8, 8),
-                (0, 4, 4, 8),
-                (2, 0, 4, 4),
-                (0, 2, 2, 4),
-                (1, 0, 2, 2),
-                (0, 1, 1, 2),
-            ][..]
+            &ADAM7_PASSES[..]
         } else {
             &[(0, 0, 1, 1)][..]
         };
@@ -3274,6 +3484,272 @@ mod tests {
             .unwrap();
 
         assert_eq!((thumbnail.target_width, thumbnail.target_height), (96, 48));
+    }
+
+    #[test]
+    fn a_png_read_top_to_bottom_holds_only_the_target_rows_its_next_row_can_reach() {
+        // Past the wallpaper cap and not interlaced, the path an oversized wallpaper takes. Held
+        // for the whole frame, the accumulators cost thirty-two bytes a target pixel: 281 MB for
+        // an 8193x1090 picture covering 1080p, for rows libpng hands over top to bottom and that
+        // each finish the moment the source row below them reaches no further.
+        let png = bilevel_png(8193, 64);
+        // One target row a source row (scale one), an exact divisor, a fractional scale.
+        for request in [(8192, 63), (4096, 32), (16, 9)] {
+            let thumbnail = stream_png_rows(&png, PngThumbnail::new(request.0, request.1))
+                .expect("a non-interlaced PNG streams");
+            let (width, height) = (
+                thumbnail.target_width as usize,
+                thumbnail.target_height as usize,
+            );
+            assert!(
+                height > 2,
+                "{request:?}: a {width}x{height} target proves nothing"
+            );
+            let held = thumbnail.peak_accumulators();
+            assert!(
+                held <= 2 * width,
+                "{request:?}: {held} accumulators held for a {width}x{height} target"
+            );
+        }
+    }
+
+    /// Rows as libpng hands over a file that is not interlaced: each once, top to bottom, whole.
+    fn rows_in_order(height: u32) -> Vec<(u32, u32, usize)> {
+        (0..height).map(|y| (y, 0, 1)).collect()
+    }
+
+    /// Rows as the shim hands over an Adam7 file: pass by pass, each pass's rows top to bottom,
+    /// with the column its samples start at and the step between them.
+    fn rows_in_adam7_order(width: u32, height: u32) -> Vec<(u32, u32, usize)> {
+        ADAM7_PASSES
+            .iter()
+            .filter(|(first_x, ..)| *first_x < width)
+            .flat_map(|&(first_x, first_y, x_step, y_step)| {
+                (first_y..height)
+                    .step_by(y_step)
+                    .map(move |y| (y, first_x, x_step))
+            })
+            .collect()
+    }
+
+    /// Straight RGBA that varies everywhere, with transparent, opaque and partial coverage.
+    fn noise_rgba((width, height): (u32, u32), seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        (0..width * height * 4)
+            .map(|index| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let value = (state >> 33) as u8;
+                match (index % 4, value % 4) {
+                    (3, 0) => 0,
+                    (3, 1) => 255,
+                    _ => value,
+                }
+            })
+            .collect()
+    }
+
+    fn thumbnail_from_rows(
+        source: &[u8],
+        (width, height): (u32, u32),
+        request: (u32, u32),
+        rows: &[(u32, u32, usize)],
+    ) -> PngThumbnail {
+        let mut thumbnail = PngThumbnail::new(request.0, request.1);
+        let row_length = width as usize * 4;
+        for &(y, first_x, x_step) in rows {
+            let start = y as usize * row_length;
+            thumbnail
+                .add_row(
+                    width,
+                    height,
+                    y,
+                    (first_x, x_step as u32),
+                    &source[start..start + row_length],
+                )
+                .unwrap();
+        }
+        thumbnail
+    }
+
+    /// The box filter as it was before rows streamed: every delivered sample summed into
+    /// accumulators for the whole target, in the order the rows came, and resolved at the end.
+    /// Transcribed rather than shared, so the filter cannot agree with itself.
+    fn whole_frame_box_filter(
+        source: &[u8],
+        (source_width, source_height): (u32, u32),
+        (target_width, target_height): (u32, u32),
+        rows: &[(u32, u32, usize)],
+    ) -> Vec<u8> {
+        let mut accumulators =
+            vec![RgbaAccumulator::default(); target_width as usize * target_height as usize];
+        let x_scale = f64::from(source_width) / f64::from(target_width);
+        let y_scale = f64::from(source_height) / f64::from(target_height);
+        for &(y, first_x, x_step) in rows {
+            let row = &source[y as usize * source_width as usize * 4..];
+            let source_y_start = f64::from(y);
+            let source_y_end = source_y_start + 1.0;
+            let target_y_start = (source_y_start / y_scale).floor() as u32;
+            let target_y_end = (source_y_end / y_scale).ceil() as u32;
+            for target_y in target_y_start..target_y_end.min(target_height) {
+                let y_start = f64::from(target_y) * y_scale;
+                let y_end = f64::from(target_y + 1) * y_scale;
+                let y_weight = (y_end.min(source_y_end) - y_start.max(source_y_start)).max(0.0);
+                for target_x in 0..target_width {
+                    let x_start = f64::from(target_x) * x_scale;
+                    let x_end = f64::from(target_x + 1) * x_scale;
+                    let accumulator = &mut accumulators
+                        [target_y as usize * target_width as usize + target_x as usize];
+                    for source_x in
+                        (x_start.floor() as u32)..(x_end.ceil() as u32).min(source_width)
+                    {
+                        if source_x < first_x
+                            || !((source_x - first_x) as usize).is_multiple_of(x_step)
+                        {
+                            continue;
+                        }
+                        let weight = y_weight
+                            * (x_end.min(f64::from(source_x + 1))
+                                - x_start.max(f64::from(source_x)))
+                            .max(0.0);
+                        let pixel = &row[source_x as usize * 4..source_x as usize * 4 + 4];
+                        let alpha = f64::from(pixel[3]) / 255.0;
+                        accumulator.alpha += alpha * weight;
+                        for (channel, component) in accumulator.rgb.iter_mut().enumerate() {
+                            *component += srgb_to_linear(pixel[channel]) * alpha * weight;
+                        }
+                    }
+                }
+            }
+        }
+        let area = f64::from(source_width) / f64::from(target_width) * f64::from(source_height)
+            / f64::from(target_height);
+        let mut pixels = vec![0; accumulators.len() * 4];
+        for (accumulator, pixel) in accumulators.iter().zip(pixels.as_chunks_mut::<4>().0) {
+            let alpha = accumulator.alpha / area;
+            if alpha > 0.0 {
+                for (channel, component) in pixel.iter_mut().take(3).enumerate() {
+                    *component = linear_to_srgb(accumulator.rgb[channel] / (area * alpha));
+                }
+            }
+            pixel[3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        pixels
+    }
+
+    #[test]
+    fn rows_read_in_order_resolve_to_the_pixels_the_whole_frame_did() {
+        // Source, request, and the target the request covers it at.
+        let geometries = [
+            // An exact divisor: every source row reaches one target row.
+            ((8, 8), (4, 4), (4, 4)),
+            // Fractional both ways: a source row straddles two target rows.
+            ((9, 11), (2, 2), (2, 3)),
+            ((333, 517), (64, 48), (64, 100)),
+            ((640, 480), (511, 383), (511, 384)),
+            // One target row, and one column.
+            ((100, 3), (10, 1), (34, 1)),
+            ((3, 50), (1, 7), (1, 17)),
+            // One scale kept: the height, then the width.
+            ((101, 10), (100, 9), (100, 10)),
+            ((10, 101), (9, 100), (10, 100)),
+            // Thin extremes, and a one-row panorama fitted to the wallpaper cap.
+            ((64, 3), (2, 2), (43, 2)),
+            ((3, 64), (2, 2), (2, 43)),
+            ((16384, 1), (16, 1), (8192, 1)),
+        ];
+        for (seed, (source, request, target)) in (1..).zip(geometries) {
+            let pixels = noise_rgba(source, seed);
+            let rows = rows_in_order(source.1);
+
+            let thumbnail = thumbnail_from_rows(&pixels, source, request, &rows);
+
+            assert_eq!(
+                (thumbnail.target_width, thumbnail.target_height),
+                target,
+                "{source:?} asked for {request:?}"
+            );
+            assert_eq!(
+                thumbnail.finish().unwrap().pixels,
+                whole_frame_box_filter(&pixels, source, target, &rows),
+                "{source:?} -> {target:?}"
+            );
+        }
+        // And through libpng and the shim, which hand over the rows themselves.
+        for ((width, height), request) in
+            [((9, 11), (2, 2)), ((33, 17), (5, 3)), ((17, 129), (3, 20))]
+        {
+            let (png, source) = varied_png(width, height, false, 4);
+            let decoded = decode_png_thumbnail(&png, request.0, request.1).unwrap();
+            assert_eq!(
+                decoded.pixels,
+                whole_frame_box_filter(
+                    &source,
+                    (width, height),
+                    dimensions(&decoded),
+                    &rows_in_order(height)
+                ),
+                "{width}x{height} asked for {request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn interlaced_rows_still_resolve_over_the_whole_frame() {
+        // Adam7 revisits every target row on each pass, so its accumulators span the frame and
+        // its samples are summed pass by pass: the order the shim hands them over in.
+        for (seed, (source, request)) in (1..).zip([
+            ((9, 11), (2, 2)),
+            ((333, 517), (64, 48)),
+            ((100, 3), (10, 1)),
+            ((3, 50), (1, 7)),
+            ((101, 10), (100, 9)),
+        ]) {
+            let pixels = noise_rgba(source, seed);
+            let rows = rows_in_adam7_order(source.0, source.1);
+
+            let thumbnail = thumbnail_from_rows(&pixels, source, request, &rows);
+
+            let target = (thumbnail.target_width, thumbnail.target_height);
+            assert_ne!(target, source, "{source:?} is copied, not filtered");
+            assert_eq!(
+                thumbnail.finish().unwrap().pixels,
+                whole_frame_box_filter(&pixels, source, target, &rows),
+                "{source:?} -> {target:?}"
+            );
+        }
+        for ((width, height), request) in
+            [((9, 11), (2, 2)), ((33, 17), (5, 3)), ((17, 129), (3, 20))]
+        {
+            let (png, source) = varied_png(width, height, true, 4);
+            let decoded = decode_png_thumbnail(&png, request.0, request.1).unwrap();
+            assert_eq!(
+                decoded.pixels,
+                whole_frame_box_filter(
+                    &source,
+                    (width, height),
+                    dimensions(&decoded),
+                    &rows_in_adam7_order(width, height)
+                ),
+                "{width}x{height} asked for {request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_reaching_back_above_a_finished_target_row_is_refused() {
+        // A target row is resolved once a source row starts below it. A row arriving after that
+        // and reaching back up would lose its samples, so it is refused instead.
+        let (width, height) = (9, 11);
+        let pixels = noise_rgba((width, height), 7);
+        let row = |y: u32| &pixels[y as usize * 36..(y as usize + 1) * 36];
+        let mut thumbnail = PngThumbnail::new(2, 2);
+        for y in 0..6 {
+            thumbnail.add_row(width, height, y, (0, 1), row(y)).unwrap();
+        }
+
+        assert!(thumbnail.add_row(width, height, 0, (0, 1), row(0)).is_err());
     }
 
     #[test]
