@@ -268,6 +268,11 @@ impl InputLimit {
         }
     }
 
+    /// The same limit in whole mebibytes, which is how it is said to a person.
+    pub(crate) const fn mebibytes(self) -> u64 {
+        self.bytes() / MIB
+    }
+
     fn noun(self) -> &'static str {
         match self {
             Self::Icon => "icon",
@@ -280,7 +285,7 @@ impl InputLimit {
         format!(
             "{} file exceeds the {} MiB limit",
             self.noun(),
-            self.bytes() / MIB
+            self.mebibytes()
         )
     }
 }

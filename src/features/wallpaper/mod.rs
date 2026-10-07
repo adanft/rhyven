@@ -583,7 +583,9 @@ impl WallpaperFeature {
             .visible_indices(self.entries().len(), self.scroll)
             .filter_map(|index| {
                 let entry = &self.entries()[index];
-                entry.format.supports_preview().then(|| entry.path.clone())
+                // A file past the input limit is never asked for: its read would be refused before
+                // a byte of it was decoded, and its card says so instead.
+                (entry.format.supports_preview() && !entry.too_large()).then(|| entry.path.clone())
             })
             .collect();
         // Only what the page is missing. Re-requesting what it already shows is what made every
@@ -937,7 +939,11 @@ impl OverlayFeature for WallpaperFeature {
                     let entry = &self.visible[index];
                     let applied = self.applied.as_deref() == Some(entry.path.as_path());
                     append_card(&mut scene, bounds, selected, hovered, applied, colors);
-                    if entry.format.supports_preview()
+                    // Said on the card rather than left blank: no picture will ever arrive for
+                    // it, and a blank card reads as one still loading.
+                    if entry.too_large() {
+                        scene.text.push(message(TOO_LARGE, bounds, colors));
+                    } else if entry.format.supports_preview()
                         && let Some(pixels) = self.thumbnails.get(&entry.path)
                     {
                         scene.images.push(OverlayImage {
@@ -1151,15 +1157,23 @@ const THUMBNAIL_CACHE_BUDGET: usize = 3 * PAGE_SIZE;
 /// The size a status line is stated in — "Loading", "No Wallpapers", an error.
 const MESSAGE_SIZE: f32 = 14.0;
 
-/// One quiet line in the middle of the panel, both ways: a gallery with nothing to show says so
-/// where the wallpapers would have been, not in a corner nobody reads.
-fn message(content: &str, panel: Rect, colors: Colors) -> OverlayText {
+/// What a card shows in place of a picture its file is past the wallpaper input limit to give.
+/// Picking it anyway is refused with a notification that names the limit.
+const TOO_LARGE: &str = "Too large";
+
+/// One quiet line in the middle of `bounds`, both ways: a gallery with nothing to show says so
+/// where the wallpapers would have been, and a card with no picture to show where the picture
+/// would have been, not in a corner nobody reads.
+fn message(content: &str, bounds: Rect, colors: Colors) -> OverlayText {
     OverlayText {
         content: content.to_owned(),
-        baseline: (panel.x, panel.y + panel.height * 0.5 + MESSAGE_SIZE * 0.35),
+        baseline: (
+            bounds.x,
+            bounds.y + bounds.height * 0.5 + MESSAGE_SIZE * 0.35,
+        ),
         style: TextStyle::new(FontStack::UI, MESSAGE_SIZE, colors.placeholder),
         constraint: Some(TextConstraint {
-            maximum_width: panel.width,
+            maximum_width: bounds.width,
             maximum_lines: 1,
             alignment: TextAlignment::Center,
             overflow: TextOverflow::EndEllipsis,
@@ -1413,6 +1427,7 @@ mod tests {
         feature.adopt_entries(Ok(vec![Entry {
             path: path.clone(),
             format: ImageFormat::Png,
+            bytes: 0,
         }]));
         let mut launched = Vec::new();
 
@@ -1490,10 +1505,12 @@ mod tests {
             Entry {
                 path: std::path::PathBuf::from("/forest.png"),
                 format: ImageFormat::Png,
+                bytes: 0,
             },
             Entry {
                 path: std::path::PathBuf::from("/ocean.png"),
                 format: ImageFormat::Png,
+                bytes: 0,
             },
         ]));
 
@@ -1586,6 +1603,7 @@ mod tests {
         feature.adopt_entries(Ok(vec![Entry {
             path: std::path::PathBuf::from("/wallpaper.png"),
             format: ImageFormat::Png,
+            bytes: 0,
         }]));
         let layout = feature.layout();
 
@@ -1658,6 +1676,7 @@ mod tests {
             Entry {
                 path: std::path::PathBuf::from("/wallpaper.png"),
                 format: ImageFormat::Png,
+                bytes: 0,
             };
             128
         ]));
@@ -1703,6 +1722,7 @@ mod tests {
             Entry {
                 path: std::path::PathBuf::from("/wallpaper.png"),
                 format: ImageFormat::Png,
+                bytes: 0,
             };
             PAGE_SIZE + COLUMNS * 4
         ]));
@@ -2072,6 +2092,73 @@ mod tests {
         assert_eq!(feature.thumbnail_generation, generation);
     }
 
+    /// A gallery holding one wallpaper within the input limit and one listed a byte past it.
+    fn gallery_with_one_too_large() -> WallpaperFeature {
+        let mut feature = feature();
+        feature.discovery_pending = false;
+        feature.resized(1920, 1080);
+        feature.adopt_entries(Ok(vec![
+            Entry {
+                path: std::path::PathBuf::from("/home/someone/Wallpapers/fits.png"),
+                format: ImageFormat::Png,
+                bytes: crate::platform::icon::InputLimit::Wallpaper.bytes(),
+            },
+            Entry {
+                path: std::path::PathBuf::from("/home/someone/Wallpapers/huge.png"),
+                format: ImageFormat::Png,
+                bytes: crate::platform::icon::InputLimit::Wallpaper.bytes() + 1,
+            },
+        ]));
+        feature
+    }
+
+    #[test]
+    fn a_card_past_the_input_limit_says_so_instead_of_waiting_for_a_picture() {
+        let mut feature = gallery_with_one_too_large();
+        // A picture for both, as though one had been held from before its file grew: the card
+        // still says what picking it would meet.
+        let pixels = Arc::new(IconPixels {
+            width: 1,
+            height: 1,
+            pixels: vec![0; 4],
+        });
+        for name in ["fits.png", "huge.png"] {
+            feature.thumbnails.insert(
+                std::path::PathBuf::from(format!("/home/someone/Wallpapers/{name}")),
+                Arc::clone(&pixels),
+            );
+        }
+        let layout = feature.layout();
+
+        let scene = feature.scene(1920, 1080, false);
+
+        let pictured: Vec<_> = scene.images.iter().map(|image| &image.source).collect();
+        assert_eq!(
+            pictured,
+            [std::path::Path::new("/home/someone/Wallpapers/fits.png")]
+        );
+        let labels: Vec<_> = scene
+            .text
+            .iter()
+            .filter(|text| text.content == TOO_LARGE)
+            .collect();
+        assert_eq!(labels.len(), 1);
+        let card = layout.thumbnail(1);
+        let (x, y) = labels[0].baseline;
+        assert!(card.contains(x, y), "{:?} outside {card:?}", (x, y));
+        // The name stays under it, so the card still says which file it is.
+        assert!(scene.text.iter().any(|text| text.content == "huge.png"));
+    }
+
+    #[test]
+    fn a_card_past_the_input_limit_never_asks_for_a_thumbnail() {
+        let mut feature = gallery_with_one_too_large();
+
+        feature.request_visible_thumbnails();
+
+        assert_eq!(feature.thumbnails_pending, 1);
+    }
+
     #[test]
     fn a_release_ends_a_text_drag() {
         // Without the release, one press in the field leaves the gesture live, and every later
@@ -2343,14 +2430,17 @@ mod tests {
             Entry {
                 path: "/w/a.png".into(),
                 format: ImageFormat::Png,
+                bytes: 0,
             },
             Entry {
                 path: "/w/b.jpg".into(),
                 format: ImageFormat::Jpeg,
+                bytes: 0,
             },
             Entry {
                 path: "/w/c.png".into(),
                 format: ImageFormat::Png,
+                bytes: 0,
             },
         ]));
         feature
@@ -2407,10 +2497,12 @@ mod tests {
             Entry {
                 path: "/w/a.png".into(),
                 format: ImageFormat::Png,
+                bytes: 0,
             },
             Entry {
                 path: "/w/b.png".into(),
                 format: ImageFormat::Png,
+                bytes: 0,
             },
         ]));
 
@@ -2450,6 +2542,7 @@ mod tests {
         feature.adopt_entries(Ok(vec![Entry {
             path: "/w/only.png".into(),
             format: ImageFormat::Png,
+            bytes: 0,
         }]));
 
         // Chips that could only ever say what the gallery already shows are not controls.
@@ -2489,6 +2582,7 @@ mod tests {
             .map(|name| Entry {
                 path: std::path::PathBuf::from(format!("/home/someone/Wallpapers/{name}")),
                 format: ImageFormat::Png,
+                bytes: 0,
             })
             .collect()));
         feature
@@ -2536,14 +2630,17 @@ mod tests {
             Entry {
                 path: std::path::PathBuf::from("/w/sunset.png"),
                 format: ImageFormat::Png,
+                bytes: 0,
             },
             Entry {
                 path: std::path::PathBuf::from("/w/sunset.jpg"),
                 format: ImageFormat::Jpeg,
+                bytes: 0,
             },
             Entry {
                 path: std::path::PathBuf::from("/w/city.png"),
                 format: ImageFormat::Png,
+                bytes: 0,
             },
         ]));
 

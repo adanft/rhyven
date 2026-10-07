@@ -5,7 +5,7 @@
 //! is finding the images and remembering which one was picked.
 
 use super::preferences;
-use crate::platform::icon::{IconPixels, decode_wallpaper_thumbnail};
+use crate::platform::icon::{IconPixels, InputLimit, decode_wallpaper_thumbnail};
 use crate::platform::wake::WakeChannel;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -114,6 +114,23 @@ impl ImageFormat {
 pub(crate) struct Entry {
     pub(crate) path: PathBuf,
     pub(crate) format: ImageFormat,
+    /// How long the file was when the directory was listed. It decides only what the gallery
+    /// shows: applying reads the length again.
+    pub(crate) bytes: u64,
+}
+
+impl Entry {
+    /// Whether the file was past the wallpaper input limit when it was listed, so its card can
+    /// say so rather than wait on a picture that can never decode.
+    pub(crate) fn too_large(&self) -> bool {
+        exceeds_wallpaper_limit(self.bytes)
+    }
+}
+
+/// Whether a file of `bytes` is more than the background will ever read whole. The limit is the
+/// decoder's own, so the gallery and the surfaces cannot disagree about where it falls.
+fn exceeds_wallpaper_limit(bytes: u64) -> bool {
+    bytes > InputLimit::Wallpaper.bytes()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1257,7 +1274,18 @@ fn discover_in_with(
                 .file_type()
                 .map_err(|error| format!("cannot inspect wallpaper {}: {error}", path.display()))?
                 .is_file();
-            Ok(ScannedDirectoryEntry { path, is_file })
+            // Only a regular file has a length worth listing. One that went away since the
+            // directory was read lists as empty; picking it is refused for what it is by then.
+            let bytes = if is_file {
+                entry.metadata().map_or(0, |metadata| metadata.len())
+            } else {
+                0
+            };
+            Ok(ScannedDirectoryEntry {
+                path,
+                is_file,
+                bytes,
+            })
         },
         is_current,
     )
@@ -1266,6 +1294,7 @@ fn discover_in_with(
 struct ScannedDirectoryEntry {
     path: PathBuf,
     is_file: bool,
+    bytes: u64,
 }
 
 fn discover_entries_with<T>(
@@ -1288,6 +1317,7 @@ fn discover_entries_with<T>(
         accepted.push(Entry {
             path: entry.path,
             format,
+            bytes: entry.bytes,
         });
         if accepted.len() == MAX_DISCOVERED_WALLPAPERS {
             break;
@@ -1330,8 +1360,13 @@ pub(crate) fn cover(output: (f32, f32), image: (f32, f32)) -> Option<(f32, f32, 
     ))
 }
 
-fn is_regular_file(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+/// The length of a regular local file, or `None` for anything else: a link, a directory, a path
+/// that is gone.
+fn regular_file_length(path: &Path) -> Option<u64> {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|metadata| metadata.file_type().is_file())
+        .map(|metadata| metadata.len())
 }
 
 /// Remembers the wallpaper somebody picked.
@@ -1340,10 +1375,30 @@ fn is_regular_file(path: &Path) -> bool {
 /// its own backgrounds when the path underneath them moves, where this used to hand the file to
 /// a separate daemon and hope.
 pub(crate) fn spawn_detached(path: PathBuf) -> Result<(), String> {
-    if !path.is_absolute() || !is_regular_file(&path) {
-        return Err("selected wallpaper is no longer a regular local file".into());
+    remember_with(&path, preferences::set_wallpaper)
+}
+
+/// [`spawn_detached`] against a store it is handed, so a test can ask what would be stored
+/// without touching the preference of whoever runs it.
+fn remember_with(path: &Path, store: impl FnOnce(&Path) -> Option<()>) -> Result<(), String> {
+    let bytes = path
+        .is_absolute()
+        .then(|| regular_file_length(path))
+        .flatten()
+        .ok_or_else(|| "selected wallpaper is no longer a regular local file".to_string())?;
+    // Refused here, while whoever picked it can still be told why, rather than stored as a
+    // choice no surface could ever paint. The length is read again rather than taken from the
+    // listing; the surfaces read through a descriptor and refuse a file that grew after this.
+    if exceeds_wallpaper_limit(bytes) {
+        return Err(format!(
+            "{} is larger than the {} MiB wallpaper limit",
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy(),
+            InputLimit::Wallpaper.mebibytes()
+        ));
     }
-    preferences::set_wallpaper(&path).ok_or_else(|| "unable to remember the wallpaper".to_string())
+    store(path).ok_or_else(|| "unable to remember the wallpaper".to_string())
 }
 
 #[cfg(test)]
@@ -1473,11 +1528,13 @@ mod tests {
             Ok(ScannedDirectoryEntry {
                 path: PathBuf::from(format!("/wallpapers/unsupported-{index}.txt")),
                 is_file: index % 2 == 0,
+                bytes: 0,
             })
         });
         let supported = std::iter::once(Ok(ScannedDirectoryEntry {
             path: PathBuf::from("/wallpapers/after-budget.png"),
             is_file: true,
+            bytes: 0,
         }));
 
         let entries = discover_entries_with(
@@ -1510,6 +1567,77 @@ mod tests {
 
         assert!(entries.is_none());
         assert_eq!(checks, 4);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A sparse file of `length` bytes under an image's name: it costs no disk, and its length is
+    /// all the apply path reads.
+    fn sparse_wallpaper(root: &Path, name: &str, length: u64) -> PathBuf {
+        let path = root.join(name);
+        File::create(&path).unwrap().set_len(length).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_wallpaper_over_the_input_limit_is_refused_and_the_stored_choice_kept() {
+        let root = temporary_directory("apply-over-limit");
+        let path = sparse_wallpaper(&root, "huge.png", InputLimit::Wallpaper.bytes() + 1);
+        let previous = PathBuf::from("/home/someone/Wallpapers/kept.png");
+        let mut stored = previous.clone();
+
+        let result = remember_with(&path, |path| {
+            stored = path.to_owned();
+            Some(())
+        });
+
+        assert_eq!(
+            result,
+            Err("huge.png is larger than the 64 MiB wallpaper limit".into())
+        );
+        assert_eq!(stored, previous);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_wallpaper_exactly_at_the_input_limit_is_still_stored() {
+        let root = temporary_directory("apply-at-limit");
+        let path = sparse_wallpaper(&root, "large.jpg", InputLimit::Wallpaper.bytes());
+        let mut stored = PathBuf::from("/home/someone/Wallpapers/previous.png");
+
+        let result = remember_with(&path, |path| {
+            stored = path.to_owned();
+            Some(())
+        });
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(stored, path);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn discovery_lists_what_each_file_measured_against_the_input_limit() {
+        let root = temporary_directory("discover-lengths");
+        sparse_wallpaper(&root, "fits.png", InputLimit::Wallpaper.bytes());
+        sparse_wallpaper(&root, "huge.png", InputLimit::Wallpaper.bytes() + 1);
+
+        let entries = discover_in_with(&root, || true).unwrap().unwrap();
+        let measured: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.path.file_name().unwrap().to_owned(),
+                    entry.too_large(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            measured,
+            [
+                (OsString::from("fits.png"), false),
+                (OsString::from("huge.png"), true),
+            ]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

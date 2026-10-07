@@ -456,8 +456,11 @@ override falls back to `~/Wallpapers` when `HOME` is usable.
 Thumbnails, not source images, are cached under
 `$XDG_CACHE_HOME/rhyven/wallpaper-thumbnails`, capped at 16 MiB. Invalid or stale
 entries are discarded. A wallpaper file may be up to 64 MiB; application icons
-keep their own 8 MiB limit. Unsupported images, and files over the limit, may
-fail to preview or apply even when their filename extension is recognized.
+keep their own 8 MiB limit. A file over that limit shows "Too large" in place of
+its preview, and choosing it is refused with a desktop notification naming the
+limit: the saved choice and the current wallpaper are kept. Unsupported images
+may still fail to preview or apply even when their filename extension is
+recognized.
 
 ## Themes
 
