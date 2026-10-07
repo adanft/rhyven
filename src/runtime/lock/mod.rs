@@ -167,6 +167,10 @@ pub(super) fn identity() -> Identity {
 }
 
 /// The picture this shell last applied, if it is still there to be drawn.
+///
+/// Admitted by the store on its way out, under the rule the wallpaper's own reader is held to.
+/// Not checked a second time here: this runs before the screen is covered, and a second walk of
+/// the same path would only be more time with the desktop in view.
 fn wallpaper() -> Option<PathBuf> {
-    session::existing(preferences::wallpaper())
+    preferences::wallpaper()
 }

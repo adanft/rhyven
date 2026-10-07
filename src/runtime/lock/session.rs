@@ -18,7 +18,7 @@ use super::surfaces::LockOutput;
 use crate::features::lockscreen::layout::Layout;
 use crate::features::lockscreen::model::{Effect, Event, Lockscreen};
 use crate::features::lockscreen::scene::scene;
-use crate::platform::icon::IconPixels;
+use crate::platform::icon::{IconPixels, InputLimit, admissible};
 use crate::platform::log::{self, Log};
 use crate::platform::pam::Authenticator;
 use crate::platform::wallpaper_worker::{WallpaperRequest, WallpaperWorker};
@@ -31,7 +31,7 @@ use crate::runtime::overlay::{OverlayScene, SessionInputEvent, physical_images, 
 use crate::runtime::surface_scale::{SurfaceScale, select_surface_scale};
 use crate::theme::Theme;
 use std::ffi::{CStr, c_char, c_void};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1641,13 +1641,15 @@ unsafe extern "C" fn fractional_preferred_scale(
     unsafe { session.apply_buffer_scale(index) };
 }
 
-/// A path kept only while it still names a file this process can see.
+/// A portrait kept only while it still names a file the renderer's reader would open.
 ///
-/// Both the portrait and the wallpaper are paths somebody else stored, and either can have been
-/// deleted since. Checked here rather than at the renderer, so a picture that is gone is a lock
-/// screen without one instead of a decode that fails every frame.
+/// The portrait is a path somebody else stored, and it can have been deleted since, or name its
+/// file through a link that reader refuses. Checked here rather than at the renderer, so a
+/// picture that cannot be drawn is a lock screen without one instead of a decode that fails every
+/// frame. The rule is the reader's own, so the two cannot disagree; the wallpaper is held to the
+/// same rule on its way out of the preference store, once.
 pub(super) fn existing(path: Option<PathBuf>) -> Option<PathBuf> {
-    path.filter(|path: &PathBuf| Path::new(path).is_file())
+    path.filter(|path| admissible(path, InputLimit::Icon))
 }
 
 /// What to call the person whose session this is, when nothing else can say.
@@ -1663,13 +1665,56 @@ pub(super) fn fallback_user_name() -> String {
 mod tests {
     use super::{
         AfterFailure, Ending, FRAME_DEADLINE, LetGo, MAX_STALL_SHIFT, after_failure, decode_size,
-        fallback_user_name, finished_means, frame_recovery_due, let_go, may_decorate, stall_wait,
+        existing, fallback_user_name, finished_means, frame_recovery_due, let_go, may_decorate,
+        stall_wait,
     };
+    use std::path::PathBuf;
     use std::time::Duration;
 
     #[test]
     fn a_session_without_a_name_still_has_something_to_greet() {
         assert!(!fallback_user_name().is_empty());
+    }
+
+    /// A directory of one test's own, removed with everything in it however the test ends.
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The portrait is kept exactly when the reader that draws it would open it: a path through a
+    /// link is refused by that reader on every frame, so it is no portrait rather than a ring
+    /// around a picture that never arrives.
+    #[test]
+    fn a_portrait_is_kept_only_where_the_reader_opens_it() {
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "rhyven-lock-portrait-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )));
+        std::fs::create_dir(&scratch.0).unwrap();
+        let base = std::fs::canonicalize(&scratch.0).unwrap();
+        let real = base.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("face.png"), b"").unwrap();
+        std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
+        std::os::unix::fs::symlink(real.join("face.png"), base.join("face.png")).unwrap();
+
+        assert_eq!(
+            existing(Some(real.join("face.png"))),
+            Some(real.join("face.png"))
+        );
+        assert_eq!(existing(Some(base.join("link/face.png"))), None);
+        assert_eq!(existing(Some(base.join("face.png"))), None);
+        assert_eq!(existing(Some(real.clone())), None);
+        assert_eq!(existing(Some(PathBuf::from("real/face.png"))), None);
+        assert_eq!(existing(None), None);
     }
 
     /// The suspend recovery, as a decision: a callback answered inside the deadline is never

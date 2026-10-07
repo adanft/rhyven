@@ -1123,10 +1123,10 @@ mod tests {
     /// would ever wait for it: it is killed and reaped before the error, which names it, returns.
     #[test]
     fn a_refused_output_reader_kills_and_reaps_its_helper() {
-        let Some(sleep) = installed_program("sleep") else {
-            eprintln!("skipped: no executable `sleep` on PATH, in /usr/bin or in /bin");
-            return;
-        };
+        // Coreutils ships `sleep`, so its absence is a broken machine rather than a reason to
+        // pass this test without asserting anything.
+        let sleep = installed_program("sleep")
+            .expect("an executable `sleep` on PATH, in /usr/bin or in /bin");
         // A duration nothing else on the machine is sleeping for, so the helper is found by its
         // command line and no other process is mistaken for it.
         let duration = format!(

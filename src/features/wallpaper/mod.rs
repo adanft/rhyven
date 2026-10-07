@@ -3,7 +3,7 @@
 use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::icon::IconPixels;
 use crate::platform::wallpaper::{
-    Entry, GalleryUpdate, GalleryWorker, ImageFormat, PAGE_SIZE, WallpaperDirectory,
+    Entry, GalleryUpdate, GalleryWorker, ImageFormat, PAGE_SIZE, WallpaperDirectory, applied,
     spawn_detached, wallpaper_directory,
 };
 use crate::platform::xkb::{KeyAction, KeyInput};
@@ -137,8 +137,9 @@ struct WallpaperFeature {
     /// Which formats the chips currently admit. Empty means every one of them: a filter row with
     /// nothing pressed is not a filter that excludes everything, it is one nobody has used yet.
     formats: Vec<ImageFormat>,
-    /// The wallpaper already in use, read once when the overlay opens. A gallery that could not
-    /// say which one is current makes you remember it, which is the thing a gallery is for.
+    /// The wallpaper already in use, read once when the overlay opens and named the way the
+    /// gallery lists it. A gallery that could not say which one is current makes you remember
+    /// it, which is the thing a gallery is for.
     applied: Option<std::path::PathBuf>,
     /// What has been typed into the search field. Narrows the gallery by filename, alongside the
     /// format chips rather than instead of them — the two are different questions about the same
@@ -210,7 +211,7 @@ impl WallpaperFeature {
             entries: None,
             visible: Vec::new(),
             formats: Vec::new(),
-            applied: preferences::wallpaper(),
+            applied: applied(),
             query: TextInput::default(),
             search_line_metrics: None,
             pointer_edit: editor::EditorPointer::default(),
@@ -1490,15 +1491,23 @@ mod tests {
         // What picking one tells whoever picked it, through the launch `select` itself uses: the
         // store refuses the file before anything is stored — and a test build resolves no
         // preference directory to store into besides — so the refusal is the whole outcome.
-        let root = std::env::temp_dir().join(format!(
+        /// Removed however the test ends, a failed assertion included.
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!(
             "rhyven-wallpaper-gallery-over-limit-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        )));
+        std::fs::create_dir(&scratch.0).unwrap();
+        let root = &scratch.0;
         let limit = crate::platform::icon::InputLimit::Wallpaper.bytes();
         let huge = root.join("huge.png");
         // Sparse: it costs no disk, and its length is all the apply path reads.
@@ -1541,7 +1550,6 @@ mod tests {
             OverlayEffect::None
         );
         assert_eq!(reports.len(), 1);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

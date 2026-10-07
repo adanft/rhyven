@@ -445,7 +445,8 @@ format filters. Tab switches search/grid focus, arrows navigate, the wheel
 scrolls, and clicking a card or pressing Enter applies it and closes the gallery.
 Animated formats are used as still images, not live wallpapers.
 
-The chosen absolute path is saved in `$XDG_CONFIG_HOME/rhyven/wallpaper`. The
+The chosen wallpaper is saved in `$XDG_CONFIG_HOME/rhyven/wallpaper` by its
+resolved absolute path: symbolic links in it are resolved once, when it is chosen. The
 resident scales it to cover each output, centered and cropped as needed; the
 next lock uses the same image. There is no tiling, fit-mode or per-output image
 setting. Keep the source file in place; a stored path to a removed file cannot

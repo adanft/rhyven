@@ -12,6 +12,7 @@
 //! default and keeps going.
 
 use super::descriptor::{DIRECTORY, RDONLY};
+use super::icon::{InputLimit, readable_length};
 use super::log::{self, Level};
 use super::secure_dir::{
     DirectoryAccess, atomic_replace_private, effective_uid, open_child, open_or_create_directory,
@@ -239,10 +240,11 @@ pub(crate) fn apply_theme(theme: &CatalogueTheme) -> Result<(), String> {
     }
 }
 
-/// The wallpaper last applied, if it is still a file that exists.
+/// The wallpaper last applied, if it is still a file the surfaces' reader would open.
 ///
 /// Checked on the way out rather than on the way in: a wallpaper can be deleted or moved between
-/// sessions, and a stored path that no longer resolves is not a preference worth acting on.
+/// sessions, and a stored path that no longer resolves is not a preference worth acting on. The
+/// check is the reader's own rule, so every surface that asks here is handed a path it can read.
 pub(crate) fn wallpaper() -> Option<PathBuf> {
     wallpaper_in(&open_existing_directory()?)
 }
@@ -273,7 +275,27 @@ fn set_theme_in(directory: &Directory, theme: &CatalogueTheme) -> Option<()> {
 
 fn wallpaper_in(directory: &Directory) -> Option<PathBuf> {
     let path = PathBuf::from(read(directory, WALLPAPER_FILE)?);
-    (path.is_absolute() && path.is_file()).then_some(path)
+    // The rule the surfaces' own reader is held to, so a choice it would refuse on every attempt
+    // is no choice rather than a background retried forever. Said once per reading, because it
+    // is the user's own choice being set aside: a path stored through a link before choices were
+    // stored by their resolved name is mended by choosing that wallpaper again.
+    let refusal = match readable_length(&path) {
+        Some(bytes) if InputLimit::Wallpaper.admits(bytes) => return Some(path),
+        Some(_) => format!(
+            "is larger than the {} MiB wallpaper limit",
+            InputLimit::Wallpaper.mebibytes()
+        ),
+        None => "is gone, is not a regular file, or is reached through a symbolic link".into(),
+    };
+    log::line(
+        Level::State,
+        WALLPAPER_FILE,
+        &format!(
+            "the stored wallpaper {} {refusal}; it is ignored until one is chosen again",
+            path.display()
+        ),
+    );
+    None
 }
 
 fn set_wallpaper_in(directory: &Directory, path: &Path) -> Option<()> {
@@ -655,20 +677,62 @@ mod wallpaper_probe {
     /// filesystem.
     #[test]
     fn a_stored_wallpaper_survives_being_read_back() {
-        let (_scratch, directory) = scratch_directory("wallpaper-round-trip");
-        // A file that certainly exists and is certainly absolute, without depending on this
-        // user having any wallpapers at all.
-        let existing = Path::new("/etc/hostname");
-        if !existing.is_file() {
-            return;
-        }
+        let (scratch, directory) = scratch_directory("wallpaper-round-trip");
+        // A file that certainly exists, is certainly absolute and is reached through no link,
+        // without depending on this user having any wallpapers at all or on how this machine
+        // arranges `/etc`.
+        let existing = std::fs::canonicalize(&scratch.0).unwrap().join("one.png");
+        std::fs::write(&existing, b"").unwrap();
 
-        assert!(set_wallpaper_in(&directory, existing).is_some());
-        assert_eq!(wallpaper_in(&directory).as_deref(), Some(existing));
+        assert!(set_wallpaper_in(&directory, &existing).is_some());
+        assert_eq!(wallpaper_in(&directory), Some(existing));
 
         // A path that no longer resolves is not a preference worth acting on, so it reads as
         // nothing even though the file still holds it.
         set_wallpaper_in(&directory, Path::new("/nonexistent/gone.png"));
         assert!(wallpaper_in(&directory).is_none());
+    }
+
+    /// A stored choice is one the surfaces can paint or it is no choice at all: a path through a
+    /// link is one the bounded reader refuses on every attempt, so reading it back as a choice
+    /// would only retry that refusal forever.
+    #[test]
+    fn a_stored_wallpaper_reached_through_a_link_reads_as_no_choice() {
+        let (scratch, directory) = scratch_directory("wallpaper-through-link");
+        let base = std::fs::canonicalize(&scratch.0).unwrap();
+        let real = base.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("a.png"), b"").unwrap();
+        std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
+
+        assert!(set_wallpaper_in(&directory, &base.join("link/a.png")).is_some());
+        assert_eq!(wallpaper_in(&directory), None);
+
+        // The same file by its own name is a choice like any other.
+        assert!(set_wallpaper_in(&directory, &real.join("a.png")).is_some());
+        assert_eq!(wallpaper_in(&directory), Some(real.join("a.png")));
+    }
+
+    #[test]
+    fn a_stored_wallpaper_past_the_input_limit_reads_as_no_choice() {
+        let (scratch, directory) = scratch_directory("wallpaper-over-limit");
+        let base = std::fs::canonicalize(&scratch.0).unwrap();
+        let limit = InputLimit::Wallpaper.bytes();
+        // Sparse: it costs no disk, and its length is all the read-back looks at.
+        let fits = base.join("fits.png");
+        std::fs::File::create(&fits)
+            .unwrap()
+            .set_len(limit)
+            .unwrap();
+        let huge = base.join("huge.png");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(limit + 1)
+            .unwrap();
+
+        assert!(set_wallpaper_in(&directory, &huge).is_some());
+        assert_eq!(wallpaper_in(&directory), None);
+        assert!(set_wallpaper_in(&directory, &fits).is_some());
+        assert_eq!(wallpaper_in(&directory), Some(fits));
     }
 }

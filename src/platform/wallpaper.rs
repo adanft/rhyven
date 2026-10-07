@@ -5,7 +5,7 @@
 //! is finding the images and remembering which one was picked.
 
 use super::preferences;
-use crate::platform::icon::{IconPixels, InputLimit, decode_wallpaper_thumbnail};
+use crate::platform::icon::{IconPixels, InputLimit, decode_wallpaper_thumbnail, readable_length};
 use crate::platform::wake::WakeChannel;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -130,7 +130,7 @@ impl Entry {
 /// Whether a file of `bytes` is more than the background will ever read whole. The limit is the
 /// decoder's own, so the gallery and the surfaces cannot disagree about where it falls.
 fn exceeds_wallpaper_limit(bytes: u64) -> bool {
-    bytes > InputLimit::Wallpaper.bytes()
+    !InputLimit::Wallpaper.admits(bytes)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1246,25 +1246,28 @@ fn discover_in_with(
     if !is_current() {
         return Ok(None);
     }
-    let metadata = fs::symlink_metadata(directory).map_err(|error| {
+    let unreadable = |error: std::io::Error| {
         format!(
             "cannot read wallpaper directory {}: {error}",
             directory.display()
         )
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    };
+    // Resolved once, before anything is listed. Every path listed here is a card's preview and
+    // the choice made from that card, and each is read by a reader that follows no link at all,
+    // so a collection reached through one — kept on another disk, say — is listed by where it
+    // really is rather than as cards nothing could ever open.
+    let resolved = fs::canonicalize(directory).map_err(unreadable)?;
+    if !fs::symlink_metadata(&resolved)
+        .map_err(unreadable)?
+        .is_dir()
+    {
         return Err(format!(
             "wallpaper path {} is not a directory",
             directory.display()
         ));
     }
-    let entries = fs::read_dir(directory)
-        .map_err(|error| {
-            format!(
-                "cannot read wallpaper directory {}: {error}",
-                directory.display()
-            )
-        })?
+    let entries = fs::read_dir(&resolved)
+        .map_err(unreadable)?
         .map(|entry| entry.map_err(|error| format!("cannot inspect wallpaper directory: {error}")));
     discover_entries_with(
         entries,
@@ -1274,17 +1277,18 @@ fn discover_in_with(
                 .file_type()
                 .map_err(|error| format!("cannot inspect wallpaper {}: {error}", path.display()))?
                 .is_file();
-            // Only a regular file has a length worth listing. One that went away since the
-            // directory was read lists as empty; picking it is refused for what it is by then.
-            let bytes = if is_file {
-                entry.metadata().map_or(0, |metadata| metadata.len())
+            // Held to the rule every other acceptance of a wallpaper asks, so a card is listed
+            // only for a file its preview and its choice can open. One that went away since the
+            // directory was read is not listed at all.
+            let readable = if is_file {
+                readable_length(&path)
             } else {
-                0
+                None
             };
             Ok(ScannedDirectoryEntry {
                 path,
-                is_file,
-                bytes,
+                is_file: readable.is_some(),
+                bytes: readable.unwrap_or(0),
             })
         },
         is_current,
@@ -1293,6 +1297,7 @@ fn discover_in_with(
 
 struct ScannedDirectoryEntry {
     path: PathBuf,
+    /// A regular file the bounded reader can open by this path, whatever its length.
     is_file: bool,
     bytes: u64,
 }
@@ -1360,13 +1365,17 @@ pub(crate) fn cover(output: (f32, f32), image: (f32, f32)) -> Option<(f32, f32, 
     ))
 }
 
-/// The length of a regular local file, or `None` for anything else: a link, a directory, a path
-/// that is gone.
-fn regular_file_length(path: &Path) -> Option<u64> {
-    fs::symlink_metadata(path)
-        .ok()
-        .filter(|metadata| metadata.file_type().is_file())
-        .map(|metadata| metadata.len())
+/// The wallpaper in use, named the way the gallery lists it.
+///
+/// The gallery lists every file by its resolved path, so the stored choice is resolved the same
+/// way before the two are compared. A choice stored before choices were stored by that name — one
+/// written through a `..` in the configured directory — would otherwise lose its card's outline.
+pub(crate) fn applied() -> Option<PathBuf> {
+    as_listed(preferences::wallpaper())
+}
+
+fn as_listed(stored: Option<PathBuf>) -> Option<PathBuf> {
+    stored.and_then(|path| fs::canonicalize(path).ok())
 }
 
 /// Remembers the wallpaper somebody picked.
@@ -1381,10 +1390,15 @@ pub(crate) fn spawn_detached(path: PathBuf) -> Result<(), String> {
 /// [`spawn_detached`] against a store it is handed, so a test can ask what would be stored
 /// without touching the preference of whoever runs it.
 fn remember_with(path: &Path, store: impl FnOnce(&Path) -> Option<()>) -> Result<(), String> {
-    let bytes = path
+    // Resolved once, here, and stored by the name the resolution found. Every surface reads the
+    // stored choice through a reader that follows no link at all, so a picture reached through
+    // one — a directory on another disk, a link to the file itself — is kept by where it really
+    // is. A link swapped in after this is still refused by that reader.
+    let (resolved, bytes) = path
         .is_absolute()
-        .then(|| regular_file_length(path))
+        .then(|| fs::canonicalize(path).ok())
         .flatten()
+        .and_then(|resolved| readable_length(&resolved).map(|bytes| (resolved, bytes)))
         .ok_or_else(|| "selected wallpaper is no longer a regular local file".to_string())?;
     // Refused here, while whoever picked it can still be told why, rather than stored as a
     // choice no surface could ever paint. The length is read again rather than taken from the
@@ -1398,12 +1412,13 @@ fn remember_with(path: &Path, store: impl FnOnce(&Path) -> Option<()>) -> Result
             InputLimit::Wallpaper.mebibytes()
         ));
     }
-    store(path).ok_or_else(|| "unable to remember the wallpaper".to_string())
+    store(&resolved).ok_or_else(|| "unable to remember the wallpaper".to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::icon::read_bounded;
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1453,7 +1468,9 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&path).unwrap();
-        path
+        // By its resolved name, so a test about a path with no link in it has none even where
+        // the temporary directory itself is reached through one.
+        fs::canonicalize(path).unwrap()
     }
 
     #[test]
@@ -1612,6 +1629,107 @@ mod tests {
         assert_eq!(result, Ok(()));
         assert_eq!(stored, path);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A directory of one test's own, removed with everything in it however the test ends. A
+    /// link inside it is removed as a link; what it names is never followed out of the directory.
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A small picture every decoder build here can draw.
+    const SMALL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 9"><rect width="16" height="9" fill="navy"/></svg>"#;
+
+    /// `real/Walls/a.svg` and a link `link` naming `real`: a collection kept on another disk and
+    /// reached through a link to it. Returns the scratch directory and the picture's own path.
+    fn linked_collection(name: &str) -> (Scratch, PathBuf) {
+        let scratch = Scratch(temporary_directory(name));
+        let walls = scratch.0.join("real").join("Walls");
+        fs::create_dir_all(&walls).unwrap();
+        fs::write(walls.join("a.svg"), SMALL_SVG).unwrap();
+        std::os::unix::fs::symlink(scratch.0.join("real"), scratch.0.join("link")).unwrap();
+        (scratch, walls.join("a.svg"))
+    }
+
+    /// What `remember_with` hands its store for `chosen`, beside what it answered.
+    fn remembered(chosen: &Path) -> (Result<(), String>, Option<PathBuf>) {
+        let mut stored = None;
+        let result = remember_with(chosen, |path| {
+            stored = Some(path.to_owned());
+            Some(())
+        });
+        (result, stored)
+    }
+
+    #[test]
+    fn a_wallpaper_chosen_through_a_linked_directory_is_stored_where_the_reader_opens_it() {
+        let (scratch, picture) = linked_collection("apply-through-link");
+
+        let (result, stored) = remembered(&scratch.0.join("link/Walls/a.svg"));
+
+        assert_eq!(result, Ok(()));
+        let stored = stored.expect("the choice is stored");
+        // Every surface reads the stored choice through a reader that follows no link at all, so
+        // a path through one is a choice no surface could ever paint.
+        read_bounded(&stored, InputLimit::Wallpaper)
+            .expect("the stored path is one the bounded reader opens");
+        assert_eq!(stored, picture);
+    }
+
+    #[test]
+    fn a_link_to_one_picture_is_stored_by_the_picture_it_names() {
+        let (scratch, picture) = linked_collection("apply-file-link");
+        let link = scratch.0.join("chosen.svg");
+        std::os::unix::fs::symlink(&picture, &link).unwrap();
+
+        let (result, stored) = remembered(&link);
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(stored, Some(picture));
+    }
+
+    #[test]
+    fn a_gallery_listed_through_a_linked_directory_previews_its_cards() {
+        let (scratch, picture) = linked_collection("discover-through-link");
+
+        let entries = discover_in_with(&scratch.0.join("link/Walls"), || true)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(entries.len(), 1);
+        // The same reader the gallery's worker asks for every card on a page.
+        let preview = thumbnail_from_cache_or_decode(None, &entries[0].path, 32, 32);
+        assert!(preview.is_ok(), "the card has no preview: {preview:?}");
+        assert_eq!(entries[0].path, picture);
+    }
+
+    #[test]
+    fn a_choice_made_through_a_link_is_the_card_the_gallery_lists_through_it() {
+        // The applied outline is an equality between the stored choice and a listed path, so the
+        // two have to name the file the same way for the gallery to recognise its own choice.
+        let (scratch, _) = linked_collection("applied-through-link");
+        let gallery = scratch.0.join("link/Walls");
+        let entries = discover_in_with(&gallery, || true).unwrap().unwrap();
+
+        let (result, stored) = remembered(&gallery.join("a.svg"));
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(stored.as_deref(), Some(entries[0].path.as_path()));
+    }
+
+    #[test]
+    fn the_applied_choice_is_compared_by_the_name_the_gallery_lists() {
+        // Admitted as written, since no link is in it, but listed by its resolved name.
+        let (scratch, picture) = linked_collection("applied-as-listed");
+        let written = scratch.0.join("real/Walls/../Walls/a.svg");
+
+        assert_eq!(as_listed(Some(written)), Some(picture.clone()));
+        assert_eq!(as_listed(Some(picture.clone())), Some(picture));
+        assert_eq!(as_listed(None), None);
     }
 
     #[test]

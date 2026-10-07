@@ -273,6 +273,11 @@ impl InputLimit {
         self.bytes() / MIB
     }
 
+    /// Whether a file this long is read whole rather than refused for its length.
+    pub(crate) const fn admits(self, bytes: u64) -> bool {
+        bytes <= self.bytes()
+    }
+
     fn noun(self) -> &'static str {
         match self {
             Self::Icon => "icon",
@@ -694,7 +699,7 @@ fn regular_file(path: &Path) -> Option<fs::Metadata> {
 
 /// A regular file an icon may be read from, so theme lookup passes over one too large to use.
 pub(super) fn regular_icon_file(path: &Path) -> bool {
-    regular_file(path).is_some_and(|metadata| metadata.len() <= InputLimit::Icon.bytes())
+    regular_file(path).is_some_and(|metadata| InputLimit::Icon.admits(metadata.len()))
 }
 
 /// Resolves theme aliases before admitting a bounded local regular file.
@@ -706,6 +711,26 @@ pub(super) fn canonical_regular_icon_file(path: &Path) -> Option<PathBuf> {
     fs::canonicalize(path)
         .ok()
         .filter(|path| regular_icon_file(path))
+}
+
+/// The length of a file [`read_bounded`] could open, judged by its name, or `None` for one it
+/// could not: a relative path, anything that is not a regular file, and anything reached through
+/// a symbolic link in any component, its own name included.
+///
+/// The one rule every stored or listed wallpaper and every portrait is admitted by, so nothing is
+/// accepted as a choice that the reader would then refuse on every attempt. A path that reaches a
+/// file through a link is resolved once by whoever accepts it, and stored or listed by the name
+/// that resolution found. Still only a refusal by name: the read checks the descriptor it opens.
+pub(crate) fn readable_length(path: &Path) -> Option<u64> {
+    if !path.is_absolute() {
+        return None;
+    }
+    regular_file(path).map(|metadata| metadata.len())
+}
+
+/// Whether [`read_bounded`] would read `path` whole under `limit`, judged by its name.
+pub(crate) fn admissible(path: &Path, limit: InputLimit) -> bool {
+    readable_length(path).is_some_and(|bytes| limit.admits(bytes))
 }
 
 fn path_without_directory_symlinks(path: &Path) -> bool {
@@ -732,7 +757,7 @@ pub(crate) fn read_bounded(path: &Path, limit: InputLimit) -> Result<Vec<u8>, St
     if !metadata.is_file() {
         return Err(format!("{noun} file is not regular"));
     }
-    if metadata.len() > limit.bytes() {
+    if !limit.admits(metadata.len()) {
         return Err(limit.exceeded());
     }
     let capacity = usize::try_from(metadata.len())
@@ -746,7 +771,7 @@ pub(crate) fn read_bounded(path: &Path, limit: InputLimit) -> Result<Vec<u8>, St
         .read_to_end(&mut bytes)
         .map_err(|error| format!("cannot read {noun} {}: {error}", path.display()))?;
     // A file that grew after its descriptor was inspected.
-    if bytes.len() as u64 > limit.bytes() {
+    if !limit.admits(bytes.len() as u64) {
         return Err(format!("{} while it was read", limit.exceeded()));
     }
     Ok(bytes)
