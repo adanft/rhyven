@@ -4,9 +4,7 @@ mod bmp;
 mod decode;
 mod theme;
 
-pub(crate) use decode::{
-    InputLimit, admissible, decode_wallpaper_bytes, read_bounded, readable_length,
-};
+pub(crate) use decode::{InputLimit, decode_wallpaper_bytes, read_bounded, readable_length};
 pub use decode::{
     decode, decode_local_image, decode_wallpaper_thumbnail, fit_rgba, probe_dimensions,
 };

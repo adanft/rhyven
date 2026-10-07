@@ -249,6 +249,17 @@ pub(crate) fn wallpaper() -> Option<PathBuf> {
     wallpaper_in(&open_existing_directory()?)
 }
 
+/// The wallpaper last applied, as it was stored, without looking at the image.
+///
+/// For the lock, which reads this before anything is covered: an image on a stalled network or
+/// FUSE mount holds whoever looks at it — a `stat` included — for as long as the mount is stuck,
+/// and that would be a desktop left in view for as long. The wallpaper's reader opens it off the
+/// lock's thread under the same rule [`wallpaper`] checks by name, and a picture it refuses is
+/// drawn as no picture. Every other surface asks [`wallpaper`].
+pub(crate) fn stored_wallpaper() -> Option<PathBuf> {
+    stored_wallpaper_in(&open_existing_directory()?)
+}
+
 /// Remembers an applied wallpaper. A path that is not absolute is refused rather than stored,
 /// since resolving it later would depend on a working directory nothing here controls.
 pub(crate) fn set_wallpaper(path: &Path) -> Option<()> {
@@ -296,6 +307,12 @@ fn wallpaper_in(directory: &Directory) -> Option<PathBuf> {
         ),
     );
     None
+}
+
+fn stored_wallpaper_in(directory: &Directory) -> Option<PathBuf> {
+    // Absolute by its spelling alone: a relative path would be resolved by the reader against a
+    // working directory nothing here controls, and saying so needs no look at the file.
+    Some(PathBuf::from(read(directory, WALLPAPER_FILE)?)).filter(|path| path.is_absolute())
 }
 
 fn set_wallpaper_in(directory: &Directory, path: &Path) -> Option<()> {
@@ -711,6 +728,24 @@ mod wallpaper_probe {
         // The same file by its own name is a choice like any other.
         assert!(set_wallpaper_in(&directory, &real.join("a.png")).is_some());
         assert_eq!(wallpaper_in(&directory), Some(real.join("a.png")));
+    }
+
+    /// The lock reads the choice before anything is covered, and an image on a stalled network or
+    /// FUSE mount holds whoever looks at it — a `stat` included — for as long as the mount is
+    /// stuck. So the stored choice is the stored text and nothing more: a path whose file is gone
+    /// comes back unchanged, which is only possible if the file was never looked at. A relative
+    /// one is still refused, by its spelling, since the reader would resolve it against a working
+    /// directory nothing here controls.
+    #[test]
+    fn the_stored_wallpaper_is_read_without_looking_at_the_image() {
+        let (_scratch, directory) = scratch_directory("wallpaper-unlooked");
+        let stalled = PathBuf::from("/nonexistent/stalled-mount/photograph.png");
+
+        assert!(set_wallpaper_in(&directory, &stalled).is_some());
+        assert_eq!(stored_wallpaper_in(&directory), Some(stalled));
+
+        write(&directory, WALLPAPER_FILE, "Wallpapers/one.png").unwrap();
+        assert_eq!(stored_wallpaper_in(&directory), None);
     }
 
     #[test]

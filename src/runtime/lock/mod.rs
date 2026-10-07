@@ -160,17 +160,49 @@ pub(super) fn identity() -> Identity {
         ),
         None => (None, None),
     };
+    greeting(name, avatar)
+}
+
+/// What the bus said, as the lock screen will use it.
+///
+/// The portrait is passed on without a look at its file, because this runs on the lock's own
+/// loop and a picture on a stalled mount holds whoever looks at it. The decoder reads it off this
+/// thread under its own rule, and only a picture it decoded is ever put on the screen. A relative
+/// path is refused by its spelling: the reader would resolve it against a working directory.
+fn greeting(name: Option<String>, avatar: Option<PathBuf>) -> Identity {
     Identity {
         name,
-        avatar: session::existing(avatar),
+        avatar: avatar.filter(|path| path.is_absolute()),
     }
 }
 
-/// The picture this shell last applied, if it is still there to be drawn.
+/// The picture this shell last applied, as it was stored.
 ///
-/// Admitted by the store on its way out, under the rule the wallpaper's own reader is held to.
-/// Not checked a second time here: this runs before the screen is covered, and a second walk of
-/// the same path would only be more time with the desktop in view.
+/// Not looked at here: this runs before the screen is covered, and an image on a stalled network
+/// or FUSE mount would hold the desktop in view for as long as the mount is stuck. The decoder
+/// reads it off this thread once the screen is covered, under the rule the store would have
+/// checked, and a picture it refuses leaves the floor showing — what no wallpaper looks like.
 fn wallpaper() -> Option<PathBuf> {
-    preferences::wallpaper()
+    preferences::stored_wallpaper()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::greeting;
+    use std::path::PathBuf;
+
+    /// The reading runs on the lock's own loop, and a portrait on a stalled mount holds whoever
+    /// looks at it — a `stat` included — for as long as the mount is stuck: a frozen clock and a
+    /// field that takes no password. So the greeting passes the path on without looking, and the
+    /// decoder, which reads it off this thread, is what decides whether there is a picture.
+    #[test]
+    fn the_greeting_passes_the_portrait_on_without_looking_at_it() {
+        let stalled = PathBuf::from("/nonexistent/stalled-mount/face.png");
+        let identity = greeting(Some("Ada".into()), Some(stalled.clone()));
+        assert_eq!(identity.name.as_deref(), Some("Ada"));
+        assert_eq!(identity.avatar, Some(stalled));
+        // Only a spelling the reader would resolve against a working directory is refused.
+        assert_eq!(greeting(None, Some(PathBuf::from("face.png"))).avatar, None);
+        assert_eq!(greeting(None, None).avatar, None);
+    }
 }

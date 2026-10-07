@@ -717,7 +717,7 @@ pub(super) fn canonical_regular_icon_file(path: &Path) -> Option<PathBuf> {
 /// could not: a relative path, anything that is not a regular file, and anything reached through
 /// a symbolic link in any component, its own name included.
 ///
-/// The one rule every stored or listed wallpaper and every portrait is admitted by, so nothing is
+/// The one rule every stored or listed wallpaper is admitted by, so nothing is
 /// accepted as a choice that the reader would then refuse on every attempt. A path that reaches a
 /// file through a link is resolved once by whoever accepts it, and stored or listed by the name
 /// that resolution found. Still only a refusal by name: the read checks the descriptor it opens.
@@ -726,11 +726,6 @@ pub(crate) fn readable_length(path: &Path) -> Option<u64> {
         return None;
     }
     regular_file(path).map(|metadata| metadata.len())
-}
-
-/// Whether [`read_bounded`] would read `path` whole under `limit`, judged by its name.
-pub(crate) fn admissible(path: &Path, limit: InputLimit) -> bool {
-    readable_length(path).is_some_and(|bytes| limit.admits(bytes))
 }
 
 fn path_without_directory_symlinks(path: &Path) -> bool {

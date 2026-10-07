@@ -18,7 +18,7 @@ use super::surfaces::LockOutput;
 use crate::features::lockscreen::layout::Layout;
 use crate::features::lockscreen::model::{Effect, Event, Lockscreen};
 use crate::features::lockscreen::scene::scene;
-use crate::platform::icon::{IconPixels, InputLimit, admissible};
+use crate::platform::icon::IconPixels;
 use crate::platform::log::{self, Log};
 use crate::platform::pam::Authenticator;
 use crate::platform::wallpaper_worker::{WallpaperRequest, WallpaperWorker};
@@ -31,7 +31,7 @@ use crate::runtime::overlay::{OverlayScene, SessionInputEvent, physical_images, 
 use crate::runtime::surface_scale::{SurfaceScale, select_surface_scale};
 use crate::theme::Theme;
 use std::ffi::{CStr, c_char, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -205,6 +205,25 @@ fn decode_size(logical: (f32, f32), scale: f32, buffer: (i32, i32)) -> (i32, i32
     (physical(logical.0, buffer.0), physical(logical.1, buffer.1))
 }
 
+/// What a finished decode means for the portrait waiting on one.
+///
+/// The portrait is handed to the model only once its reader has decoded it, because the model
+/// draws a ring around whatever it is given and a ring around a picture that never arrives is a
+/// hole where a person should be. A refusal — gone, a link, past the reader's limit, not an image
+/// — ends the wait with nothing, and the placeholder stays. A decode of anything else leaves the
+/// wait as it was.
+fn settle_portrait(
+    waiting: &mut Option<PathBuf>,
+    decoded: &Path,
+    drawable: bool,
+) -> Option<PathBuf> {
+    if waiting.as_deref() != Some(decoded) {
+        return None;
+    }
+    let portrait = waiting.take();
+    portrait.filter(|_| drawable)
+}
+
 /// A picture the worker has decoded, kept by the path it came from.
 struct Decoded {
     source: PathBuf,
@@ -256,6 +275,9 @@ pub(super) struct LockSession {
     decorate: fn() -> super::Identity,
     /// Whether that reading has been taken. Once only, however it answered.
     decorated: bool,
+    /// The portrait that reading named, waiting on its decode. Not the model's until the decoder
+    /// has read it, so nothing on this thread ever looks at its file.
+    portrait: Option<PathBuf>,
     /// Whether a frame has reached a screen yet.
     painted: bool,
     /// Whoever is waiting to hear that the screen is covered. Absent when nobody asked, which is
@@ -319,6 +341,7 @@ impl LockSession {
             next_minute: 0,
             decorate,
             decorated: false,
+            portrait: None,
             painted: false,
             ready,
             running: true,
@@ -720,23 +743,25 @@ impl LockSession {
         };
         let mut arrived = false;
         for result in images.drain() {
+            let portrait = settle_portrait(&mut self.portrait, &result.path, result.pixels.is_ok());
             let Ok(pixels) = result.pixels else {
                 // A picture that will not decode is simply never drawn; the floor and the words
                 // are the lock screen either way.
                 continue;
             };
-            if self
+            if !self
                 .decoded
                 .iter()
                 .any(|decoded| decoded.source == result.path)
             {
-                continue;
+                self.decoded.push(Decoded {
+                    source: result.path,
+                    pixels: Arc::new(pixels),
+                });
+                arrived = true;
             }
-            self.decoded.push(Decoded {
-                source: result.path,
-                pixels: Arc::new(pixels),
-            });
-            arrived = true;
+            // After the pixels are kept, so the frame that first draws the portrait has them.
+            arrived |= self.model.decorate(None, portrait);
         }
         if arrived {
             self.redraw_everything();
@@ -776,6 +801,29 @@ impl LockSession {
             }
             false
         });
+    }
+
+    /// Asks the decoder for the waiting portrait, once, at the size this screen draws it.
+    ///
+    /// Asked for here rather than when the reading arrives because the size is a screen's. A
+    /// path already asked for — the wallpaper, if somebody made the two the same — is not asked
+    /// again: its answer settles the portrait when it arrives, as any answer for that path does.
+    fn request_portrait(&mut self, bounds: (f32, f32), scale: f32, width: i32, height: i32) {
+        let Some(portrait) = &self.portrait else {
+            return;
+        };
+        if self.requested.iter().any(|path| path == portrait) {
+            return;
+        }
+        let submitted = self.images.as_ref().is_some_and(|images| {
+            images.submit(WallpaperRequest {
+                path: portrait.clone(),
+                outputs: vec![decode_size(bounds, scale, (width, height))],
+            })
+        });
+        if submitted {
+            self.requested.push(portrait.clone());
+        }
     }
 
     /// # Safety
@@ -824,13 +872,16 @@ impl LockSession {
         let now = self.input.now();
         self.outputs[index].frame_submitted(callback, now);
 
-        let mut composed = scene(
-            &self.model,
-            &Layout::for_surface(width, height),
-            &self.theme,
-        );
+        let layout = Layout::for_surface(width, height);
+        let mut composed = scene(&self.model, &layout, &self.theme);
         self.resolve_images(
             &mut composed,
+            scale.factor(),
+            physical_width,
+            physical_height,
+        );
+        self.request_portrait(
+            (layout.avatar.width, layout.avatar.height),
             scale.factor(),
             physical_width,
             physical_height,
@@ -1023,7 +1074,17 @@ impl LockSession {
         }
         self.decorated = true;
         let identity = (self.decorate)();
-        if self.model.decorate(identity.name, identity.avatar) {
+        // The portrait waits for its decoder, and is asked for by the redraw below. One already
+        // decoded, as the wallpaper would be if the two were the same file, is the model's now.
+        self.portrait = identity.avatar;
+        let decoded = self.portrait.as_ref().is_some_and(|portrait| {
+            self.decoded
+                .iter()
+                .any(|decoded| &decoded.source == portrait)
+        });
+        let portrait = if decoded { self.portrait.take() } else { None };
+        let named = self.model.decorate(identity.name, portrait);
+        if named || self.portrait.is_some() {
             self.redraw_everything();
         }
     }
@@ -1130,6 +1191,8 @@ impl LockSession {
 
 impl Drop for LockSession {
     fn drop(&mut self) {
+        // Bounded: a decode stuck reading a picture on a stalled mount is let go rather than
+        // waited for, because by now the unlock is sent and the resident is waiting on this exit.
         if let Some(images) = &mut self.images {
             images.shutdown();
         }
@@ -1641,17 +1704,6 @@ unsafe extern "C" fn fractional_preferred_scale(
     unsafe { session.apply_buffer_scale(index) };
 }
 
-/// A portrait kept only while it still names a file the renderer's reader would open.
-///
-/// The portrait is a path somebody else stored, and it can have been deleted since, or name its
-/// file through a link that reader refuses. Checked here rather than at the renderer, so a
-/// picture that cannot be drawn is a lock screen without one instead of a decode that fails every
-/// frame. The rule is the reader's own, so the two cannot disagree; the wallpaper is held to the
-/// same rule on its way out of the preference store, once.
-pub(super) fn existing(path: Option<PathBuf>) -> Option<PathBuf> {
-    path.filter(|path| admissible(path, InputLimit::Icon))
-}
-
 /// What to call the person whose session this is, when nothing else can say.
 pub(super) fn fallback_user_name() -> String {
     std::env::var("USER")
@@ -1664,12 +1716,12 @@ pub(super) fn fallback_user_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AfterFailure, Ending, FRAME_DEADLINE, LetGo, MAX_STALL_SHIFT, after_failure, decode_size,
-        existing, fallback_user_name, finished_means, frame_recovery_due, let_go, may_decorate,
-        stall_wait,
+        AfterFailure, Ending, FRAME_DEADLINE, LetGo, MAX_STALL_SHIFT, WallpaperRequest,
+        WallpaperWorker, after_failure, decode_size, fallback_user_name, finished_means,
+        frame_recovery_due, let_go, may_decorate, settle_portrait, stall_wait,
     };
-    use std::path::PathBuf;
-    use std::time::Duration;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn a_session_without_a_name_still_has_something_to_greet() {
@@ -1685,13 +1737,10 @@ mod tests {
         }
     }
 
-    /// The portrait is kept exactly when the reader that draws it would open it: a path through a
-    /// link is refused by that reader on every frame, so it is no portrait rather than a ring
-    /// around a picture that never arrives.
-    #[test]
-    fn a_portrait_is_kept_only_where_the_reader_opens_it() {
+    /// A directory of one test's own, under its resolved name so no component is a link.
+    fn scratch(name: &str) -> (Scratch, PathBuf) {
         let scratch = Scratch(std::env::temp_dir().join(format!(
-            "rhyven-lock-portrait-{}-{}",
+            "rhyven-lock-{name}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1700,21 +1749,109 @@ mod tests {
         )));
         std::fs::create_dir(&scratch.0).unwrap();
         let base = std::fs::canonicalize(&scratch.0).unwrap();
+        (scratch, base)
+    }
+
+    /// A one-pixel BMP whose pixels begin `offset` bytes in, written sparse so the gap the format
+    /// allows between its headers and its pixels costs no disk.
+    fn distant_bmp(path: &Path, offset: u32) {
+        use std::os::unix::fs::FileExt;
+        let mut header = [0_u8; 54];
+        header[0..2].copy_from_slice(b"BM");
+        header[2..6].copy_from_slice(&(offset + 4).to_le_bytes());
+        header[10..14].copy_from_slice(&offset.to_le_bytes());
+        header[14..18].copy_from_slice(&40_u32.to_le_bytes());
+        header[18..22].copy_from_slice(&1_i32.to_le_bytes());
+        header[22..26].copy_from_slice(&1_i32.to_le_bytes());
+        header[26..28].copy_from_slice(&1_u16.to_le_bytes());
+        header[28..30].copy_from_slice(&24_u16.to_le_bytes());
+        let file = std::fs::File::create(path).unwrap();
+        file.write_all_at(&header, 0).unwrap();
+        file.write_all_at(&[0x30, 0x20, 0x10, 0], u64::from(offset))
+            .unwrap();
+    }
+
+    /// Waits on the portrait as the session does, asks the real decoder for it as the session
+    /// does, and settles the wait with its answer: what the model would be handed.
+    fn portrait_after_its_decode(path: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+        let mut waiting = Some(path.to_path_buf());
+        let mut worker = WallpaperWorker::new().unwrap();
+        assert!(worker.submit(WallpaperRequest {
+            path: path.to_path_buf(),
+            outputs: vec![decode_size((96.0, 96.0), 1.0, (1920, 1080))],
+        }));
+        let due = Instant::now() + Duration::from_secs(10);
+        let result = loop {
+            if let Some(result) = worker.drain().pop() {
+                break result;
+            }
+            assert!(Instant::now() < due, "the decoder never answered");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        worker.shutdown();
+        let handed = settle_portrait(&mut waiting, &result.path, result.pixels.is_ok());
+        (handed, waiting)
+    }
+
+    /// The portrait is read by the wallpaper worker, under the wallpaper's limit, and is the
+    /// model's once that reader has decoded it. Held to an icon's 8 MiB up front, a picture that
+    /// reader opens was dropped before it was ever asked for.
+    #[test]
+    fn a_portrait_past_the_icon_limit_is_handed_to_the_model() {
+        let (_scratch, base) = scratch("large-portrait");
+        let path = base.join("face.bmp");
+        distant_bmp(&path, 9 * 1024 * 1024);
+
+        assert_eq!(portrait_after_its_decode(&path), (Some(path), None));
+    }
+
+    /// A portrait its reader refuses ends the wait with nothing, so the model keeps the
+    /// placeholder rather than a ring around a picture that never arrives.
+    #[test]
+    fn a_portrait_its_reader_refuses_leaves_the_placeholder() {
+        let (_scratch, base) = scratch("refused-portrait");
         let real = base.join("real");
         std::fs::create_dir(&real).unwrap();
-        std::fs::write(real.join("face.png"), b"").unwrap();
+        distant_bmp(&real.join("face.bmp"), 54);
         std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
-        std::os::unix::fs::symlink(real.join("face.png"), base.join("face.png")).unwrap();
+        std::os::unix::fs::symlink(real.join("face.bmp"), base.join("face.bmp")).unwrap();
+        let past = base.join("past.bmp");
+        std::fs::File::create(&past)
+            .unwrap()
+            .set_len(crate::platform::icon::InputLimit::Wallpaper.bytes() + 1)
+            .unwrap();
 
-        assert_eq!(
-            existing(Some(real.join("face.png"))),
-            Some(real.join("face.png"))
-        );
-        assert_eq!(existing(Some(base.join("link/face.png"))), None);
-        assert_eq!(existing(Some(base.join("face.png"))), None);
-        assert_eq!(existing(Some(real.clone())), None);
-        assert_eq!(existing(Some(PathBuf::from("real/face.png"))), None);
-        assert_eq!(existing(None), None);
+        let face = real.join("face.bmp");
+        assert_eq!(portrait_after_its_decode(&face), (Some(face), None));
+        for refused in [
+            base.join("link/face.bmp"),
+            base.join("face.bmp"),
+            real.clone(),
+            past,
+            base.join("gone.bmp"),
+        ] {
+            assert_eq!(
+                portrait_after_its_decode(&refused),
+                (None, None),
+                "{refused:?}"
+            );
+        }
+    }
+
+    /// The decoder answers for the wallpaper too, and an answer for another picture is not the
+    /// portrait's, whichever way it went.
+    #[test]
+    fn a_decode_of_another_picture_leaves_the_portrait_waiting() {
+        let portrait = PathBuf::from("/var/lib/AccountsService/icons/ada");
+        let mut waiting = Some(portrait.clone());
+        let wallpaper = Path::new("/home/ada/wallpapers/eyes.png");
+
+        assert_eq!(settle_portrait(&mut waiting, wallpaper, true), None);
+        assert_eq!(settle_portrait(&mut waiting, wallpaper, false), None);
+        assert_eq!(waiting, Some(portrait));
+
+        let mut nothing = None;
+        assert_eq!(settle_portrait(&mut nothing, wallpaper, true), None);
     }
 
     /// The suspend recovery, as a decision: a callback answered inside the deadline is never

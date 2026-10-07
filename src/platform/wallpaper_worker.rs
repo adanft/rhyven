@@ -11,11 +11,21 @@
 use super::icon::{IconPixels, InputLimit, decode_wallpaper_bytes, probe_dimensions, read_bounded};
 use super::wake::WakeChannel;
 use std::os::fd::RawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+/// How long teardown waits for the thread to end once it has been told to.
+///
+/// An idle worker ends as soon as its queue closes, well inside this. A decode in flight is not
+/// waited for past it, and neither is a read that will never come back — a regular file ignores
+/// `O_NONBLOCK`, so a photograph on a stalled NFS, sshfs or FUSE mount holds its reader for as
+/// long as the mount is stuck. The lock tears this down after its unlock has been sent, and a
+/// lock that never exits is a screen the resident still believes covered.
+const SHUTDOWN_WAIT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WallpaperRequest {
@@ -46,10 +56,21 @@ pub(crate) struct WallpaperWorker {
     wake: Arc<WakeChannel>,
     cancelled: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// Disconnected when the thread has ended, however it ended: its only sender is dropped with
+    /// the thread's closure. What lets teardown wait for the end with a bound, which a join cannot.
+    ended: Option<Receiver<()>>,
 }
+
+/// How a request's bytes are read. Always [`read_input`] outside tests; a test hands in a read
+/// that never returns, which is what a file on a stalled network or FUSE mount is.
+type Reader = fn(&Path) -> Result<Vec<u8>, String>;
 
 impl WallpaperWorker {
     pub(crate) fn new() -> Result<Self, String> {
+        Self::spawn(read_input)
+    }
+
+    fn spawn(read: Reader) -> Result<Self, String> {
         let wake =
             Arc::new(WakeChannel::new().map_err(|error| format!("wallpaper worker {error}"))?);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -59,10 +80,12 @@ impl WallpaperWorker {
         let (result_tx, result_rx) = mpsc::sync_channel(4);
         let thread_wake = Arc::clone(&wake);
         let thread_cancelled = Arc::clone(&cancelled);
+        let (ending, ended) = mpsc::sync_channel::<()>(0);
         let thread = thread::Builder::new()
             .name("rhyven-wallpaper".into())
             .spawn(move || {
-                run(rx, result_tx, thread_wake, thread_cancelled);
+                let _ending = ending;
+                run(rx, result_tx, thread_wake, thread_cancelled, read);
             })
             .map_err(|error| format!("unable to start wallpaper worker: {error}"))?;
         Ok(Self {
@@ -71,6 +94,7 @@ impl WallpaperWorker {
             wake,
             cancelled,
             thread: Some(thread),
+            ended: Some(ended),
         })
     }
 
@@ -101,13 +125,23 @@ impl WallpaperWorker {
         }
     }
 
-    /// Only performed by teardown. Joining waits for the decode in flight; nothing on the poll
-    /// or callback path ever joins.
+    /// Only performed by teardown; nothing on the poll or callback path ever waits here.
+    ///
+    /// Joined when the thread ends within [`SHUTDOWN_WAIT`], and otherwise let go: a thread still
+    /// decoding or still stuck in a read is reclaimed by the process's exit, and whatever it
+    /// finishes afterwards meets the cancellation and a closed queue and is thrown away.
     pub(crate) fn shutdown(&mut self) {
         self.requests = None;
         self.cancelled.store(true, Ordering::Release);
         self.results = None;
-        if let Some(thread) = self.thread.take() {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let ended = self
+            .ended
+            .take()
+            .map(|ended| ended.recv_timeout(SHUTDOWN_WAIT));
+        if matches!(ended, Some(Err(RecvTimeoutError::Disconnected))) {
             let _ = thread.join();
         }
     }
@@ -163,13 +197,14 @@ fn run(
     results: SyncSender<WallpaperResult>,
     wake: Arc<WakeChannel>,
     cancelled: Arc<AtomicBool>,
+    read: Reader,
 ) {
     while let Ok(request) = requests.recv() {
         if cancelled.load(Ordering::Acquire) {
             return;
         }
         let started = std::time::Instant::now();
-        let pixels = decode(&request);
+        let pixels = read(&request.path).and_then(|bytes| decode_input(&bytes, &request.outputs));
         let spent = started.elapsed();
         if cancelled.load(Ordering::Acquire) {
             return;
@@ -190,6 +225,7 @@ fn run(
     }
 }
 
+#[cfg(test)]
 fn decode(request: &WallpaperRequest) -> Result<IconPixels, String> {
     let bytes = read_input(&request.path)?;
     decode_input(&bytes, &request.outputs)
@@ -202,13 +238,54 @@ fn decode_input(bytes: &[u8], outputs: &[(i32, i32)]) -> Result<IconPixels, Stri
 }
 
 /// Everything this worker decodes is read as a wallpaper, the lock's included.
-fn read_input(path: &std::path::Path) -> Result<Vec<u8>, String> {
+fn read_input(path: &Path) -> Result<Vec<u8>, String> {
     read_bounded(path, InputLimit::Wallpaper)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+
+    /// Reads begun by [`never_returns`]. Only the test below hands that reader to a worker.
+    static STALLED_READS: AtomicUsize = AtomicUsize::new(0);
+
+    /// A read on a stalled NFS, sshfs or FUSE mount: a regular file ignores `O_NONBLOCK`, so the
+    /// call simply does not come back, and nothing in this process can make it.
+    fn never_returns(_: &Path) -> Result<Vec<u8>, String> {
+        STALLED_READS.fetch_add(1, Ordering::SeqCst);
+        loop {
+            thread::park();
+        }
+    }
+
+    /// The lock's teardown runs after the unlock has been sent, and a lock child that never
+    /// exits is one the resident takes for a screen still covered: later locks are answered
+    /// `AlreadyRunning` and a suspend is let through with nothing over it. So shutdown must come
+    /// back with the read still stuck, and leave the thread to the process's exit.
+    #[test]
+    fn shutdown_does_not_wait_for_a_read_that_never_returns() {
+        let mut worker = WallpaperWorker::spawn(never_returns).unwrap();
+        assert!(worker.submit(WallpaperRequest {
+            path: PathBuf::from("/stalled/mount/photograph.png"),
+            outputs: vec![(16, 9)],
+        }));
+        let begun = Instant::now() + Duration::from_secs(2);
+        while STALLED_READS.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < begun, "the worker never began the read");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (finished, shut_down) = mpsc::channel();
+        thread::spawn(move || {
+            worker.shutdown();
+            let _ = finished.send(());
+        });
+        assert!(
+            shut_down.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "shutdown waited on a read that never returns"
+        );
+    }
 
     /// Sparse, so the file is past the limit without a byte of it written. The message is the
     /// descriptor check's own, which refuses before any buffer is reserved or byte read.
@@ -352,6 +429,40 @@ mod tests {
             .is_err()
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The ordinary path through the thread: a readable file comes back decoded, and an idle
+    /// worker's shutdown ends the thread well inside the wait rather than letting it go.
+    #[test]
+    fn a_worker_delivers_its_decode_and_then_shuts_down_promptly() {
+        let root = test_directory("delivers");
+        let path = root.join("source.svg");
+        std::fs::write(&path, SVG).unwrap();
+        let mut worker = WallpaperWorker::new().unwrap();
+        assert!(worker.submit(WallpaperRequest {
+            path: path.clone(),
+            outputs: vec![(16, 9)],
+        }));
+        let due = Instant::now() + Duration::from_secs(10);
+        let result = loop {
+            if let Some(result) = worker.drain().pop() {
+                break result;
+            }
+            assert!(Instant::now() < due, "the decode never arrived");
+            thread::sleep(Duration::from_millis(5));
+        };
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(result.path, path);
+        assert_eq!(result.outputs, [(16, 9)]);
+        assert!(result.pixels.is_ok());
+
+        let started = Instant::now();
+        worker.shutdown();
+        assert!(
+            started.elapsed() < SHUTDOWN_WAIT,
+            "an idle worker was waited out"
+        );
+        assert!(worker.thread.is_none() && worker.ended.is_none());
     }
 
     /// The three this session actually has, in the order they are laid out.
