@@ -2611,6 +2611,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "timing corpus: set RHYVEN_TIMING_IMAGE to a large JPEG; cargo test -- --ignored"]
     fn a_wallpaper_takes_the_size_its_reader_reaches_rather_than_an_exact_one() {
         // A JPEG scales while it decompresses, and only at the fractions libjpeg knows.
         // Demanding an exact size means it gets close and a gamma-correct box filter finishes
@@ -2619,10 +2620,12 @@ mod tests {
         //
         // What comes back is therefore at or above the request, never below it: `cover` frames
         // whatever arrives, but it cannot invent pixels that are not there.
-        let corpus = match std::env::var("RHYVEN_TIMING_IMAGE") {
-            Ok(path) => std::path::PathBuf::from(path),
-            Err(_) => return,
-        };
+        //
+        // Opt-in rather than a silent pass: without the image there is nothing to assert.
+        let corpus = std::path::PathBuf::from(
+            std::env::var("RHYVEN_TIMING_IMAGE")
+                .expect("RHYVEN_TIMING_IMAGE names the photograph this measures"),
+        );
         let bytes = std::fs::read(&corpus).expect("readable");
         let (source_width, source_height) = probe_dimensions(&bytes).expect("a size");
         // Seventy per cent, which is deliberately not one of libjpeg's eighths: asking for a
@@ -2651,10 +2654,10 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "timing corpus: set RHYVEN_TIMING_IMAGE to an image; cargo test -- --ignored --nocapture"]
     fn wallpaper_decode_timings() {
-        let Ok(path) = std::env::var("RHYVEN_TIMING_IMAGE") else {
-            return;
-        };
+        let path = std::env::var("RHYVEN_TIMING_IMAGE")
+            .expect("RHYVEN_TIMING_IMAGE names the image whose decode is timed");
         let path = std::path::Path::new(&path);
         let started = std::time::Instant::now();
         let bytes = std::fs::read(path).expect("readable");
@@ -3419,6 +3422,114 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every row the shim hands over for `png`, in order: `(y, first column, column step, row)`.
+    fn shim_rows(png: &[u8]) -> Vec<(u32, u32, u32, Vec<u8>)> {
+        unsafe extern "C" fn record(
+            context: *mut c_void,
+            width: u32,
+            _: u32,
+            y: u32,
+            x_start: u32,
+            x_step: u32,
+            pixels: *const u8,
+        ) -> c_int {
+            // SAFETY: `context` is the vector below, borrowed for this synchronous call only.
+            let rows = unsafe { &mut *context.cast::<Vec<(u32, u32, u32, Vec<u8>)>>() };
+            // SAFETY: the shim hands over one RGBA row of `width` pixels for this call.
+            let row = unsafe { std::slice::from_raw_parts(pixels, width as usize * 4) };
+            rows.push((y, x_start, x_step, row.to_vec()));
+            0
+        }
+        let mut rows = Vec::new();
+        // SAFETY: `png` and `rows` stay live through the call, and `record` retains neither.
+        let decoded = unsafe {
+            rhyven_png_read_rows(
+                png.as_ptr(),
+                png.len(),
+                MAX_PNG_THUMBNAIL_ROW_BYTES,
+                MAX_WALLPAPER_THUMBNAIL_SOURCE_PIXELS,
+                record,
+                (&raw mut rows).cast(),
+            )
+        };
+        assert_eq!(decoded, 1, "the shim decodes the fixture");
+        rows
+    }
+
+    #[test]
+    fn the_narrowest_adam7_png_still_begins_with_one_column_in_eight() {
+        // How a thumbnail holds its samples is chosen from the first row's columns, and only a
+        // file that is not interlaced begins with a whole row. One pixel wide, Adam7's first
+        // pass is that whole row too — so it must still say it is one column in eight, or the
+        // passes after it would arrive at a reader expecting rows top to bottom.
+        for (width, height) in [(1, 1), (1, 9)] {
+            let (adam7, expected) = varied_png(width, height, true, 4);
+            let rows = shim_rows(&adam7);
+
+            let (y, first_column, column_step, _) = &rows[0];
+            assert_eq!(
+                (*y, *first_column, *column_step),
+                (0, 0, 8),
+                "{width}x{height}"
+            );
+            // And every pixel arrives exactly once, as it was written.
+            let mut arrivals = vec![0; (width * height) as usize];
+            for (y, first_column, column_step, row) in &rows {
+                for x in (*first_column..width).step_by(*column_step as usize) {
+                    let index = (y * width + x) as usize;
+                    arrivals[index] += 1;
+                    assert_eq!(
+                        row[x as usize * 4..][..4],
+                        expected[index * 4..][..4],
+                        "{width}x{height} at ({x}, {y})"
+                    );
+                }
+            }
+            assert!(
+                arrivals.iter().all(|count| *count == 1),
+                "{width}x{height}: {arrivals:?}"
+            );
+
+            let (normal, _) = varied_png(width, height, false, 4);
+            let (_, first_column, column_step, _) = &shim_rows(&normal)[0];
+            assert_eq!((*first_column, *column_step), (0, 1), "{width}x{height}");
+        }
+    }
+
+    #[test]
+    fn a_one_pixel_wide_adam7_png_is_resampled_as_interlaced() {
+        // One pixel wide and a row past the wallpaper cap's edge: the target is a row shorter
+        // than the source, so this is resampled rather than copied — the one path where the first
+        // row's columns decide how the rest are held. Held as rows top to bottom, the passes
+        // after the first would arrive out of order and be refused.
+        let (width, height) = (1, MAX_WALLPAPER_DIMENSION + 1);
+        let (adam7, _) = varied_png(width, height, true, 4);
+        let (normal, _) = varied_png(width, height, false, 4);
+
+        let interlaced = stream_png_rows(&adam7, PngThumbnail::new(width, height))
+            .expect("an Adam7 column streams");
+        let in_order = stream_png_rows(&normal, PngThumbnail::new(width, height))
+            .expect("a column that is not interlaced streams");
+
+        assert!(matches!(interlaced.samples, PngSamples::Interlaced(_)));
+        assert!(matches!(in_order.samples, PngSamples::InOrder(_)));
+        assert_eq!(
+            (interlaced.target_width, interlaced.target_height),
+            (1, MAX_WALLPAPER_DIMENSION)
+        );
+        let interlaced = interlaced.finish().unwrap();
+        let in_order = in_order.finish().unwrap();
+        assert_eq!(interlaced.pixels.len(), in_order.pixels.len());
+        // Accumulation order differs across passes; allow one quantization unit.
+        assert!(
+            interlaced
+                .pixels
+                .iter()
+                .zip(&in_order.pixels)
+                .all(|(a, b)| a.abs_diff(*b) <= 1)
+        );
     }
 
     #[test]

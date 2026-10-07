@@ -1486,6 +1486,65 @@ mod tests {
     }
 
     #[test]
+    fn a_wallpaper_past_the_input_limit_is_reported_once_and_the_gallery_still_closes() {
+        // What picking one tells whoever picked it, through the launch `select` itself uses: the
+        // store refuses the file before anything is stored — and a test build resolves no
+        // preference directory to store into besides — so the refusal is the whole outcome.
+        let root = std::env::temp_dir().join(format!(
+            "rhyven-wallpaper-gallery-over-limit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let limit = crate::platform::icon::InputLimit::Wallpaper.bytes();
+        let huge = root.join("huge.png");
+        // Sparse: it costs no disk, and its length is all the apply path reads.
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(limit + 1)
+            .unwrap();
+        let mut feature = feature();
+        feature.adopt_entries(Ok(vec![
+            Entry {
+                path: root.join("fits.png"),
+                format: ImageFormat::Png,
+                bytes: limit,
+            },
+            Entry {
+                path: huge,
+                format: ImageFormat::Png,
+                bytes: limit + 1,
+            },
+        ]));
+        feature.type_into_query("huge");
+        let mut reports = Vec::new();
+
+        let effect = feature.select_with(0, spawn_detached, |error| {
+            reports.push(error.to_owned());
+        });
+
+        assert_eq!(effect, OverlayEffect::Dismiss);
+        assert_eq!(
+            reports,
+            ["huge.png is larger than the 64 MiB wallpaper limit"]
+        );
+        // Closed as after any choice: the query is gone and nothing more is taken.
+        assert!(feature.selection_started);
+        assert!(feature.query.text().is_empty());
+        assert_eq!(
+            feature.select_with(0, spawn_detached, |error| {
+                reports.push(error.to_owned());
+            }),
+            OverlayEffect::None
+        );
+        assert_eq!(reports.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_persistence_failure_is_reported_once_through_the_selector_path() {
         let mut reports = Vec::new();
 

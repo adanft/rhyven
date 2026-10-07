@@ -971,7 +971,10 @@ mod tests {
         hyprland_toplevel, instance_with_live_socket, output_file_name, output_path_under,
         poll_timeout_millis, reserve_output_path, slurp_error_is_cancellation,
     };
+    use std::ffi::{c_int, c_long};
     use std::fs;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Stdio;
     use std::sync::atomic::AtomicBool;
@@ -1120,7 +1123,10 @@ mod tests {
     /// would ever wait for it: it is killed and reaped before the error, which names it, returns.
     #[test]
     fn a_refused_output_reader_kills_and_reaps_its_helper() {
-        const SLEEP: &str = "/usr/bin/sleep";
+        let Some(sleep) = installed_program("sleep") else {
+            eprintln!("skipped: no executable `sleep` on PATH, in /usr/bin or in /bin");
+            return;
+        };
         // A duration nothing else on the machine is sleeping for, so the helper is found by its
         // command line and no other process is mistaken for it.
         let duration = format!(
@@ -1133,33 +1139,122 @@ mod tests {
         let mut helper = None;
 
         let result = helper_with_reader(
-            helper_command(SLEEP),
-            SLEEP,
+            helper_command(&sleep),
+            &sleep,
             std::slice::from_ref(&duration),
             Stdio::null(),
             &AtomicBool::new(false),
             Some(Instant::now() + Duration::from_secs(10)),
             |output| {
-                // `spawn` has returned, so the helper has already been executed.
-                helper = process_running(&[SLEEP, &duration]);
+                // `spawn` has returned, so the helper has already been executed — and nothing has
+                // waited for it yet, so its id still names it and no other process: a pidfd opened
+                // now keeps naming it after the id itself is free to be handed out again.
+                helper = process_running(&[&sleep, &duration]).map(|id| {
+                    let pidfd = pidfd_open(id).expect("a pidfd for the running helper");
+                    let state = child_state(&pidfd);
+                    (pidfd, state)
+                });
                 drop(output);
                 Err(std::io::Error::other("reader refused"))
             },
         );
 
-        let helper = helper.expect("the helper was running when its reader was refused");
+        let (helper, state_when_refused) =
+            helper.expect("the helper was running when its reader was refused");
+        assert_eq!(
+            state_when_refused,
+            ChildState::Running,
+            "the helper found is this process's own child, still running"
+        );
         match result {
             Err(HelperError::Failed(error)) => assert!(
-                error.contains(SLEEP) && error.contains("reader refused"),
+                error.contains(&sleep) && error.contains("reader refused"),
                 "{error}"
             ),
             other => panic!("expected the refusal to be reported, got {other:?}"),
         }
-        // Reaped and not merely killed: an exited child keeps its entry until its parent waits.
-        assert!(
-            !Path::new(&format!("/proc/{helper}")).exists(),
-            "helper {helper} is still running or was never waited for"
-        );
+        // Reaped and not merely killed: an exited child stays waitable until its parent waits.
+        assert_eq!(child_state(&helper), ChildState::Reaped);
+    }
+
+    /// Where this machine keeps `name`: the first executable of that name on `PATH`, then the two
+    /// directories coreutils lives in on one layout or the other.
+    fn installed_program(name: &str) -> Option<String> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        std::env::split_paths(&path)
+            .chain(["/usr/bin", "/bin"].map(std::path::PathBuf::from))
+            .filter(|directory| directory.is_absolute())
+            .map(|directory| directory.join(name))
+            .filter(|candidate| {
+                candidate.metadata().is_ok_and(|metadata| {
+                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                })
+            })
+            .find_map(|candidate| candidate.into_os_string().into_string().ok())
+    }
+
+    const SYS_PIDFD_OPEN: c_long = 434;
+    const P_PIDFD: c_int = 3;
+    const WNOHANG: c_int = 1;
+    const WEXITED: c_int = 4;
+    const WNOWAIT: c_int = 0x0100_0000;
+    const ECHILD: i32 = 10;
+
+    /// `siginfo_t`: 128 bytes, of which only the signal number is read here.
+    #[repr(C, align(8))]
+    struct SigInfo {
+        signal: c_int,
+        _rest: [u8; 124],
+    }
+
+    unsafe extern "C" {
+        fn syscall(number: c_long, ...) -> c_long;
+        fn waitid(id_type: c_int, id: u32, info: *mut SigInfo, options: c_int) -> c_int;
+    }
+
+    /// What became of a child, asked through its pidfd rather than its reusable id.
+    #[derive(Debug, PartialEq, Eq)]
+    enum ChildState {
+        Running,
+        /// Exited, and still waiting for its parent to collect it.
+        Unreaped,
+        /// Collected — or never this process's child to begin with.
+        Reaped,
+    }
+
+    fn pidfd_open(id: u32) -> std::io::Result<OwnedFd> {
+        let id = c_int::try_from(id).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        let flags: c_int = 0;
+        // SAFETY: pidfd_open takes a process id and flags by value and returns a new descriptor.
+        let fd = unsafe { syscall(SYS_PIDFD_OPEN, id, flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the syscall returned a descriptor nothing else owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+    }
+
+    /// Asks without collecting: `WNOWAIT` leaves an exited child for whoever reaps it.
+    fn child_state(pidfd: &OwnedFd) -> ChildState {
+        let mut info = SigInfo {
+            signal: 0,
+            _rest: [0; 124],
+        };
+        let descriptor = u32::try_from(pidfd.as_raw_fd()).expect("an open descriptor");
+        // SAFETY: `info` is a writable siginfo_t-sized buffer for the duration of the call, and
+        // the pidfd stays open across it.
+        let result = unsafe { waitid(P_PIDFD, descriptor, &mut info, WEXITED | WNOHANG | WNOWAIT) };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(error.raw_os_error(), Some(ECHILD), "waitid: {error}");
+            return ChildState::Reaped;
+        }
+        // Linux writes a signal number of zero when nothing has exited yet.
+        if info.signal == 0 {
+            ChildState::Running
+        } else {
+            ChildState::Unreaped
+        }
     }
 
     /// The process whose command line is exactly `arguments`, by its id.

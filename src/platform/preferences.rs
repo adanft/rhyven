@@ -437,17 +437,36 @@ pub(crate) fn read_theme_at(config_root: &Path) -> (CatalogueRead, Option<String
 mod tests {
     use super::*;
 
+    /// A config root of one test's own, removed with everything in it when the test is done.
+    pub(super) struct ScratchRoot(pub(super) PathBuf);
+
+    impl Drop for ScratchRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// A real directory on a real filesystem that belongs to one test and nobody else.
     ///
-    /// Named after the test that asks for it and after this process, so two tests running at once
-    /// — and two `cargo test` runs at once — never share one. `None` when there is nowhere
-    /// writable, which is the same environment the store itself already degrades in.
-    pub(super) fn scratch_directory(label: &str) -> Option<Directory> {
-        let root = open_root_path("TMPDIR", "/tmp", DirectoryAccess::Owned).ok()?;
-        let name = format!("rhyven-preferences-{}-{label}", std::process::id());
-        let directory =
-            open_or_create_directory(root.as_raw_fd(), &name, DirectoryAccess::Private).ok()?;
-        Some(Directory(directory))
+    /// The preference directory the store itself makes, under a config root named after the test
+    /// that asks for it, this process and the moment, so two tests running at once — and two
+    /// `cargo test` runs at once — never share one. It used to be a child of `/tmp` opened as
+    /// owned by whoever runs the tests, which `/tmp` never is: every test that asked for one was
+    /// handed nothing and passed without asserting anything.
+    pub(super) fn scratch_directory(label: &str) -> (ScratchRoot, Directory) {
+        let root = ScratchRoot(std::env::temp_dir().join(format!(
+            "rhyven-preferences-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )));
+        std::fs::create_dir(&root.0).expect("a scratch config root");
+        let path = root.0.to_str().expect("a UTF-8 temporary directory");
+        let directory = open_writable_directory_from(ConfigRoot::Explicit(path.to_owned()))
+            .expect("the store makes its directory under a scratch config root");
+        (root, directory)
     }
 
     #[test]
@@ -464,9 +483,7 @@ mod tests {
 
     #[test]
     fn catalogue_reload_distinguishes_missing_from_malformed() {
-        let Some(directory) = scratch_directory("catalogue-state") else {
-            return;
-        };
+        let (_scratch, directory) = scratch_directory("catalogue-state");
 
         assert!(matches!(
             read_catalogue_in(&directory),
@@ -484,25 +501,35 @@ mod tests {
         // `set_theme_in` writes one file and nothing else. The moment it also published, the round
         // trip below rewrote the user's compositor theme and reloaded their session thirteen
         // times — so this is the guard that keeps the two apart.
-        let Some(directory) = scratch_directory("guard") else {
-            return;
-        };
-        let before = std::fs::metadata(hypr_theme_path()).ok().map(|m| m.len());
+        //
+        // It used to weigh the real `hypr/rhyven.lua` of whoever ran it. The compositor's theme
+        // here is a stand-in under this test's own config root, beside the preference directory,
+        // and a test build's publishing opens nothing at all — so what this sees is the store:
+        // its one file in the directory it is handed, and nothing changed beside it.
+        let (scratch, directory) = scratch_directory("guard");
+        let hypr = scratch.0.join("hypr");
+        std::fs::create_dir(&hypr).unwrap();
+        std::fs::write(hypr.join("rhyven.lua"), "-- the compositor's own\n").unwrap();
 
-        let catalogue = Catalogue::built_in();
-        set_theme_in(&directory, catalogue.first());
+        assert!(set_theme_in(&directory, Catalogue::built_in().first()).is_some());
 
-        let after = std::fs::metadata(hypr_theme_path()).ok().map(|m| m.len());
-        assert_eq!(before, after);
+        assert_eq!(
+            std::fs::read_to_string(hypr.join("rhyven.lua")).unwrap(),
+            "-- the compositor's own\n"
+        );
+        assert_eq!(names_in(&scratch.0), ["hypr", RHYVEN_DIRECTORY]);
+        assert_eq!(names_in(&hypr), ["rhyven.lua"]);
+        assert_eq!(names_in(&scratch.0.join(RHYVEN_DIRECTORY)), [THEME_FILE]);
     }
 
-    /// Where the compositor's managed theme file lives, for the guard above.
-    fn hypr_theme_path() -> std::path::PathBuf {
-        let home = env::var("XDG_CONFIG_HOME")
-            .ok()
-            .filter(|path| !path.is_empty())
-            .unwrap_or_else(|| format!("{}/.config", env::var("HOME").unwrap_or_default()));
-        std::path::PathBuf::from(home).join("hypr/rhyven.lua")
+    /// The names in `directory`, sorted.
+    fn names_in(directory: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
     }
 
     #[test]
@@ -516,9 +543,7 @@ mod tests {
     fn a_wallpaper_path_must_be_absolute_to_be_stored() {
         // Resolving a relative path later would depend on a working directory nothing here
         // controls, and the process that reads it is not the one that wrote it.
-        let Some(directory) = scratch_directory("relative-path") else {
-            return;
-        };
+        let (_scratch, directory) = scratch_directory("relative-path");
 
         assert!(set_wallpaper_in(&directory, Path::new("Wallpapers/one.png")).is_none());
         assert!(set_wallpaper_in(&directory, Path::new("")).is_none());
@@ -601,9 +626,7 @@ mod tests {
     /// restore and left the machine on a theme nobody chose.
     #[test]
     fn a_stored_choice_survives_being_read_back() {
-        let Some(directory) = scratch_directory("theme-round-trip") else {
-            return;
-        };
+        let (_scratch, directory) = scratch_directory("theme-round-trip");
 
         for candidate in Catalogue::built_in().themes() {
             assert!(set_theme_in(&directory, candidate).is_some());
@@ -614,9 +637,7 @@ mod tests {
     #[test]
     fn a_directory_with_no_stored_choice_reads_as_nothing() {
         // A fresh install, which must fall back to the default rather than fail.
-        let Some(directory) = scratch_directory("empty") else {
-            return;
-        };
+        let (_scratch, directory) = scratch_directory("empty");
 
         assert_eq!(theme_in(&directory), None);
         assert_eq!(wallpaper_in(&directory), None);
@@ -631,12 +652,10 @@ mod wallpaper_probe {
     /// Round-trips a real path through a real directory of this test's own.
     ///
     /// The absolute-path guard, the trim, and the existence check only meet each other on a real
-    /// filesystem. A machine with no writable temporary directory skips rather than fails.
+    /// filesystem.
     #[test]
     fn a_stored_wallpaper_survives_being_read_back() {
-        let Some(directory) = scratch_directory("wallpaper-round-trip") else {
-            return;
-        };
+        let (_scratch, directory) = scratch_directory("wallpaper-round-trip");
         // A file that certainly exists and is certainly absolute, without depending on this
         // user having any wallpapers at all.
         let existing = Path::new("/etc/hostname");

@@ -9,7 +9,7 @@
 //! stream that closes, the workspace module is empty and nothing else is affected.
 
 use std::env;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{OsString, c_char, c_int, c_void};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -102,27 +102,41 @@ pub(crate) enum HyprEvent {
 /// A test build resolves nothing. Its binary runs inside the developer's own session, where the
 /// search below finds — and connects to — the compositor they are working in; and the runtime
 /// directory and `/tmp` are not the test's to replace. Tests exercise resolution through
-/// [`resolve_paths`] and hand a runtime the paths they want.
+/// [`paths_from_environment`] and [`resolve_paths`] and hand a runtime the paths they want.
 pub(crate) fn socket_paths() -> Option<SocketPaths> {
     if cfg!(test) {
         return None;
     }
-    let signature =
-        env::var_os("HYPRLAND_INSTANCE_SIGNATURE").and_then(|raw| raw.into_string().ok());
-    let runtime = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let display = env::var_os("WAYLAND_DISPLAY").and_then(|raw| raw.into_string().ok());
-    resolve_paths(
-        signature.as_deref(),
-        runtime.as_deref(),
+    paths_from_environment(
+        env::var_os("HYPRLAND_INSTANCE_SIGNATURE"),
+        env::var_os("XDG_RUNTIME_DIR"),
+        env::var_os("WAYLAND_DISPLAY"),
         // A connection, not existence: a compositor killed outright leaves its socket file
         // behind, and a file nobody listens on would win over the instance actually running.
         |directory| UnixStream::connect(directory.join(".socket.sock")).is_ok(),
-        |base| {
-            prioritize_instances(
-                discover_instances(base),
-                display.as_deref().map(socket_name),
-            )
-        },
+        discover_instances,
+    )
+}
+
+/// The environment's three values, as [`socket_paths`] reads them, turned into a resolution: a
+/// signature or display that is not UTF-8 names nothing, and discovered instances are ordered
+/// against the display's bare socket name. The socket test and the instance listing are handed
+/// in, so this runs without touching a socket or a directory.
+fn paths_from_environment(
+    signature: Option<OsString>,
+    runtime_dir: Option<OsString>,
+    display: Option<OsString>,
+    has_socket: impl Fn(&std::path::Path) -> bool,
+    discover: impl Fn(&std::path::Path) -> Vec<InstanceCandidate>,
+) -> Option<SocketPaths> {
+    let signature = signature.and_then(|raw| raw.into_string().ok());
+    let runtime_dir = runtime_dir.map(PathBuf::from);
+    let display = display.and_then(|raw| raw.into_string().ok());
+    resolve_paths(
+        signature.as_deref(),
+        runtime_dir.as_deref(),
+        has_socket,
+        |base| prioritize_instances(discover(base), display.as_deref().map(socket_name)),
     )
 }
 
@@ -1020,5 +1034,121 @@ mod tests {
         .expect("the named instance resolves");
 
         assert_eq!(paths.request, named.join(".socket.sock"));
+    }
+
+    /// One discovered instance under `base`, as its directory listing would report it.
+    fn discovered(
+        base: &std::path::Path,
+        name: &str,
+        display: Option<&str>,
+        age_seconds: u64,
+    ) -> InstanceCandidate {
+        InstanceCandidate {
+            directory: base.join(name),
+            display: display.map(str::to_owned),
+            modified: std::time::UNIX_EPOCH + std::time::Duration::from_secs(age_seconds),
+        }
+    }
+
+    /// `a` and a byte no UTF-8 string holds, which an environment variable can.
+    fn not_utf8() -> OsString {
+        std::os::unix::ffi::OsStringExt::from_vec(vec![b'a', 0xff])
+    }
+
+    #[test]
+    fn the_environment_names_the_instance_it_resolves() {
+        let runtime = std::path::Path::new("/run/user/1000");
+        let named = runtime.join("hypr").join("abc");
+
+        let paths = paths_from_environment(
+            Some("abc".into()),
+            Some(runtime.into()),
+            Some("wayland-1".into()),
+            |path| path == named,
+            |_| panic!("a live named instance needs no search"),
+        )
+        .expect("the named instance resolves");
+
+        assert_eq!(paths.request, named.join(".socket.sock"));
+        assert_eq!(paths.event, named.join(".socket2.sock"));
+    }
+
+    #[test]
+    fn discovery_is_ordered_against_the_displays_bare_name() {
+        // No signature and two live instances: the one whose lock names this process's display
+        // wins over a newer one — and the display reaches that comparison as the bare name a
+        // lock file holds, though the environment gave it as a path.
+        let runtime = std::path::Path::new("/run/user/1000");
+
+        let paths = paths_from_environment(
+            None,
+            Some(runtime.into()),
+            Some("/run/user/1000/wayland-1".into()),
+            |_| true,
+            |base| {
+                vec![
+                    discovered(base, "nested", Some("wayland-2"), 100),
+                    discovered(base, "mine", Some("wayland-1"), 1),
+                ]
+            },
+        )
+        .expect("discovery resolves");
+
+        assert_eq!(paths.request, runtime.join("hypr/mine/.socket.sock"));
+    }
+
+    #[test]
+    fn a_signature_or_display_that_is_not_utf8_names_nothing() {
+        // Read lossily, the signature would name a directory every socket test here accepts,
+        // and the display would match the older instance's lock. Neither is a name, so
+        // discovery runs and recency decides.
+        let runtime = std::path::Path::new("/run/user/1000");
+        let lossy = not_utf8().to_string_lossy().into_owned();
+
+        let paths = paths_from_environment(
+            Some(not_utf8()),
+            Some(runtime.into()),
+            Some(not_utf8()),
+            |_| true,
+            |base| {
+                vec![
+                    discovered(base, "lossy", Some(&lossy), 1),
+                    discovered(base, "newest", None, 100),
+                ]
+            },
+        )
+        .expect("discovery resolves");
+
+        assert_eq!(paths.request, runtime.join("hypr/newest/.socket.sock"));
+    }
+
+    #[test]
+    fn the_runtime_directory_is_searched_before_the_legacy_location_and_only_when_set() {
+        let legacy = PathBuf::from("/tmp/hypr");
+        let live = legacy.join("live");
+        for (runtime, expected) in [
+            (
+                Some("/run/user/1000"),
+                vec![PathBuf::from("/run/user/1000/hypr"), legacy.clone()],
+            ),
+            (None, vec![legacy.clone()]),
+        ] {
+            let searched = std::cell::RefCell::new(Vec::new());
+
+            let paths = paths_from_environment(
+                None,
+                runtime.map(OsString::from),
+                None,
+                |path| path == live,
+                |base| {
+                    searched.borrow_mut().push(base.to_owned());
+                    vec![discovered(base, "live", None, 1)]
+                },
+            )
+            .expect("the legacy instance resolves");
+
+            assert_eq!(paths.request, live.join(".socket.sock"), "{runtime:?}");
+            assert_eq!(searched.into_inner(), expected, "{runtime:?}");
+        }
     }
 }
