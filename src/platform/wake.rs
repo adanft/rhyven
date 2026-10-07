@@ -15,6 +15,7 @@
 //! signals went in are facts that stop at this module.
 
 use super::descriptor::{CLOEXEC, NONBLOCK};
+use std::ffi::c_void;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 /// The width of an eventfd counter. Not a choice: the kernel refuses a read or write of any other
@@ -23,8 +24,8 @@ const COUNTER_BYTES: usize = 8;
 
 unsafe extern "C" {
     fn eventfd(initval: u32, flags: i32) -> i32;
-    fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
-    fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
+    fn read(fd: i32, buffer: *mut c_void, count: usize) -> isize;
+    fn write(fd: i32, buffer: *const c_void, count: usize) -> isize;
 }
 
 /// A counter a worker raises and the loop polling it clears.

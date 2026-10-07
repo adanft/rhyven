@@ -149,8 +149,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn pipe2(descriptors: *mut c_int, flags: c_int) -> c_int;
     fn fork() -> c_int;
-    fn read(fd: c_int, buffer: *mut u8, count: usize) -> isize;
-    fn write(fd: c_int, buffer: *const u8, count: usize) -> isize;
+    fn read(fd: c_int, buffer: *mut c_void, count: usize) -> isize;
+    fn write(fd: c_int, buffer: *const c_void, count: usize) -> isize;
     fn waitpid(process: c_int, status: *mut c_int, options: c_int) -> c_int;
     fn kill(process: c_int, signal: c_int) -> c_int;
     fn _exit(status: c_int) -> !;
@@ -478,7 +478,13 @@ impl Authenticator {
             let mut chunk = [0_u8; REPLY_LIMIT];
             // SAFETY: `chunk` is writable for its whole length and the descriptor is this
             // value's own non-blocking pipe end.
-            let received = unsafe { read(self.reply.as_raw_fd(), chunk.as_mut_ptr(), chunk.len()) };
+            let received = unsafe {
+                read(
+                    self.reply.as_raw_fd(),
+                    chunk.as_mut_ptr().cast(),
+                    chunk.len(),
+                )
+            };
             match received {
                 0 => self.exited = true,
                 received if received > 0 => {
@@ -600,7 +606,7 @@ fn current_user() -> Option<CString> {
 fn write_all(fd: RawFd, mut bytes: &[u8]) -> Option<()> {
     while !bytes.is_empty() {
         // SAFETY: `bytes` is readable for its length and `fd` is an open descriptor of the caller.
-        let written = unsafe { write(fd, bytes.as_ptr(), bytes.len()) };
+        let written = unsafe { write(fd, bytes.as_ptr().cast(), bytes.len()) };
         if written < 0 {
             if errno() == EINTR {
                 continue;
@@ -618,7 +624,13 @@ fn read_exact(fd: RawFd, buffer: &mut [u8]) -> Option<()> {
     let mut filled = 0;
     while filled < buffer.len() {
         // SAFETY: the slice past `filled` is writable for the remaining length.
-        let received = unsafe { read(fd, buffer.as_mut_ptr().add(filled), buffer.len() - filled) };
+        let received = unsafe {
+            read(
+                fd,
+                buffer.as_mut_ptr().add(filled).cast(),
+                buffer.len() - filled,
+            )
+        };
         if received < 0 {
             if errno() == EINTR {
                 continue;
@@ -1345,7 +1357,7 @@ mod tests {
         loop {
             let mut probe = [0_u8; 1];
             // SAFETY: `probe` is writable for one byte and `fd` is this test's pipe end.
-            let received = unsafe { read(fd, probe.as_mut_ptr(), probe.len()) };
+            let received = unsafe { read(fd, probe.as_mut_ptr().cast(), probe.len()) };
             if received == 0 {
                 return true;
             }
@@ -1400,7 +1412,9 @@ mod tests {
             }
             let pid = (grandchild as u32).to_ne_bytes();
             // SAFETY: `pid` is a four-byte stack buffer and the pipe write is async-signal-safe.
-            if unsafe { write(grandchild_write.as_raw_fd(), pid.as_ptr(), pid.len()) } != 4_isize {
+            if unsafe { write(grandchild_write.as_raw_fd(), pid.as_ptr().cast(), pid.len()) }
+                != 4_isize
+            {
                 // SAFETY: a failed fixture setup must not leave a process behind.
                 unsafe { _exit(1) }
             }
@@ -1451,7 +1465,7 @@ mod tests {
             }
             let pid = (descendant as u32).to_ne_bytes();
             // SAFETY: `pid` is a four-byte stack buffer and this write is async-signal-safe.
-            if unsafe { write(pid_write.as_raw_fd(), pid.as_ptr(), pid.len()) } != 4_isize {
+            if unsafe { write(pid_write.as_raw_fd(), pid.as_ptr().cast(), pid.len()) } != 4_isize {
                 // SAFETY: the fixture cannot report its descendant.
                 unsafe { _exit(1) }
             }

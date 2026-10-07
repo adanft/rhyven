@@ -1,5 +1,6 @@
 //! Linux timerfd and poll adapters for the single-threaded application loop.
 
+use std::ffi::c_void;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
@@ -53,7 +54,7 @@ unsafe extern "C" {
         new_value: *const Itimerspec,
         old_value: *mut Itimerspec,
     ) -> i32;
-    fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
+    fn read(fd: i32, buffer: *mut c_void, count: usize) -> isize;
     pub fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
 }
 

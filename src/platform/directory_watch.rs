@@ -4,7 +4,7 @@
 //! and the caller re-reads whatever it actually cares about. That is what lets one watcher serve
 //! a wallpaper gallery and a preference file without knowing anything about either.
 
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -36,7 +36,7 @@ unsafe extern "C" {
     fn inotify_init1(flags: i32) -> i32;
     fn inotify_add_watch(fd: i32, pathname: *const i8, mask: u32) -> i32;
     fn inotify_rm_watch(fd: i32, wd: i32) -> i32;
-    fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
+    fn read(fd: i32, buffer: *mut c_void, count: usize) -> isize;
 }
 
 #[repr(C)]
@@ -142,7 +142,7 @@ impl DirectoryWatcher {
         let mut buffer = [0_u8; EVENT_BUFFER_BYTES];
         for _ in 0..MAX_READS_PER_TURN {
             // SAFETY: `buffer` is writable for its full length and the descriptor is nonblocking.
-            let count = unsafe { read(self.fd(), buffer.as_mut_ptr(), buffer.len()) };
+            let count = unsafe { read(self.fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
             if count <= 0 {
                 break;
             }
@@ -280,7 +280,7 @@ mod tests {
         loop {
             // SAFETY: `buffer` is writable for its full length and `fd` is a live nonblocking
             // duplicate owned by the test.
-            let count = unsafe { read(fd, buffer.as_mut_ptr(), buffer.len()) };
+            let count = unsafe { read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
             if count > 0 {
                 total += usize::try_from(count).unwrap_or_default();
                 continue;

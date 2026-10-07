@@ -2,7 +2,7 @@
 
 use super::descriptor::{self, CLOEXEC, CREAT, DIRECTORY, EXCL, NOFOLLOW, WRONLY};
 use std::env;
-use std::ffi::{CString, OsStr, c_char, c_int, c_long};
+use std::ffi::{CString, OsStr, c_char, c_int, c_long, c_void};
 use std::fs::{self, File};
 use std::io::Read;
 use std::mem::MaybeUninit;
@@ -101,7 +101,7 @@ unsafe extern "C" {
     fn open(path: *const i8, flags: i32, ...) -> i32;
     fn openat(directory_fd: i32, path: *const i8, flags: i32, ...) -> i32;
     fn poll(fds: *mut PollFd, count: usize, timeout: i32) -> i32;
-    fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
+    fn write(fd: i32, buffer: *const c_void, count: usize) -> isize;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,7 +419,7 @@ fn write_png_to_child(
     while offset < bytes.len() {
         check_copy_deadline(cancelled, deadline)?;
         // SAFETY: `stdin` owns `fd`; `bytes[offset..]` remains valid for this synchronous call.
-        let written = unsafe { write(fd, bytes[offset..].as_ptr(), bytes.len() - offset) };
+        let written = unsafe { write(fd, bytes[offset..].as_ptr().cast(), bytes.len() - offset) };
         if written > 0 {
             let written = usize::try_from(written).map_err(|_| {
                 HelperError::Failed("wl-copy reported an invalid write size".into())

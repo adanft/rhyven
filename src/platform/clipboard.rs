@@ -1,13 +1,14 @@
 //! Bounded nonblocking pipe reads for Wayland clipboard transfers.
 
+use std::ffi::c_void;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use super::descriptor::{self, CLOEXEC};
 
 unsafe extern "C" {
     fn pipe2(pipefd: *mut i32, flags: i32) -> i32;
-    fn read(fd: i32, buffer: *mut u8, count: usize) -> isize;
-    fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
+    fn read(fd: i32, buffer: *mut c_void, count: usize) -> isize;
+    fn write(fd: i32, buffer: *const c_void, count: usize) -> isize;
 }
 
 /// A bounded clipboard source transfer advanced from the Wayland poll loop.
@@ -40,7 +41,7 @@ impl ClipboardWrite {
         let written = unsafe {
             write(
                 self.write.as_raw_fd(),
-                self.bytes[self.offset..].as_ptr(),
+                self.bytes[self.offset..].as_ptr().cast(),
                 self.bytes.len() - self.offset,
             )
         };
@@ -107,7 +108,13 @@ impl ClipboardRead {
         let mut buffer = [0_u8; 8192];
         loop {
             // SAFETY: `buffer` is writable and `read` stays open for this call.
-            let count = unsafe { read(self.read.as_raw_fd(), buffer.as_mut_ptr(), buffer.len()) };
+            let count = unsafe {
+                read(
+                    self.read.as_raw_fd(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                )
+            };
             if count == 0 {
                 return ReadProgress::Complete(std::mem::take(&mut self.bytes));
             }
