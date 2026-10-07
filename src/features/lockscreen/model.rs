@@ -396,6 +396,33 @@ mod tests {
         assert_eq!(model.avatar(), Some(face.as_path()));
     }
 
+    /// The session hands the name and the portrait over separately — the name when the account
+    /// is read, the portrait only once its decode has arrived — so each half of a reading is
+    /// answered on its own, and the half it does not know is left as it was.
+    #[test]
+    fn a_reading_that_knows_only_one_half_never_takes_the_other_away() {
+        let mut model = locked();
+        let face = std::path::PathBuf::from("/home/cachy/.face");
+        assert!(model.decorate(Some("Cachy Dev".into()), Some(face.clone())));
+
+        // Nothing at all, and the same portrait again with no name, keep both.
+        assert!(!model.decorate(None, None));
+        assert!(!model.decorate(None, Some(face.clone())));
+        assert_eq!(model.user(), "Cachy Dev");
+        assert_eq!(model.avatar(), Some(face.as_path()));
+
+        // A new portrait alone keeps the name.
+        let icon = std::path::PathBuf::from("/var/lib/AccountsService/icons/cachy");
+        assert!(model.decorate(None, Some(icon.clone())));
+        assert_eq!(model.user(), "Cachy Dev");
+        assert_eq!(model.avatar(), Some(icon.as_path()));
+
+        // A new name alone keeps the portrait.
+        assert!(model.decorate(Some("Cachy".into()), None));
+        assert_eq!(model.user(), "Cachy");
+        assert_eq!(model.avatar(), Some(icon.as_path()));
+    }
+
     #[test]
     fn nothing_typed_before_the_compositor_says_locked_is_kept() {
         let mut model = Lockscreen::new("cachy", None, None).expect("a page for the password");

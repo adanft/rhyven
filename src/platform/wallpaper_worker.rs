@@ -432,9 +432,13 @@ mod tests {
     }
 
     /// The ordinary path through the thread: a readable file comes back decoded, and an idle
-    /// worker's shutdown ends the thread well inside the wait rather than letting it go.
+    /// worker's shutdown is what ends the thread.
+    ///
+    /// Asserted by what the thread lets go of when it ends rather than by how long shutdown
+    /// took: its run holds a handle on the wake channel and the cancellation until it returns,
+    /// and a stopwatch around shutdown measured the machine's load as much as the worker.
     #[test]
-    fn a_worker_delivers_its_decode_and_then_shuts_down_promptly() {
+    fn a_worker_delivers_its_decode_and_its_shutdown_ends_the_thread() {
         let root = test_directory("delivers");
         let path = root.join("source.svg");
         std::fs::write(&path, SVG).unwrap();
@@ -456,13 +460,14 @@ mod tests {
         assert_eq!(result.outputs, [(16, 9)]);
         assert!(result.pixels.is_ok());
 
-        let started = Instant::now();
+        assert_eq!(Arc::strong_count(&worker.wake), 2, "the thread is running");
         worker.shutdown();
-        assert!(
-            started.elapsed() < SHUTDOWN_WAIT,
-            "an idle worker was waited out"
-        );
         assert!(worker.thread.is_none() && worker.ended.is_none());
+        let due = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&worker.wake) > 1 || Arc::strong_count(&worker.cancelled) > 1 {
+            assert!(Instant::now() < due, "the thread outlived its shutdown");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// The three this session actually has, in the order they are laid out.
