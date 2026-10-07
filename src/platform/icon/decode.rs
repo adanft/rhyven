@@ -2212,7 +2212,15 @@ mod tests {
         for limit in [InputLimit::Icon, InputLimit::Wallpaper] {
             let bytes = read_bounded(&path, limit).unwrap();
             assert_eq!(bytes, b"image bytes", "{limit:?}");
-            assert_eq!(bytes.capacity(), bytes.len(), "{limit:?}");
+            // The property, not the allocator's arithmetic: how `read_to_end` grows a buffer is
+            // std's to change, so this allows it slack over the file and none toward the limit.
+            let capacity = bytes.capacity() as u64;
+            assert!(
+                capacity <= bytes.len().max(64) as u64 * 2,
+                "{limit:?} reserved {capacity} bytes for an {}-byte file",
+                bytes.len()
+            );
+            assert!(capacity < limit.bytes(), "{limit:?}");
         }
     }
 
@@ -2357,14 +2365,13 @@ mod tests {
         // A vector has no size of its own, so unlike every other format there is no natural one
         // to fall back to — it draws at whichever it is given.
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 9"><rect width="16" height="9" fill="navy"/></svg>"#;
-        let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        path.push("target/wallpaper-vector.svg");
-        std::fs::write(&path, svg).expect("writable");
+        let root = InputDirectory::new("vector-background");
+        let path = root.0.join("wallpaper.svg");
+        fs::write(&path, svg).expect("writable");
 
         let pixels = decode_wallpaper(&path, 2560, 1440).expect("a vector background decodes");
 
         assert_eq!((pixels.width, pixels.height), (2560, 1440));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -2373,12 +2380,11 @@ mod tests {
         // anything smaller ran a gamma-correct box filter over every pixel it produced, which is
         // the 2700ms this test exists to keep out. The JPEG rule above missed this because JPEG
         // can scale and PNG cannot, and the two were fixed as one thing.
-        let mut source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        source.push("target/wallpaper-probe.png");
-        let Ok(bytes) = std::fs::read(&source) else {
-            return;
-        };
-        let (width, height) = probe_dimensions(&bytes).expect("a size");
+        let root = InputDirectory::new("unscaled-png");
+        let source = root.0.join("wallpaper.png");
+        let (png, expected) = varied_png(96, 54, false, 4);
+        fs::write(&source, png).expect("writable");
+        let (width, height) = (96, 54);
 
         let pixels = decode_wallpaper(&source, width / 2, height / 2).expect("decodes");
 
@@ -2386,6 +2392,10 @@ mod tests {
             (pixels.width as u32, pixels.height as u32),
             (width, height),
             "a half-size request came back resampled rather than at the file's own size"
+        );
+        assert_eq!(
+            pixels.pixels, expected,
+            "the file's own pixels, copied through"
         );
     }
 
@@ -2603,6 +2613,80 @@ mod tests {
         webp
     }
 
+    // libjpeg-turbo's compressor, which only these tests use: the shell reads JPEGs and never
+    // writes one. The same library the decoder links, so no other dependency comes with it.
+    #[link(name = "turbojpeg")]
+    unsafe extern "C" {
+        #[link_name = "tjInitCompress"]
+        fn tj_init_compress() -> *mut c_void;
+        #[link_name = "tjCompress2"]
+        fn tj_compress2(
+            handle: *mut c_void,
+            source: *const c_uchar,
+            width: c_int,
+            pitch: c_int,
+            height: c_int,
+            pixel_format: c_int,
+            jpeg: *mut *mut c_uchar,
+            jpeg_size: *mut std::ffi::c_ulong,
+            subsampling: c_int,
+            quality: c_int,
+            flags: c_int,
+        ) -> c_int;
+        #[link_name = "tjFree"]
+        fn tj_free(buffer: *mut c_uchar);
+    }
+
+    /// `TJPF_GRAY` and `TJSAMP_GRAY` in `turbojpeg.h`'s enums.
+    const TJPF_GRAY: c_int = 6;
+    const TJSAMP_GRAY: c_int = 3;
+
+    /// A grayscale JPEG of any size, compressed by libjpeg-turbo: real encoder output, and a few
+    /// kilobytes even past the wallpaper cap, where a stored fixture would be a file in the tree.
+    fn grayscale_jpeg(width: u32, height: u32) -> Vec<u8> {
+        let pixels: Vec<u8> = (0..width * height)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let (width, height) = (
+            c_int::try_from(width).unwrap(),
+            c_int::try_from(height).unwrap(),
+        );
+        // SAFETY: TurboJPEG creates an opaque compressor handle; `TurboJpeg` destroys it.
+        let compressor = TurboJpeg(unsafe { tj_init_compress() });
+        assert!(
+            !compressor.0.is_null(),
+            "libjpeg could not create a compressor"
+        );
+        let mut jpeg = std::ptr::null_mut();
+        let mut size: std::ffi::c_ulong = 0;
+        // SAFETY: `pixels` holds `height` rows of `width` one-byte gray samples, the handle is
+        // live, and a null `jpeg` asks TurboJPEG to allocate the output it reports in `size`.
+        let status = unsafe {
+            tj_compress2(
+                compressor.0,
+                pixels.as_ptr(),
+                width,
+                width,
+                height,
+                TJPF_GRAY,
+                &raw mut jpeg,
+                &raw mut size,
+                TJSAMP_GRAY,
+                90,
+                0,
+            )
+        };
+        let bytes = (status == 0 && !jpeg.is_null()).then(|| {
+            // SAFETY: on success TurboJPEG wrote `size` bytes to the buffer it allocated.
+            unsafe { std::slice::from_raw_parts(jpeg, usize::try_from(size).unwrap()) }.to_vec()
+        });
+        if !jpeg.is_null() {
+            // SAFETY: `jpeg` was allocated by TurboJPEG and is freed once, by TurboJPEG.
+            unsafe { tj_free(jpeg) };
+        }
+        bytes.expect("libjpeg compresses the fixture")
+    }
+
     fn bilevel_gif(width: u16, height: u16) -> Vec<u8> {
         let indices: Vec<u8> = (0..usize::from(width) * usize::from(height))
             .map(|index| (index % 2) as u8)
@@ -2705,6 +2789,34 @@ mod tests {
         let size = jpeg_decode_size(9000, 4800, 8100, 4320).expect("a scale libjpeg reaches");
 
         assert_within_wallpaper_cap(size, "a 9000x4800 JPEG asked for 8100x4320");
+    }
+
+    #[test]
+    fn a_jpeg_past_the_wallpaper_cap_is_decoded_at_the_largest_scale_the_cap_holds() {
+        // One column past the cap's edge, through the whole wallpaper path rather than the scale
+        // choice alone. The one scale covering the request is the file's own size, which is past
+        // the cap, so the reader takes the largest the cap holds — seven eighths — a step short
+        // of the request, which `cover` scales up the rest of the way.
+        let jpeg = grayscale_jpeg(8193, 10);
+        assert_eq!(probe_dimensions(&jpeg), Some((8193, 10)));
+        let request = wallpaper_request(&jpeg, (16, 9));
+
+        let pixels = decode_wallpaper_bytes(&jpeg, request.0, request.1)
+            .expect("a source past the cap is scaled, not refused");
+
+        let (width, height) = dimensions(&pixels);
+        assert_within_wallpaper_cap((width, height), "an 8193x10 JPEG");
+        assert!(
+            u64::from(width) * 8 >= u64::from(request.0) * 7
+                && u64::from(height) * 8 >= u64::from(request.1) * 7,
+            "{width}x{height} is more than one eighth short of {request:?}"
+        );
+        assert_eq!(
+            (width, height),
+            ((8193_u32 * 7).div_ceil(8), (10_u32 * 7).div_ceil(8)),
+            "not seven eighths, the largest of libjpeg's scales inside the cap"
+        );
+        assert_eq!(pixels.pixels.len(), width as usize * height as usize * 4);
     }
 
     #[test]

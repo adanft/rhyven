@@ -804,12 +804,14 @@ mod tests {
              key <AB03> {{ [ c ] }}; key <LEFT> {{ [ Left ] }}; }};\n\
              }};\n"
         );
-        let path = std::env::temp_dir().join(format!(
-            "rhyven-keymap-{}-{}",
-            std::process::id(),
-            name.len()
-        ));
-        let mut file = std::fs::File::create(&path).expect("a keymap fixture is written");
+        let path = keymap_fixture_path();
+        // `create_new`: a name already taken — a planted symlink included — is refused rather
+        // than truncated or followed.
+        let mut file = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("a keymap fixture is written");
         file.write_all(text.as_bytes())
             .expect("the fixture is written");
         file.flush().expect("the fixture is flushed");
@@ -821,6 +823,27 @@ mod tests {
             .install_keymap(WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, file.into_raw_fd(), size)
             .expect("the fixture keymap compiles");
         keyboard
+    }
+
+    /// A temporary path no other fixture in this process has asked for.
+    ///
+    /// Tests run in parallel threads of one process, so the process id alone names one file for
+    /// all of them; a count taken per call keeps two fixtures from writing, reopening and
+    /// unlinking the same path at once.
+    fn keymap_fixture_path() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FIXTURES: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "rhyven-keymap-{}-{}",
+            std::process::id(),
+            FIXTURES.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn two_keymap_fixtures_never_share_a_path() {
+        // "English (US)" is the layout two tests here name, and each runs on its own thread.
+        assert_ne!(keymap_fixture_path(), keymap_fixture_path());
     }
 
     #[test]

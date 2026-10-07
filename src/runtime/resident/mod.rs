@@ -8273,12 +8273,28 @@ unsafe extern "C" fn frame_done(data: *mut c_void, callback: *mut wl_callback, _
 mod tests {
     /// Every native/reducer recovery scenario runs in a spawned test process with private
     /// HOME/XDG and bus addresses. The parent never constructs a resident or bus owner.
+    ///
+    /// Its files live in a private directory of its own under the temporary directory, never in
+    /// the build tree, which a checkout need not have. Without a bus daemon and a bus client
+    /// installed there is nothing to recover against: it says so on standard error, where the
+    /// summary shows it, and stops.
     #[test]
     fn notification_recovery_isolated() {
         use std::fs;
-        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         use std::process::{Command, Stdio};
         const TEST: &str = "runtime::resident::tests::notification_recovery_isolated";
+        const DBUS_DAEMON: &str = "/usr/bin/dbus-daemon";
+        const GDBUS: &str = "/usr/bin/gdbus";
+        /// What every run directory is named for, so a child refuses one the parent did not make.
+        const RUN_PREFIX: &str = "rhyven-recovery-";
+        /// The whole scenario, in the child, from its first step to its last. Generous because
+        /// it starts a bus daemon three times and a client and a contender besides, and the suite
+        /// may be running at the lowest priority with every other test beside it.
+        const SCENARIO_DEADLINE: Duration = Duration::from_secs(60);
+        /// The parent's, well past the child's: the child's own deadline fails it first, and its
+        /// unwinding stops the daemons and clients it started, which a kill from here would orphan.
+        const CHILD_DEADLINE: Duration = Duration::from_secs(120);
         struct OwnedChild(std::process::Child);
         impl Drop for OwnedChild {
             fn drop(&mut self) {
@@ -8288,9 +8304,7 @@ mod tests {
         }
         fn until(context: Option<&GlibContext>, deadline: Instant, mut done: impl FnMut() -> bool) {
             loop {
-                if let Some(context) = context {
-                    context.iterate();
-                }
+                let dispatched = context.is_some_and(GlibContext::iterate);
                 if done() {
                     break;
                 }
@@ -8298,7 +8312,11 @@ mod tests {
                     Instant::now() < deadline,
                     "isolated recovery deadline expired"
                 );
-                std::thread::yield_now();
+                // Asleep rather than spinning while nothing is due: the daemon, the client and
+                // the contender this waits on share the machine with the rest of the suite.
+                if !dispatched {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
         }
         fn dispose(owner: NotificationDbus, context: &GlibContext, deadline: Instant) {
@@ -8327,8 +8345,13 @@ mod tests {
                     break;
                 }
                 assert!(Instant::now() < deadline, "isolated child deadline expired");
-                std::thread::yield_now();
+                std::thread::sleep(Duration::from_millis(5));
             }
+        }
+        fn executable(path: &str) -> bool {
+            fs::metadata(path).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
         }
         fn test_command() -> Command {
             let mut command = Command::new(std::env::current_exe().unwrap());
@@ -8337,28 +8360,39 @@ mod tests {
         }
         let role = std::env::var("RHYVEN_RECOVERY_ROLE").unwrap_or_default();
         if role.is_empty() {
-            let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
-            let metadata = fs::symlink_metadata(&target).unwrap();
-            assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
-            let root = target.join("notification-dbus-recovery-fixture");
-            match fs::symlink_metadata(&root) {
-                Ok(metadata) => assert!(metadata.is_dir() && !metadata.file_type().is_symlink()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
-                }
-                Err(error) => panic!("fixture root: {error}"),
+            if let Some(missing) = [DBUS_DAEMON, GDBUS]
+                .into_iter()
+                .find(|program| !executable(program))
+            {
+                // Straight to the descriptor: libtest keeps what the print macros write for a
+                // test that passes, and a skip nobody sees reads as a pass.
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "{TEST}: skipped, {missing} is not installed"
+                );
+                return;
             }
             let nonce = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let run = root.join(format!("{}-{nonce}", std::process::id()));
-            // create, never create_all: a collision (including a symlink) is refused.
-            fs::DirBuilder::new().mode(0o700).create(&run).unwrap();
+            let run =
+                std::env::temp_dir().join(format!("{RUN_PREFIX}{}-{nonce}", std::process::id()));
+            // `create`, never `create_all`: a collision, a planted symlink included, is refused
+            // rather than followed — and only a directory this test created is one it removes.
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&run)
+                .expect("a private fixture directory");
             struct OwnedRun(std::path::PathBuf);
             impl Drop for OwnedRun {
                 fn drop(&mut self) {
-                    fs::remove_dir_all(&self.0).expect("owned fixture cleanup");
+                    // `remove_dir_all` unlinks a symlink inside the tree rather than following it.
+                    let removed = fs::remove_dir_all(&self.0);
+                    if !std::thread::panicking() {
+                        removed.expect("owned fixture cleanup");
+                    }
                 }
             }
             let run = OwnedRun(run);
@@ -8366,6 +8400,8 @@ mod tests {
             command
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
+                // The child's temporary directory is the one its run directory was made in.
+                .env("TMPDIR", std::env::temp_dir())
                 .env("RHYVEN_RECOVERY_ROLE", "scenario")
                 .env("RHYVEN_RECOVERY_RUN", &run.0);
             private_home(&mut command, &run.0);
@@ -8378,17 +8414,30 @@ mod tests {
                 .env("DBUS_SESSION_BUS_ADDRESS", &address)
                 .env("DBUS_SYSTEM_BUS_ADDRESS", &address);
             let mut child = OwnedChild(command.spawn().unwrap());
-            // The child has one ten-second deadline for its entire scenario, leaving time
-            // for descendant cleanup before the parent resorts to killing it.
-            wait(&mut child, Instant::now() + Duration::from_secs(30));
+            wait(&mut child, Instant::now() + CHILD_DEADLINE);
             return;
         }
         let run = std::path::PathBuf::from(std::env::var_os("RHYVEN_RECOVERY_RUN").unwrap());
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/notification-dbus-recovery-fixture");
-        assert!(run.starts_with(fixture));
+        // Only a directory the parent made for this run: private, directly in the temporary
+        // directory, under this fixture's prefix, and no symlink to somewhere else.
+        let metadata = fs::symlink_metadata(&run).unwrap();
+        assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+        assert_eq!(
+            metadata.permissions().mode() & 0o077,
+            0,
+            "{}",
+            run.display()
+        );
+        assert_eq!(run.parent(), Some(std::env::temp_dir().as_path()));
+        assert!(
+            run.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(RUN_PREFIX)),
+            "{}",
+            run.display()
+        );
         let context = GlibContext::new().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + SCENARIO_DEADLINE;
         if role == "contender" {
             let owner = NotificationDbus::new(&context).unwrap();
             until(Some(&context), deadline, || owner.owns_name());
@@ -8513,7 +8562,7 @@ mod tests {
         for cycle in 0..3 {
             let ready = run.join("bus-ready");
             let mut daemon = OwnedChild(
-                Command::new("/usr/bin/dbus-daemon")
+                Command::new(DBUS_DAEMON)
                     .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
                     .arg(format!("--address={address}"))
                     .stdout(fs::File::create(&ready).unwrap())
@@ -8550,7 +8599,7 @@ mod tests {
             until(Some(&context), deadline, || owner.owns_name());
             assert!(owner.test_registered());
             let mut call = OwnedChild(
-                Command::new("/usr/bin/gdbus")
+                Command::new(GDBUS)
                     .args([
                         "call",
                         "--session",

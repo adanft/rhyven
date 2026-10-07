@@ -2,7 +2,7 @@
 
 use super::descriptor::{self, CLOEXEC, CREAT, DIRECTORY, EXCL, NOFOLLOW, WRONLY};
 use std::env;
-use std::ffi::{CString, OsStr, c_char, c_int, c_long, c_void};
+use std::ffi::{CString, OsStr, OsString, c_char, c_int, c_long, c_void};
 use std::fs::{self, File};
 use std::io::Read;
 use std::mem::MaybeUninit;
@@ -10,7 +10,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -536,12 +536,50 @@ fn helper(
 }
 
 fn helper_with(
+    command: Command,
+    program: &str,
+    arguments: &[String],
+    stdin: Stdio,
+    cancelled: &AtomicBool,
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>, HelperError> {
+    helper_with_reader(
+        command,
+        program,
+        arguments,
+        stdin,
+        cancelled,
+        deadline,
+        spawn_output_reader,
+    )
+}
+
+/// The thread draining a helper's standard output while the helper runs, so a full pipe never
+/// stalls it; joined for what it read.
+type OutputReader = thread::JoinHandle<std::io::Result<Vec<u8>>>;
+
+fn spawn_output_reader(output: ChildStdout) -> std::io::Result<OutputReader> {
+    thread::Builder::new()
+        .name("rhyven-screenshot-reader".into())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            output
+                .take((MAX_HELPER_OUTPUT + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map(|_| bytes)
+        })
+}
+
+/// [`helper_with`] with the reader's thread started by `spawn_reader`, which is
+/// [`spawn_output_reader`] everywhere but the test that has it refused.
+fn helper_with_reader(
     mut command: Command,
     program: &str,
     arguments: &[String],
     stdin: Stdio,
     cancelled: &AtomicBool,
     deadline: Option<Instant>,
+    spawn_reader: impl FnOnce(ChildStdout) -> std::io::Result<OutputReader>,
 ) -> Result<Vec<u8>, HelperError> {
     let mut child = command
         .args(arguments)
@@ -556,16 +594,7 @@ fn helper_with(
         .stdout
         .take()
         .ok_or_else(|| HelperError::Failed(format!("unable to capture {program} output")))?;
-    let started = thread::Builder::new()
-        .name("rhyven-screenshot-reader".into())
-        .spawn(move || {
-            let mut bytes = Vec::new();
-            output
-                .take((MAX_HELPER_OUTPUT + 1) as u64)
-                .read_to_end(&mut bytes)
-                .map(|_| bytes)
-        });
-    let reader = match started {
+    let reader = match spawn_reader(output) {
         Ok(reader) => reader,
         Err(error) => {
             // The refused reader took the pipe's read end with it, but the helper is already
@@ -712,7 +741,12 @@ fn wait(duration: Duration, cancelled: &AtomicBool) -> bool {
 }
 
 fn output_path(target: Target) -> Result<PathBuf, String> {
-    let home = env::var_os("HOME")
+    output_path_under(env::var_os("HOME"), target)
+}
+
+/// [`output_path`] beneath `home`, which is `$HOME` everywhere but the tests.
+fn output_path_under(home: Option<OsString>, target: Target) -> Result<PathBuf, String> {
+    let home = home
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .ok_or("HOME is not an absolute path")?;
@@ -933,12 +967,13 @@ mod tests {
     use super::{
         CaptureStep, Completion, GrimScope, HelperError, LocalTimestamp, absolute_path_components,
         area_geometry, capture_plan, check_copy_deadline, copy_completion, finish_capture,
-        grim_arguments, helper_process_group, hyprland_toplevel, instance_with_live_socket,
-        output_file_name, output_path, poll_timeout_millis, reserve_output_path,
-        slurp_error_is_cancellation,
+        grim_arguments, helper_command, helper_process_group, helper_with_reader,
+        hyprland_toplevel, instance_with_live_socket, output_file_name, output_path_under,
+        poll_timeout_millis, reserve_output_path, slurp_error_is_cancellation,
     };
     use std::fs;
     use std::path::Path;
+    use std::process::Stdio;
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1057,12 +1092,87 @@ mod tests {
     }
     #[test]
     fn output_path_has_png_file_name() {
-        let path = output_path(Target::All).unwrap();
+        // A private home: the real one would gain a `Pictures/Screenshots` every test run.
+        let home = temporary_directory("home");
+        let path = output_path_under(Some(home.clone().into_os_string()), Target::All).unwrap();
         assert_eq!(
             path.extension().and_then(|value| value.to_str()),
             Some("png")
         );
-        let _ = std::fs::remove_file(path);
+        assert_eq!(
+            path.parent(),
+            Some(home.join("Pictures").join("Screenshots").as_path())
+        );
+        assert!(
+            path.is_file(),
+            "the output path is reserved, not merely named"
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn output_path_needs_an_absolute_home() {
+        assert!(output_path_under(None, Target::All).is_err());
+        assert!(output_path_under(Some("Pictures".into()), Target::All).is_err());
+    }
+
+    /// A reader thread the kernel refuses leaves the helper already running and nothing else that
+    /// would ever wait for it: it is killed and reaped before the error, which names it, returns.
+    #[test]
+    fn a_refused_output_reader_kills_and_reaps_its_helper() {
+        const SLEEP: &str = "/usr/bin/sleep";
+        // A duration nothing else on the machine is sleeping for, so the helper is found by its
+        // command line and no other process is mistaken for it.
+        let duration = format!(
+            "30.{:09}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        );
+        let mut helper = None;
+
+        let result = helper_with_reader(
+            helper_command(SLEEP),
+            SLEEP,
+            std::slice::from_ref(&duration),
+            Stdio::null(),
+            &AtomicBool::new(false),
+            Some(Instant::now() + Duration::from_secs(10)),
+            |output| {
+                // `spawn` has returned, so the helper has already been executed.
+                helper = process_running(&[SLEEP, &duration]);
+                drop(output);
+                Err(std::io::Error::other("reader refused"))
+            },
+        );
+
+        let helper = helper.expect("the helper was running when its reader was refused");
+        match result {
+            Err(HelperError::Failed(error)) => assert!(
+                error.contains(SLEEP) && error.contains("reader refused"),
+                "{error}"
+            ),
+            other => panic!("expected the refusal to be reported, got {other:?}"),
+        }
+        // Reaped and not merely killed: an exited child keeps its entry until its parent waits.
+        assert!(
+            !Path::new(&format!("/proc/{helper}")).exists(),
+            "helper {helper} is still running or was never waited for"
+        );
+    }
+
+    /// The process whose command line is exactly `arguments`, by its id.
+    fn process_running(arguments: &[&str]) -> Option<u32> {
+        fs::read_dir("/proc").ok()?.flatten().find_map(|entry| {
+            let id = entry.file_name().to_str()?.parse().ok()?;
+            let command_line = fs::read(entry.path().join("cmdline")).ok()?;
+            command_line
+                .strip_suffix(b"\0")?
+                .split(|byte| *byte == 0)
+                .eq(arguments.iter().map(|argument| argument.as_bytes()))
+                .then_some(id)
+        })
     }
 
     #[test]

@@ -1368,7 +1368,17 @@ mod tests {
     /// resident exited 101 and the bar, the tray and the lock supervisor went with it. The refusal
     /// is staged in a re-executed copy of this binary, so no limit is ever lowered on the process
     /// running the rest of the suite.
+    ///
+    /// A host that exempts the suite from the limit — root, or a process holding
+    /// `CAP_SYS_RESOURCE` or `CAP_SYS_ADMIN` — refuses nothing, so nothing is tested there, and
+    /// that is a failure rather than a pass: set `RHYVEN_STORE_THREAD_REFUSAL_EXEMPT=1` (see
+    /// [`THREAD_REFUSAL_EXEMPT`]) to accept it on such a host. An architecture this suite has no
+    /// RLIMIT_NPROC number for is known when the test is built, and is ignored there instead.
     #[test]
+    #[cfg_attr(
+        not(any(target_arch = "x86_64", target_arch = "aarch64")),
+        ignore = "no RLIMIT_NPROC number for this architecture"
+    )]
     fn a_refused_worker_thread_is_an_error_rather_than_a_panic() {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
@@ -1397,8 +1407,14 @@ mod tests {
             .lines()
             .find(|line| line.starts_with(THREAD_REFUSAL_SKIPPED))
         {
-            // Not a pass: nothing was refused, so nothing was tested.
-            eprintln!("{skip}");
+            // Not a pass: nothing was refused, so nothing was tested. Only a host that said so
+            // up front may take it as one.
+            assert!(
+                std::env::var_os(THREAD_REFUSAL_EXEMPT).is_some(),
+                "{skip}; nothing was refused, so nothing was tested — \
+                 set {THREAD_REFUSAL_EXEMPT}=1 to accept that on a host exempt from RLIMIT_NPROC"
+            );
+            eprintln!("{skip} ({THREAD_REFUSAL_EXEMPT} is set)");
             return;
         }
         assert!(
@@ -1444,9 +1460,13 @@ mod tests {
     const THREAD_REFUSAL_FIXTURE: &str = "RHYVEN_STORE_THREAD_REFUSAL_FIXTURE";
     const THREAD_REFUSAL_ASSERTED: &str = "thread refusal fixture: the constructor returned Err";
     const THREAD_REFUSAL_SKIPPED: &str = "thread refusal fixture skipped";
+    /// Set by whoever runs the suite on a host exempt from RLIMIT_NPROC, to accept that the
+    /// thread refusal could not be staged there. Read by the parent test only.
+    const THREAD_REFUSAL_EXEMPT: &str = "RHYVEN_STORE_THREAD_REFUSAL_EXEMPT";
 
     /// `<asm-generic/resource.h>` numbers RLIMIT_NPROC 6, and x86_64 and aarch64 both use it.
-    /// Architectures that number their limits otherwise get no number, and the fixture skips.
+    /// Architectures that number their limits otherwise get no number: the test that stages the
+    /// refusal is ignored there, and the fixture reports a skip if it is run anyway.
     const RLIMIT_NPROC: Option<c_int> =
         if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
             Some(6)
