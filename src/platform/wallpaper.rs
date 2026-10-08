@@ -1454,6 +1454,17 @@ pub(crate) fn spawn_detached(path: PathBuf, name: &OsStr) -> Result<(), String> 
     remember_with(&path, name, preferences::set_wallpaper)
 }
 
+/// [`spawn_detached`] with the store a test hands it, so a gallery test drives the same checks and
+/// the same refusal without ever reaching the preference store.
+#[cfg(test)]
+pub(crate) fn remember_into(
+    path: PathBuf,
+    name: &OsStr,
+    store: impl FnOnce(&Path) -> Option<()>,
+) -> Result<(), String> {
+    remember_with(&path, name, store)
+}
+
 /// [`spawn_detached`] against a store it is handed, so a test can ask what would be stored
 /// without touching the preference of whoever runs it.
 fn remember_with(

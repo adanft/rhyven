@@ -1390,7 +1390,7 @@ mod tests {
 
     /// The default palette, resolved once for every test that asserts against a colour.
     const COLORS: Colors = Colors::resolve(&Theme::DEFAULT.palette);
-    use crate::platform::wallpaper::ImageFormat;
+    use crate::platform::wallpaper::{ImageFormat, remember_into};
     use crate::shared::ui::CursorStop;
 
     /// The gallery in the default theme, which is the palette `COLORS` above resolves and every
@@ -1489,9 +1489,9 @@ mod tests {
 
     #[test]
     fn a_wallpaper_past_the_input_limit_is_reported_once_and_the_gallery_still_closes() {
-        // What picking one tells whoever picked it, through the launch `select` itself uses: the
-        // store refuses the file before anything is stored — and a test build resolves no
-        // preference directory to store into besides — so the refusal is the whole outcome.
+        // What picking one tells whoever picked it, through the checks `select` itself launches
+        // but against a store that only records: the file is refused before anything is stored,
+        // so the refusal is the whole outcome and the store is never asked.
         /// Removed however the test ends, a failed assertion included.
         struct Scratch(std::path::PathBuf);
         impl Drop for Scratch {
@@ -1533,10 +1533,20 @@ mod tests {
         ]));
         feature.type_into_query("huge");
         let mut reports = Vec::new();
+        let mut stored = Vec::new();
 
-        let effect = feature.select_with(0, spawn_detached, |error| {
-            reports.push(error.to_owned());
-        });
+        let effect = feature.select_with(
+            0,
+            |path, name| {
+                remember_into(path, name, |chosen| {
+                    stored.push(chosen.to_path_buf());
+                    Some(())
+                })
+            },
+            |error| {
+                reports.push(error.to_owned());
+            },
+        );
 
         assert_eq!(effect, OverlayEffect::Dismiss);
         assert_eq!(
@@ -1547,19 +1557,29 @@ mod tests {
         assert!(feature.selection_started);
         assert!(feature.query.text().is_empty());
         assert_eq!(
-            feature.select_with(0, spawn_detached, |error| {
-                reports.push(error.to_owned());
-            }),
+            feature.select_with(
+                0,
+                |path, name| {
+                    remember_into(path, name, |chosen| {
+                        stored.push(chosen.to_path_buf());
+                        Some(())
+                    })
+                },
+                |error| {
+                    reports.push(error.to_owned());
+                },
+            ),
             OverlayEffect::None
         );
         assert_eq!(reports.len(), 1);
+        assert!(stored.is_empty(), "nothing is stored: {stored:?}");
     }
 
     #[test]
     fn a_link_past_the_input_limit_is_refused_by_the_name_on_its_card() {
         // The card says `linked.png`; the picture it resolves to is `huge.png`. Whoever chose the
-        // card is told about the card they chose, through the launch `select` itself uses — the
-        // store refuses the file before anything is stored, so no preference is touched.
+        // card is told about the card they chose, through the checks `select` itself launches but
+        // against a store that only records — the file is refused before anything is stored.
         struct Scratch(std::path::PathBuf);
         impl Drop for Scratch {
             fn drop(&mut self) {
@@ -1592,16 +1612,27 @@ mod tests {
             listed_as: Some("linked.png".into()),
         }]));
         let mut reports = Vec::new();
+        let mut stored = Vec::new();
 
-        let effect = feature.select_with(0, spawn_detached, |error| {
-            reports.push(error.to_owned());
-        });
+        let effect = feature.select_with(
+            0,
+            |path, name| {
+                remember_into(path, name, |chosen| {
+                    stored.push(chosen.to_path_buf());
+                    Some(())
+                })
+            },
+            |error| {
+                reports.push(error.to_owned());
+            },
+        );
 
         assert_eq!(effect, OverlayEffect::Dismiss);
         assert_eq!(
             reports,
             ["linked.png is larger than the 64 MiB wallpaper limit"]
         );
+        assert!(stored.is_empty(), "nothing is stored: {stored:?}");
     }
 
     #[test]
