@@ -1311,14 +1311,15 @@ fn discover_in_with(
 /// What a link in the gallery's directory lists as: the picture it names, by its resolved path,
 /// so its preview and its choice are read where the no-link reader can open them.
 ///
-/// Admitted exactly as choosing it would be — a regular file reached by a path with no link left
-/// in it, and within the wallpaper limit — so a link to nothing, to a directory, or to a picture
-/// no surface could paint is passed over like any other entry that is not a wallpaper.
+/// Admitted as a plain file in the directory is — a regular file the bounded reader can open by a
+/// path with no link left in it, whatever its length — so a link to nothing, to a directory, or
+/// to anything that reader refuses is passed over like any other entry that is not a wallpaper.
+/// A picture past the wallpaper limit is listed, and its card says it is too large, exactly as the
+/// same file kept in the directory itself would be; choosing it is refused the same way too.
 fn scan_link(link: &Path) -> Scanned {
     fs::canonicalize(link)
         .ok()
         .and_then(|target| readable_length(&target).map(|bytes| (target, bytes)))
-        .filter(|&(_, bytes)| !exceeds_wallpaper_limit(bytes))
         .map_or(Scanned::Unlisted, |(target, bytes)| Scanned::Link {
             target,
             bytes,
@@ -1337,7 +1338,7 @@ enum Scanned {
     Unlisted,
     /// A regular file the bounded reader can open by this path, whatever its length.
     File { bytes: u64 },
-    /// A link naming a picture the bounded reader can open by `target`.
+    /// A link naming a picture the bounded reader can open by `target`, whatever its length.
     Link { target: PathBuf, bytes: u64 },
 }
 
@@ -1815,16 +1816,14 @@ mod tests {
     }
 
     #[test]
-    fn links_to_nothing_a_directory_or_an_unpaintable_picture_are_passed_over() {
+    fn links_to_nothing_or_a_directory_are_passed_over() {
         let (scratch, gallery, picture) = gallery_with_linked_picture("discover-bad-links");
         fs::remove_file(gallery.join("linked.svg")).unwrap();
-        let huge = sparse_wallpaper(&scratch.0, "huge.png", InputLimit::Wallpaper.bytes() + 1);
         let link = |target: &Path, name: &str| {
             std::os::unix::fs::symlink(target, gallery.join(name)).unwrap();
         };
         link(&scratch.0.join("missing.png"), "dangling.png");
         link(&scratch.0.join("real"), "directory.png");
-        link(&huge, "huge.png");
         // The link's own name decides whether it is a wallpaper, as a file's does.
         link(&picture, "notes.txt");
         sparse_wallpaper(&gallery, "plain.png", 0);
@@ -1834,6 +1833,43 @@ mod tests {
         let names: Vec<_> = entries.iter().map(Entry::name).collect();
         assert_eq!(names, ["plain.png"]);
         assert_eq!(entries[0].listed_as, None);
+    }
+
+    #[test]
+    fn a_link_to_a_picture_past_the_limit_is_listed_too_large_under_its_link() {
+        let scratch = Scratch(temporary_directory("discover-linked-too-large"));
+        let gallery = scratch.0.join("gallery");
+        fs::create_dir(&gallery).unwrap();
+        let huge = sparse_wallpaper(&scratch.0, "huge.png", InputLimit::Wallpaper.bytes() + 1);
+        std::os::unix::fs::symlink(&huge, gallery.join("linked.png")).unwrap();
+
+        let entries = discover_in_with(&gallery, || true).unwrap().unwrap();
+
+        // The card a plain file of that length gets, named by the link.
+        assert_eq!(entries.len(), 1, "the linked picture is not listed");
+        assert_eq!(entries[0].name(), "linked.png");
+        assert_eq!(entries[0].path, huge);
+        assert!(entries[0].too_large());
+        // And choosing it is still refused rather than stored.
+        let (result, stored) = remembered(&entries[0].path);
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(stored, None);
+    }
+
+    #[test]
+    fn a_link_beside_its_picture_past_the_limit_is_one_too_large_card() {
+        let scratch = Scratch(temporary_directory("discover-link-beside-too-large"));
+        let huge = sparse_wallpaper(&scratch.0, "huge.png", InputLimit::Wallpaper.bytes() + 1);
+        // Sorts before the picture, and is still not the card that is kept.
+        std::os::unix::fs::symlink(&huge, scratch.0.join("a.png")).unwrap();
+
+        let entries = discover_in_with(&scratch.0, || true).unwrap().unwrap();
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name(), "huge.png");
+        assert_eq!(entries[0].listed_as, None);
+        assert_eq!(entries[0].path, huge);
+        assert!(entries[0].too_large());
     }
 
     #[test]

@@ -2276,6 +2276,28 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_card_past_the_input_limit_says_so_under_the_link_name() {
+        let mut feature = feature();
+        feature.discovery_pending = false;
+        feature.resized(1920, 1080);
+        feature.adopt_entries(Ok(vec![Entry {
+            path: std::path::PathBuf::from("/srv/pictures/huge.png"),
+            format: ImageFormat::Png,
+            bytes: crate::platform::icon::InputLimit::Wallpaper.bytes() + 1,
+            listed_as: Some("linked.png".into()),
+        }]));
+
+        feature.request_visible_thumbnails();
+        let scene = feature.scene(1920, 1080, false);
+
+        assert_eq!(feature.thumbnails_pending, 0);
+        assert!(scene.images.is_empty());
+        assert!(scene.text.iter().any(|text| text.content == TOO_LARGE));
+        assert!(scene.text.iter().any(|text| text.content == "linked.png"));
+        assert!(!scene.text.iter().any(|text| text.content == "huge.png"));
+    }
+
+    #[test]
     fn a_card_past_the_input_limit_never_asks_for_a_thumbnail() {
         let mut feature = gallery_with_one_too_large();
 
