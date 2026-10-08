@@ -646,21 +646,48 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
+    /// The deadlines `inherited_stdout_cannot_outlive_the_deadline` gives its attempts, in turn.
+    const INHERITED_STDOUT_BUDGETS: [Duration; 7] = [
+        Duration::from_millis(20),
+        Duration::from_millis(40),
+        Duration::from_millis(80),
+        Duration::from_millis(160),
+        Duration::from_millis(320),
+        Duration::from_millis(640),
+        Duration::from_millis(1280),
+    ];
+
+    /// A descendant still holding stdout does not keep the capture past its deadline.
+    ///
+    /// An attempt proves that only once the shell has put `sleep` in the background and reported
+    /// so before the deadline: the descendant then holds stdout and the leader has no more to do.
+    /// A shell the scheduler had not reached by then was killed holding stdout itself, which says
+    /// nothing about a descendant — the marker is missing, or created by the redirection and still
+    /// empty. Twenty milliseconds is plenty on a quiet machine and not under sixty-four test
+    /// threads, about one full run in four, so an attempt that proved nothing is tried again with
+    /// twice the time rather than failed. Every attempt must still end within its own deadline.
     #[test]
     fn inherited_stdout_cannot_outlive_the_deadline() {
         let path = std::env::temp_dir().join(format!("wf-out-{}", std::process::id()));
-        let mut command = std::process::Command::new("sh");
-        command
-            .args(["-c", "sleep 60 & printf ready > \"$1\"", "sh"])
-            .arg(&path);
-        let started = Instant::now();
-        assert!(matches!(
-            output_until(command, started + Duration::from_millis(20), 16),
-            Ok(None)
-        ));
-        assert_eq!(std::fs::read_to_string(&path).expect("marker"), "ready");
+        for budget in INHERITED_STDOUT_BUDGETS {
+            let _ = std::fs::remove_file(&path);
+            let mut command = std::process::Command::new("sh");
+            command
+                .args(["-c", "sleep 60 & printf ready > \"$1\"", "sh"])
+                .arg(&path);
+            let started = Instant::now();
+            assert!(matches!(
+                output_until(command, started + budget, 16),
+                Ok(None)
+            ));
+            assert!(started.elapsed() < budget + Duration::from_secs(1));
+            if std::fs::read_to_string(&path).is_ok_and(|marker| marker == "ready") {
+                let _ = std::fs::remove_file(path);
+                return;
+            }
+        }
         let _ = std::fs::remove_file(path);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        panic!("the shell never backgrounded its descendant within any deadline");
     }
 
     #[test]
