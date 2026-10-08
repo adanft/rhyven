@@ -637,10 +637,8 @@ mod tests {
         let mut worker = AudioSnapshotWorker::with_reader(Box::new({
             move |demand| {
                 seen_tx.send(demand.generation).expect("test receiver");
-                if demand.generation == 1 {
-                    entered_tx.send(()).expect("test receiver");
-                    release_rx.recv().expect("release query");
-                }
+                entered_tx.send(()).expect("test receiver");
+                release_rx.recv().expect("release query");
                 AudioState::default()
             }
         }))
@@ -660,21 +658,25 @@ mod tests {
         assert!(seen_rx.try_recv().is_err());
         release_tx.send(()).expect("release query");
         assert_eq!(seen_rx.recv().expect("coalesced query"), 3);
+        entered_rx.recv().expect("coalesced query started");
+        // The worker publishes the first reading before it takes the next demand, so here that
+        // reading is in place and has signalled the wake. It must be taken while the coalesced
+        // query is still held: otherwise a drain answered by this wake can clear it, lose the
+        // race to the coalesced reading's publication, take that reading, and leave its signal
+        // behind — a readiness the next turn of the loop settles, but not the one asserted here.
+        assert_eq!(worker.drain().map(|result| result.demand), Some(demand(1)));
+        release_tx.send(()).expect("release coalesced query");
 
-        let fd = worker.fd();
         let mut fd = PollFd {
-            fd,
+            fd: worker.fd(),
             events: POLLIN,
             revents: 0,
         };
-        loop {
-            // SAFETY: fd points to one live PollFd for this bounded wait.
-            assert!(unsafe { poll(&mut fd, 1, 1_000) } > 0);
-            let result = worker.drain();
-            if result.is_some_and(|result| result.demand == demand(3)) {
-                break;
-            }
-        }
+        // SAFETY: fd points to one live PollFd for this bounded wait. The bound is generous
+        // because it only matters when the worker never publishes; a published reading answers
+        // it at once.
+        assert!(unsafe { poll(&mut fd, 1, 5_000) } > 0);
+        assert_eq!(worker.drain().map(|result| result.demand), Some(demand(3)));
         // Taking the reading must also settle the wake, or the loop spins on a readiness
         // nothing cleared.
         assert!(!is_woken(worker.fd()));
