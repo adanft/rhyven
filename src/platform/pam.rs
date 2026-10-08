@@ -978,6 +978,41 @@ mod tests {
         fd.revents
     }
 
+    /// How long a test waits for a dropped writer's hangup to reach the reply end.
+    const HANGUP_DEADLINE: Duration = Duration::from_secs(10);
+
+    /// The reply end's readiness once its hangup has arrived; panics if it never does.
+    ///
+    /// Dropping the fixture's writer closes this process's copy, not every copy. A descriptor
+    /// belongs to the process, and the harness runs the other tests of this binary on threads
+    /// beside this one — some of which fork children that pause, wait on a pipe, or have not
+    /// reached `exec` yet. Each such fork copies the writer if it is open at that instant, and the
+    /// pipe hangs up only when the last copy is gone: read at once, it says `0`, or `POLLIN` alone
+    /// over a reply, about one run in fifteen at thirty-two threads. Those children end on their
+    /// own, so waiting for the hangup is bounded; and a poll asking for no event wakes only on
+    /// `POLLHUP`, `POLLERR` or `POLLNVAL`, so bytes already in the pipe do not end the wait early.
+    fn hung_up_readiness(authenticator: &Authenticator) -> i16 {
+        let deadline = Instant::now() + HANGUP_DEADLINE;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "the reply pipe never hung up");
+            let millis = i32::try_from(remaining.as_millis())
+                .unwrap_or(i32::MAX)
+                .max(1);
+            let mut fd = PollFd {
+                fd: authenticator.fd(),
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: one writable PollFd, with a bounded timeout; no service is involved.
+            let result = unsafe { poll(&mut fd, 1, millis) };
+            assert!(result >= 0 || errno() == EINTR);
+            if fd.revents & POLLHUP != 0 {
+                return reply_readiness(authenticator);
+            }
+        }
+    }
+
     #[test]
     fn checker_readiness_empty_hangup_fails_pending_once_and_retires() {
         use crate::features::lockscreen::model::{Effect, Event, Lockscreen, Phase};
@@ -988,7 +1023,7 @@ mod tests {
         model.submitted(Generation(0));
         assert_eq!(model.phase(), Phase::Checking(Generation(0)));
         drop(writer);
-        let ready = reply_readiness(&authenticator);
+        let ready = hung_up_readiness(&authenticator);
         assert_eq!(ready, POLLHUP, "an empty closed pipe has no POLLIN");
         for generation in [Generation(0), Generation(1)] {
             let answer = authenticator.drain_ready(ready);
@@ -1011,7 +1046,7 @@ mod tests {
         authenticator.pending.clear();
         drop(writer);
         assert_eq!(
-            authenticator.drain_ready(reply_readiness(&authenticator)),
+            authenticator.drain_ready(hung_up_readiness(&authenticator)),
             None
         );
         assert!(authenticator.exited());
@@ -1022,7 +1057,7 @@ mod tests {
         let (mut authenticator, writer) = reply_fixture();
         write_all(writer.as_raw_fd(), &encode_reply(&Outcome::Accepted)).unwrap();
         drop(writer);
-        let ready = reply_readiness(&authenticator);
+        let ready = hung_up_readiness(&authenticator);
         assert_eq!(ready, POLLIN | POLLHUP);
         assert_eq!(
             authenticator.drain_ready(ready),
@@ -1410,9 +1445,11 @@ mod tests {
         let checker = unsafe { fork() };
         assert!(checker >= 0);
         if checker == 0 {
-            // SAFETY: the child does not return to Rust after this close; every later operation is
-            // a direct process syscall followed by `_exit` or an intentional `pause`.
-            unsafe { close(grandchild_read.as_raw_fd()) };
+            // Hold nothing but the pipe it reports on: a copy of another test's descriptor kept
+            // here until `reap` would keep that test's pipe from hanging up. The read end goes
+            // with the rest. The child does not return to Rust after this; every later operation
+            // is a direct process syscall followed by `_exit` or an intentional `pause`.
+            shed_inherited(grandchild_write.as_raw_fd(), grandchild_write.as_raw_fd());
             let checker_pid = unsafe { getpid() };
             let grandchild = unsafe { fork() };
             if grandchild == 0 {
@@ -1464,8 +1501,9 @@ mod tests {
         let owner = unsafe { fork() };
         assert!(owner >= 0);
         if owner == 0 {
-            // SAFETY: the owner exits through `_exit`; no Rust code runs after this close.
-            unsafe { close(pid_read.as_raw_fd()) };
+            // Hold nothing but the pipe it reports on, as `spawn_synthetic_checker` does; the read
+            // end goes with the rest. The owner exits through `_exit`; no Rust code runs after it.
+            shed_inherited(pid_write.as_raw_fd(), pid_write.as_raw_fd());
             let owner_pid = unsafe { getpid() };
             let descendant = unsafe { fork() };
             if descendant == 0 {
