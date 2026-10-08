@@ -120,26 +120,65 @@ fn claim_in(dirfd: RawFd, name: &str) -> (Claim, Option<Guard>) {
 #[cfg(test)]
 mod tests {
     use super::{Claim, claim_in};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, RawFd};
 
-    /// Held for the length of every test in this module, so that no two of them are inside this
-    /// process at once.
+    /// Runs `scenario` in a forked process of its own, and panics naming the first of `checks`
+    /// that it reports did not hold.
     ///
-    /// A descriptor belongs to the process rather than to the thread that opened it, and one of
-    /// these tests forks. A fork copies every descriptor open at that instant, so a stand-in
-    /// checker started while another test held its own claim would inherit that claim too and go
-    /// on holding it after the test let go — which is exactly the failure the forking test exists
-    /// to describe, arriving in the wrong test. The child closes what it inherited, but it can
-    /// only do so once it is already running, and the window between the two is enough: it showed
-    /// up as one red run in twenty-five.
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Every claim these tests hold is held in there, never in the harness. A descriptor belongs
+    /// to the process rather than to the thread that opened it, and the harness runs every other
+    /// test of this binary on threads beside this one — several of which fork children that
+    /// pause, wait on a pipe, or have not reached `exec` yet. Each such fork copies every
+    /// descriptor open at that instant, a claim's included, and the child goes on holding that
+    /// claim after the test that made it let go: a release that read as `HeldByAnother`, about
+    /// one full run in ten. Serializing this module's own tests could not reach the forks other
+    /// modules make. A process forked from here has one thread, so nothing forks it behind the
+    /// scenario's back, and it closes every descriptor but `keep` on the way in, so it holds
+    /// nothing another test is waiting to see closed.
+    ///
+    /// The scenario answers the index of the check that failed. It reports rather than asserts
+    /// because a panic in a forked copy of the harness would unwind into the harness's frames.
+    fn alone_in_a_process(
+        keep: RawFd,
+        checks: &[&str],
+        scenario: impl FnOnce() -> Result<(), usize>,
+    ) {
+        // SAFETY: the child closes descriptors, runs the scenario — which claims files, forks and
+        // reaps children of its own — and leaves through `_exit`, running no destructor of the
+        // harness and taking no lock another thread of it could have held at the fork.
+        let child = unsafe { fork() };
+        assert!(child >= 0, "the scenario's process forks");
+        if child == 0 {
+            for fd in 3..1024 {
+                if fd != keep {
+                    // SAFETY: closing a descriptor that may not exist answers EBADF and is safe.
+                    unsafe { close(fd) };
+                }
+            }
+            let code = match scenario() {
+                Ok(()) => 0,
+                // An exit status carries eight bits; 255 still names no check.
+                Err(index) => u8::try_from(index.saturating_add(1)).map_or(255, i32::from),
+            };
+            // SAFETY: the child ends here without unwinding into the harness's frames.
+            unsafe { _exit(code) };
+        }
+        match exit_code(child) {
+            Some(0) => {}
+            Some(code) => match usize::try_from(code - 1)
+                .ok()
+                .and_then(|index| checks.get(index))
+            {
+                Some(check) => panic!("expected {check}"),
+                None => panic!("the scenario exited with {code}"),
+            },
+            None => panic!("the scenario's process did not exit normally"),
+        }
+    }
 
-    /// Takes the lock above, surviving a poisoning: a test that panicked while holding it has
-    /// already failed, and turning its neighbours red as well would only hide which one it was.
-    fn alone() -> std::sync::MutexGuard<'static, ()> {
-        ONE_AT_A_TIME
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// One expectation inside a scenario: `Err(index)` when it does not hold.
+    fn check(holds: bool, index: usize) -> Result<(), usize> {
+        if holds { Ok(()) } else { Err(index) }
     }
 
     /// The scratch directory these tests claim inside, as the descriptor `claim_in` wants.
@@ -157,34 +196,38 @@ mod tests {
 
     #[test]
     fn the_first_claim_is_held_and_the_next_process_is_told_to_stand_down() {
-        let _alone = alone();
         let directory = scratch_dir();
+        let dirfd = directory.as_raw_fd();
         let _ = std::fs::remove_file(scratch("first.guard"));
 
-        let (claim, guard) = claim_in(directory.as_raw_fd(), "first.guard");
-        assert_eq!(claim, Claim::Held);
-        assert!(guard.is_some());
-
-        // A second claim from a forked child is what a second `rhyven lock` really is, and the
-        // fork is what makes the answer meaningful: flock is held per open file description, so
-        // a second open inside this same process would be granted its own and prove nothing.
-        assert_eq!(
-            claim_in_a_child(directory.as_raw_fd(), "first.guard"),
-            Some(Claim::HeldByAnother)
-        );
-
-        drop(guard);
-        // Released with the holder, so the session can be locked again afterwards.
-        assert_eq!(
-            claim_in_a_child(directory.as_raw_fd(), "first.guard"),
-            Some(Claim::Held)
-        );
+        let checks = [
+            "the first claim to be held",
+            "a second process to be told to stand down",
+            "the claim to be released with its holder",
+        ];
+        alone_in_a_process(dirfd, &checks, || {
+            let (claim, guard) = claim_in(dirfd, "first.guard");
+            check(claim == Claim::Held && guard.is_some(), 0)?;
+            // A second claim from a forked child is what a second `rhyven lock` really is, and
+            // the fork is what makes the answer meaningful: flock is held per open file
+            // description, so a second open inside this same process would be granted its own
+            // and prove nothing.
+            check(
+                claim_in_a_child(dirfd, "first.guard") == Some(Claim::HeldByAnother),
+                1,
+            )?;
+            drop(guard);
+            // Released with the holder, so the session can be locked again afterwards.
+            check(
+                claim_in_a_child(dirfd, "first.guard") == Some(Claim::Held),
+                2,
+            )
+        });
         let _ = std::fs::remove_file(scratch("first.guard"));
     }
 
     #[test]
     fn an_unopenable_guard_still_lets_the_session_lock() {
-        let _alone = alone();
         // A directory where a file belongs: opening it for writing fails, and the answer is
         // still to lock, because an unlocked session is the worse outcome.
         let directory = scratch_dir();
@@ -199,7 +242,6 @@ mod tests {
 
     #[test]
     fn a_guard_file_somebody_else_owns_is_refused_rather_than_claimed() {
-        let _alone = alone();
         // The check that stops a *planted* file being adopted. Ownership cannot be faked in a
         // test running as one user, so the mode is what is exercised: a file left group- or
         // world-accessible is not one this shell wrote, and claiming it would mean trusting a
@@ -222,37 +264,41 @@ mod tests {
 
     #[test]
     fn a_claim_taken_before_a_fork_outlives_this_process_and_one_taken_after_does_not() {
-        let _alone = alone();
         // The ordering rule `run` is built on. flock is held per open file description, and a
         // fork copies the description rather than the claim, so a child forked while a claim is
         // open holds that claim for as long as it lives — including after the process that made
         // it has gone. A lock screen whose checker outlived it would then look, to the next
         // `rhyven lock`, exactly like a session that is already covered.
         let directory = scratch_dir();
+        let dirfd = directory.as_raw_fd();
         let path = scratch("ordering.guard");
         let _ = std::fs::remove_file(&path);
 
-        // Claimed, then forked: the wrong order. The stand-in checker keeps that one descriptor.
-        let claimed = open_and_claim(&path);
-        let inheritor = stand_in_checker(claimed);
-        close_fd(claimed);
-        assert_eq!(
-            claim_in_a_child(directory.as_raw_fd(), "ordering.guard"),
-            Some(Claim::HeldByAnother),
-            "the child inherited the claim and holds it after its parent let go"
-        );
-        end_child(inheritor);
+        let checks = [
+            "the scratch guard file to be opened and claimed",
+            "a child forked after the claim to hold it after its parent let go",
+            "a claim taken after the fork to be released with its holder, child still alive",
+        ];
+        alone_in_a_process(dirfd, &checks, || {
+            // Claimed, then forked: the wrong order. The stand-in checker keeps that descriptor.
+            let claimed = open_and_claim(&path).ok_or(0_usize)?;
+            let inheritor = stand_in_checker(claimed);
+            close_fd(claimed);
+            let inherited = claim_in_a_child(dirfd, "ordering.guard");
+            end_child(inheritor);
+            check(inherited == Some(Claim::HeldByAnother), 1)?;
 
-        // Forked, then claimed: the order `run` uses. The child carries no copy of it.
-        let survivor = stand_in_checker(-1);
-        let claimed = open_and_claim(&path);
-        close_fd(claimed);
-        assert_eq!(
-            claim_in_a_child(directory.as_raw_fd(), "ordering.guard"),
-            Some(Claim::Held),
-            "a claim taken after the fork is released with its holder, child still alive"
-        );
-        end_child(survivor);
+            // Forked, then claimed: the order `run` uses. The child carries no copy of it.
+            let survivor = stand_in_checker(-1);
+            let claimed = open_and_claim(&path);
+            if let Some(claimed) = claimed {
+                close_fd(claimed);
+            }
+            let released = claim_in_a_child(dirfd, "ordering.guard");
+            end_child(survivor);
+            check(claimed.is_some(), 0)?;
+            check(released == Some(Claim::Held), 2)
+        });
         let _ = std::fs::remove_file(&path);
     }
 
@@ -260,7 +306,8 @@ mod tests {
     ///
     /// By path rather than through `claim_in`, because what this stands in for is a *checker*
     /// inheriting a descriptor — the claim's route into the file is not what the test is about.
-    fn open_and_claim(path: &std::path::Path) -> i32 {
+    /// Answers `None` rather than panicking, since it runs inside a scenario's own process.
+    fn open_and_claim(path: &std::path::Path) -> Option<i32> {
         use std::os::unix::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -272,14 +319,15 @@ mod tests {
             // refusal rather than the inheritance this test is about.
             .mode(0o600)
             .open(path)
-            .expect("the scratch guard file opens");
+            .ok()?;
         let fd = std::os::fd::IntoRawFd::into_raw_fd(file);
         // SAFETY: the descriptor is open and owned here until `close_fd`.
-        assert_eq!(
-            unsafe { super::flock(fd, super::LOCK_EX | super::LOCK_NB) },
-            0
-        );
-        fd
+        if unsafe { super::flock(fd, super::LOCK_EX | super::LOCK_NB) } == 0 {
+            Some(fd)
+        } else {
+            close_fd(fd);
+            None
+        }
     }
 
     /// Forks a child that stays alive holding `keep` and nothing else, standing in for a checker.
@@ -348,17 +396,23 @@ mod tests {
             // SAFETY: the child ends here without unwinding into the harness's frames.
             unsafe { _exit(i32::from(claim == Claim::HeldByAnother)) };
         }
+        exit_code(child).map(|code| {
+            if code == 1 {
+                Claim::HeldByAnother
+            } else {
+                Claim::Held
+            }
+        })
+    }
+
+    /// Reaps one child and answers the code it exited with, or `None` if it did not exit.
+    fn exit_code(child: i32) -> Option<i32> {
         let mut status = 0;
         // SAFETY: `status` is a live int for the duration of the call.
         if unsafe { waitpid(child, &mut status, 0) } < 0 {
             return None;
         }
         let exited = (status & 0x7f) == 0;
-        let code = (status >> 8) & 0xff;
-        exited.then_some(if code == 1 {
-            Claim::HeldByAnother
-        } else {
-            Claim::Held
-        })
+        exited.then_some((status >> 8) & 0xff)
     }
 }

@@ -242,7 +242,6 @@ mod tests {
             BacklightRequest::Target(43)
         );
         accepted(&worker, demand(4, BacklightRequest::Sample));
-        worker.wake.drain();
         release_tx.send(()).expect("release latest target");
         assert_eq!(
             done_rx.recv().expect("completed latest target").generation,
@@ -251,6 +250,15 @@ mod tests {
         assert_eq!(
             entered_rx.recv().expect("deferred sample").request,
             BacklightRequest::Sample
+        );
+        // The worker publishes a result after its executor returns, so `done` arriving says
+        // nothing about the mailbox yet. Taking the next demand is what follows publication, so
+        // here the latest target's reading is in place, has replaced the first target's, and has
+        // signalled the wake — which must be taken now, or the wait below would be answered by
+        // this reading rather than by the sample's.
+        assert_eq!(
+            worker.drain().map(|result| result.demand),
+            Some(demand(3, BacklightRequest::Target(43)))
         );
         release_tx.send(()).expect("release deferred sample");
         assert_eq!(
@@ -262,8 +270,10 @@ mod tests {
             events: POLLIN,
             revents: 0,
         };
-        // SAFETY: fd points to one live PollFd for this bounded wait.
-        assert!(unsafe { poll(&mut fd, 1, 1_000) } > 0);
+        // SAFETY: fd points to one live PollFd for this bounded wait. The bound is generous
+        // because it only matters when the worker never publishes; a published reading answers
+        // it at once.
+        assert!(unsafe { poll(&mut fd, 1, 5_000) } > 0);
         assert_eq!(
             worker.drain().map(|result| result.demand),
             Some(demand(4, BacklightRequest::Sample))
