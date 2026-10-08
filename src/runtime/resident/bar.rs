@@ -3058,6 +3058,27 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
 
+    /// Hands the parked compositor reading to the worker the way the resident loop does.
+    ///
+    /// Admission never blocks the resident thread, so a worker that holds its request lock at
+    /// that moment, as it does on every turn of its own loop, refuses the handover and raises its
+    /// wake instead; the loop's drain then submits the parked reading again. A test that assumes
+    /// the first attempt landed races the worker thread rather than testing the bar.
+    fn hand_over_parked_hypr_demand(runtime: &mut ResidentRuntime) {
+        use crate::platform::wake::probe::woken_within;
+
+        let fd = runtime.hypr_worker.as_ref().expect("started worker").fd();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runtime.pending_hypr_demand.is_some() && Instant::now() < deadline {
+            assert!(
+                woken_within(fd, Duration::from_secs(2)),
+                "a refused handover raises the wake"
+            );
+            runtime.drain_hypr_snapshots();
+        }
+        assert!(runtime.pending_hypr_demand.is_none());
+    }
+
     /// A reading the compositor never answered must be asked for again. Nothing else will:
     /// the event stream stays connected after a failed request, so no further event need arrive.
     ///
@@ -3106,6 +3127,7 @@ mod tests {
         assert!(runtime.hypr_snapshot_retry.is_due(Duration::from_secs(1)));
 
         runtime.retry_hypr_snapshot(Duration::from_secs(1));
+        hand_over_parked_hypr_demand(&mut runtime);
         assert_eq!(seen_rx.recv().expect("re-asked monitors"), "j/monitors");
         assert_eq!(seen_rx.recv().expect("re-asked workspaces"), "j/workspaces");
 
@@ -3169,7 +3191,7 @@ mod tests {
         runtime.retry_hypr_worker(Duration::from_secs(1));
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
         assert!(runtime.hypr_worker.is_some());
-        assert!(runtime.pending_hypr_demand.is_none());
+        hand_over_parked_hypr_demand(&mut runtime);
         assert_eq!(seen_rx.recv().expect("monitors reading"), "j/monitors");
         assert_eq!(seen_rx.recv().expect("workspaces reading"), "j/workspaces");
         // A started worker forgets the accumulated delay, not just the deadline.
