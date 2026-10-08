@@ -120,10 +120,26 @@ fn claim_in(dirfd: RawFd, name: &str) -> (Claim, Option<Guard>) {
 #[cfg(test)]
 mod tests {
     use super::{Claim, claim_in};
+    use std::ffi::{c_long, c_uint, c_ulong};
     use std::os::fd::{AsRawFd, RawFd};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::time::{Duration, Instant};
 
-    /// Runs `scenario` in a forked process of its own, and panics naming the first of `checks`
-    /// that it reports did not hold.
+    /// How long a scenario's process may run before it is presumed stuck, then killed and reaped.
+    ///
+    /// A scenario forks a few children and finishes in milliseconds. What can take longer is a
+    /// process that inherited, at the fork, a lock some other thread of the harness was holding:
+    /// it would wait on it for ever, and without a bound so would this whole test binary.
+    const SCENARIO_DEADLINE: Duration = Duration::from_secs(20);
+    /// How often the harness looks again whether a scenario's process has ended.
+    const SCENARIO_POLL: Duration = Duration::from_millis(5);
+    /// The exit code of a scenario that reported a check this test does not list.
+    const UNLISTED: i32 = 254;
+    /// The exit code of a scenario that panicked rather than reported.
+    const PANICKED: i32 = 255;
+
+    /// Runs `scenario` in a forked process of its own, and panics naming the check it reports did
+    /// not hold, or saying that it panicked or never finished.
     ///
     /// Every claim these tests hold is held in there, never in the harness. A descriptor belongs
     /// to the process rather than to the thread that opened it, and the harness runs every other
@@ -133,52 +149,155 @@ mod tests {
     /// claim after the test that made it let go: a release that read as `HeldByAnother`, about
     /// one full run in ten. Serializing this module's own tests could not reach the forks other
     /// modules make. A process forked from here has one thread, so nothing forks it behind the
-    /// scenario's back, and it closes every descriptor but `keep` on the way in, so it holds
-    /// nothing another test is waiting to see closed.
+    /// scenario's back, and it closes every descriptor above standard error but `keep` on the way
+    /// in, so it holds nothing another test is waiting to see closed.
     ///
-    /// The scenario answers the index of the check that failed. It reports rather than asserts
-    /// because a panic in a forked copy of the harness would unwind into the harness's frames.
+    /// The scenario answers which of `checks` failed, by the very string it lists, so the order
+    /// of `checks` only decides the exit code that carries it. It reports rather than asserts,
+    /// and a panic is caught at the scenario's edge and turned into an exit code of its own,
+    /// because one left to unwind would run on into the frames of the harness this process is a
+    /// copy of — which could end the process as if the test had passed.
     fn alone_in_a_process(
         keep: RawFd,
-        checks: &[&str],
-        scenario: impl FnOnce() -> Result<(), usize>,
+        checks: &[&'static str],
+        scenario: impl FnOnce() -> Result<(), &'static str>,
     ) {
-        // SAFETY: the child closes descriptors, runs the scenario — which claims files, forks and
-        // reaps children of its own — and leaves through `_exit`, running no destructor of the
-        // harness and taking no lock another thread of it could have held at the fork.
+        alone_in_a_process_until(keep, checks, SCENARIO_DEADLINE, scenario);
+    }
+
+    /// `alone_in_a_process` with the deadline handed in, so a test can prove the deadline holds.
+    fn alone_in_a_process_until(
+        keep: RawFd,
+        checks: &[&'static str],
+        deadline: Duration,
+        scenario: impl FnOnce() -> Result<(), &'static str>,
+    ) {
+        // Codes 1 to 253 name a check; the two above them name what is not a check.
+        assert!(checks.len() < 254, "a scenario lists at most 253 checks");
+        let scenario = AssertUnwindSafe(scenario);
+        // SAFETY: the child calls only `close_range`, `getrlimit` and `close` before the scenario,
+        // and leaves through `_exit` whatever the scenario does, so no destructor of the harness
+        // runs in it and nothing unwinds into the harness's frames. It is a copy of a
+        // multi-threaded process with only this thread in it, so a lock another thread held at
+        // the fork stays held in it for good. glibc's allocator is reset for the child across
+        // `fork`, and the scenarios touch no other process-wide lock on their ordinary path —
+        // but a panic does: the default hook takes the hook lock and the standard error lock, and
+        // the scenarios' own `std::fs` calls are not audited against every lock std keeps. A
+        // child stuck on one of those is what `deadline` is for: it is killed, reaped and reported
+        // rather than left to hang the binary.
         let child = unsafe { fork() };
         assert!(child >= 0, "the scenario's process forks");
         if child == 0 {
-            for fd in 3..1024 {
-                if fd != keep {
-                    // SAFETY: closing a descriptor that may not exist answers EBADF and is safe.
-                    unsafe { close(fd) };
-                }
-            }
-            let code = match scenario() {
-                Ok(()) => 0,
-                // An exit status carries eight bits; 255 still names no check.
-                Err(index) => u8::try_from(index.saturating_add(1)).map_or(255, i32::from),
+            close_all_but(keep);
+            let code = match catch_unwind(scenario) {
+                Ok(Ok(())) => 0,
+                Ok(Err(failed)) => checks
+                    .iter()
+                    .position(|check| *check == failed)
+                    .and_then(|index| i32::try_from(index + 1).ok())
+                    .unwrap_or(UNLISTED),
+                Err(_) => PANICKED,
             };
-            // SAFETY: the child ends here without unwinding into the harness's frames.
+            // SAFETY: the child ends here, whatever the scenario did, without returning.
             unsafe { _exit(code) };
         }
-        match exit_code(child) {
-            Some(0) => {}
-            Some(code) => match usize::try_from(code - 1)
+        match ending(child, Instant::now() + deadline) {
+            Ending::Exited(0) => {}
+            Ending::Exited(PANICKED) => panic!("the scenario panicked"),
+            Ending::Exited(UNLISTED) => panic!("the scenario failed a check it does not list"),
+            Ending::Exited(code) => match usize::try_from(code - 1)
                 .ok()
                 .and_then(|index| checks.get(index))
             {
                 Some(check) => panic!("expected {check}"),
                 None => panic!("the scenario exited with {code}"),
             },
-            None => panic!("the scenario's process did not exit normally"),
+            Ending::Abnormal => panic!("the scenario's process did not exit normally"),
+            Ending::Stuck => panic!("the scenario's process was still running after {deadline:?}"),
         }
     }
 
-    /// One expectation inside a scenario: `Err(index)` when it does not hold.
-    fn check(holds: bool, index: usize) -> Result<(), usize> {
-        if holds { Ok(()) } else { Err(index) }
+    /// How a scenario's process ended.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Ending {
+        /// It called `_exit` with this code.
+        Exited(i32),
+        /// It was ended by a signal, or could not be waited on.
+        Abnormal,
+        /// It was still running at the deadline, and has been killed and reaped.
+        Stuck,
+    }
+
+    /// Reaps `child`, killing it first if it is still running at `deadline`.
+    fn ending(child: i32, deadline: Instant) -> Ending {
+        loop {
+            let mut status = 0;
+            // SAFETY: `child` is a pid this process forked and has not yet reaped, and `status`
+            // is a live int for the duration of the call.
+            let waited = unsafe { waitpid(child, &mut status, WNOHANG) };
+            if waited == child {
+                return exited(status).map_or(Ending::Abnormal, Ending::Exited);
+            }
+            if waited < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Ending::Abnormal;
+            }
+            if Instant::now() >= deadline {
+                // Its stand-in checkers die with it: each asked for SIGKILL when its parent ends.
+                end_child(child);
+                return Ending::Stuck;
+            }
+            std::thread::sleep(SCENARIO_POLL);
+        }
+    }
+
+    /// Closes every descriptor above standard error except `keep`; `-1` keeps none.
+    ///
+    /// `close_range(2)` closes them all where the kernel has it, Linux 5.9 and later. Before
+    /// that, each descriptor below the soft `RLIMIT_NOFILE` is closed by hand: no descriptor can
+    /// be opened at or above that limit, so only one opened before the limit was lowered could
+    /// survive, and nothing in this binary lowers it. Both paths are raw system calls, safe in a
+    /// child forked from a multi-threaded process.
+    fn close_all_but(keep: RawFd) {
+        const FIRST: c_uint = 3;
+        let ranges = match c_uint::try_from(keep) {
+            Ok(keep) if keep >= FIRST => [(FIRST, keep - 1), (keep + 1, c_uint::MAX)],
+            _ => [(FIRST, c_uint::MAX), (1, 0)],
+        };
+        for (first, last) in ranges {
+            if first <= last {
+                close_between(first, last);
+            }
+        }
+    }
+
+    /// Closes every descriptor from `first` to `last`, both included.
+    fn close_between(first: c_uint, last: c_uint) {
+        const NO_FLAGS: c_uint = 0;
+        // SAFETY: close_range takes two descriptor bounds and a flag word, here no flags; it
+        // only closes descriptors, and one that is not open is skipped.
+        if unsafe { syscall(SYS_CLOSE_RANGE, first, last, NO_FLAGS) } == 0 {
+            return;
+        }
+        let mut limit = Rlimit { soft: 0, hard: 0 };
+        // SAFETY: `limit` is a live `struct rlimit` for the duration of the call.
+        if unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) } != 0 {
+            limit.soft = 1024;
+        }
+        let end = c_uint::try_from(limit.soft).unwrap_or(c_uint::MAX);
+        for fd in first..end.min(last.saturating_add(1)) {
+            if let Ok(fd) = i32::try_from(fd) {
+                // SAFETY: closing a descriptor that may not exist answers EBADF and is safe.
+                unsafe { close(fd) };
+            }
+        }
+    }
+
+    /// One expectation inside a scenario: `Err(failed)` when it does not hold.
+    fn check(holds: bool, failed: &'static str) -> Result<(), &'static str> {
+        if holds { Ok(()) } else { Err(failed) }
     }
 
     /// The scratch directory these tests claim inside, as the descriptor `claim_in` wants.
@@ -196,31 +315,29 @@ mod tests {
 
     #[test]
     fn the_first_claim_is_held_and_the_next_process_is_told_to_stand_down() {
+        const HELD: &str = "the first claim to be held";
+        const STOOD_DOWN: &str = "a second process to be told to stand down";
+        const RELEASED: &str = "the claim to be released with its holder";
         let directory = scratch_dir();
         let dirfd = directory.as_raw_fd();
         let _ = std::fs::remove_file(scratch("first.guard"));
 
-        let checks = [
-            "the first claim to be held",
-            "a second process to be told to stand down",
-            "the claim to be released with its holder",
-        ];
-        alone_in_a_process(dirfd, &checks, || {
+        alone_in_a_process(dirfd, &[HELD, STOOD_DOWN, RELEASED], || {
             let (claim, guard) = claim_in(dirfd, "first.guard");
-            check(claim == Claim::Held && guard.is_some(), 0)?;
+            check(claim == Claim::Held && guard.is_some(), HELD)?;
             // A second claim from a forked child is what a second `rhyven lock` really is, and
             // the fork is what makes the answer meaningful: flock is held per open file
             // description, so a second open inside this same process would be granted its own
             // and prove nothing.
             check(
                 claim_in_a_child(dirfd, "first.guard") == Some(Claim::HeldByAnother),
-                1,
+                STOOD_DOWN,
             )?;
             drop(guard);
             // Released with the holder, so the session can be locked again afterwards.
             check(
                 claim_in_a_child(dirfd, "first.guard") == Some(Claim::Held),
-                2,
+                RELEASED,
             )
         });
         let _ = std::fs::remove_file(scratch("first.guard"));
@@ -269,24 +386,26 @@ mod tests {
         // open holds that claim for as long as it lives — including after the process that made
         // it has gone. A lock screen whose checker outlived it would then look, to the next
         // `rhyven lock`, exactly like a session that is already covered.
+        const CLAIMED_BEFORE: &str =
+            "the scratch guard file to be opened and claimed before a fork";
+        const INHERITED: &str = "a child forked after the claim to hold it after its parent let go";
+        const CLAIMED_AFTER: &str = "the scratch guard file to be opened and claimed after a fork";
+        const RELEASED: &str =
+            "a claim taken after the fork to be released with its holder, child still alive";
         let directory = scratch_dir();
         let dirfd = directory.as_raw_fd();
         let path = scratch("ordering.guard");
         let _ = std::fs::remove_file(&path);
 
-        let checks = [
-            "the scratch guard file to be opened and claimed",
-            "a child forked after the claim to hold it after its parent let go",
-            "a claim taken after the fork to be released with its holder, child still alive",
-        ];
+        let checks = [CLAIMED_BEFORE, INHERITED, CLAIMED_AFTER, RELEASED];
         alone_in_a_process(dirfd, &checks, || {
             // Claimed, then forked: the wrong order. The stand-in checker keeps that descriptor.
-            let claimed = open_and_claim(&path).ok_or(0_usize)?;
+            let claimed = open_and_claim(&path).ok_or(CLAIMED_BEFORE)?;
             let inheritor = stand_in_checker(claimed);
             close_fd(claimed);
             let inherited = claim_in_a_child(dirfd, "ordering.guard");
             end_child(inheritor);
-            check(inherited == Some(Claim::HeldByAnother), 1)?;
+            check(inherited == Some(Claim::HeldByAnother), INHERITED)?;
 
             // Forked, then claimed: the order `run` uses. The child carries no copy of it.
             let survivor = stand_in_checker(-1);
@@ -296,10 +415,42 @@ mod tests {
             }
             let released = claim_in_a_child(dirfd, "ordering.guard");
             end_child(survivor);
-            check(claimed.is_some(), 0)?;
-            check(released == Some(Claim::Held), 2)
+            check(claimed.is_some(), CLAIMED_AFTER)?;
+            check(released == Some(Claim::Held), RELEASED)
         });
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected the second check")]
+    fn a_failed_check_is_named_by_its_own_message_rather_than_its_place() {
+        const FIRST: &str = "the first check";
+        const SECOND: &str = "the second check";
+        alone_in_a_process(-1, &[FIRST, SECOND], || {
+            check(true, FIRST)?;
+            check(false, SECOND)
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "the scenario panicked")]
+    fn a_scenario_that_panics_fails_the_test_rather_than_passing_it() {
+        // `resume_unwind` rather than `panic!`: it unwinds without running the panic hook, whose
+        // locks a forked copy can inherit held (see `alone_in_a_process_until`). What is under
+        // test is where the unwinding ends, not the hook.
+        alone_in_a_process(-1, &[], || {
+            std::panic::resume_unwind(Box::new("a scenario's own assertion"))
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "still running after")]
+    fn a_scenario_that_never_finishes_is_killed_and_reported() {
+        alone_in_a_process_until(-1, &[], Duration::from_millis(50), || {
+            // SAFETY: the process sleeps until the deadline kills it.
+            unsafe { pause() };
+            Ok(())
+        });
     }
 
     /// Opens one guard file and claims it, answering the raw descriptor holding the claim.
@@ -334,20 +485,23 @@ mod tests {
     ///
     /// Everything else is closed on the way in. A fork in a test harness inherits every other
     /// test's open files too, and a child holding those would answer questions no test asked.
+    /// It asks to be killed when the scenario's process ends, so a scenario that panicked or ran
+    /// past its deadline before `end_child` leaves no sleeper behind.
     fn stand_in_checker(keep: i32) -> i32 {
-        // SAFETY: the child closes descriptors, sleeps, and leaves through `_exit`, running no
-        // destructor and touching no lock another thread of this harness could hold.
+        // SAFETY: getpid takes no arguments and answers this process's own pid.
+        let parent = unsafe { getpid() };
+        // SAFETY: the scenario's process this runs in has one thread. The child only makes raw
+        // system calls and leaves through `_exit`, running no destructor.
         let child = unsafe { fork() };
         if child == 0 {
-            for fd in 3..1024 {
-                if fd != keep {
-                    // SAFETY: closing a descriptor that may not exist answers EBADF and is safe.
-                    unsafe { close(fd) };
-                }
-            }
-            // SAFETY: sleeping is all this child does until its parent ends it.
+            close_all_but(keep);
+            // SAFETY: prctl takes the option and the signal to receive when the parent ends;
+            // getppid then catches a parent that ended before the request was in place.
             unsafe {
-                pause();
+                prctl(PR_SET_PDEATHSIG, SIGKILL);
+                if getppid() == parent {
+                    pause();
+                }
                 _exit(0)
             };
         }
@@ -373,6 +527,18 @@ mod tests {
     }
 
     const SIGKILL: i32 = 9;
+    const WNOHANG: i32 = 1;
+    const PR_SET_PDEATHSIG: i32 = 1;
+    const RLIMIT_NOFILE: i32 = 7;
+    /// `close_range(2)`'s number, the same on every architecture since the tables were unified.
+    const SYS_CLOSE_RANGE: c_long = 436;
+
+    /// `struct rlimit`: two `rlim_t`, which is `unsigned long` on Linux.
+    #[repr(C)]
+    struct Rlimit {
+        soft: c_ulong,
+        hard: c_ulong,
+    }
 
     unsafe extern "C" {
         fn fork() -> i32;
@@ -381,12 +547,17 @@ mod tests {
         fn kill(pid: i32, signal: i32) -> i32;
         fn pause() -> i32;
         fn close(fd: i32) -> i32;
+        fn getpid() -> i32;
+        fn getppid() -> i32;
+        fn prctl(option: i32, argument: i32) -> i32;
+        fn getrlimit(resource: i32, limit: *mut Rlimit) -> i32;
+        fn syscall(number: c_long, ...) -> c_long;
     }
 
     /// Runs one claim in a forked child and reports what it saw, or `None` if the fork failed.
     fn claim_in_a_child(dirfd: i32, name: &str) -> Option<Claim> {
-        // SAFETY: the child only claims a file and exits through `_exit`, running no destructor
-        // and touching no lock this thread could hold.
+        // SAFETY: the scenario's process this runs in has one thread. The child only claims a
+        // file and exits through `_exit`, running no destructor.
         let child = unsafe { fork() };
         if child < 0 {
             return None;
@@ -412,7 +583,11 @@ mod tests {
         if unsafe { waitpid(child, &mut status, 0) } < 0 {
             return None;
         }
-        let exited = (status & 0x7f) == 0;
-        exited.then_some((status >> 8) & 0xff)
+        exited(status)
+    }
+
+    /// The code in a `waitpid` status, or `None` when a signal ended the process.
+    fn exited(status: i32) -> Option<i32> {
+        ((status & 0x7f) == 0).then_some((status >> 8) & 0xff)
     }
 }
