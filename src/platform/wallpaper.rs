@@ -7,6 +7,7 @@
 use super::preferences;
 use crate::platform::icon::{IconPixels, InputLimit, decode_wallpaper_thumbnail, readable_length};
 use crate::platform::wake::WakeChannel;
+use std::collections::{HashMap, hash_map};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -1347,7 +1348,11 @@ fn discover_entries_with<T>(
     mut inspect: impl FnMut(T) -> Result<ScannedDirectoryEntry, String>,
     mut is_current: impl FnMut() -> bool,
 ) -> Result<Option<Vec<Entry>>, String> {
-    let mut accepted = Vec::new();
+    // One card per picture, keyed by the resolved path every card previews, stores and outlines
+    // its picture by, so two cards for one picture would be the same card twice. Deduplicated as
+    // the directory is read, so the discovered limit counts pictures: links naming one picture
+    // cost a scanned entry each, as anything else in the directory does, but only one card.
+    let mut accepted: HashMap<PathBuf, Entry> = HashMap::new();
     for entry in entries.into_iter().take(MAX_SCANNED_DIRECTORY_ENTRIES) {
         if !is_current() {
             return Ok(None);
@@ -1363,23 +1368,29 @@ fn discover_entries_with<T>(
                 (target, bytes, entry.path.file_name().map(OsStr::to_owned))
             }
         };
-        accepted.push(Entry {
+        let candidate = Entry {
             path,
             format,
             bytes,
             listed_as,
-        });
-        if accepted.len() == MAX_DISCOVERED_WALLPAPERS {
-            break;
+        };
+        // The one kept is the picture's own entry when the directory holds it — `None` orders
+        // first — and otherwise the link whose name sorts first.
+        match accepted.entry(candidate.path.clone()) {
+            hash_map::Entry::Occupied(mut kept) => {
+                if candidate.listed_as < kept.get().listed_as {
+                    kept.insert(candidate);
+                }
+            }
+            hash_map::Entry::Vacant(slot) => {
+                slot.insert(candidate);
+                if accepted.len() == MAX_DISCOVERED_WALLPAPERS {
+                    break;
+                }
+            }
         }
     }
-    // One card per picture. Every card previews, stores and outlines its picture by the resolved
-    // path, so two cards for one picture would be the same card twice. The one kept is the
-    // picture's own entry when the directory holds it — `None` orders first — and otherwise the
-    // link whose name sorts first.
-    accepted
-        .sort_by(|left, right| (&left.path, &left.listed_as).cmp(&(&right.path, &right.listed_as)));
-    accepted.dedup_by(|later, kept| later.path == kept.path);
+    let mut accepted: Vec<Entry> = accepted.into_values().collect();
     accepted.sort_by(|left, right| left.name().cmp(right.name()));
     Ok(Some(accepted))
 }
@@ -1594,6 +1605,40 @@ mod tests {
         assert_eq!(entries.len(), MAX_DISCOVERED_WALLPAPERS);
         assert!(entries.windows(2).all(|pair| pair[0].path <= pair[1].path));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn links_to_one_picture_count_once_against_the_discovered_limit() {
+        let links = (0..MAX_DISCOVERED_WALLPAPERS).map(|index| {
+            Ok(ScannedDirectoryEntry {
+                path: PathBuf::from(format!("/wallpapers/link-{index:04}.png")),
+                kind: Scanned::Link {
+                    target: PathBuf::from("/elsewhere/picture.png"),
+                    bytes: 0,
+                },
+            })
+        });
+        let distinct = std::iter::once(Ok(ScannedDirectoryEntry {
+            path: PathBuf::from("/wallpapers/distinct.png"),
+            kind: Scanned::File { bytes: 0 },
+        }));
+
+        let entries = discover_entries_with(links.chain(distinct), Ok, || true)
+            .unwrap()
+            .unwrap();
+
+        let paths: Vec<_> = entries.iter().map(|entry| entry.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            [
+                Path::new("/wallpapers/distinct.png"),
+                Path::new("/elsewhere/picture.png"),
+            ]
+        );
+        assert_eq!(
+            entries[1].listed_as.as_deref(),
+            Some(OsStr::new("link-0000.png"))
+        );
     }
 
     #[test]
