@@ -627,8 +627,12 @@ callback, stop scheduling recovery deadlines, and resume when the peer sends
 `done`. Pure tests also cover the shared budget and updated geometry on completion.
 The peer models frame resources; it is not a compositor and does not attach pixel
 buffers or exercise EGL, GPU drivers, physical hotplug or actual visibility.
-Nested-compositor smoke and physical Hyprland/NVIDIA validation remain pending;
-this regression does not establish the cause or resolution of the reported freeze.
+Physical Hyprland/NVIDIA validation was done on 2026-10-08 at 97dd11f. The resident
+ran in a live session while a fullscreen window covered the bar, and workspaces were
+switched under it and back. When the window left fullscreen, the bar showed the
+current workspace and time, and the log reported no errors. Nested-compositor smoke
+remains pending. Neither this regression nor that run establishes the cause or
+resolution of the reported freeze.
 
 Rollback the layer-surface recovery/arming change, workspace admission call sites,
 wire fixture and regression tests as one unit. No protocol ABI or dependency changed.
@@ -677,9 +681,22 @@ No pacing, sampling, UI or pixel-format changes are part of this work unit.
 startup failures/retries, multiple renderer leases, 100 zero-surface churn cycles,
 ordered child/session release, connection identity, swap limits, native failures
 and process containment in subprocesses. These tests do not run EGL on the user's
-display. Nested-compositor startup/multi-output/retirement and physical GPU tests
-remain pending when no disposable compositor is available; simulated order is not
-evidence that a driver releases resources correctly or that the freeze is fixed.
+display. Physical Hyprland/NVIDIA validation on 2026-10-08 at 97dd11f covered three
+runtimes.
+
+- **Overlays:** the launcher, screenshot, wallpaper, power menu and control center each
+  ran for five seconds and rendered. Each logged only the swap interval
+  (`bounds=0..=1 requested=0`), with no EGL failure and no `_exit(70)`.
+- **Resident:** it started, then shut down on SIGTERM, logging "6 surface unmaps in
+  1ms" and `success=true`.
+- **Lock:** it covered the session and showed the account portrait. It rejected a
+  wrong password and unlocked on the right one, exiting 0.
+
+That run covered the outputs already connected and was not a soak. It did not exercise
+hotplug or output retirement. Those, along with nested-compositor startup, remain
+pending when no disposable compositor is available.
+Simulated order is not evidence that a driver releases resources correctly or that
+the freeze is fixed.
 
 Rollback the session owner, renderer construction/cleanup, runtime owner fields
 and shutdown wiring (including the lock drop path), containment entrypoint and
