@@ -1375,7 +1375,10 @@ fn discover_entries_with<T>(
             listed_as,
         };
         // The one kept is the picture's own entry when the directory holds it — `None` orders
-        // first — and otherwise the link whose name sorts first.
+        // first — and otherwise the link whose name sorts first. A full gallery refuses new
+        // pictures but keeps reading, within the scan budget, so a picture first met through a
+        // link is still listed by its own file when that comes later.
+        let full = accepted.len() == MAX_DISCOVERED_WALLPAPERS;
         match accepted.entry(candidate.path.clone()) {
             hash_map::Entry::Occupied(mut kept) => {
                 if candidate.listed_as < kept.get().listed_as {
@@ -1383,9 +1386,8 @@ fn discover_entries_with<T>(
                 }
             }
             hash_map::Entry::Vacant(slot) => {
-                slot.insert(candidate);
-                if accepted.len() == MAX_DISCOVERED_WALLPAPERS {
-                    break;
+                if !full {
+                    slot.insert(candidate);
                 }
             }
         }
@@ -1649,6 +1651,51 @@ mod tests {
         assert_eq!(
             entries[1].listed_as.as_deref(),
             Some(OsStr::new("link-0000.png"))
+        );
+    }
+
+    #[test]
+    fn a_pictures_own_file_still_wins_over_its_link_once_the_discovered_limit_is_reached() {
+        // The link is read first and the picture's own file only after the limit is full: the
+        // card is still listed under the file's own name, and no new picture is let in.
+        let link = std::iter::once(Ok(ScannedDirectoryEntry {
+            path: PathBuf::from("/wallpapers/a-link.png"),
+            kind: Scanned::Link {
+                target: PathBuf::from("/wallpapers/picture.png"),
+                bytes: 0,
+            },
+        }));
+        let filling = (1..MAX_DISCOVERED_WALLPAPERS).map(|index| {
+            Ok(ScannedDirectoryEntry {
+                path: PathBuf::from(format!("/wallpapers/wallpaper-{index:04}.png")),
+                kind: Scanned::File { bytes: 0 },
+            })
+        });
+        let later = [
+            Ok(ScannedDirectoryEntry {
+                path: PathBuf::from("/wallpapers/picture.png"),
+                kind: Scanned::File { bytes: 0 },
+            }),
+            Ok(ScannedDirectoryEntry {
+                path: PathBuf::from("/wallpapers/past-the-limit.png"),
+                kind: Scanned::File { bytes: 0 },
+            }),
+        ];
+
+        let entries = discover_entries_with(link.chain(filling).chain(later), Ok, || true)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(entries.len(), MAX_DISCOVERED_WALLPAPERS);
+        let picture = entries
+            .iter()
+            .find(|entry| entry.path == Path::new("/wallpapers/picture.png"))
+            .expect("the picture keeps its card");
+        assert_eq!(picture.listed_as, None);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.path != Path::new("/wallpapers/past-the-limit.png"))
         );
     }
 
