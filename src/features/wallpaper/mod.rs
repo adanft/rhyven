@@ -502,19 +502,25 @@ impl WallpaperFeature {
     fn select_with(
         &mut self,
         index: usize,
-        launch: impl FnOnce(std::path::PathBuf) -> Result<(), String>,
+        launch: impl FnOnce(std::path::PathBuf, &std::ffi::OsStr) -> Result<(), String>,
         report: impl FnOnce(&str),
     ) -> OverlayEffect {
         if self.selection_started {
             return OverlayEffect::None;
         }
-        let Some(path) = self.entries().get(index).map(|entry| entry.path.clone()) else {
+        // The picture is what is launched; the card's own name goes with it, so a refusal names
+        // the card that was chosen rather than the file a link on it resolved to.
+        let Some((path, name)) = self
+            .entries()
+            .get(index)
+            .map(|entry| (entry.path.clone(), entry.name().to_owned()))
+        else {
             return OverlayEffect::None;
         };
         self.selected = index;
         self.scroll = self.layout().window.reveal(self.scroll, index);
         self.selection_started = true;
-        report_selection_result(launch(path), report);
+        report_selection_result(launch(path, &name), report);
         self.query.clear();
         self.pending_clipboard = None;
         OverlayEffect::Dismiss
@@ -1430,7 +1436,7 @@ mod tests {
         assert_eq!(
             feature.select_with(
                 1,
-                |path| {
+                |path, _| {
                     launched.push(path);
                     Ok(())
                 },
@@ -1442,7 +1448,7 @@ mod tests {
         assert_eq!(
             feature.select_with(
                 0,
-                |path| {
+                |path, _| {
                     launched.push(path);
                     Ok(())
                 },
@@ -1454,7 +1460,7 @@ mod tests {
         assert_eq!(
             feature.select_with(
                 0,
-                |path| {
+                |path, _| {
                     launched.push(path);
                     Ok(())
                 },
@@ -1472,7 +1478,7 @@ mod tests {
 
         let effect = feature.select_with(
             0,
-            |_| Err("cannot start worker".into()),
+            |_, _| Err("cannot start worker".into()),
             |error| reports.push(error.to_owned()),
         );
 
@@ -1547,6 +1553,55 @@ mod tests {
             OverlayEffect::None
         );
         assert_eq!(reports.len(), 1);
+    }
+
+    #[test]
+    fn a_link_past_the_input_limit_is_refused_by_the_name_on_its_card() {
+        // The card says `linked.png`; the picture it resolves to is `huge.png`. Whoever chose the
+        // card is told about the card they chose, through the launch `select` itself uses — the
+        // store refuses the file before anything is stored, so no preference is touched.
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "rhyven-wallpaper-gallery-linked-over-limit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )));
+        std::fs::create_dir(&scratch.0).unwrap();
+        let root = &scratch.0;
+        let limit = crate::platform::icon::InputLimit::Wallpaper.bytes();
+        let huge = root.join("huge.png");
+        // Sparse: it costs no disk, and its length is all the apply path reads.
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(limit + 1)
+            .unwrap();
+        std::os::unix::fs::symlink(&huge, root.join("linked.png")).unwrap();
+        let mut feature = feature();
+        feature.adopt_entries(Ok(vec![Entry {
+            path: huge,
+            format: ImageFormat::Png,
+            bytes: limit + 1,
+            listed_as: Some("linked.png".into()),
+        }]));
+        let mut reports = Vec::new();
+
+        let effect = feature.select_with(0, spawn_detached, |error| {
+            reports.push(error.to_owned());
+        });
+
+        assert_eq!(effect, OverlayEffect::Dismiss);
+        assert_eq!(
+            reports,
+            ["linked.png is larger than the 64 MiB wallpaper limit"]
+        );
     }
 
     #[test]
@@ -1641,17 +1696,18 @@ mod tests {
         feature.type_into_query("link");
         assert_eq!(visible_names(&feature), ["linked.png"]);
 
-        // Chosen as the picture, which is what the store resolves the link to anyway.
+        // Chosen as the picture, which is what the store resolves the link to anyway, and named
+        // as the card is, which is what a refusal says back.
         let mut launched = Vec::new();
         feature.select_with(
             0,
-            |path| {
-                launched.push(path);
+            |path, name| {
+                launched.push((path, name.to_owned()));
                 Ok(())
             },
             |_| {},
         );
-        assert_eq!(launched, [picture]);
+        assert_eq!(launched, [(picture, "linked.png".into())]);
     }
 
     #[test]
@@ -2092,7 +2148,7 @@ mod tests {
         assert_eq!(
             reopened.select_with(
                 0,
-                |path| {
+                |path, _| {
                     launched.push(path);
                     Ok(())
                 },

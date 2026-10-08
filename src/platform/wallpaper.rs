@@ -1435,13 +1435,21 @@ fn as_listed(stored: Option<PathBuf>) -> Option<PathBuf> {
 /// Storing is all this does now. The shell watches the directory this writes into and repaints
 /// its own backgrounds when the path underneath them moves, where this used to hand the file to
 /// a separate daemon and hope.
-pub(crate) fn spawn_detached(path: PathBuf) -> Result<(), String> {
-    remember_with(&path, preferences::set_wallpaper)
+///
+/// `name` is what the card that was chosen calls the picture, and it is only ever said back: a
+/// picture listed through a link is refused by the link's name, the one whoever chose it saw,
+/// while `path` is what is checked, measured and stored.
+pub(crate) fn spawn_detached(path: PathBuf, name: &OsStr) -> Result<(), String> {
+    remember_with(&path, name, preferences::set_wallpaper)
 }
 
 /// [`spawn_detached`] against a store it is handed, so a test can ask what would be stored
 /// without touching the preference of whoever runs it.
-fn remember_with(path: &Path, store: impl FnOnce(&Path) -> Option<()>) -> Result<(), String> {
+fn remember_with(
+    path: &Path,
+    name: &OsStr,
+    store: impl FnOnce(&Path) -> Option<()>,
+) -> Result<(), String> {
     // Resolved once, here, and stored by the name the resolution found. Every surface reads the
     // stored choice through a reader that follows no link at all, so a picture reached through
     // one — a directory on another disk, a link to the file itself — is kept by where it really
@@ -1458,9 +1466,7 @@ fn remember_with(path: &Path, store: impl FnOnce(&Path) -> Option<()>) -> Result
     if exceeds_wallpaper_limit(bytes) {
         return Err(format!(
             "{} is larger than the {} MiB wallpaper limit",
-            path.file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy(),
+            name.to_string_lossy(),
             InputLimit::Wallpaper.mebibytes()
         ));
     }
@@ -1656,7 +1662,7 @@ mod tests {
         let previous = PathBuf::from("/home/someone/Wallpapers/kept.png");
         let mut stored = previous.clone();
 
-        let result = remember_with(&path, |path| {
+        let result = remember_with(&path, OsStr::new("huge.png"), |path| {
             stored = path.to_owned();
             Some(())
         });
@@ -1675,7 +1681,7 @@ mod tests {
         let path = sparse_wallpaper(&root, "large.jpg", InputLimit::Wallpaper.bytes());
         let mut stored = PathBuf::from("/home/someone/Wallpapers/previous.png");
 
-        let result = remember_with(&path, |path| {
+        let result = remember_with(&path, OsStr::new("large.jpg"), |path| {
             stored = path.to_owned();
             Some(())
         });
@@ -1709,10 +1715,11 @@ mod tests {
         (scratch, walls.join("a.svg"))
     }
 
-    /// What `remember_with` hands its store for `chosen`, beside what it answered.
+    /// What `remember_with` hands its store for `chosen`, beside what it answered. The card's
+    /// name is only said back when a choice is refused for its length, which none of these is.
     fn remembered(chosen: &Path) -> (Result<(), String>, Option<PathBuf>) {
         let mut stored = None;
-        let result = remember_with(chosen, |path| {
+        let result = remember_with(chosen, OsStr::new("chosen"), |path| {
             stored = Some(path.to_owned());
             Some(())
         });
@@ -1850,9 +1857,16 @@ mod tests {
         assert_eq!(entries[0].name(), "linked.png");
         assert_eq!(entries[0].path, huge);
         assert!(entries[0].too_large());
-        // And choosing it is still refused rather than stored.
-        let (result, stored) = remembered(&entries[0].path);
-        assert!(result.is_err(), "{result:?}");
+        // And choosing it is still refused rather than stored, by the name its card shows.
+        let mut stored = None;
+        let result = remember_with(&entries[0].path, entries[0].name(), |path| {
+            stored = Some(path.to_owned());
+            Some(())
+        });
+        assert_eq!(
+            result,
+            Err("linked.png is larger than the 64 MiB wallpaper limit".into())
+        );
         assert_eq!(stored, None);
     }
 
