@@ -397,6 +397,28 @@ premultiplied alpha so anti-aliased edges composite without halos.
 
 ## Workers
 
+### Compositor and audio snapshots
+
+`platform/hyprland_ipc.rs` owns the Hyprland wire format. Its private `json` reader
+validates the entire reply before exposing typed, object-local fields. It bounds
+input to 1 MiB, nesting to 32 levels and values to 65,536; strings preserve
+whitespace and decode escapes, including Unicode surrogate pairs. Do not replace
+this boundary with key or brace splitting: workspace names are arbitrary text,
+and Hyprland 0.57 added nested addresses while making non-numbered workspace ids
+optional. The bar still lists only numbered workspaces. Other focus addresses
+trigger reconciliation rather than inventing a numeric focus. Window opens and
+moves invalidate occupancy even without a focus change.
+
+Request sockets and discovery probes connect nonblockingly. Each request shares
+one two-second deadline across writing and reading; partial progress never renews
+it. A full accept backlog fails admission instead of blocking the event loop.
+
+Native audio has two independent invalidations: `mixer-api::changed` for levels
+and `default-nodes-api::changed` for endpoint selection. Both subscriptions belong
+to the session and are disconnected before callback data is released. The native
+regression uses a private silent PipeWire peer and an unenabled local plugin,
+never the user's default devices.
+
 ### The wake channel
 
 `src/platform/wake.rs` — `WakeChannel` (`wake.rs:37`) is the **only** module

@@ -3079,6 +3079,83 @@ mod tests {
         assert!(runtime.pending_hypr_demand.is_none());
     }
 
+    #[test]
+    fn an_unfocused_window_move_reconciles_occupancy_without_a_focus_event() {
+        let mut runtime = ResidentRuntime::isolated();
+        runtime.hypr_sockets = Some(SocketPaths {
+            request: "/nonexistent/socket".into(),
+            event: "/nonexistent/events".into(),
+        });
+        const MONITORS: &str = r#"[{"name":"DP-1","focused":true,"activeWorkspace":{"id":3}}]"#;
+        const BEFORE: &str = r#"[{"id":1,"name":"1","monitor":"DP-1","windows":1},
+            {"id":2,"name":"2","monitor":"DP-1","windows":0},
+            {"id":3,"name":"3","monitor":"DP-1","windows":1}]"#;
+        const AFTER: &str = r#"[{"id":1,"name":"1","monitor":"DP-1","windows":0},
+            {"id":2,"name":"2","monitor":"DP-1","windows":1},
+            {"id":3,"name":"3","monitor":"DP-1","windows":1}]"#;
+        runtime
+            .bars
+            .adopt_workspaces(BEFORE, MONITORS, Some("DP-1"), Duration::ZERO);
+        let events: Vec<_> = ["movewindow>>abc,2", "movewindowv2>>abc,2,two"]
+            .into_iter()
+            .filter_map(hyprland_ipc::classify)
+            .collect();
+        runtime.handle_compositor_events(&events);
+        assert_eq!(
+            runtime
+                .pending_hypr_demand
+                .as_ref()
+                .map(|demand| demand.kind),
+            Some(SnapshotKind::Full)
+        );
+        runtime.hypr_worker_start = Some(Box::new(|| {
+            HyprlandSnapshotWorker::with_test_requester(Box::new(|_, command| {
+                Some(
+                    match command {
+                        "j/monitors" => MONITORS,
+                        "j/workspaces" => AFTER,
+                        _ => panic!("unexpected request: {command}"),
+                    }
+                    .into(),
+                )
+            }))
+        }));
+        runtime.ensure_hypr_worker(Duration::ZERO);
+        hand_over_parked_hypr_demand(&mut runtime);
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            runtime.drain_hypr_snapshots();
+            let workspaces = runtime.bars.workspaces_for("DP-1", Duration::ZERO);
+            if workspaces
+                .iter()
+                .find(|workspace| workspace.id == 2)
+                .unwrap()
+                .windows
+                == 1
+            {
+                assert_eq!(
+                    workspaces
+                        .iter()
+                        .find(|workspace| workspace.id == 1)
+                        .unwrap()
+                        .windows,
+                    0
+                );
+                assert_eq!(
+                    workspaces
+                        .iter()
+                        .find(|workspace| workspace.focused)
+                        .unwrap()
+                        .id,
+                    3
+                );
+                break;
+            }
+            assert!(Instant::now() < until, "occupancy was never reconciled");
+            std::thread::yield_now();
+        }
+    }
+
     /// A reading the compositor never answered must be asked for again. Nothing else will:
     /// the event stream stays connected after a failed request, so no further event need arrive.
     ///

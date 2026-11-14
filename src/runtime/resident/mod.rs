@@ -44,7 +44,7 @@ use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::glib_context::GlibContext;
 #[cfg(test)]
 use crate::platform::hyprland_ipc::HyprEvent;
-use crate::platform::hyprland_ipc::{self, EventStream, SocketPaths};
+use crate::platform::hyprland_ipc::{self, EventStream, SocketPaths, focused_connector_name};
 #[cfg(test)]
 use crate::platform::hyprland_snapshot_worker::HyprlandSnapshot;
 use crate::platform::hyprland_snapshot_worker::{
@@ -346,65 +346,6 @@ enum TargetResolution {
     Focused(String),
     Fallback(String),
     Unavailable,
-}
-
-/// Names the focused monitor, or nothing when the compositor reports no single one.
-///
-/// A monitor object contains nested objects — `activeWorkspace`, `specialWorkspace` — that carry
-/// their own `name` and sit between the monitor's own fields. Reading the reply as flat text
-/// pairs `"focused":true` with a nested workspace name instead of the connector, so every field
-/// here is read at the object's own depth.
-fn focused_connector_name(json: &str) -> Option<String> {
-    let names: Vec<_> = monitor_objects(json)
-        .into_iter()
-        .filter(|monitor| monitor.contains("\"focused\":true"))
-        .filter_map(|monitor| {
-            monitor
-                .split("\"name\":\"")
-                .nth(1)?
-                .split('"')
-                .next()
-                .map(str::to_owned)
-        })
-        .filter(|name| connector_name(name))
-        .collect();
-    (names.len() == 1).then(|| names[0].clone())
-}
-
-/// Splits the reply into one string per monitor, keeping only each monitor's own fields and
-/// dropping the contents of anything nested inside it.
-fn monitor_objects(json: &str) -> Vec<String> {
-    let compact: String = json.chars().filter(|c| !c.is_whitespace()).collect();
-    let mut monitors = Vec::new();
-    let mut current = String::new();
-    let mut depth = 0_i32;
-    for character in compact.chars() {
-        match character {
-            '{' => {
-                depth += 1;
-                if depth == 1 {
-                    current.clear();
-                }
-            }
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    monitors.push(std::mem::take(&mut current));
-                }
-            }
-            _ if depth == 1 => current.push(character),
-            _ => {}
-        }
-    }
-    monitors
-}
-
-fn connector_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        && name.contains('-')
 }
 
 fn flush_queued_unmaps_with(
@@ -12573,17 +12514,19 @@ mod tests {
     }
 
     #[test]
-    fn each_monitor_is_split_at_its_own_depth() {
-        let monitors = monitor_objects(PRETTY_MONITORS);
-
-        assert_eq!(monitors.len(), 2);
-        // A monitor's own fields survive; the contents of anything nested inside it do not.
-        assert!(monitors[0].contains("\"name\":\"HDMI-A-1\""));
-        assert!(monitors[0].contains("\"focused\":false"));
-        assert!(!monitors[0].contains("\"name\":\"6\""));
-        assert!(!monitors[0].contains("\"name\":\"\""));
-        assert!(monitor_objects("").is_empty());
-        assert!(monitor_objects("[]").is_empty());
+    fn each_monitor_keeps_its_own_name_and_focus_despite_nested_prose() {
+        let prose =
+            PRETTY_MONITORS.replace("\"web\"", r#""dev{rust \"name\": \"not a connector\"""#);
+        assert_eq!(focused_connector_name(&prose).as_deref(), Some("DP-1"));
+        let first_only = PRETTY_MONITORS
+            .replace("\"focused\": true", "\"focused\": false")
+            .replacen("\"focused\": false", "\"focused\": true", 1);
+        assert_eq!(
+            focused_connector_name(&first_only).as_deref(),
+            Some("HDMI-A-1")
+        );
+        assert!(focused_connector_name("").is_none());
+        assert!(focused_connector_name("[]").is_none());
     }
 
     #[test]

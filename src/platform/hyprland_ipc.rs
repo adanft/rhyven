@@ -1,7 +1,7 @@
 //! Hyprland's request and event sockets.
 //!
 //! The event stream says *that* something changed; a request says *what* the state now is. That
-//! split is deliberate: the v2 workspace events carry an id and a name but not the output a
+//! split is deliberate: the v2 workspace events carry an address and a name but not the output a
 //! workspace belongs to, and a mapping rebuilt from event history drifts the moment one event is
 //! missed. Events trigger, requests resolve.
 //!
@@ -14,9 +14,13 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::descriptor::{CLOEXEC, NONBLOCK};
+use super::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, poll};
+
+mod json;
+use json::Value;
 
 const AF_UNIX: c_int = 1;
 const SOCK_STREAM: c_int = 1;
@@ -53,9 +57,8 @@ pub(crate) struct SocketPaths {
     pub event: PathBuf,
 }
 
-/// The only events worth reacting to. The eight state-changing ones all mean the same thing —
-/// re-read the state — so they are not distinguished further; `Urgent` alone carries a payload,
-/// since resolving it to a workspace needs the client address the event names.
+/// Structural changes ask for a snapshot; focus and title changes may be applied locally.
+/// Urgency carries the client address a snapshot must resolve to a workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HyprEvent {
     StateChanged,
@@ -113,7 +116,7 @@ pub(crate) fn socket_paths() -> Option<SocketPaths> {
         env::var_os("WAYLAND_DISPLAY"),
         // A connection, not existence: a compositor killed outright leaves its socket file
         // behind, and a file nobody listens on would win over the instance actually running.
-        |directory| UnixStream::connect(directory.join(".socket.sock")).is_ok(),
+        |directory| connect_nonblocking(&directory.join(".socket.sock")).is_some(),
         discover_instances,
     )
 }
@@ -245,15 +248,17 @@ fn socket_name(display: &str) -> &str {
 /// Classifies one event line. Unknown events are ignored without diagnostics: Hyprland emits
 /// many, and reporting each one would be its own log flood.
 pub(crate) fn classify(line: &str) -> Option<HyprEvent> {
-    const WATCHED: [&str; 8] = [
-        "workspacev2",
+    const WATCHED: [&str; 10] = [
         "createworkspacev2",
         "destroyworkspacev2",
         "moveworkspacev2",
         "renameworkspace",
-        "focusedmonv2",
         "monitoraddedv2",
         "monitorremoved",
+        "openwindow",
+        "movewindow",
+        "movewindowv2",
+        "closewindow",
     ];
     let (name, payload) = line.split_once(">>")?;
     if name == "urgent" {
@@ -261,10 +266,6 @@ pub(crate) fn classify(line: &str) -> Option<HyprEvent> {
         return (!address.is_empty()).then(|| HyprEvent::Urgent {
             address: address.to_owned(),
         });
-    }
-    // Focus landing on nothing is reported by its own event with no payload to read.
-    if name == "closewindow" {
-        return Some(HyprEvent::StateChanged);
     }
     // The pair one focus change emits: v1 carries `class,title`, v2 the address. The title is
     // everything after the first comma, because a comma in a window's own title is the window's.
@@ -288,9 +289,18 @@ pub(crate) fn classify(line: &str) -> Option<HyprEvent> {
     }
     if name == "focusedmonv2" {
         let (output, workspace) = payload.split_once(',')?;
-        return Some(HyprEvent::FocusedWorkspace {
-            output: (!output.is_empty()).then(|| output.to_owned())?,
-            workspace: workspace.trim().parse().ok()?,
+        let workspace = workspace.trim();
+        if output.is_empty() || workspace.is_empty() {
+            return None;
+        }
+        // Since 0.57 the payload is an address, not necessarily a numbered id. The bar only
+        // lists numbered workspaces, but must still clear their focus when a named one activates.
+        return Some(match workspace.parse() {
+            Ok(workspace) => HyprEvent::FocusedWorkspace {
+                output: output.to_owned(),
+                workspace,
+            },
+            Err(_) => HyprEvent::StateChanged,
         });
     }
     if name == "workspacev2" {
@@ -382,44 +392,104 @@ pub(crate) fn request(paths: &SocketPaths, command: &str) -> Option<String> {
 
 /// The request itself, with its deadline supplied so a test need not wait the real one out.
 fn request_within(paths: &SocketPaths, command: &str, timeout: Duration) -> Option<String> {
-    let mut stream = UnixStream::connect(&paths.request).ok()?;
-    // Both directions, because a compositor that stops draining its side stalls the write just
-    // as completely as one that never answers stalls the read.
-    stream.set_write_timeout(Some(timeout)).ok()?;
-    stream.set_read_timeout(Some(timeout)).ok()?;
-    stream.write_all(command.as_bytes()).ok()?;
-    stream.flush().ok()?;
+    let deadline = Instant::now().checked_add(timeout)?;
+    if Instant::now() >= deadline {
+        return None;
+    }
+    // AF_UNIX nonblocking connect either succeeds immediately or refuses admission. In
+    // particular a full accept backlog must not block before the request's deadline even starts.
+    let mut stream = connect_nonblocking(&paths.request)?;
+    let mut written = 0;
+    while written < command.len() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        match stream.write(&command.as_bytes()[written..]) {
+            Ok(0) => return None,
+            Ok(count) => written += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                wait_ready(&stream, POLLOUT, deadline)?;
+            }
+            Err(_) => return None,
+        }
+    }
     let mut reply = Vec::new();
-    Read::by_ref(&mut stream)
-        .take(MAX_REPLY_BYTES as u64 + 1)
-        .read_to_end(&mut reply)
-        .ok()?;
-    (reply.len() <= MAX_REPLY_BYTES)
-        .then(|| String::from_utf8(reply).ok())
-        .flatten()
+    let mut chunk = [0; 8192];
+    loop {
+        // A timeout on each read alone lets a trickling peer hold the worker forever.
+        if Instant::now() >= deadline {
+            return None;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return String::from_utf8(reply).ok(),
+            Ok(count) => {
+                if reply.len().checked_add(count)? > MAX_REPLY_BYTES {
+                    return None;
+                }
+                reply.extend_from_slice(&chunk[..count]);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                wait_ready(&stream, POLLIN, deadline)?;
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
-/// Extracts the workspaces of one output from a `j/workspaces` reply.
-///
-/// Parsed by splitting rather than through a JSON library, matching how the notification runtime
-/// already reads `j/monitors`. The reply comes from the compositor on a session-private socket,
-/// and every field is validated before use.
+fn wait_ready(stream: &UnixStream, events: i16, deadline: Instant) -> Option<()> {
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let timeout = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
+        let mut fd = PollFd {
+            fd: stream.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        // SAFETY: one live socket descriptor and one writable poll record for this call.
+        let ready = unsafe { poll(&mut fd, 1, timeout) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if ready > 0 {
+            if fd.revents & (POLLERR | POLLNVAL) != 0 {
+                return None;
+            }
+            // A hangup is readable EOF, not a reason to lose bytes preceding it.
+            if fd.revents & (events | POLLHUP) != 0 {
+                return Some(());
+            }
+            return None;
+        }
+    }
+}
+
+/// Extracts the numbered workspaces from a `j/workspaces` reply.
 pub(crate) fn parse_workspaces(reply: &str) -> Vec<(i32, String, String, u32)> {
-    reply
-        .split('{')
-        .skip(1)
+    let Some(value) = Value::parse(reply) else {
+        return Vec::new();
+    };
+    value
+        .array()
+        .unwrap_or_default()
+        .iter()
         .filter_map(|object| {
-            let id = field(object, "\"id\":")?.trim().parse::<i32>().ok()?;
-            let name = quoted(object, "\"name\":")?;
-            let monitor = quoted(object, "\"monitor\":")?;
+            let id = object.get("id")?.integer()?;
+            let name = object.get("name")?.string()?.to_owned();
+            let monitor = object.get("monitor")?.string()?.to_owned();
             // Unlike id/monitor above, a missing or malformed window count is not fatal: it is
             // only a display hint, and defaulting to zero renders as an empty workspace rather
             // than dropping the workspace's pill from the bar entirely.
-            let windows = field(object, "\"windows\":")
-                .and_then(|value| value.parse::<u32>().ok())
-                .unwrap_or(0);
-            // A workspace with no output cannot be placed on any bar, and negative ids are
-            // Hyprland's special workspaces, which this bar deliberately never shows.
+            let windows = object.get("windows").and_then(Value::unsigned).unwrap_or(0);
+            // Named/special workspaces have negative ids on older Hyprland and no id on 0.57.
+            // Neither is listed by this bar; an absent id must never be borrowed from a neighbour.
             (id > 0 && !monitor.is_empty()).then_some((id, name, monitor, windows))
         })
         .collect()
@@ -427,45 +497,64 @@ pub(crate) fn parse_workspaces(reply: &str) -> Vec<(i32, String, String, u32)> {
 
 /// Extracts each monitor's active workspace id from a `j/monitors` reply.
 ///
-/// `activeWorkspace` is a nested object, so splitting the reply on braces would separate a
-/// monitor's name from its own active id. Splitting on the key itself keeps them paired: the
-/// name is the last one before the key, and the id is the first one after it.
+/// The optional id belongs to this nested object only, never to another monitor or workspace.
 pub(crate) fn parse_active_workspaces(reply: &str) -> Vec<(String, i32)> {
-    let mut segments = reply.split("\"activeWorkspace\"");
-    let mut preceding = segments.next().unwrap_or_default();
-    let mut active = Vec::new();
-    for segment in segments {
-        if let Some(monitor) = last_quoted(preceding, "\"name\":")
-            && let Some(id) = field(segment, "\"id\":").and_then(|id| id.trim().parse::<i32>().ok())
-            && !monitor.is_empty()
-        {
-            active.push((monitor, id));
+    let Some(value) = Value::parse(reply) else {
+        return Vec::new();
+    };
+    value
+        .array()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|monitor| {
+            let name = monitor.get("name")?.string()?;
+            let id = monitor.get("activeWorkspace")?.get("id")?.integer()?;
+            (!name.is_empty()).then(|| (name.to_owned(), id))
+        })
+        .collect()
+}
+
+/// The unique focused connector, excluding workspace names and display-description prose.
+pub(crate) fn focused_connector_name(reply: &str) -> Option<String> {
+    let value = Value::parse(reply)?;
+    let mut names = value.array()?.iter().filter_map(|monitor| {
+        if !monitor.get("focused")?.boolean()? {
+            return None;
         }
-        preceding = segment;
-    }
-    active
+        let name = monitor.get("name")?.string()?;
+        (name.contains('-')
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+        .then_some(name)
+    });
+    let name = names.next()?;
+    names.next().is_none().then(|| name.to_owned())
 }
 
 /// Resolves each pending urgent client address to its current workspace id from a `j/clients`
 /// reply. The addresses come from raw `urgent>>ADDRESS` events; an address the reply does not
 /// name — the client closed between the event and the snapshot — simply resolves to nothing.
 ///
-/// Splitting on the `"address"` key — not on `{` — is deliberate and for the same reason
-/// [`parse_active_workspaces`] splits on `"activeWorkspace"`: each client's `workspace` is a
-/// nested object, so slicing on braces alone would separate a client's own fields from its
-/// workspace id. Splitting on the key keeps them paired: everything between one client's
-/// `"address"` and the next belongs to that one client, `workspace.id` included.
+/// Each client's address is read at its own depth, independently of the address Hyprland 0.57
+/// added to its nested workspace. Field order, escaped titles and new nested fields do not matter.
 pub(crate) fn resolve_urgent_workspaces(reply: &str, addresses: &[String]) -> Vec<i32> {
-    reply
-        .split("\"address\":")
-        .skip(1)
-        .filter_map(|segment| {
-            let candidate = segment.split('"').nth(1)?;
-            addresses
+    let Some(value) = Value::parse(reply) else {
+        return Vec::new();
+    };
+    value
+        .array()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|client| {
+            let address = client.get("address")?.string()?;
+            if !addresses
                 .iter()
-                .any(|address| same_client_address(candidate, address))
-                .then(|| field(segment, "\"id\":")?.trim().parse::<i32>().ok())
-                .flatten()
+                .any(|candidate| same_client_address(address, candidate))
+            {
+                return None;
+            }
+            client.get("workspace")?.get("id")?.integer()
         })
         .collect()
 }
@@ -484,39 +573,9 @@ fn same_client_address(reply_form: &str, event_form: &str) -> bool {
     bare(reply_form).eq_ignore_ascii_case(bare(event_form))
 }
 
-fn field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
-    object
-        .split(key)
-        .nth(1)?
-        .split([',', '}'])
-        .next()
-        .map(str::trim)
-}
-
-/// The last value for `key` in a segment, which is the one belonging to the object the segment
-/// ends inside.
-fn last_quoted(segment: &str, key: &str) -> Option<String> {
-    segment
-        .rsplit(key)
-        .next()
-        .filter(|_| segment.contains(key))?
-        .split('"')
-        .nth(1)
-        .map(str::to_owned)
-}
-
-fn quoted(object: &str, key: &str) -> Option<String> {
-    object
-        .split(key)
-        .nth(1)?
-        .split('"')
-        .nth(1)
-        .map(str::to_owned)
-}
-
 fn connect_nonblocking(path: &std::path::Path) -> Option<UnixStream> {
     let path = path.to_str()?;
-    if path.len() >= 108 {
+    if path.len() >= 108 || path.as_bytes().contains(&0) {
         return None;
     }
     // SAFETY: the descriptor is owned from here and closed by UnixStream.
@@ -547,6 +606,174 @@ fn connect_nonblocking(path: &std::path::Path) -> Option<UnixStream> {
 
 #[cfg(test)]
 mod tests {
+    unsafe extern "C" {
+        fn listen(fd: c_int, backlog: c_int) -> c_int;
+    }
+
+    #[test]
+    fn a_full_accept_backlog_cannot_block_before_the_request_deadline() {
+        let path = std::env::temp_dir().join(format!(
+            "rhyven-hypr-backlog-{}-{:?}.sock",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // SAFETY: a live private listening socket; reduce its backlog without accepting peers.
+        assert_eq!(unsafe { listen(listener.as_raw_fd(), 1) }, 0);
+        let mut peers = Vec::new();
+        for _ in 0..8 {
+            let Some(peer) = connect_nonblocking(&path) else {
+                break;
+            };
+            peers.push(peer);
+        }
+        assert!(
+            !peers.is_empty() && peers.len() < 8,
+            "the private backlog must be full"
+        );
+        // The child bounds even a regression to blocking connect: no hung test thread is left.
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "platform::hyprland_ipc::tests::full_backlog_fixture",
+            ])
+            .env("RHYVEN_HYPR_BACKLOG_FIXTURE", &path);
+        let result = crate::platform::process::status_until(
+            command,
+            Instant::now() + Duration::from_secs(2),
+        );
+        drop(peers);
+        drop(listener);
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            result
+                .unwrap()
+                .expect("backlog must not block connect")
+                .success()
+        );
+    }
+
+    #[test]
+    fn full_backlog_fixture() {
+        let Some(path) = std::env::var_os("RHYVEN_HYPR_BACKLOG_FIXTURE") else {
+            return;
+        };
+        let paths = SocketPaths {
+            request: path.into(),
+            event: "".into(),
+        };
+        assert!(request_within(&paths, "j/monitors", Duration::from_millis(50)).is_none());
+    }
+
+    /// A bounded private compositor peer. It never discovers or connects to the live session.
+    fn reply_from_peer(
+        timeout: Duration,
+        command: &str,
+        serve: impl FnOnce(UnixStream) + Send + 'static,
+    ) -> Option<String> {
+        let path = std::env::temp_dir().join(format!(
+            "rhyven-hypr-peer-{}-{:?}.sock",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("private socket");
+        listener.set_nonblocking(true).unwrap();
+        let peer = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(2);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < until, "request never connected");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => panic!("private accept failed: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            serve(stream);
+        });
+        let paths = SocketPaths {
+            request: path.clone(),
+            event: path.clone(),
+        };
+        let reply = request_within(&paths, command, timeout);
+        let result = peer.join();
+        std::fs::remove_file(path).unwrap();
+        result.expect("private peer completed");
+        reply
+    }
+
+    #[test]
+    fn fragmented_replies_are_read_through_eof_but_invalid_utf8_and_excess_bytes_are_refused() {
+        for (bytes, expected) in [
+            (b"[{\"id\":7}]".to_vec(), Some("[{\"id\":7}]".to_owned())),
+            (
+                vec![b' '; MAX_REPLY_BYTES],
+                Some(" ".repeat(MAX_REPLY_BYTES)),
+            ),
+            (vec![0xff], None),
+            (vec![b' '; MAX_REPLY_BYTES + 1], None),
+        ] {
+            assert_eq!(
+                reply_from_peer(Duration::from_secs(2), "j/monitors", move |mut peer| {
+                    let mut command = [0; 10];
+                    peer.read_exact(&mut command).unwrap();
+                    assert_eq!(&command, b"j/monitors");
+                    for fragment in bytes.chunks(1024) {
+                        if peer.write_all(fragment).is_err() {
+                            break;
+                        }
+                    }
+                }),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_trickling_reply_does_not_restart_the_request_deadline() {
+        let reply = reply_from_peer(Duration::from_millis(100), "j/monitors", |mut peer| {
+            let mut command = [0; 10];
+            peer.read_exact(&mut command).unwrap();
+            for _ in 0..60 {
+                if peer.write_all(b" ").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        assert!(
+            reply.is_none(),
+            "partial progress must not extend the total budget"
+        );
+    }
+
+    #[test]
+    fn a_peer_that_never_reads_cannot_hold_a_write_past_the_request_deadline() {
+        let reply = reply_from_peer(
+            Duration::from_millis(50),
+            &"x".repeat(MAX_REPLY_BYTES),
+            |peer| {
+                std::thread::sleep(Duration::from_millis(150));
+                drop(peer);
+            },
+        );
+        assert!(reply.is_none());
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        assert!(wait_ready(&stream, POLLIN, Instant::now()).is_none());
+        let paths = SocketPaths {
+            request: "/nonexistent/socket".into(),
+            event: "".into(),
+        };
+        assert!(request_within(&paths, "", Duration::ZERO).is_none());
+    }
 
     /// A compositor that accepts the connection and never answers must not hold the caller.
     ///
@@ -598,6 +825,9 @@ mod tests {
             "focusedmonv2>>DP-1,3",
             "monitoraddedv2>>1,DP-2,Example",
             "monitorremoved>>DP-2",
+            "openwindow>>abc,1,kitty,shell",
+            "movewindow>>abc,2",
+            "movewindowv2>>abc,2,two",
         ] {
             let expected = match line {
                 "workspacev2>>3,three" => HyprEvent::WorkspaceChanged,
@@ -611,19 +841,13 @@ mod tests {
         }
 
         // Hyprland emits many events a bar has no use for. Ignoring them silently is the point.
-        for line in [
-            "openwindow>>abc,1,kitty,shell",
-            "submap>>resize",
-            "",
-            ">>orphan",
-            "workspace>>3",
-        ] {
+        for line in ["submap>>resize", "", ">>orphan", "workspace>>3"] {
             assert_eq!(classify(line), None, "{line}");
         }
     }
 
     #[test]
-    fn focusedmonv2_requires_a_typed_output_and_workspace_payload() {
+    fn focusedmonv2_requires_an_output_and_a_workspace_address() {
         assert_eq!(
             classify("focusedmonv2>>DP-1,3"),
             Some(HyprEvent::FocusedWorkspace {
@@ -634,9 +858,20 @@ mod tests {
         for line in [
             "focusedmonv2>>DP-1",
             "focusedmonv2>>,3",
-            "focusedmonv2>>DP-1,nope",
+            "focusedmonv2>>DP-1,",
         ] {
             assert_eq!(classify(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn named_and_special_focus_addresses_reconcile_instead_of_leaving_numeric_focus_behind() {
+        for line in [
+            "focusedmonv2>>DP-1,name:dev",
+            "focusedmonv2>>DP-1,special:quake",
+            "focusedmonv2>>DP-1,future-address",
+        ] {
+            assert_eq!(classify(line), Some(HyprEvent::StateChanged));
         }
     }
 
@@ -762,6 +997,55 @@ mod tests {
     }
 
     #[test]
+    fn an_absent_workspace_id_is_not_borrowed_from_the_next_monitor_or_special_workspace() {
+        let reply = r#"[{"id":0,"name":"DP-1",
+            "activeWorkspace":{"address":"name:dev","type":"named","name":"dev"},
+            "specialWorkspace":{"id":99,"name":"special:quake"}},
+            {"id":1,"name":"HDMI-A-1","activeWorkspace":{"address":"5","id":5}}]"#;
+        assert_eq!(parse_active_workspaces(reply), vec![("HDMI-A-1".into(), 5)]);
+        assert!(
+            parse_active_workspaces(
+                r#"[{"id":0,"name":"DP-1",
+            "activeWorkspace":{"address":"name:dev","name":"dev"}}]"#
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn unknown_nested_fields_field_order_and_quoted_braces_do_not_change_workspace_ownership() {
+        let reply = r#"[{"metadata":{"id":99,"name":"wrong","monitor":"wrong"},
+            "monitor" : "DP-1", "name":"dev{rust \"name\": \"not a key\"",
+            "windows":2,"id":7}]"#;
+        assert_eq!(
+            parse_workspaces(reply),
+            vec![(
+                7,
+                "dev{rust \"name\": \"not a key\"".into(),
+                "DP-1".into(),
+                2
+            )]
+        );
+        let monitors = r#"[{"activeWorkspace":{"name":"dev{rust","id":7},
+            "description":"panel }[ \"focused\":false", "focused":true, "name":"DP-1"}]"#;
+        assert_eq!(parse_active_workspaces(monitors), vec![("DP-1".into(), 7)]);
+        assert_eq!(focused_connector_name(monitors).as_deref(), Some("DP-1"));
+    }
+
+    #[test]
+    fn focused_monitor_fields_are_typed_unique_and_local() {
+        for reply in [
+            r#"[{"name":"DP-1","focused":"true"}]"#,
+            r#"[{"name":"DP-1","nested":{"focused":true}}]"#,
+            r#"[{"name":"DP-1","focused":true},{"name":"HDMI-A-1","focused":true}]"#,
+            r#"[{"name":"DP-1","name":"DP-2","focused":true}]"#,
+            r#"[{"name":"DP-1","focused":true}] trailing"#,
+        ] {
+            assert!(focused_connector_name(reply).is_none(), "{reply}");
+        }
+    }
+
+    #[test]
     fn a_malformed_reply_yields_nothing_rather_than_guesses() {
         for reply in [
             "",
@@ -792,6 +1076,50 @@ mod tests {
         assert_eq!(
             resolve_urgent_workspaces(CLIENTS, &["1a2b3c4d5e6f".to_owned()]),
             vec![3]
+        );
+    }
+
+    /// A `j/clients` reply as Hyprland 0.57 writes it: each client's `workspace` object carries an
+    /// `address` of its own, ahead of its `id`.
+    const CLIENTS_WITH_WORKSPACE_ADDRESS: &str = r#"[{
+        "address": "0x5592d15c14c0", "mapped": true, "hidden": false,
+        "workspace": {"address": "7", "id": 7, "type": "normal", "name": "7"},
+        "floating": false, "monitor": 1, "class": "com.mitchellh.ghostty"
+    },{
+        "address": "0x5592d1a00010", "mapped": true, "hidden": false,
+        "workspace": {"address": "2", "id": 2, "type": "normal", "name": "2"},
+        "floating": false, "monitor": 0, "class": "firefox"
+    }]"#;
+
+    #[test]
+    fn a_workspace_that_names_its_own_address_still_resolves_its_id() {
+        assert_eq!(
+            resolve_urgent_workspaces(CLIENTS_WITH_WORKSPACE_ADDRESS, &["5592d15c14c0".to_owned()]),
+            vec![7]
+        );
+        assert_eq!(
+            resolve_urgent_workspaces(
+                CLIENTS_WITH_WORKSPACE_ADDRESS,
+                &["5592d1a00010".to_owned(), "5592d15c14c0".to_owned()]
+            ),
+            vec![7, 2]
+        );
+        // A workspace's own address is not a client's, so it never resolves anything.
+        assert!(
+            resolve_urgent_workspaces(CLIENTS_WITH_WORKSPACE_ADDRESS, &["7".to_owned()]).is_empty()
+        );
+    }
+
+    #[test]
+    fn urgent_clients_keep_their_own_workspace_when_fields_move_or_a_named_id_is_absent() {
+        let reply = r#"[{"workspace":{"address":"name:dev","name":"dev"},
+            "address":"0xabc","title":"} { \"workspace\": \"address\": \"id\":"},
+            {"workspace":{"address":"7","id":7},
+            "metadata":{"address":"0xabc","id":99},"address":"0xdef"}]"#;
+        assert!(resolve_urgent_workspaces(reply, &["abc".into()]).is_empty());
+        assert_eq!(resolve_urgent_workspaces(reply, &["def".into()]), vec![7]);
+        assert!(
+            resolve_urgent_workspaces(&format!("{reply} trailing"), &["def".into()]).is_empty()
         );
     }
 

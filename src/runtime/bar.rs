@@ -884,6 +884,26 @@ mod tests {
     }
 
     #[test]
+    fn a_named_workspace_snapshot_clears_numeric_focus_without_clearing_unseen_urgency() {
+        let mut bars = Bars::default();
+        bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO);
+        bars.mark_urgent(1);
+        let monitors = r#"[{"id":0,"name":"DP-1",
+            "activeWorkspace":{"address":"name:dev","type":"named","name":"dev"}},
+            {"id":1,"name":"HDMI-A-1","activeWorkspace":{"id":5}}]"#;
+        assert!(bars.adopt_workspaces(WORKSPACES, monitors, Some("DP-1"), Duration::ZERO));
+        let left = bars.workspaces_for("DP-1", Duration::ZERO);
+        assert!(left.iter().all(|workspace| !workspace.focused));
+        assert!(
+            left.iter()
+                .find(|workspace| workspace.id == 1)
+                .unwrap()
+                .urgent
+        );
+        assert!(bars.workspaces_for("HDMI-A-1", Duration::ZERO)[0].focused);
+    }
+
+    #[test]
     fn unchanged_state_reports_no_change_so_nothing_redraws() {
         let mut bars = Bars::default();
         assert!(bars.adopt_workspaces(WORKSPACES, MONITORS, Some("DP-1"), Duration::ZERO));

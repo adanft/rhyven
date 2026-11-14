@@ -120,6 +120,8 @@ unsafe extern "C" {
         data: *mut c_void,
     );
     fn wp_core_install_object_manager(core: *mut c_void, manager: *mut c_void);
+    #[cfg(test)]
+    fn wp_core_register_object(core: *mut c_void, object: *mut c_void);
     fn wp_plugin_find(core: *mut c_void, name: *const c_char) -> *mut c_void;
     fn wp_object_manager_new() -> *mut c_void;
     fn wp_object_manager_add_interest_full(manager: *mut c_void, interest: *mut c_void);
@@ -143,6 +145,10 @@ unsafe extern "C" {
 unsafe extern "C" {
     #[cfg(test)]
     fn g_object_ref(object: *mut c_void) -> *mut c_void;
+    #[cfg(test)]
+    fn g_type_from_name(name: *const c_char) -> usize;
+    #[cfg(test)]
+    fn g_object_new(type_: usize, first_property: *const c_char, ...) -> *mut c_void;
     fn g_object_unref(object: *mut c_void);
     fn g_value_unset(value: *mut GValue);
     fn g_value_get_object(value: *const GValue) -> *mut c_void;
@@ -461,6 +467,21 @@ impl Session {
         if self.defaults.is_null() {
             // SAFETY: as above; retain the returned reference until Session is dropped.
             self.defaults = unsafe { wp_plugin_find(self.core, c"default-nodes-api".as_ptr()) };
+            if !self.defaults.is_null() {
+                // A default-device switch is metadata, not a level or object-list change.
+                // SAFETY: this signal takes no arguments; Drop disconnects before freeing Ready.
+                let handler = unsafe {
+                    g_signal_connect_data(
+                        self.defaults,
+                        c"changed".as_ptr(),
+                        on_objects_changed as *mut c_void,
+                        ptr::from_mut(self.ready.as_mut()).cast(),
+                        ptr::null_mut(),
+                        0,
+                    )
+                };
+                self.handlers.push((self.defaults, handler));
+            }
         }
         self.ready.installed.get() == WATCHES && !self.mixer.is_null() && !self.defaults.is_null()
     }
@@ -991,6 +1012,60 @@ mod tests {
         }
         let mut retained_handlers = Vec::new();
         if let AudioEvents::Preparing(session, _, deadline) = &mut events {
+            // Loading the module registers its native type even though this private, silent
+            // server never lets it activate. Instantiate an unenabled plugin to exercise the
+            // real no-argument signal without changing any server's metadata or devices.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let default_type = loop {
+                // SAFETY: a static NUL-terminated type name; lookup creates no object.
+                let type_ = unsafe { super::g_type_from_name(c"WpDefaultNodesApi".as_ptr()) };
+                if type_ != 0 {
+                    break type_;
+                }
+                assert!(
+                    std::time::Instant::now() < until,
+                    "default-nodes module type was not loaded"
+                );
+                context.with_thread_default(|| context.iterate());
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            assert!(session.defaults.is_null());
+            // SAFETY: the registered native plugin takes a name and a live WpCore property.
+            let defaults = unsafe {
+                super::g_object_new(
+                    default_type,
+                    c"name".as_ptr(),
+                    c"default-nodes-api".as_ptr(),
+                    c"core".as_ptr(),
+                    session.core,
+                    std::ptr::null::<std::ffi::c_char>(),
+                )
+            };
+            assert!(!defaults.is_null());
+            // SAFETY: register consumes the constructor's owned reference. poll_ready finds
+            // that local object through the production path and retains its own reference.
+            unsafe { super::wp_core_register_object(session.core, defaults) };
+            let handlers = session.handlers.len();
+            session.poll_ready();
+            assert_eq!(session.defaults, defaults);
+            assert_eq!(session.handlers.len(), handlers + 1);
+            session.poll_ready();
+            assert_eq!(
+                session.handlers.len(),
+                handlers + 1,
+                "only one subscription"
+            );
+            session.take_changed();
+            // SAFETY: this emits a notification on our unenabled local plugin, not an action.
+            unsafe { super::g_signal_emit_by_name(session.defaults, c"changed".as_ptr()) };
+            assert!(
+                session.take_changed(),
+                "a default-device change must invalidate the reading"
+            );
+            assert!(
+                !session.take_changed(),
+                "one notification is consumed exactly once"
+            );
             for &(object, handler) in &session.handlers {
                 // SAFETY: the session still owns every emitter. Retain them to model native
                 // callbacks keeping a manager alive beyond cancellation, without emitting a
