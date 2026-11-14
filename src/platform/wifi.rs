@@ -257,7 +257,15 @@ fn known_networks_output(
 /// as joining already goes through it.
 pub(crate) fn known_networks(helpers: &Helpers) -> Vec<String> {
     let mut command = Command::new("nmcli");
-    command.args(["-t", "-f", "NAME,TYPE", "connection", "show"]);
+    command.args([
+        "-t",
+        "--escape",
+        "yes",
+        "-f",
+        "NAME,TYPE",
+        "connection",
+        "show",
+    ]);
     let output = known_networks_output(helpers, command, Instant::now() + COMMAND_DEADLINE);
     let Ok(Some(output)) = output else {
         return Vec::new();
@@ -265,11 +273,32 @@ pub(crate) fn known_networks(helpers: &Helpers) -> Vec<String> {
     let Ok(listing) = String::from_utf8(output.stdout) else {
         return Vec::new();
     };
+    known_network_names(&listing)
+}
+
+fn known_network_names(listing: &str) -> Vec<String> {
     listing
         .lines()
         .filter_map(|line| {
             let (name, kind) = line.rsplit_once(':')?;
-            kind.contains("wireless").then(|| name.to_owned())
+            if !kind.contains("wireless") {
+                return None;
+            }
+            // Decode nmcli's escapes once: a literal backslash before a colon must survive.
+            let mut unescaped = String::with_capacity(name.len());
+            let mut characters = name.chars();
+            while let Some(character) = characters.next() {
+                if character == '\\' {
+                    let escaped = characters.next()?;
+                    if !matches!(escaped, ':' | '\\') {
+                        return None;
+                    }
+                    unescaped.push(escaped);
+                } else {
+                    unescaped.push(character);
+                }
+            }
+            Some(unescaped)
         })
         .collect()
 }
@@ -1085,6 +1114,63 @@ mod tests {
             classify("Error: No network with SSID 'secrets were required' found."),
             JoinOutcome::Unreachable
         );
+    }
+
+    #[test]
+    fn known_network_names_keep_plain_names_and_only_wireless_profiles() {
+        let listing = "Home:802-11-wireless\n\
+                       Wired:802-3-ethernet\n\
+                       Café Wi-Fi:802-11-wireless\n\
+                       Tunnel:vpn\n\
+                       missing separator\n";
+
+        assert_eq!(known_network_names(listing), ["Home", "Café Wi-Fi"]);
+        assert!(known_network_names("").is_empty());
+    }
+
+    #[test]
+    fn known_network_names_decode_escaped_colons() {
+        let listing = "Lab\\:Guest:802-11-wireless\n\
+                       \\:Office\\::802-11-wireless\n";
+
+        assert_eq!(known_network_names(listing), ["Lab:Guest", ":Office:"]);
+    }
+
+    #[test]
+    fn known_network_names_decode_backslashes_once() {
+        let listing = concat!(
+            r"Back\\Slash:802-11-wireless",
+            "\n",
+            r"Literal\\\:Colon:802-11-wireless",
+            "\n",
+            r"Trailing\\:802-11-wireless",
+            "\n",
+            r"Double\\\\Slash:802-11-wireless",
+            "\n",
+        );
+
+        assert_eq!(
+            known_network_names(listing),
+            [
+                r"Back\Slash",
+                r"Literal\:Colon",
+                "Trailing\\",
+                r"Double\\Slash",
+            ]
+        );
+    }
+
+    #[test]
+    fn known_network_names_skip_incomplete_or_unknown_escapes() {
+        let listing = concat!(
+            r"Unknown\q:802-11-wireless",
+            "\n",
+            r"Incomplete\:802-11-wireless",
+            "\n",
+            "Home:802-11-wireless\n",
+        );
+
+        assert_eq!(known_network_names(listing), ["Home"]);
     }
 
     #[test]
