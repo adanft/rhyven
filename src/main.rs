@@ -75,6 +75,14 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        cli::Command::Calendar { anchor } => {
+            if let Err(error) = run_overlay(platform::control::Command::Calendar, move |control| {
+                features::calendar::run(anchor, control)
+            }) {
+                eprintln!("rhyven: {error}");
+                std::process::exit(1);
+            }
+        }
         cli::Command::Lock { ready_fd } => {
             // Not through `run_overlay`: a lock is not an overlay and must not be dismissible by
             // a second invocation, so it guards itself and never gives its slot away.

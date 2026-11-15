@@ -1649,6 +1649,15 @@ impl ResidentRuntime {
             // The whole panel, which is what this module has always meant: it names no one
             // control, so it opens all of them.
             ModuleId::ControlCenter => self.open_control_center(anchor_x, None),
+            ModuleId::Date => {
+                let argv = vec![
+                    "/proc/self/exe".to_owned(),
+                    "calendar".to_owned(),
+                    anchor_x.unwrap_or(0).to_string(),
+                    self.bar_reserved_height().to_string(),
+                ];
+                self.launch(&argv, "bar.calendar");
+            }
             // Everything the control center can actually change opens it on its own card. A
             // module that shows a level the user can adjust and then does nothing when pressed is
             // the shell knowing where to send them and refusing to; one that opened the whole
@@ -1661,7 +1670,7 @@ impl ResidentRuntime {
             // that the wheel was all its module promised and a whole panel would out-promise it —
             // which was true of the whole panel and is not true of one card.
             ModuleId::Backlight => self.open_control_center(anchor_x, Some(Quick::Brightness)),
-            // Readings with nothing behind them. Throughput, load, and the date are facts rather
+            // Readings with nothing behind them. Throughput and load are facts rather
             // than settings, and a panel opened from one would have nothing in it about the thing
             // that was pressed.
             ModuleId::Processor
@@ -1669,7 +1678,6 @@ impl ResidentRuntime {
             | ModuleId::Temperature
             | ModuleId::NetworkThroughput
             | ModuleId::Battery
-            | ModuleId::Date
             | ModuleId::Clock
             | ModuleId::WindowTitle
             // A press on the pills is an `ActivateWorkspace`, resolved before this: what reaches

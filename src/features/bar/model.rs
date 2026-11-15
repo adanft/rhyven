@@ -114,7 +114,7 @@ impl ModuleId {
     ///
     /// Only a control earns hover and a pointer cursor: a reading that lit up under the pointer
     /// would promise a press it cannot honour. The readings are the loads, the throughput, the
-    /// charge, and the date — facts, not settings.
+    /// charge, and the clock — facts, not settings. The date opens the calendar.
     pub(crate) const fn is_control(self) -> bool {
         !matches!(
             self,
@@ -123,7 +123,6 @@ impl ModuleId {
                 | Self::Temperature
                 | Self::NetworkThroughput
                 | Self::Battery
-                | Self::Date
                 | Self::Clock
                 | Self::WindowTitle
                 // The pills are pressable; the strip of plate around them is not, and each pill
@@ -387,7 +386,6 @@ mod tests {
             ModuleId::Temperature,
             ModuleId::NetworkThroughput,
             ModuleId::Battery,
-            ModuleId::Date,
         ] {
             assert!(!reading.is_control());
         }
@@ -401,6 +399,7 @@ mod tests {
             ModuleId::Backlight,
             ModuleId::Notifications,
             ModuleId::ControlCenter,
+            ModuleId::Date,
         ] {
             assert!(control.is_control());
         }

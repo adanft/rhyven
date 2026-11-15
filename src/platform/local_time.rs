@@ -47,6 +47,7 @@ unsafe extern "C" {
 /// The local wall-clock fields a bar actually displays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LocalTime {
+    pub year: i32,
     pub hour: u8,
     pub minute: u8,
     pub second: u8,
@@ -94,10 +95,46 @@ fn local_fields(unix_seconds: u64) -> Option<Tm> {
     (!resolved.is_null()).then_some(fields)
 }
 
+/// Localized calendar labels. Weekdays are returned Monday first.
+pub(crate) fn calendar_labels(year: i32, month: u8) -> Option<(String, [String; 7])> {
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    init_time_locale();
+    fn format(fields: &Tm, format: &std::ffi::CStr) -> Option<String> {
+        let mut buffer = [0_u8; LONG_DATE_LIMIT];
+        // SAFETY: the buffer, format, and fields remain valid throughout the call.
+        let written = unsafe {
+            strftime(
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                format.as_ptr(),
+                fields,
+            )
+        };
+        (written > 0 && written < buffer.len())
+            .then(|| String::from_utf8_lossy(&buffer[..written]).into_owned())
+    }
+    let mut fields = Tm {
+        year: year - 1900,
+        mon: i32::from(month) - 1,
+        mday: 1,
+        ..Tm::default()
+    };
+    let title = format(&fields, c"%B %Y")?;
+    let mut weekdays: [String; 7] = Default::default();
+    for (index, weekday) in weekdays.iter_mut().enumerate() {
+        fields.wday = ((index + 1) % 7) as i32;
+        *weekday = format(&fields, c"%a")?;
+    }
+    Some((title, weekdays))
+}
+
 /// Converts epoch seconds to local fields, or `None` when the system cannot.
 pub(crate) fn local_time(unix_seconds: u64) -> Option<LocalTime> {
     let fields = local_fields(unix_seconds)?;
     Some(LocalTime {
+        year: fields.year.checked_add(1900)?,
         hour: u8::try_from(fields.hour).ok()?,
         minute: u8::try_from(fields.min).ok()?,
         // A leap second reports 60, which is valid and must not throw the whole conversion away.
@@ -118,12 +155,7 @@ pub(crate) fn local_time(unix_seconds: u64) -> Option<LocalTime> {
 /// the environment's locale, and once: `LC_ALL` would drag `LC_NUMERIC` along and change how
 /// every float in the process parses.
 pub(crate) fn long_date(unix_seconds: u64) -> Option<String> {
-    static LOCALE: Once = Once::new();
-    // SAFETY: setlocale takes a category and a NUL-terminated literal; an empty string asks
-    // for the environment's own locale. Run once before any formatting, on the calling thread.
-    LOCALE.call_once(|| unsafe {
-        setlocale(LC_TIME, c"".as_ptr());
-    });
+    init_time_locale();
     let fields = local_fields(unix_seconds)?;
     let mut buffer = [0_u8; LONG_DATE_LIMIT];
     // SAFETY: `buffer` is writable for its declared length, the format is a NUL-terminated
@@ -141,6 +173,15 @@ pub(crate) fn long_date(unix_seconds: u64) -> Option<String> {
     }
     let text = String::from_utf8_lossy(&buffer[..written]).into_owned();
     (!text.trim().is_empty()).then_some(text)
+}
+
+fn init_time_locale() {
+    static LOCALE: Once = Once::new();
+    // SAFETY: setlocale takes a category and a NUL-terminated literal; an empty string asks
+    // for the environment's own locale. Run once before any formatting, on the calling thread.
+    LOCALE.call_once(|| unsafe {
+        setlocale(LC_TIME, c"".as_ptr());
+    });
 }
 
 /// How long ago something happened, in the compact form a notification header shows.
@@ -243,6 +284,7 @@ mod tests {
     #[test]
     fn the_display_format_is_always_five_characters() {
         let at = |hour, minute, second| LocalTime {
+            year: 2026,
             hour,
             minute,
             second,
@@ -266,6 +308,7 @@ mod tests {
     #[test]
     fn the_date_is_fixed_width_and_locale_free() {
         let on = |month, day| LocalTime {
+            year: 2026,
             hour: 0,
             minute: 0,
             second: 0,

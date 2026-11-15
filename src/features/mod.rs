@@ -16,6 +16,7 @@ pub(crate) mod bar;
 pub(crate) mod notifications;
 pub(crate) mod pairing;
 
+pub(crate) mod calendar;
 pub(crate) mod controlcenter;
 pub(crate) mod launcher;
 pub(crate) mod lockscreen;

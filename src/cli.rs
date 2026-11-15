@@ -12,6 +12,9 @@ pub(crate) enum Command {
     Screenshot,
     Wallpaper,
     PowerMenu,
+    Calendar {
+        anchor: Option<(i32, i32)>,
+    },
     /// Cover every output until the account's password is typed. One process per lock, living
     /// for as long as the screen is covered.
     Lock {
@@ -128,6 +131,10 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         [command] if command == "screenshot" => Ok(Command::Screenshot),
         [command] if command == "wallpaper" => Ok(Command::Wallpaper),
         [command] if command == "powermenu" => Ok(Command::PowerMenu),
+        [command] if command == "calendar" => Ok(Command::Calendar { anchor: None }),
+        [command, x, y] if command == "calendar" => Ok(Command::Calendar {
+            anchor: x.parse().ok().zip(y.parse().ok()),
+        }),
         [command] if command == "lock" => Ok(Command::Lock { ready_fd: None }),
         // Internal, and not in the usage text. Only the one descriptor the resident actually
         // places is accepted: any other number is refused rather than adopted, because adopting

@@ -25,6 +25,7 @@ pub(crate) enum Command {
     PowerMenu,
     ThemeSelector,
     ControlCenter,
+    Calendar,
     /// A tray item's menu. Which item it is travels in this process's own arguments rather than
     /// through this protocol: the slot is what makes a second press close the first menu, and it
     /// would be the same slot whichever icon was pressed.
@@ -38,7 +39,7 @@ impl Command {
     /// a time. A menu lives outside that: it keeps a socket of its own, so opening a modal
     /// neither closes it nor waits on it, and a second press still toggles it.
     const fn coexists(self) -> bool {
-        matches!(self, Self::ControlCenter)
+        matches!(self, Self::ControlCenter | Self::Calendar)
     }
 
     fn byte(self) -> u8 {
@@ -49,6 +50,7 @@ impl Command {
             Self::PowerMenu => b'P',
             Self::ThemeSelector => b'T',
             Self::ControlCenter => b'C',
+            Self::Calendar => b'A',
             Self::TrayMenu => b'M',
         }
     }
@@ -61,6 +63,7 @@ impl Command {
             b'P' => Some(Self::PowerMenu),
             b'T' => Some(Self::ThemeSelector),
             b'C' => Some(Self::ControlCenter),
+            b'A' => Some(Self::Calendar),
             b'M' => Some(Self::TrayMenu),
             _ => None,
         }

@@ -2544,8 +2544,12 @@ fn composed_icon_ink_bounds(visual_bounds: Rect, ink: &TextRunTexture) -> Option
         .round()
         .clamp(1.0, available_height);
     Some(Rect::new(
-        left + ((available_width - width) * 0.5).round(),
-        top + ((available_height - height) * 0.5).round(),
+        (visual_bounds.x + (visual_bounds.width - width) * 0.5)
+            .round()
+            .clamp(left, right - width),
+        (visual_bounds.y + (visual_bounds.height - height) * 0.5)
+            .round()
+            .clamp(top, bottom - height),
         width,
         height,
     ))
@@ -3205,6 +3209,14 @@ mod tests {
             composed_icon_ink_bounds(Rect::new(10.25, 20.25, 16.0, 16.0), &ink(5, 16, 7, -9)),
             Some(Rect::new(16.0, 21.0, 5.0, 15.0))
         );
+    }
+
+    #[test]
+    fn icon_ink_uses_the_nearest_pixel_to_the_actual_box_center() {
+        let bounds = Rect::new(0.1, 0.1, 30.0, 30.0);
+        let placed = composed_icon_ink_bounds(bounds, &ink(14, 10, 0, 0)).unwrap();
+        assert_eq!(placed.x, 8.0);
+        assert_eq!(placed.y, 10.0);
     }
 
     #[test]
