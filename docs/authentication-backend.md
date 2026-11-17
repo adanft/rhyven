@@ -105,8 +105,10 @@ budget is not reset on retry; exhaustion reports an authentication-service event
 not an account lock. A genuine terminal service/resource failure acknowledges native
 completion immediately while retaining an accurately disabled card, with no retry capability
 after task completion. The card remains until dismissal or replacement by the next valid
-request; it does not hold the native admission slot. Authority
-or connection loss remains fatal and cannot restart a session.
+request; it does not hold the native admission slot. Authority loss ends that native
+session and never replays its requests; the runtime may register a fresh listener only
+after complete cleanup, under the bounded recovery policy below. Wayland connection loss
+remains fatal.
 
 ### Surface and input lifecycle
 - One full-output backdrop absorbs outside clicks without dismissal or click-through.
@@ -118,7 +120,7 @@ or connection loss remains fatal and cannot restart a session.
   The first `wl_surface.enter` identifies the output among at most 16 bound outputs.
   An initial empty-input frame allows mapping; keyboard/click input waits for a frame
   at that output's validated integer scale. No enter/corrected frame within the existing
-  five-second presentation deadline is a failure, not an indefinite wait. Later focus
+  five-second presentation deadline cancels the request rather than waiting indefinitely. Later focus
   changes do not retarget the request; entering a different output fails closed.
 - Required: `wl_compositor` version 3, layer-shell, a keyboard seat and an output.
   Globals bind at the supported/advertised minimum. Integer scaling supports 1–8;
@@ -157,9 +159,15 @@ or connection loss remains fatal and cannot restart a session.
   to the original output. This sends no authentication selection, response or retry. A request
   already cancelling keeps its original cancellation deadline and is not reopened. Extension
   server objects retired locally remain the connection's responsibility until disconnect.
-  Keyboard loss, active-output removal, required-global removal, renderer failure,
-  or Wayland loss remain fatal. Recovery
-  after a fatal failure is a fresh invocation, never an in-process connection rebuild.
+  Keyboard capability loss, active-output removal and compositor closure of the dialog
+  cancel only the affected request and immediately remove its presentation. Hidden input,
+  pointer serials, repeat and caret state are cleared. A live keyboard capability loss
+  sends `wl_keyboard.release` on version 3 or later, consuming the proxy once; older
+  versions retire locally. Regain creates fresh keyboard/XKB state, never restores input.
+  Requests arriving without a keyboard or output are cancelled before native identity
+  selection. The existing cancellation/terminal acknowledgement fence still applies.
+  Required-global removal, renderer failure or Wayland connection loss remain fatal;
+  these failures require a fresh invocation, not in-process Wayland reconnection.
 
 This is **not a secure desktop or a session lock**. It uses ordinary compositor-managed
 layer-shell focus, without Hyprland's dismiss-on-grab mechanism.
@@ -215,13 +223,14 @@ transport.
    independently of whether an old card remains visible.
 8. Use a bounded `shutdown(Duration)` outside live rendering. `false` means cleanup is
    still in progress. Drop never joins. The worker owns all callback data and native
-   objects even after the caller leaves; the dedicated process must exit on a terminal
-   backend failure or shutdown timeout rather than start another worker.
+   objects even after the caller leaves. A shutdown timeout is fatal and forbids replacement.
+   Authority-loss recovery may create a new worker only after the old owner has finished
+   native cleanup and the entire old UI state, channels and Wayland connection are dropped.
 
 The runtime implements five-second Wayland barrier and registration deadlines. Each
 request has separate presentation and initial-focus obligations, both due five seconds
-after opening. Missing configure/first render is fatal even if focus arrived. Initial
-focus timeout after presentation cancels only the request. Cancellation has its own
+after opening. Missing configure/first render cancels the request even if focus arrived.
+Initial focus timeout after presentation also cancels only the request. Cancellation has its own
 five-second terminal wait, never extended by duplicate cancellation or late enter.
 Late prompts cannot restore input while cancelling or after completion. Terminal cleanup
 discards queued prompts before acknowledgement; failed cards retain presentation only.
@@ -341,10 +350,27 @@ not free, move, or borrow a detached worker's state.
 
 Polkit 127 installs its **own** authority re-registration callback. Rhyven observes
 `notify::owner`, marks authority loss terminal, stops admission, completes pending
-tasks, and unregisters. It adds no retry/reconnect loop and does not modify native
+tasks, and unregisters. The native owner adds no retry/reconnect loop and does not modify native
 signal internals. A native re-registration can still occur during notification or
 cleanup dispatch before unregister returns; this is an explicit library limitation,
 not a claimed prevention guarantee.
+
+After successful cleanup, the outer runtime may rebuild an entirely fresh session with
+five retry delays: 1, 2, 4, 8 and 16 seconds. Backoff happens with no live UI or native
+session, not in the event loop. Only observed authority loss enables recovery; initial
+registration failure does not compete with another agent. Subsequent registration
+failures consume that same budget, and a brief successful registration does not reset it.
+At least 60 seconds registered before the next authority loss starts a fresh budget.
+Exhaustion, stalled cleanup, startup timeout, and fatal display/backend errors exit.
+No credentials, request IDs, native cookies, queued events or retained cards cross attempts.
+Registration, recovery, presentation interruptions and final errors use the normal Rhyven
+log (`polkit.*` keys); they contain no authentication payloads and remain available when
+the compositor sends stderr to `/dev/null`.
+
+Deterministic tests cover output/input loss, refusal while presentation is unavailable,
+late prompts during cancellation, terminal acknowledgement followed by a fresh request,
+and recovery backoff/exhaustion. They do **not** reproduce physical suspend/resume or
+validate live authority restart, GPU teardown or native re-registration on polkit 128.
 
 `POLKIT_DEBUG` enables native session logging including cookies. `G_DBUS_DEBUG` can
 print complete D-Bus messages/payloads, including authentication cookies. Both must

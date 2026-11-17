@@ -4,6 +4,7 @@ mod fake_conversation;
 #[cfg(test)]
 mod interaction_tests;
 mod presentation;
+mod recovery;
 mod scaling;
 mod wayland;
 
@@ -34,6 +35,7 @@ use crate::shared::ui::{
 #[cfg(test)]
 use crate::shared::ui::{FontWeight, field};
 use crate::theme::Theme;
+use recovery::{Failure, Recovery};
 use std::{
     ffi::c_void,
     ptr,
@@ -376,6 +378,7 @@ struct State {
     sync: *mut wl_callback,
     sync_done: bool,
     failure: Option<&'static str>,
+    log: crate::platform::log::Log,
     local_teardown: bool,
     agent: Option<Agent>,
     dialog: Option<Dialog>,
@@ -396,6 +399,32 @@ pub(crate) fn run() -> Result<(), String> {
         let _error = child.exec();
         return Err("cannot restart rhyven polkit with a safe diagnostics environment".into());
     }
+    let mut recovery = Recovery::default();
+    loop {
+        match run_once() {
+            Ok(()) => return Ok(()),
+            Err(failure) => {
+                let Some(delay) = recovery.next_delay(&failure) else {
+                    return Err(failure.message().into());
+                };
+                crate::platform::log::line(
+                    crate::platform::log::Level::State,
+                    "polkit.recovery",
+                    &format!(
+                        "{}; session cleaned up, retrying in {}s",
+                        failure.message(),
+                        delay.as_secs()
+                    ),
+                );
+                // This is outside the live event loop: run_once has dropped every native
+                // owner, channel and Wayland object. Never replace a still-running worker.
+                std::thread::sleep(delay);
+            }
+        }
+    }
+}
+
+fn run_once() -> Result<(), Failure> {
     let startup_deadline = ExitDeadline::start(Duration::from_secs(15));
     let mut state = Box::new(State::new(
         preferences::current_theme(),
@@ -462,6 +491,7 @@ impl State {
             sync: ptr::null_mut(),
             sync_done: false,
             failure: None,
+            log: crate::platform::log::Log::default(),
             local_teardown: false,
             agent: None,
             dialog: None,
@@ -474,7 +504,7 @@ impl State {
     fn data(&mut self) -> *mut c_void {
         (self as *mut Self).cast()
     }
-    fn run_session(&mut self, startup_deadline: ExitDeadline) -> Result<(), String> {
+    fn run_session(&mut self, startup_deadline: ExitDeadline) -> Result<(), Failure> {
         let pump = SessionPump::new()?;
         let deadline = Instant::now() + STARTUP_LIMIT;
         // SAFETY: this thread exclusively owns display/proxies; self is boxed for listener lifetime.
@@ -531,9 +561,14 @@ impl State {
                 .ok_or("authentication backend missing")?;
             match agent.status() {
                 Status::Ready => break,
-                Status::Starting => {},
-                Status::AuthorityLost => return Err("authentication authority was lost during registration".into()),
-                _ => return Err("authentication agent registration failed; another agent may already own the session".into()),
+                Status::Starting => {}
+                Status::AuthorityLost => {
+                    return Err(Failure::AuthorityLost {
+                        healthy_for: Duration::ZERO,
+                    });
+                }
+                Status::Failed => return Err(Failure::RegistrationFailed),
+                _ => return Err("authentication backend stopped during registration".into()),
             }
             pump.arm_after(
                 deadline
@@ -549,18 +584,23 @@ impl State {
             }
         }
         drop(startup_deadline);
+        let healthy_since = Instant::now();
+        crate::platform::log::line(
+            crate::platform::log::Level::State,
+            "polkit.ready",
+            "authentication agent registered",
+        );
         loop {
             self.check()?;
             let status = self.agent.as_ref().map(Agent::status);
             if status != Some(Status::Ready) {
                 return Err(match status {
-                    Some(Status::AuthorityLost) => {
-                        "authentication authority lost; start a fresh rhyven polkit process"
-                    }
-                    Some(Status::Overloaded) => "authentication event budget exceeded",
-                    _ => "authentication backend stopped",
-                }
-                .into());
+                    Some(Status::AuthorityLost) => Failure::AuthorityLost {
+                        healthy_for: healthy_since.elapsed(),
+                    },
+                    Some(Status::Overloaded) => "authentication event budget exceeded".into(),
+                    _ => "authentication backend stopped".into(),
+                });
             }
             self.backend_events()?;
             self.check()?;
@@ -742,6 +782,13 @@ impl State {
     fn cancel(&mut self) {
         self.cancel_at(Instant::now());
     }
+    /// Losing presentation invalidates this request, not the native listener. Keep the
+    /// cancellation deadline and admission fence until native terminal cleanup acknowledges it.
+    fn presentation_lost(&mut self, reason: &'static str) {
+        self.log.state("polkit.presentation", reason);
+        self.cancel();
+        self.close_surface();
+    }
     fn cancel_at(&mut self, now: Instant) {
         self.repeat = None;
         self.caret.focus_lost();
@@ -777,7 +824,11 @@ impl State {
                 presentation: Some(deadline),
                 ..
             } if now >= deadline => {
-                return Err("authentication presentation deadline expired".into());
+                self.log.state(
+                    "polkit.presentation",
+                    "request cancelled: presentation timed out",
+                );
+                self.cancel_at(now);
             }
             RequestTiming::Opening {
                 focus: Some(deadline),
@@ -842,7 +893,7 @@ impl State {
                 return Err("stale authentication terminal result".into());
             }
             let mut unseen = None;
-            let was_cancelling = self
+            let mut was_cancelling = self
                 .dialog
                 .as_ref()
                 .is_some_and(|dialog| matches!(dialog.model.phase(), Phase::Cancelling));
@@ -895,6 +946,10 @@ impl State {
                 self.cancel();
                 self.dialog = Some(dialog);
                 open_surface(self)?;
+                was_cancelling |= self
+                    .dialog
+                    .as_ref()
+                    .is_some_and(|dialog| matches!(dialog.model.phase(), Phase::Cancelling));
             }
             if self.dialog.is_none() {
                 return Err("stale authentication terminal result".into());
@@ -995,6 +1050,13 @@ impl State {
                     self.dialog = Some(dialog);
                     open_surface(self)?;
                     if self
+                        .dialog
+                        .as_ref()
+                        .is_some_and(|dialog| matches!(dialog.model.phase(), Phase::Cancelling))
+                    {
+                        continue;
+                    }
+                    if self
                         .agent
                         .as_ref()
                         .is_none_or(|agent| agent.command(command).is_err())
@@ -1062,6 +1124,10 @@ impl State {
     }
 
     fn open_surface(&mut self) -> Result<(), String> {
+        if self.keyboard.is_null() || self.outputs.is_empty() {
+            self.presentation_lost("request cancelled: keyboard or output unavailable");
+            return Ok(());
+        }
         self.begin_output_selection()?;
         // SAFETY: globals are live, and this new surface has no role or attached buffer yet.
         unsafe {
@@ -1669,10 +1735,15 @@ mod tests {
         state.dialog = Some(dialog());
         state.timing = RequestTiming::open(now);
         state.enter_focus(now);
-        assert!(
-            state.advance_timing(now + STARTUP_LIMIT).is_err(),
+        state.advance_timing(now + STARTUP_LIMIT).unwrap();
+        assert_eq!(
+            state.dialog.as_ref().unwrap().model.phase(),
+            &Phase::Cancelling,
             "focus does not excuse a missing first frame"
         );
+        assert!(state.failure.is_none());
+        assert_eq!(state.timing.deadline(), Some(now + STARTUP_LIMIT * 2));
+        assert!(state.advance_timing(now + STARTUP_LIMIT * 2).is_err());
     }
 
     #[test]
@@ -1907,8 +1978,40 @@ mod tests {
     }
 
     #[test]
-    fn selected_output_and_required_global_removal_cancel_without_native_dispatch() {
-        for name in [1, 2, 3, 42] {
+    fn losing_the_dialog_output_cancels_only_the_request() {
+        let fixture = crate::platform::polkit::test_agent();
+        let mut state = State::new(Theme::DEFAULT, 1000);
+        state.agent = Some(fixture.agent);
+        state.selected_output = Some(42);
+        state.dialog = Some(dialog());
+        let id = state.dialog.as_ref().unwrap().model.request().id;
+        // SAFETY: this callback sees registry names only; there are no native proxies in this fixture.
+        unsafe {
+            (wayland::REGISTRY.global_remove)(state.data(), ptr::null_mut(), 42);
+        }
+        assert!(
+            state.failure.is_none(),
+            "output loss must not kill the agent"
+        );
+        assert!(!state.local_teardown);
+        assert_eq!(
+            state.dialog.as_ref().unwrap().model.phase(),
+            &Phase::Cancelling
+        );
+        assert!(state.agent.as_ref().unwrap().cancelled_for_test(id));
+        fixture
+            .terminal
+            .try_send((id, crate::features::authentication::Outcome::Cancelled))
+            .unwrap();
+        state.backend_events().unwrap();
+        assert!(state.dialog.is_none());
+        assert!(state.agent.as_ref().unwrap().acknowledged_for_test(id));
+        assert!(state.check().is_ok());
+    }
+
+    #[test]
+    fn required_global_removal_is_still_terminal_without_native_dispatch() {
+        for name in [1, 2, 3] {
             let mut state = State::new(Theme::DEFAULT, 1000);
             state.compositor_name = Some(1);
             state.shell_name = Some(2);

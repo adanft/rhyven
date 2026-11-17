@@ -187,11 +187,13 @@ unsafe extern "C" fn removed(data: *mut c_void, _: *mut wl_registry, name: u32) 
         s.cursor_name = None;
         s.cursor_announced = None;
     }
-    if [s.compositor_name, s.shell_name, s.seat_name].contains(&Some(name))
-        || (s.dialog.is_some() && s.selected_output == Some(name))
-    {
+    if [s.compositor_name, s.shell_name, s.seat_name].contains(&Some(name)) {
         s.local_teardown = true;
-        s.fail("authentication Wayland capability or active output was removed");
+        s.fail("required authentication Wayland global was removed");
+    } else if s.dialog.is_some() && s.selected_output == Some(name) {
+        // Only wl_output is removed. The compositor and layer-shell globals still own
+        // live surface objects: destroy those normally, and destroy wl_output locally below.
+        s.presentation_lost("request cancelled: active output removed");
     }
     if let Some(index) = s.outputs.iter().position(|output| output.name == name) {
         let output = s.outputs.remove(index);
@@ -239,8 +241,11 @@ unsafe extern "C" fn configure(
         }
     }
 }
-unsafe extern "C" fn closed(data: *mut c_void, _: *mut zwlr_layer_surface_v1) {
-    unsafe { state(data) }.fail("compositor closed the authentication surface");
+unsafe extern "C" fn closed(data: *mut c_void, layer: *mut zwlr_layer_surface_v1) {
+    let s = unsafe { state(data) };
+    if s.surface.owns_layer(layer) {
+        s.presentation_lost("request cancelled: compositor closed the dialog");
+    }
 }
 
 unsafe extern "C" fn surface_enter(
@@ -281,24 +286,25 @@ unsafe extern "C" fn capabilities(data: *mut c_void, _: *mut wl_seat, caps: u32)
         return;
     }
     unsafe {
-        if caps & WL_SEAT_CAPABILITY_KEYBOARD != 0 && s.keyboard.is_null() {
-            match Keyboard::new() {
-                Ok(k) => s.xkb = Some(k),
-                Err(_) => {
-                    s.fail("authentication keyboard unavailable");
-                    return;
+        keyboard_capability(
+            s,
+            caps & WL_SEAT_CAPABILITY_KEYBOARD != 0,
+            |s| {
+                match Keyboard::new() {
+                    Ok(k) => s.xkb = Some(k),
+                    Err(_) => {
+                        s.fail("authentication keyboard unavailable");
+                        return;
+                    }
                 }
-            }
-            s.keyboard = seat_get_keyboard(s.seat);
-            if s.keyboard.is_null() || add_listener(s.keyboard.cast(), &KEYBOARD, data).is_err() {
-                s.fail("cannot listen to authentication keyboard");
-            }
-        } else if caps & WL_SEAT_CAPABILITY_KEYBOARD == 0 && !s.keyboard.is_null() {
-            proxy_destroy(s.keyboard.cast());
-            s.keyboard = ptr::null_mut();
-            s.xkb = None;
-            s.fail("authentication keyboard was removed");
-        }
+                s.keyboard = seat_get_keyboard(s.seat);
+                if s.keyboard.is_null() || add_listener(s.keyboard.cast(), &KEYBOARD, data).is_err()
+                {
+                    s.fail("cannot listen to authentication keyboard");
+                }
+            },
+            |keyboard| keyboard_release(keyboard),
+        );
         pointer_capability(
             s,
             caps & WL_SEAT_CAPABILITY_POINTER != 0,
@@ -316,6 +322,24 @@ unsafe extern "C" fn capabilities(data: *mut c_void, _: *mut wl_seat, caps: u32)
                 PointerObject::Pointer(pointer) => pointer_release(pointer),
             },
         );
+    }
+}
+
+/// Creation/retirement effects are substituted by tests; capability transitions are real.
+fn keyboard_capability(
+    s: &mut State,
+    present: bool,
+    create: impl FnOnce(&mut State),
+    retire: impl FnOnce(*mut wl_keyboard),
+) {
+    if present && s.keyboard.is_null() {
+        create(s);
+    } else if !present && !s.keyboard.is_null() {
+        let keyboard = std::mem::replace(&mut s.keyboard, ptr::null_mut());
+        s.presentation_lost("request cancelled: keyboard removed");
+        s.repeat_info = None;
+        s.xkb = None;
+        retire(keyboard);
     }
 }
 
@@ -549,6 +573,99 @@ unsafe extern "C" fn axis_discrete(_: *mut c_void, _: *mut wl_pointer, _: u32, _
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_loss_cancels_only_active_input_and_can_regain_a_fresh_keyboard() {
+        for active in [false, true] {
+            let fixture = crate::platform::polkit::test_agent();
+            let mut state = State::new(Theme::DEFAULT, 1000);
+            state.agent = Some(fixture.agent);
+            let mut old_keyboard = 1_u8;
+            let mut new_keyboard = 2_u8;
+            // Tokens are retired only by the injected closure, never through native FFI.
+            state.keyboard = (&mut old_keyboard as *mut u8).cast();
+            state.xkb = Some(Keyboard::new().unwrap());
+            state.repeat_info = Some(KeyRepeat {
+                rate_per_second: 25,
+                delay_millis: 200,
+            });
+            if active {
+                let mut dialog = super::super::tests::dialog();
+                let prompt = PromptId {
+                    session: dialog.model.session(),
+                    generation: 1,
+                };
+                let mut response = Response::new(false).unwrap();
+                response.insert("fixture");
+                dialog.response = Some((prompt, response));
+                state.dialog = Some(dialog);
+                state.repeat = Some((30, Instant::now()));
+            }
+            keyboard_capability(
+                &mut state,
+                false,
+                |_| panic!("loss cannot allocate"),
+                |raw| assert_eq!(raw, (&mut old_keyboard as *mut u8).cast()),
+            );
+            assert!(state.failure.is_none());
+            assert!(state.keyboard.is_null() && state.xkb.is_none());
+            assert!(state.repeat_info.is_none() && state.repeat.is_none());
+            assert!(
+                state
+                    .dialog
+                    .as_ref()
+                    .is_none_or(|dialog| dialog.response.is_none())
+            );
+            assert_eq!(
+                state.dialog.as_ref().map(|dialog| dialog.model.phase()),
+                active.then_some(&Phase::Cancelling)
+            );
+            let deadline = state.timing.deadline();
+            keyboard_capability(
+                &mut state,
+                false,
+                |_| unreachable!(),
+                |_| panic!("double retirement"),
+            );
+            assert_eq!(state.timing.deadline(), deadline);
+            keyboard_capability(
+                &mut state,
+                true,
+                |s| {
+                    s.keyboard = (&mut new_keyboard as *mut u8).cast();
+                    s.xkb = Some(Keyboard::new().unwrap());
+                },
+                |_| panic!("regain cannot retire"),
+            );
+            keyboard_capability(
+                &mut state,
+                true,
+                |_| panic!("duplicate allocation"),
+                |_| unreachable!(),
+            );
+            assert!(state.xkb.is_some());
+            assert!(
+                state
+                    .dialog
+                    .as_ref()
+                    .is_none_or(|dialog| dialog.response.is_none())
+            );
+            // Remove the token before any assertion/teardown that uses native destruction.
+            state.keyboard = ptr::null_mut();
+            if active {
+                let id = crate::features::authentication::RequestId(1);
+                assert!(state.agent.as_ref().unwrap().cancelled_for_test(id));
+                fixture
+                    .terminal
+                    .try_send((id, crate::features::authentication::Outcome::Cancelled))
+                    .unwrap();
+                state.backend_events().unwrap();
+                assert!(state.dialog.is_none());
+                assert!(state.agent.as_ref().unwrap().acknowledged_for_test(id));
+            }
+            assert!(state.check().is_ok());
+        }
+    }
 
     #[test]
     fn caps_lock_follows_modifiers_keymap_replacement_and_focus_without_reading_input() {

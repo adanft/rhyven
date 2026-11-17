@@ -720,6 +720,97 @@ fn authenticated_and_failed_attempts_have_distinct_request_lifetimes() {
 }
 
 #[test]
+fn interrupted_presentation_wipes_input_and_admits_a_fresh_request_after_cleanup() {
+    for output_removed in [false, true] {
+        let mut h = Harness::new();
+        assert!(h.offer(1));
+        let first = h.selected(1, 1000);
+        h.present_and_focus();
+        h.prompt(first, 1, false);
+        assert!(h.state.insert_text("fixture"));
+        if output_removed {
+            h.state.selected_output = Some(42);
+            // SAFETY: only a registry name, with no output/native proxies in this fixture.
+            unsafe {
+                (wayland::REGISTRY.global_remove)(h.state.data(), ptr::null_mut(), 42);
+            }
+        } else {
+            h.state.presentation_lost("synthetic compositor closure");
+        }
+        assert!(h.state.failure.is_none());
+        assert!(h.state.dialog.as_ref().unwrap().response.is_none());
+        assert!(!h.state.surface.configured);
+        assert!(h.agent().cancelled_for_test(first.request));
+        assert!(!h.offer(2), "interruption cannot bypass native cleanup");
+        // Queued old prompt events may not recreate response storage or a surface.
+        h.prompt(first, 2, false);
+        assert!(h.state.dialog.as_ref().unwrap().response.is_none());
+        h.complete(Outcome::Cancelled);
+        assert!(h.offer(2));
+        h.selected(1, 1000);
+        assert!(h.state.dialog.as_ref().unwrap().response.is_none());
+        h.present_and_focus();
+        h.complete(Outcome::Authenticated);
+        h.finish(2);
+    }
+}
+
+#[test]
+fn request_without_keyboard_or_output_is_cancelled_without_starting_authentication() {
+    for terminal_first in [false, true] {
+        let mut h = Harness::new();
+        assert!(h.offer_pending(1));
+        if terminal_first {
+            h.terminal
+                .try_send((RequestId(1), Outcome::Failed))
+                .unwrap();
+        }
+        // Production surface admission refuses this headless, keyboardless fixture before FFI.
+        h.state.backend_events().unwrap();
+        assert!(h.state.failure.is_none());
+        assert!(h.commands.try_recv().is_err());
+        assert!(h.state.surface.surface.is_null());
+        assert!(
+            h.state
+                .dialog
+                .as_ref()
+                .is_none_or(|dialog| dialog.response.is_none())
+        );
+        if terminal_first {
+            assert!(h.state.dialog.is_none());
+            assert!(h.agent().acknowledged_for_test(RequestId(1)));
+        } else {
+            assert!(h.agent().cancelled_for_test(RequestId(1)));
+            h.complete(Outcome::Cancelled);
+        }
+        // The next request can use a fresh presentation once capabilities return.
+        assert!(h.offer(2));
+        h.selected(1, 1000);
+        h.present_and_focus();
+        h.complete(Outcome::Authenticated);
+        h.finish(1);
+    }
+}
+
+#[test]
+fn presentation_timeout_cancels_then_allows_a_later_request() {
+    let mut h = Harness::new();
+    assert!(h.offer(1));
+    h.selected(1, 1000);
+    h.now += STARTUP_LIMIT;
+    h.turn();
+    assert!(h.state.failure.is_none());
+    assert!(h.agent().cancelled_for_test(RequestId(1)));
+    assert!(!h.state.surface.configured);
+    h.complete(Outcome::Cancelled);
+    assert!(h.offer(2));
+    h.selected(1, 1000);
+    h.present_and_focus();
+    h.complete(Outcome::Authenticated);
+    h.finish(2);
+}
+
+#[test]
 fn synthetic_focus_timeout_clears_request_then_admits_following_request() {
     let mut h = Harness::new();
     assert!(h.offer(1));

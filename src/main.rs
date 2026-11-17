@@ -23,7 +23,7 @@ fn main() {
     match command {
         cli::Command::AuthAgent => {
             if let Err(error) = runtime::auth_agent::run() {
-                eprintln!("rhyven: {error}");
+                platform::log::line(platform::log::Level::Error, "polkit.exit", &error);
                 std::process::exit(1);
             }
         }

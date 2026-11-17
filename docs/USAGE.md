@@ -632,8 +632,20 @@ agent for your session; Rhyven does not take over from another one.
 
 Only the selected output is covered. This is **not a secure desktop or session
 lock**. Successful authentication is not proof that the privileged operation
-succeeded. Authority/connection or fatal display failure requires starting a new
-agent process. Live authority/GUI authentication and compositor resource churn
+succeeded. Temporary keyboard loss, removal of the dialog's output or closure by the
+compositor cancels that request, but the agent remains available for a fresh request.
+Typed responses are never restored. Requests without a keyboard/output are cancelled.
+
+If the polkit authority disappears, Rhyven first cleans up the old session, then attempts
+fresh registration after 1, 2, 4, 8 and 16 seconds. It never runs replacement native owners
+concurrently; a cleanup timeout stops the process. Initial registration failure does not
+retry, since another agent may already own the session. A stable registration lasting at
+least 60 seconds resets the retry budget on the next authority loss.
+Exhausted retries, Wayland connection loss or fatal display/backend failure still require
+starting a new agent process. Look for `polkit.*` entries in the Rhyven log; no authentication
+input is logged. Do not add an unconditional second launch on every resume.
+
+Physical suspend/resume, live authority/GUI authentication and compositor resource churn
 have not been validated; local tests do not establish end-to-end compatibility.
 
 ---

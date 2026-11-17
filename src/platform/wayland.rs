@@ -1474,6 +1474,32 @@ pub unsafe fn seat_get_keyboard(seat: *mut wl_seat) -> *mut wl_keyboard {
         .cast()
     }
 }
+
+/// Retires a keyboard after a live seat loses that capability.
+///
+/// # Safety
+/// `keyboard` must be null or an owned live proxy whose seat global still exists.
+/// This consumes the proxy exactly once. After global loss, use local destruction instead.
+pub(crate) unsafe fn keyboard_release(keyboard: *mut wl_keyboard) {
+    if keyboard.is_null() {
+        return;
+    }
+    // SAFETY: caller owns the proxy; child version is inherited from wl_seat.
+    let version = unsafe { wl_proxy_get_version(keyboard.cast()) };
+    if let Some(opcode) = keyboard_release_opcode(version) {
+        // SAFETY: verified against core wayland.xml: wl_keyboard.release is destructor
+        // opcode 0, since version 3, no arguments (signature "3"). This frees the proxy too.
+        unsafe { marshal_destroy(keyboard.cast(), opcode, version) };
+    } else {
+        // SAFETY: older keyboards have no release request.
+        unsafe { proxy_destroy(keyboard.cast()) };
+    }
+}
+
+fn keyboard_release_opcode(version: u32) -> Option<u32> {
+    (version >= 3).then_some(0)
+}
+
 pub unsafe fn data_device_manager_get_data_device(
     manager: *mut wl_data_device_manager,
     seat: *mut wl_seat,
@@ -1786,6 +1812,26 @@ mod tests {
         unsafe {
             viewport_destroy(ptr::null_mut());
             fractional_scale_destroy(ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn keyboard_release_is_versioned_and_matches_the_core_interface() {
+        assert_eq!(keyboard_release_opcode(1), None);
+        assert_eq!(keyboard_release_opcode(2), None);
+        for version in [3, 5, 11] {
+            assert_eq!(keyboard_release_opcode(version), Some(0));
+        }
+        // SAFETY: immutable libwayland metadata, no proxy or display connection.
+        unsafe {
+            let interface = &wl_keyboard_interface;
+            assert!(interface.method_count >= 1);
+            let release = &*interface
+                .methods
+                .add(keyboard_release_opcode(3).unwrap() as usize);
+            assert_eq!(std::ffi::CStr::from_ptr(release.name), c"release");
+            assert_eq!(std::ffi::CStr::from_ptr(release.signature), c"3");
+            keyboard_release(ptr::null_mut());
         }
     }
 
