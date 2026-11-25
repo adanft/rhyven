@@ -176,8 +176,8 @@ mod tests {
             assert_eq!(cancellations, 1);
             assert!(!ready.timer);
             assert_eq!(ready.sources.len(), count);
-            for index in 0..count {
-                assert_eq!(ready.sources[index], 0);
+            for events in ready.sources {
+                assert_eq!(events, 0);
             }
         }
     }
