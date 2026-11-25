@@ -697,9 +697,12 @@ fn regular_file(path: &Path) -> Option<fs::Metadata> {
         .filter(|metadata| metadata.file_type().is_file())
 }
 
-/// A regular file an icon may be read from, so theme lookup passes over one too large to use.
+/// Theme lookup skips empty and oversized files so they cannot hide a usable icon.
 pub(super) fn regular_icon_file(path: &Path) -> bool {
-    regular_file(path).is_some_and(|metadata| InputLimit::Icon.admits(metadata.len()))
+    regular_file(path).is_some_and(|metadata| {
+        let bytes = metadata.len();
+        bytes != 0 && InputLimit::Icon.admits(bytes)
+    })
 }
 
 /// Resolves theme aliases before admitting a bounded local regular file.

@@ -90,7 +90,7 @@ pub fn resolve(name: &str, requested_size: i32) -> Result<Option<PathBuf>, Strin
     if let Some(path) = state.cache.get(&key) {
         return Ok(Some(path.clone()));
     }
-    let path = find_icon(&state.plan, name, requested_size)?;
+    let path = find_icon(&state.plan, name, requested_size, |_| true);
     if let Some(path) = &path {
         state.cache.insert(key, path.clone());
     }
@@ -469,53 +469,72 @@ fn candidate(path: PathBuf) -> Option<PathBuf> {
     canonical_regular_icon_file(&path)
 }
 
+/// Only the decode failure path needs the remaining candidates. Return paths, not a locked
+/// iterator: rasterization must never run while holding the shared theme mutex.
+pub(crate) fn alternatives(name: &str, size: i32, rejected: &Path) -> Vec<PathBuf> {
+    if name.starts_with('/') || name.is_empty() {
+        return Vec::new();
+    }
+    let mut paths = Vec::new();
+    if let Ok(mut state) = theme_state().lock() {
+        ensure_theme_state(&mut state);
+        let mut seen = HashSet::from([rejected.to_owned()]);
+        find_icon(&state.plan, name, size, |path| {
+            if seen.insert(path.to_owned()) {
+                paths.push(path.to_owned());
+            }
+            false
+        });
+    }
+    paths
+}
+
 fn find_icon(
     plan: &IconThemePlan,
     name: &str,
     target_size: i32,
-) -> Result<Option<PathBuf>, String> {
+    mut accept: impl FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
     if target_size <= 0 {
         for dir in &plan.search_dirs {
             for extension in ["svg", "png"] {
-                if let Some(path) = candidate(dir.path.join(format!("{name}.{extension}"))) {
-                    return Ok(Some(path));
+                if let Some(path) = candidate(dir.path.join(format!("{name}.{extension}")))
+                    && accept(&path)
+                {
+                    return Some(path);
                 }
             }
         }
     } else {
         for dir in &plan.search_dirs {
-            if let Some(path) = candidate(dir.path.join(format!("{name}.svg"))) {
-                return Ok(Some(path));
+            if let Some(path) = candidate(dir.path.join(format!("{name}.svg")))
+                && accept(&path)
+            {
+                return Some(path);
             }
         }
-        let mut best: Option<(PathBuf, i32, bool)> = None;
+        let mut png = Vec::new();
         for dir in &plan.search_dirs {
             let Some(path) = candidate(dir.path.join(format!("{name}.png"))) else {
                 continue;
             };
-            let upscale = dir.size < target_size;
-            let replace = match &best {
-                None => true,
-                Some((_, best_size, best_upscale)) if best_upscale != &upscale => !upscale,
-                Some((_, best_size, _)) if upscale => dir.size > *best_size,
-                Some((_, best_size, _)) => dir.size < *best_size,
-            };
-            if replace {
-                best = Some((path, dir.size, upscale));
-            }
+            png.push((dir.size, path));
         }
-        if let Some((path, _, _)) = best {
-            return Ok(Some(path));
+        png.sort_by_key(|(size, _)| (*size < target_size, size.abs_diff(target_size)));
+        if let Some((_, path)) = png.into_iter().find(|(_, path)| accept(path)) {
+            return Some(path);
         }
     }
     for dir in &plan.pixmap_dirs {
         for extension in ["svg", "png"] {
-            if let Some(path) = candidate(dir.join(format!("{name}.{extension}"))) {
-                return Ok(Some(path));
+            if let Some(path) = candidate(dir.join(format!("{name}.{extension}")))
+                && accept(&path)
+            {
+                return Some(path);
             }
         }
     }
-    Ok(None)
+    None
 }
 #[cfg(test)]
 mod tests {
@@ -539,7 +558,8 @@ mod tests {
     #[test]
     fn an_items_own_directory_resolves_its_flat_icon_file() {
         let dir = temporary_directory("own-dir");
-        fs::write(dir.join("discord-tray.png"), []).unwrap();
+        fs::write(dir.join("discord-tray.svg"), []).unwrap();
+        fs::write(dir.join("discord-tray.png"), b"icon").unwrap();
 
         let resolved = resolve_in_dir(&dir, "discord-tray");
 
@@ -728,14 +748,57 @@ mod tests {
     }
 
     #[test]
+    fn broken_svg_does_not_hide_decodable_inherited_icon() {
+        let root = temporary_directory("broken-svg");
+        write_index(
+            &root.join("active"),
+            "[Icon Theme]\nDirectories=apps\nInherits=hicolor",
+        );
+        write_index(&root.join("hicolor"), "[Icon Theme]\nDirectories=apps");
+        let preferred = root.join("active/apps/name.svg");
+        let inherited = root.join("hicolor/apps/name.svg");
+        for path in [&preferred, &inherited] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>"#;
+        fs::write(&inherited, svg).unwrap();
+        let mut dirs = Vec::new();
+        build_theme_search_paths(
+            "active",
+            std::slice::from_ref(&root),
+            &mut HashSet::new(),
+            &mut dirs,
+        );
+        let plan = plan(dirs);
+        for (contents, first_candidate, drawable) in [
+            ("", &inherited, &inherited),
+            ("not an SVG", &preferred, &inherited),
+            (svg, &preferred, &preferred),
+        ] {
+            fs::write(&preferred, contents).unwrap();
+            assert_eq!(
+                find_icon(&plan, "name", 40, |_| true).as_ref(),
+                Some(first_candidate)
+            );
+            assert_eq!(
+                find_icon(&plan, "name", 40, |p| super::super::decode(p, 40, 40)
+                    .is_ok())
+                .as_ref(),
+                Some(drawable)
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn svg_wins_and_png_uses_noctalia_size_selection() {
         let root = temporary_directory("sizes");
         let small = root.join("32x32/apps");
         let large = root.join("64x64/apps");
         fs::create_dir_all(&small).unwrap();
         fs::create_dir_all(&large).unwrap();
-        fs::write(small.join("name.png"), []).unwrap();
-        fs::write(large.join("name.png"), []).unwrap();
+        fs::write(small.join("name.png"), b"icon").unwrap();
+        fs::write(large.join("name.png"), b"icon").unwrap();
         let png_plan = plan(vec![
             IconSearchDir {
                 path: small.clone(),
@@ -749,13 +812,13 @@ mod tests {
             },
         ]);
         assert_eq!(
-            find_icon(&png_plan, "name", 48).unwrap(),
-            canonical_regular_icon_file(&large.join("name.png"))
+            find_icon(&png_plan, "name", 48, |_| true),
+            Some(large.join("name.png"))
         );
-        fs::write(small.join("name.svg"), []).unwrap();
+        fs::write(small.join("name.svg"), b"<svg/>").unwrap();
         assert_eq!(
-            find_icon(&png_plan, "name", 48).unwrap(),
-            canonical_regular_icon_file(&small.join("name.svg"))
+            find_icon(&png_plan, "name", 48, |_| true),
+            Some(small.join("name.svg"))
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -783,19 +846,20 @@ mod tests {
         let root = temporary_directory("absolute");
         let file = root.join("icon.png");
         fs::write(&file, []).unwrap();
-        assert_eq!(
-            resolve(file.to_str().unwrap(), 48).unwrap(),
-            canonical_regular_icon_file(&file)
-        );
+        assert_eq!(resolve(file.to_str().unwrap(), 48).unwrap(), None);
+        fs::write(&file, b"icon").unwrap();
+        assert_eq!(resolve(file.to_str().unwrap(), 48).unwrap(), Some(file));
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn only_regular_bounded_files_are_accepted() {
+    fn only_nonempty_regular_bounded_files_are_accepted() {
         let root = temporary_directory("regular");
         assert!(!regular_icon_file(&root));
         let file = root.join("icon.png");
         fs::write(&file, []).unwrap();
+        assert!(!regular_icon_file(&file));
+        fs::write(&file, [1]).unwrap();
         assert!(regular_icon_file(&file));
         fs::remove_dir_all(root).unwrap();
     }
@@ -811,9 +875,9 @@ mod tests {
         let inherited_directory = root.join("Papirus");
         let inherited_alias = root.join("Papirus-Dark");
         let inherited_target = inherited_directory.join("inherited.svg");
-        fs::write(&target, []).unwrap();
+        fs::write(&target, b"<svg/>").unwrap();
         fs::create_dir(&inherited_directory).unwrap();
-        fs::write(&inherited_target, []).unwrap();
+        fs::write(&inherited_target, b"<svg/>").unwrap();
         symlink(&target, &alias).unwrap();
         symlink(&inherited_directory, &inherited_alias).unwrap();
 

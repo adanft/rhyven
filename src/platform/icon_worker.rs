@@ -163,6 +163,7 @@ fn run_worker(
 /// undecodable sender icon then falls back to the exact desktop file's own `Icon` value.
 fn resolve_key(key: &IconBitmapKey) -> (Option<PathBuf>, Result<IconPixels, String>) {
     let desktop_icon = apps::icon_for_desktop_entry(&key.desktop_entry);
+    let size = i32::try_from(key.width).unwrap_or(i32::MAX);
     resolve_key_with(
         key,
         desktop_icon.as_deref(),
@@ -173,8 +174,9 @@ fn resolve_key(key: &IconBitmapKey) -> (Option<PathBuf>, Result<IconPixels, Stri
             {
                 return Ok(Some(path));
             }
-            resolve(name, i32::try_from(key.width).unwrap_or(i32::MAX))
+            resolve(name, size)
         },
+        |name, path| crate::platform::icon::alternatives(name, size, path),
         decode,
     )
 }
@@ -183,6 +185,7 @@ fn resolve_key_with(
     key: &IconBitmapKey,
     desktop_icon: Option<&str>,
     mut resolve_icon: impl FnMut(&str, bool) -> Result<Option<PathBuf>, String>,
+    mut alternatives: impl FnMut(&str, &Path) -> Vec<PathBuf>,
     mut decode_icon: impl FnMut(&Path, u32, u32) -> Result<IconPixels, String>,
 ) -> (Option<PathBuf>, Result<IconPixels, String>) {
     let candidates = [
@@ -198,6 +201,11 @@ fn resolve_key_with(
             Ok(Some(path)) => match decode_icon(&path, key.width, key.height) {
                 Ok(pixels) => return (Some(path), Ok(pixels)),
                 Err(error) => {
+                    for alternative in alternatives(name, &path) {
+                        if let Ok(pixels) = decode_icon(&alternative, key.width, key.height) {
+                            return (Some(alternative), Ok(pixels));
+                        }
+                    }
                     last_path = Some(path);
                     last_error = Some(error);
                 }
@@ -324,6 +332,7 @@ mod tests {
                 resolved.push((name.to_owned(), sender_owned));
                 Ok(Some(PathBuf::from(name)))
             },
+            |_, _| Vec::new(),
             |_, _, _| Ok(pixels()),
         );
 
@@ -341,6 +350,7 @@ mod tests {
             &key,
             Some("desktop-icon"),
             |name, _| Ok(Some(PathBuf::from(name))),
+            |_, _| Vec::new(),
             |path, _, _| {
                 decoded.push(path.to_path_buf());
                 if path == Path::new("example") {
@@ -360,6 +370,29 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_theme_copy_tries_same_name_before_desktop_fallback() {
+        let key = request(1).key;
+        let (path, result) = resolve_key_with(
+            &key,
+            Some("other-icon"),
+            |name, _| {
+                assert_eq!(name, key.icon_name);
+                Ok(Some(PathBuf::from("preferred")))
+            },
+            |_, _| vec!["also-broken".into(), "inherited".into()],
+            |path, _, _| {
+                if path == Path::new("inherited") {
+                    Ok(pixels())
+                } else {
+                    Err("bad image".into())
+                }
+            },
+        );
+        assert_eq!(path.as_deref(), Some(Path::new("inherited")));
+        assert!(result.is_ok());
+    }
+
+    #[test]
     fn valid_sender_icon_wins_over_the_desktop_entry_icon() {
         let key = request(1).key;
         let mut resolved = Vec::new();
@@ -371,6 +404,7 @@ mod tests {
                 resolved.push((name.to_owned(), sender_owned));
                 Ok(Some(PathBuf::from(name)))
             },
+            |_, _| panic!("valid first choice must not search alternatives"),
             |_, _, _| Ok(pixels()),
         );
 
@@ -393,6 +427,7 @@ mod tests {
                     Ok(Some(PathBuf::from(name)))
                 }
             },
+            |_, _| Vec::new(),
             |_, _, _| Err("desktop icon is undecodable".into()),
         );
 
