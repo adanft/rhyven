@@ -263,6 +263,167 @@ impl TextRunKey {
 }
 
 #[derive(Clone, Copy)]
+struct RoundedRectProgram {
+    program: u32,
+    position: u32,
+    surface_size: i32,
+    origin: i32,
+    size: i32,
+    radii: i32,
+    fill: i32,
+    border_color: i32,
+    border_width: i32,
+    softness: i32,
+    clip_origin: i32,
+    clip_size: i32,
+    clip_radii: i32,
+}
+
+impl RoundedRectProgram {
+    #[allow(clippy::too_many_arguments)]
+    fn from_locations(
+        program: u32,
+        position: i32,
+        surface_size: i32,
+        origin: i32,
+        size: i32,
+        radii: i32,
+        fill: i32,
+        border_color: i32,
+        border_width: i32,
+        softness: i32,
+        clip_origin: i32,
+        clip_size: i32,
+        clip_radii: i32,
+    ) -> Result<Self, String> {
+        if position < 0
+            || surface_size < 0
+            || origin < 0
+            || size < 0
+            || radii < 0
+            || fill < 0
+            || border_color < 0
+            || border_width < 0
+            || softness < 0
+            || clip_origin < 0
+            || clip_size < 0
+            || clip_radii < 0
+        {
+            return Err("rounded-rect shader is missing an expected attribute or uniform".into());
+        }
+        Ok(Self {
+            program,
+            position: position as u32,
+            surface_size,
+            origin,
+            size,
+            radii,
+            fill,
+            border_color,
+            border_width,
+            softness,
+            clip_origin,
+            clip_size,
+            clip_radii,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TextProgram {
+    program: u32,
+    position: u32,
+    texcoord: u32,
+    surface_size: i32,
+    color: i32,
+    native: i32,
+    glyph: i32,
+}
+
+impl TextProgram {
+    fn from_locations(
+        program: u32,
+        position: i32,
+        texcoord: i32,
+        surface_size: i32,
+        color: i32,
+        native: i32,
+        glyph: i32,
+    ) -> Result<Self, String> {
+        if position < 0 || texcoord < 0 || surface_size < 0 || color < 0 || native < 0 || glyph < 0
+        {
+            return Err("text shader is missing an expected attribute or uniform".into());
+        }
+        Ok(Self {
+            program,
+            position: position as u32,
+            texcoord: texcoord as u32,
+            surface_size,
+            color,
+            native,
+            glyph,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ImageProgram {
+    program: u32,
+    position: u32,
+    texcoord: u32,
+    surface_size: i32,
+    image_bounds: i32,
+    corner_radius: i32,
+    opacity: i32,
+    reveal: i32,
+    progress: i32,
+    image: i32,
+}
+
+impl ImageProgram {
+    #[allow(clippy::too_many_arguments)]
+    fn from_locations(
+        program: u32,
+        position: i32,
+        texcoord: i32,
+        surface_size: i32,
+        image_bounds: i32,
+        corner_radius: i32,
+        opacity: i32,
+        reveal: i32,
+        progress: i32,
+        image: i32,
+    ) -> Result<Self, String> {
+        if position < 0
+            || texcoord < 0
+            || surface_size < 0
+            || image_bounds < 0
+            || corner_radius < 0
+            || opacity < 0
+            || reveal < 0
+            || progress < 0
+            || image < 0
+        {
+            return Err(
+                "image draw failure: shader is missing an expected attribute or uniform".into(),
+            );
+        }
+        Ok(Self {
+            program,
+            position: position as u32,
+            texcoord: texcoord as u32,
+            surface_size,
+            image_bounds,
+            corner_radius,
+            opacity,
+            reveal,
+            progress,
+            image,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
 struct TextRunTexture {
     texture: u32,
     width: i32,
@@ -273,24 +434,134 @@ struct TextRunTexture {
     native_color: bool,
 }
 
-fn retire_text_runs(runs: &mut HashMap<TextRunKey, TextRunTexture>, mut delete: impl FnMut(u32)) {
-    for (_, texture) in runs.drain() {
-        if texture.texture != 0 {
-            delete(texture.texture);
+#[derive(Clone, Copy)]
+struct TextRunEntry {
+    texture: TextRunTexture,
+    last_used: u64,
+}
+
+/// Bounded LRU cache of rasterized text-run GPU textures.
+///
+/// Evicting only the least-recently-used run at capacity keeps hot labels (clock, date, workspace
+/// numbers, tray labels) warm even while fast-changing telemetry (throughput, CPU, window titles)
+/// churns past [`TEXT_RUN_CACHE_LIMIT`].
+#[derive(Default)]
+struct TextRunCache {
+    entries: HashMap<TextRunKey, TextRunEntry>,
+    clock: u64,
+}
+
+impl TextRunCache {
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn get(&mut self, key: &TextRunKey) -> Option<TextRunTexture> {
+        let tick = self.next_tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        Some(entry.texture)
+    }
+
+    /// Inserts `texture` for `key`, evicting the least-recently-used entry if at capacity.
+    /// Returns any non-zero GL texture name that must be deleted by the caller.
+    fn insert(&mut self, key: TextRunKey, texture: TextRunTexture) -> Option<u32> {
+        let tick = self.next_tick();
+        let mut evicted = None;
+        if !self.entries.contains_key(&key)
+            && should_evict_text_run_cache(self.entries.len())
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(oldest, _)| oldest.clone())
+            && let Some(removed) = self.entries.remove(&oldest_key)
+            && removed.texture.texture != 0
+        {
+            evicted = Some(removed.texture.texture);
+        }
+        if let Some(replaced) = self.entries.insert(
+            key,
+            TextRunEntry {
+                texture,
+                last_used: tick,
+            },
+        ) && replaced.texture.texture != 0
+            && replaced.texture.texture != texture.texture
+        {
+            evicted = Some(replaced.texture.texture);
+        }
+        evicted
+    }
+
+    fn drain_textures(&mut self, mut delete: impl FnMut(u32)) {
+        for (_, entry) in self.entries.drain() {
+            if entry.texture.texture != 0 {
+                delete(entry.texture.texture);
+            }
+        }
+        self.clock = 0;
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.clock = 0;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RawIconKey {
+    width: i32,
+    height: i32,
+    byte_len: usize,
+    hash_a: u64,
+    hash_b: u64,
+}
+
+impl RawIconKey {
+    fn from_pixels(pixels: &IconPixels) -> Self {
+        let mut hash_a: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut hash_b: u64 = 0x8422_2325_cbf2_9ce4;
+        for &byte in &pixels.pixels {
+            hash_a ^= u64::from(byte);
+            hash_a = hash_a.wrapping_mul(0x0000_0100_0000_01b3);
+            hash_b = hash_b.rotate_left(13) ^ u64::from(byte);
+            hash_b = hash_b.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        Self {
+            width: pixels.width,
+            height: pixels.height,
+            byte_len: pixels.pixels.len(),
+            hash_a,
+            hash_b,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct IconTextureKey {
-    bitmap: IconBitmapKey,
+enum IconTextureKey {
+    Named(IconBitmapKey),
+    Raw(RawIconKey),
 }
 
 impl IconTextureKey {
     fn new(bitmap: &IconBitmapKey) -> Self {
-        Self {
-            bitmap: bitmap.clone(),
-        }
+        Self::Named(bitmap.clone())
+    }
+
+    fn raw(pixels: &IconPixels) -> Self {
+        Self::Raw(RawIconKey::from_pixels(pixels))
     }
 }
 
@@ -426,21 +697,21 @@ impl SharedImageCache {
 /// GL programs, font rasterizer, and texture caches owned by one `EglSession`'s shared context.
 #[derive(Default)]
 struct SharedResources {
-    rounded_rect_program: u32,
-    text_program: u32,
-    image_program: u32,
+    rounded_rect_program: Option<RoundedRectProgram>,
+    text_program: Option<TextProgram>,
+    image_program: Option<ImageProgram>,
     /// Why the image program could not be built, once it has failed.
     ///
     /// Kept for two reasons. It is said out loud once instead of never: a program that will not
     /// link takes every icon, every wallpaper thumbnail and the avatar down together, and all the
     /// caller could see was the same fallback a missing icon draws. And it stops the retry: the
-    /// program name stays zero on failure, so without this the shell rebuilt the same shaders and
+    /// program stays `None` on failure, so without this the shell rebuilt the same shaders and
     /// got the same refusal for every image in every frame, for the rest of the session.
     image_program_failure: Option<String>,
     /// Whether the sentence above has been said. One per session, not one per icon per frame.
     reported_image_failure: bool,
     fonts: Option<FontRasterizer>,
-    text_runs: HashMap<TextRunKey, TextRunTexture>,
+    text_runs: TextRunCache,
     icons: HashMap<IconTextureKey, Option<IconTexture>>,
     images: SharedImageCache,
     icon_cache_invalidated: bool,
@@ -499,7 +770,7 @@ impl SharedResources {
     /// # Safety
     /// The session's shared EGL context must be current on the calling thread.
     unsafe fn clear_text_run_textures(&mut self) {
-        retire_text_runs(&mut self.text_runs, |texture| {
+        self.text_runs.drain_textures(|texture| {
             // SAFETY: forwarded caller contract.
             unsafe { glDeleteTextures(1, &texture) };
         });
@@ -509,14 +780,15 @@ impl SharedResources {
     /// deletion on the next current bind or shared-context teardown.
     fn retire_text_runs_deferred(&mut self) {
         let retired = &mut self.retired_textures;
-        retire_text_runs(&mut self.text_runs, |texture| retired.push(texture));
+        self.text_runs
+            .drain_textures(|texture| retired.push(texture));
     }
 
     /// Drops CPU-side caches and the font rasterizer right before `eglDestroyContext`.
     fn reset_cpu_state(&mut self) {
-        self.rounded_rect_program = 0;
-        self.text_program = 0;
-        self.image_program = 0;
+        self.rounded_rect_program = None;
+        self.text_program = None;
+        self.image_program = None;
         self.image_program_failure = None;
         self.reported_image_failure = false;
         self.fonts = None;
@@ -610,6 +882,8 @@ pub struct Renderer {
     window: *mut WlEglWindow,
     width: i32,
     height: i32,
+    /// Whether `eglSwapInterval` has been applied to `self.surface` once current.
+    swap_interval_applied: bool,
     /// Distinct image texture keys currently pinned by this surface in the session cache.
     visible_images: HashSet<ImageTextureKey>,
 }
@@ -704,6 +978,7 @@ impl Renderer {
             window: ptr::null_mut(),
             width: 0,
             height: 0,
+            swap_interval_applied: false,
             visible_images: HashSet::new(),
         })
     }
@@ -734,6 +1009,7 @@ impl Renderer {
             if self.surface.is_null() {
                 return Err("eglCreateWindowSurface failed".into());
             }
+            self.swap_interval_applied = false;
         } else if width != self.width || height != self.height {
             unsafe { wl_egl_window_resize(self.window, width, height, 0, 0) };
         }
@@ -751,10 +1027,15 @@ impl Renderer {
         }
         // Prefer zero, but EGL silently clamps requests. The session queried this config's
         // bounds and reported its effective policy. Even zero does not guarantee a nonblocking
-        // swap: buffer availability and native-driver synchronization can still wait.
-        let interval = self.owner.interval();
-        if unsafe { eglSwapInterval(self.display, interval) } == 0 {
-            return Err(format!("eglSwapInterval({interval}) failed"));
+        // swap: buffer availability and native-driver synchronization can still wait. Per EGL
+        // 1.5 §3.10.3, swap interval is a property of the current draw surface, so setting it
+        // once after surface creation avoids a redundant driver call on every frame.
+        if !self.swap_interval_applied {
+            let interval = self.owner.interval();
+            if unsafe { eglSwapInterval(self.display, interval) } == 0 {
+                return Err(format!("eglSwapInterval({interval}) failed"));
+            }
+            self.swap_interval_applied = true;
         }
         {
             let shared = &mut *self.owner.shared().borrow_mut();
@@ -1067,40 +1348,16 @@ impl Renderer {
         let rounded_rect = rounded_rect.sanitized();
         let program = {
             let mut shared = self.owner.shared().borrow_mut();
-            if shared.rounded_rect_program == 0 {
-                shared.rounded_rect_program = unsafe { create_rounded_rect_program()? };
+            match shared.rounded_rect_program {
+                Some(program) => program,
+                None => {
+                    let program = unsafe { create_rounded_rect_program()? };
+                    shared.rounded_rect_program = Some(program);
+                    program
+                }
             }
-            shared.rounded_rect_program
         };
-        unsafe { glUseProgram(program) };
-
-        let position = unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) };
-        let surface_size = unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) };
-        let origin = unsafe { glGetUniformLocation(program, c"u_rect_origin".as_ptr()) };
-        let size = unsafe { glGetUniformLocation(program, c"u_rect_size".as_ptr()) };
-        let radii = unsafe { glGetUniformLocation(program, c"u_radii".as_ptr()) };
-        let fill = unsafe { glGetUniformLocation(program, c"u_fill".as_ptr()) };
-        let border_color = unsafe { glGetUniformLocation(program, c"u_border_color".as_ptr()) };
-        let border_width = unsafe { glGetUniformLocation(program, c"u_border_width".as_ptr()) };
-        let softness = unsafe { glGetUniformLocation(program, c"u_softness".as_ptr()) };
-        let clip_origin = unsafe { glGetUniformLocation(program, c"u_clip_origin".as_ptr()) };
-        let clip_size = unsafe { glGetUniformLocation(program, c"u_clip_size".as_ptr()) };
-        let clip_radii = unsafe { glGetUniformLocation(program, c"u_clip_radii".as_ptr()) };
-        if position < 0
-            || surface_size < 0
-            || origin < 0
-            || size < 0
-            || radii < 0
-            || fill < 0
-            || border_color < 0
-            || border_width < 0
-            || softness < 0
-            || clip_origin < 0
-            || clip_size < 0
-            || clip_radii < 0
-        {
-            return Err("rounded-rect shader is missing an expected attribute or uniform".into());
-        }
+        unsafe { glUseProgram(program.program) };
 
         let border = rounded_rect.border.unwrap_or(Border {
             width: 0.0,
@@ -1123,54 +1380,69 @@ impl Renderer {
             rounded_rect.bounds.height + padding,
         ];
         unsafe {
-            glUniform2f(surface_size, surface_width as f32, surface_height as f32);
-            glUniform2f(origin, rounded_rect.bounds.x, rounded_rect.bounds.y);
-            glUniform2f(size, rounded_rect.bounds.width, rounded_rect.bounds.height);
+            glUniform2f(
+                program.surface_size,
+                surface_width as f32,
+                surface_height as f32,
+            );
+            glUniform2f(program.origin, rounded_rect.bounds.x, rounded_rect.bounds.y);
+            glUniform2f(
+                program.size,
+                rounded_rect.bounds.width,
+                rounded_rect.bounds.height,
+            );
             glUniform4f(
-                radii,
+                program.radii,
                 rounded_rect.radii.top_left,
                 rounded_rect.radii.top_right,
                 rounded_rect.radii.bottom_right,
                 rounded_rect.radii.bottom_left,
             );
             glUniform4f(
-                fill,
+                program.fill,
                 rounded_rect.fill.red,
                 rounded_rect.fill.green,
                 rounded_rect.fill.blue,
                 rounded_rect.fill.alpha,
             );
             glUniform4f(
-                border_color,
+                program.border_color,
                 border.color.red,
                 border.color.green,
                 border.color.blue,
                 border.color.alpha,
             );
-            glUniform1f(border_width, border.width);
+            glUniform1f(program.border_width, border.width);
             // A zero-sized clip is how the shader is told there is none.
             let clip = rounded_rect.clip.unwrap_or(Clip {
                 bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
                 radii: CornerRadii::all(0.0),
             });
             glUniform2f(
-                clip_origin,
+                program.clip_origin,
                 clip.bounds.x - rounded_rect.bounds.x,
                 clip.bounds.y - rounded_rect.bounds.y,
             );
-            glUniform2f(clip_size, clip.bounds.width, clip.bounds.height);
+            glUniform2f(program.clip_size, clip.bounds.width, clip.bounds.height);
             glUniform4f(
-                clip_radii,
+                program.clip_radii,
                 clip.radii.top_left,
                 clip.radii.top_right,
                 clip.radii.bottom_right,
                 clip.radii.bottom_left,
             );
-            glUniform1f(softness, rounded_rect.softness);
-            glVertexAttribPointer(position as u32, 2, GL_FLOAT, 0, 0, vertices.as_ptr().cast());
-            glEnableVertexAttribArray(position as u32);
+            glUniform1f(program.softness, rounded_rect.softness);
+            glVertexAttribPointer(
+                program.position,
+                2,
+                GL_FLOAT,
+                0,
+                0,
+                vertices.as_ptr().cast(),
+            );
+            glEnableVertexAttribArray(program.position);
             glDrawArrays(GL_TRIANGLES, 0, 6);
-            glDisableVertexAttribArray(position as u32);
+            glDisableVertexAttribArray(program.position);
         }
         Ok(())
     }
@@ -1198,24 +1470,29 @@ impl Renderer {
         let key = TextRunKey::new(text, pixel_size)?;
         let (program, texture) = {
             let mut shared = self.owner.shared().borrow_mut();
-            if shared.text_program == 0 {
-                shared.text_program = unsafe { create_text_program()? };
-            }
-            if !shared.text_runs.contains_key(&key) {
-                if should_evict_text_run_cache(shared.text_runs.len()) {
-                    unsafe { shared.clear_text_run_textures() };
+            let program = match shared.text_program {
+                Some(program) => program,
+                None => {
+                    let program = unsafe { create_text_program()? };
+                    shared.text_program = Some(program);
+                    program
                 }
-                let run = shared
-                    .fonts_mut()?
-                    .rasterize(text_run_request(text, pixel_size)?)?;
-                let texture = unsafe { upload_text_run_texture(run) }?;
-                shared.text_runs.insert(key.clone(), texture);
-            }
-            let texture = *shared
-                .text_runs
-                .get(&key)
-                .ok_or("text run cache insertion failed")?;
-            (shared.text_program, texture)
+            };
+            let texture = match shared.text_runs.get(&key) {
+                Some(texture) => texture,
+                None => {
+                    let run = shared
+                        .fonts_mut()?
+                        .rasterize(text_run_request(text, pixel_size)?)?;
+                    let texture = unsafe { upload_text_run_texture(run) }?;
+                    if let Some(evicted) = shared.text_runs.insert(key, texture) {
+                        // SAFETY: the session's shared context is current during render.
+                        unsafe { glDeleteTextures(1, &evicted) };
+                    }
+                    texture
+                }
+            };
+            (program, texture)
         };
         unsafe { self.draw_text_run(program, surface_width, surface_height, &texture, text) }?;
         Ok(())
@@ -1252,24 +1529,29 @@ impl Renderer {
         let key = icon_glyph_run_key(icon_glyph, pixel_size);
         let (program, texture) = {
             let mut shared = self.owner.shared().borrow_mut();
-            if shared.text_program == 0 {
-                shared.text_program = unsafe { create_text_program()? };
-            }
-            if !shared.text_runs.contains_key(&key) {
-                if should_evict_text_run_cache(shared.text_runs.len()) {
-                    unsafe { shared.clear_text_run_textures() };
+            let program = match shared.text_program {
+                Some(program) => program,
+                None => {
+                    let program = unsafe { create_text_program()? };
+                    shared.text_program = Some(program);
+                    program
                 }
-                let run = shared
-                    .fonts_mut()?
-                    .rasterize(icon_glyph_run_request(icon_glyph, pixel_size))?;
-                let texture = unsafe { upload_text_run_texture(run) }?;
-                shared.text_runs.insert(key.clone(), texture);
-            }
-            let texture = *shared
-                .text_runs
-                .get(&key)
-                .ok_or("icon glyph cache insertion failed")?;
-            (shared.text_program, texture)
+            };
+            let texture = match shared.text_runs.get(&key) {
+                Some(texture) => texture,
+                None => {
+                    let run = shared
+                        .fonts_mut()?
+                        .rasterize(icon_glyph_run_request(icon_glyph, pixel_size))?;
+                    let texture = unsafe { upload_text_run_texture(run) }?;
+                    if let Some(evicted) = shared.text_runs.insert(key, texture) {
+                        // SAFETY: the session's shared context is current during render.
+                        unsafe { glDeleteTextures(1, &evicted) };
+                    }
+                    texture
+                }
+            };
+            (program, texture)
         };
         unsafe {
             self.draw_icon_glyph_run(program, surface_width, surface_height, &texture, icon_glyph)
@@ -1278,7 +1560,7 @@ impl Renderer {
 
     unsafe fn draw_text_run(
         &self,
-        program: u32,
+        program: TextProgram,
         surface_width: i32,
         surface_height: i32,
         text_run: &TextRunTexture,
@@ -1287,22 +1569,7 @@ impl Renderer {
         if text_run.texture == 0 || text_run.width == 0 || text_run.height == 0 {
             return Ok(());
         }
-        unsafe { glUseProgram(program) };
-        let position = unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) };
-        let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
-        let surface_size = unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) };
-        let color = unsafe { glGetUniformLocation(program, c"u_color".as_ptr()) };
-        let native = unsafe { glGetUniformLocation(program, c"u_native".as_ptr()) };
-        let text_texture = unsafe { glGetUniformLocation(program, c"u_glyph".as_ptr()) };
-        if position < 0
-            || texcoord < 0
-            || surface_size < 0
-            || color < 0
-            || native < 0
-            || text_texture < 0
-        {
-            return Err("text shader is missing an expected attribute or uniform".into());
-        }
+        unsafe { glUseProgram(program.program) };
         let (x, y) = snapped_text_run_origin(text.baseline, text_run);
         let width = text_run.width as f32;
         let height = text_run.height as f32;
@@ -1324,9 +1591,13 @@ impl Renderer {
             0.0_f32, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0,
         ];
         unsafe {
-            glUniform2f(surface_size, surface_width as f32, surface_height as f32);
+            glUniform2f(
+                program.surface_size,
+                surface_width as f32,
+                surface_height as f32,
+            );
             glUniform4f(
-                color,
+                program.color,
                 text.style.color.red,
                 text.style.color.green,
                 text.style.color.blue,
@@ -1334,12 +1605,15 @@ impl Renderer {
             );
             // A native-color texture already carries its premultiplied rgb; the shader then
             // uses u_color only for its alpha, so fades keep working.
-            glUniform1f(native, if text_run.native_color { 1.0 } else { 0.0 });
-            glUniform1i(text_texture, 0);
+            glUniform1f(
+                program.native,
+                if text_run.native_color { 1.0 } else { 0.0 },
+            );
+            glUniform1i(program.glyph, 0);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, text_run.texture);
             glVertexAttribPointer(
-                position as u32,
+                program.position,
                 2,
                 GL_FLOAT,
                 0,
@@ -1347,25 +1621,25 @@ impl Renderer {
                 positions.as_ptr().cast(),
             );
             glVertexAttribPointer(
-                texcoord as u32,
+                program.texcoord,
                 2,
                 GL_FLOAT,
                 0,
                 0,
                 texcoords.as_ptr().cast(),
             );
-            glEnableVertexAttribArray(position as u32);
-            glEnableVertexAttribArray(texcoord as u32);
+            glEnableVertexAttribArray(program.position);
+            glEnableVertexAttribArray(program.texcoord);
             glDrawArrays(GL_TRIANGLES, 0, 6);
-            glDisableVertexAttribArray(position as u32);
-            glDisableVertexAttribArray(texcoord as u32);
+            glDisableVertexAttribArray(program.position);
+            glDisableVertexAttribArray(program.texcoord);
         }
         Ok(())
     }
 
     unsafe fn draw_icon_glyph_run(
         &self,
-        program: u32,
+        program: TextProgram,
         surface_width: i32,
         surface_height: i32,
         text_run: &TextRunTexture,
@@ -1377,22 +1651,7 @@ impl Renderer {
         let Some(bounds) = composed_icon_ink_bounds(icon_glyph.visual_bounds, text_run) else {
             return Ok(());
         };
-        unsafe { glUseProgram(program) };
-        let position = unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) };
-        let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
-        let surface_size = unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) };
-        let color = unsafe { glGetUniformLocation(program, c"u_color".as_ptr()) };
-        let native = unsafe { glGetUniformLocation(program, c"u_native".as_ptr()) };
-        let text_texture = unsafe { glGetUniformLocation(program, c"u_glyph".as_ptr()) };
-        if position < 0
-            || texcoord < 0
-            || surface_size < 0
-            || color < 0
-            || native < 0
-            || text_texture < 0
-        {
-            return Err("text shader is missing an expected attribute or uniform".into());
-        }
+        unsafe { glUseProgram(program.program) };
         let positions = rotated_quad(
             bounds,
             (
@@ -1405,20 +1664,27 @@ impl Renderer {
             0.0_f32, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0,
         ];
         unsafe {
-            glUniform2f(surface_size, surface_width as f32, surface_height as f32);
+            glUniform2f(
+                program.surface_size,
+                surface_width as f32,
+                surface_height as f32,
+            );
             glUniform4f(
-                color,
+                program.color,
                 icon_glyph.style.color.red,
                 icon_glyph.style.color.green,
                 icon_glyph.style.color.blue,
                 icon_glyph.style.color.alpha,
             );
-            glUniform1f(native, if text_run.native_color { 1.0 } else { 0.0 });
-            glUniform1i(text_texture, 0);
+            glUniform1f(
+                program.native,
+                if text_run.native_color { 1.0 } else { 0.0 },
+            );
+            glUniform1i(program.glyph, 0);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, text_run.texture);
             glVertexAttribPointer(
-                position as u32,
+                program.position,
                 2,
                 GL_FLOAT,
                 0,
@@ -1426,38 +1692,41 @@ impl Renderer {
                 positions.as_ptr().cast(),
             );
             glVertexAttribPointer(
-                texcoord as u32,
+                program.texcoord,
                 2,
                 GL_FLOAT,
                 0,
                 0,
                 texcoords.as_ptr().cast(),
             );
-            glEnableVertexAttribArray(position as u32);
-            glEnableVertexAttribArray(texcoord as u32);
+            glEnableVertexAttribArray(program.position);
+            glEnableVertexAttribArray(program.texcoord);
             glDrawArrays(GL_TRIANGLES, 0, 6);
-            glDisableVertexAttribArray(position as u32);
-            glDisableVertexAttribArray(texcoord as u32);
+            glDisableVertexAttribArray(program.position);
+            glDisableVertexAttribArray(program.texcoord);
         }
         Ok(())
     }
 
-    unsafe fn ensure_image_program(&mut self) -> Result<u32, String> {
+    unsafe fn ensure_image_program(&mut self) -> Result<ImageProgram, String> {
         let mut shared = self.owner.shared().borrow_mut();
         if let Some(failure) = &shared.image_program_failure {
             return Err(failure.clone());
         }
-        if shared.image_program == 0 {
-            match unsafe { create_image_program() } {
-                Ok(program) => shared.image_program = program,
+        match shared.image_program {
+            Some(program) => Ok(program),
+            None => match unsafe { create_image_program() } {
+                Ok(program) => {
+                    shared.image_program = Some(program);
+                    Ok(program)
+                }
                 Err(error) => {
                     let failure = format!("image program failure: {error}");
                     shared.image_program_failure = Some(failure.clone());
-                    return Err(failure);
+                    Err(failure)
                 }
-            }
+            },
         }
-        Ok(shared.image_program)
     }
 
     unsafe fn draw_icon(
@@ -1473,50 +1742,38 @@ impl Renderer {
         let Some(pixels) = icon.pixels else {
             return Ok(false);
         };
-        // A named icon has a key to cache its texture under, and is worth caching: the same
-        // name at the same size is asked for on every frame it is on screen. Pixels an
-        // application published itself have no such name, so they are uploaded for this draw
-        // and released after it — they live on the item that published them and change only
-        // when it does, which already forces a redraw, so a cache entry would save nothing and
-        // could go stale under a fixed key.
-        let (texture, cached) = match icon.bitmap {
-            Some(bitmap) => {
-                let key = IconTextureKey::new(bitmap);
-                let mut shared = self.owner.shared().borrow_mut();
-                let npot = shared.npot_mipmaps();
-                if !shared.icons.contains_key(&key) {
-                    if shared.icons.len() >= 64 {
-                        unsafe { shared.clear_icon_textures() };
+        // Named icons cache under their resolved bitmap key; raw application-published icons
+        // (such as tray pixmaps) cache under a 128-bit content + dimension digest so ordinary
+        // bar redraws reuse the GPU upload instead of creating and deleting a texture per frame.
+        let (key, cache_failures) = match icon.bitmap {
+            Some(bitmap) => (IconTextureKey::new(bitmap), true),
+            None => (IconTextureKey::raw(pixels), false),
+        };
+        let texture = {
+            let mut shared = self.owner.shared().borrow_mut();
+            let npot = shared.npot_mipmaps();
+            if !shared.icons.contains_key(&key) {
+                if shared.icons.len() >= 64 {
+                    unsafe { shared.clear_icon_textures() };
+                }
+                match unsafe { upload_icon_texture(pixels, npot) } {
+                    Ok(texture) => {
+                        shared.icons.insert(key.clone(), Some(texture));
                     }
-                    match unsafe { upload_icon_texture(pixels, npot) } {
-                        Ok(texture) => {
-                            shared.icons.insert(key.clone(), Some(texture));
-                        }
-                        Err(error) => {
+                    Err(error) => {
+                        if cache_failures {
                             shared.icons.insert(key.clone(), None);
-                            return Err(error);
                         }
+                        return Err(error);
                     }
                 }
-                let Some(texture) = shared.icons.get(&key).and_then(Option::as_ref) else {
-                    return Ok(false);
-                };
-                (texture.texture, true)
             }
-            None => {
-                let npot = self.owner.shared().borrow().npot_mipmaps();
-                (unsafe { upload_icon_texture(pixels, npot) }?.texture, false)
-            }
+            let Some(texture) = shared.icons.get(&key).and_then(Option::as_ref) else {
+                return Ok(false);
+            };
+            texture.texture
         };
-        // Released on every path out, including the error ones: a texture uploaded for one draw
-        // and left behind is a leak that grows with every frame the icon is on screen.
-        let drawn =
-            unsafe { self.draw_icon_texture(surface_width, surface_height, icon, pixels, texture) };
-        if !cached && texture != 0 {
-            // SAFETY: the EGL context is current for this render call and owns this texture.
-            unsafe { glDeleteTextures(1, &texture) };
-        }
-        drawn
+        unsafe { self.draw_icon_texture(surface_width, surface_height, icon, pixels, texture) }
     }
 
     unsafe fn draw_icon_texture(
@@ -1528,34 +1785,7 @@ impl Renderer {
         texture: u32,
     ) -> Result<bool, String> {
         let program = unsafe { self.ensure_image_program()? };
-        unsafe { glUseProgram(program) };
-        let position = unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) };
-        let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
-        let surface_size = unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) };
-        let image_bounds = unsafe { glGetUniformLocation(program, c"u_image_bounds".as_ptr()) };
-        let corner_radius = unsafe { glGetUniformLocation(program, c"u_corner_radius".as_ptr()) };
-        // The same program draws whole images and images arriving over others, so it carries
-        // uniforms this path has no use for. A uniform nobody writes is zero, and zero here is
-        // an icon multiplied into nothing — which is what every icon became when these were
-        // added and only the other caller was taught to set them.
-        let opacity = unsafe { glGetUniformLocation(program, c"u_opacity".as_ptr()) };
-        let reveal = unsafe { glGetUniformLocation(program, c"u_reveal".as_ptr()) };
-        let progress = unsafe { glGetUniformLocation(program, c"u_progress".as_ptr()) };
-        let image = unsafe { glGetUniformLocation(program, c"u_image".as_ptr()) };
-        if position < 0
-            || texcoord < 0
-            || surface_size < 0
-            || image_bounds < 0
-            || corner_radius < 0
-            || opacity < 0
-            || reveal < 0
-            || progress < 0
-            || image < 0
-        {
-            return Err(
-                "image draw failure: shader is missing an expected attribute or uniform".into(),
-            );
-        }
+        unsafe { glUseProgram(program.program) };
         let bounds = contained_icon_bounds(icon.bounds, pixels.width, pixels.height);
         let (image_bounds_values, icon_corner_radius) = icon_image_parameters(bounds);
         let x = bounds.x;
@@ -1580,24 +1810,27 @@ impl Renderer {
             0.0_f32, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0,
         ];
         unsafe {
-            clear_gl_errors();
-            glUniform2f(surface_size, surface_width as f32, surface_height as f32);
+            glUniform2f(
+                program.surface_size,
+                surface_width as f32,
+                surface_height as f32,
+            );
             glUniform4f(
-                image_bounds,
+                program.image_bounds,
                 image_bounds_values[0],
                 image_bounds_values[1],
                 image_bounds_values[2],
                 image_bounds_values[3],
             );
-            glUniform1f(corner_radius, icon_corner_radius);
-            glUniform1f(opacity, 1.0);
-            glUniform1f(reveal, ImageReveal::Whole.as_uniform());
-            glUniform1f(progress, 1.0);
-            glUniform1i(image, 0);
+            glUniform1f(program.corner_radius, icon_corner_radius);
+            glUniform1f(program.opacity, 1.0);
+            glUniform1f(program.reveal, ImageReveal::Whole.as_uniform());
+            glUniform1f(program.progress, 1.0);
+            glUniform1i(program.image, 0);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, texture);
             glVertexAttribPointer(
-                position as u32,
+                program.position,
                 2,
                 GL_FLOAT,
                 0,
@@ -1605,20 +1838,19 @@ impl Renderer {
                 positions.as_ptr().cast(),
             );
             glVertexAttribPointer(
-                texcoord as u32,
+                program.texcoord,
                 2,
                 GL_FLOAT,
                 0,
                 0,
                 texcoords.as_ptr().cast(),
             );
-            glEnableVertexAttribArray(position as u32);
-            glEnableVertexAttribArray(texcoord as u32);
+            glEnableVertexAttribArray(program.position);
+            glEnableVertexAttribArray(program.texcoord);
             glDrawArrays(GL_TRIANGLES, 0, 6);
-            glDisableVertexAttribArray(position as u32);
-            glDisableVertexAttribArray(texcoord as u32);
+            glDisableVertexAttribArray(program.position);
+            glDisableVertexAttribArray(program.texcoord);
         }
-        unsafe { icon_gl_error("image draw")? };
         Ok(true)
     }
 
@@ -1665,30 +1897,7 @@ impl Renderer {
             return Ok(());
         };
         let program = unsafe { self.ensure_image_program()? };
-        unsafe { glUseProgram(program) };
-        let position = unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) };
-        let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
-        let surface_size = unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) };
-        let image_bounds = unsafe { glGetUniformLocation(program, c"u_image_bounds".as_ptr()) };
-        let corner_radius = unsafe { glGetUniformLocation(program, c"u_corner_radius".as_ptr()) };
-        let opacity = unsafe { glGetUniformLocation(program, c"u_opacity".as_ptr()) };
-        let reveal = unsafe { glGetUniformLocation(program, c"u_reveal".as_ptr()) };
-        let progress = unsafe { glGetUniformLocation(program, c"u_progress".as_ptr()) };
-        let sampler = unsafe { glGetUniformLocation(program, c"u_image".as_ptr()) };
-        if position < 0
-            || texcoord < 0
-            || surface_size < 0
-            || image_bounds < 0
-            || corner_radius < 0
-            || opacity < 0
-            || reveal < 0
-            || progress < 0
-            || sampler < 0
-        {
-            return Err(
-                "image draw failure: shader is missing an expected attribute or uniform".into(),
-            );
-        }
+        unsafe { glUseProgram(program.program) };
         let bounds = placement.bounds;
         let [source_x, source_y, source_width, source_height] = placement.source;
         let positions = [
@@ -1720,24 +1929,27 @@ impl Renderer {
             source_y + source_height,
         ];
         unsafe {
-            clear_gl_errors();
-            glUniform2f(surface_size, surface_width as f32, surface_height as f32);
+            glUniform2f(
+                program.surface_size,
+                surface_width as f32,
+                surface_height as f32,
+            );
             glUniform4f(
-                image_bounds,
+                program.image_bounds,
                 bounds.x,
                 bounds.y,
                 bounds.width,
                 bounds.height,
             );
-            glUniform1f(corner_radius, image.corner_radius);
-            glUniform1f(opacity, image.opacity);
-            glUniform1f(reveal, image.reveal.as_uniform());
-            glUniform1f(progress, image.progress);
-            glUniform1i(sampler, 0);
+            glUniform1f(program.corner_radius, image.corner_radius);
+            glUniform1f(program.opacity, image.opacity);
+            glUniform1f(program.reveal, image.reveal.as_uniform());
+            glUniform1f(program.progress, image.progress);
+            glUniform1i(program.image, 0);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, texture.texture);
             glVertexAttribPointer(
-                position as u32,
+                program.position,
                 2,
                 GL_FLOAT,
                 0,
@@ -1745,20 +1957,20 @@ impl Renderer {
                 positions.as_ptr().cast(),
             );
             glVertexAttribPointer(
-                texcoord as u32,
+                program.texcoord,
                 2,
                 GL_FLOAT,
                 0,
                 0,
                 texcoords.as_ptr().cast(),
             );
-            glEnableVertexAttribArray(position as u32);
-            glEnableVertexAttribArray(texcoord as u32);
+            glEnableVertexAttribArray(program.position);
+            glEnableVertexAttribArray(program.texcoord);
             glDrawArrays(GL_TRIANGLES, 0, 6);
-            glDisableVertexAttribArray(position as u32);
-            glDisableVertexAttribArray(texcoord as u32);
+            glDisableVertexAttribArray(program.position);
+            glDisableVertexAttribArray(program.texcoord);
         }
-        unsafe { icon_gl_error("image draw") }
+        Ok(())
     }
 }
 
@@ -1922,7 +2134,7 @@ void main() {
     gl_FragColor = vec4(interior_rgb * outer_coverage * clip_coverage, alpha);
 }"#;
 
-unsafe fn create_rounded_rect_program() -> Result<u32, String> {
+unsafe fn create_rounded_rect_program() -> Result<RoundedRectProgram, String> {
     let vertex = unsafe { compile_shader(GL_VERTEX_SHADER, SHADER_PROGRAMS[0].1)? };
     let fragment = unsafe { compile_shader(GL_FRAGMENT_SHADER, SHADER_PROGRAMS[0].2)? };
     let program = unsafe { glCreateProgram() };
@@ -1936,13 +2148,31 @@ unsafe fn create_rounded_rect_program() -> Result<u32, String> {
     let mut linked = 0;
     unsafe { glGetProgramiv(program, GL_LINK_STATUS, &mut linked) };
     if linked == 0 {
-        unsafe { glDeleteProgram(program) };
         let reason = unsafe { info_log(program, glGetProgramiv, glGetProgramInfoLog) };
+        unsafe { glDeleteProgram(program) };
         return Err(format!(
             "the rounded-rect shader program would not link: {reason}"
         ));
     }
-    Ok(program)
+    let resolved = RoundedRectProgram::from_locations(
+        program,
+        unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_rect_origin".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_rect_size".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_radii".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_fill".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_border_color".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_border_width".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_softness".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_clip_origin".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_clip_size".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_clip_radii".as_ptr()) },
+    );
+    if resolved.is_err() {
+        unsafe { glDeleteProgram(program) };
+    }
+    resolved
 }
 
 const TEXT_VERTEX: &[u8] = br#"attribute vec2 a_position;
@@ -1971,7 +2201,7 @@ void main() {
     gl_FragColor = color;
 }"#;
 
-unsafe fn create_text_program() -> Result<u32, String> {
+unsafe fn create_text_program() -> Result<TextProgram, String> {
     let vertex = unsafe { compile_shader(GL_VERTEX_SHADER, SHADER_PROGRAMS[1].1)? };
     let fragment = unsafe { compile_shader(GL_FRAGMENT_SHADER, SHADER_PROGRAMS[1].2)? };
     let program = unsafe { glCreateProgram() };
@@ -1985,14 +2215,26 @@ unsafe fn create_text_program() -> Result<u32, String> {
     let mut linked = 0;
     unsafe { glGetProgramiv(program, GL_LINK_STATUS, &mut linked) };
     if linked == 0 {
-        unsafe { glDeleteProgram(program) };
         let reason = unsafe { info_log(program, glGetProgramiv, glGetProgramInfoLog) };
+        unsafe { glDeleteProgram(program) };
         return Err(format!(
             "the {} shader program would not link: {reason}",
             SHADER_PROGRAMS[1].0
         ));
     }
-    Ok(program)
+    let resolved = TextProgram::from_locations(
+        program,
+        unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) },
+        unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_color".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_native".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_glyph".as_ptr()) },
+    );
+    if resolved.is_err() {
+        unsafe { glDeleteProgram(program) };
+    }
+    resolved
 }
 
 const IMAGE_VERTEX: &[u8] = br#"attribute vec2 a_position;
@@ -2086,7 +2328,7 @@ void main() {
     gl_FragColor = premultiplied * coverage * clamp(u_opacity, 0.0, 1.0) * revealed;
 }"#;
 
-unsafe fn create_image_program() -> Result<u32, String> {
+unsafe fn create_image_program() -> Result<ImageProgram, String> {
     let vertex = unsafe { compile_shader(GL_VERTEX_SHADER, SHADER_PROGRAMS[2].1)? };
     let fragment = unsafe { compile_shader(GL_FRAGMENT_SHADER, SHADER_PROGRAMS[2].2)? };
     let program = unsafe { glCreateProgram() };
@@ -2100,14 +2342,29 @@ unsafe fn create_image_program() -> Result<u32, String> {
     let mut linked = 0;
     unsafe { glGetProgramiv(program, GL_LINK_STATUS, &mut linked) };
     if linked == 0 {
-        unsafe { glDeleteProgram(program) };
         let reason = unsafe { info_log(program, glGetProgramiv, glGetProgramInfoLog) };
+        unsafe { glDeleteProgram(program) };
         return Err(format!(
             "the {} shader program would not link: {reason}",
             SHADER_PROGRAMS[2].0
         ));
     }
-    Ok(program)
+    let resolved = ImageProgram::from_locations(
+        program,
+        unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) },
+        unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_surface_size".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_image_bounds".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_corner_radius".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_opacity".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_reveal".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_progress".as_ptr()) },
+        unsafe { glGetUniformLocation(program, c"u_image".as_ptr()) },
+    );
+    if resolved.is_err() {
+        unsafe { glDeleteProgram(program) };
+    }
+    resolved
 }
 
 unsafe fn upload_text_run_texture(text_run: RasterizedText) -> Result<TextRunTexture, String> {
@@ -2839,24 +3096,122 @@ mod tests {
             constraint: None,
             tints: &[],
         };
-        let mut runs = HashMap::new();
-        runs.insert(
-            TextRunKey::new(text, 14).unwrap(),
-            TextRunTexture {
-                texture: 7,
-                width: 1,
-                height: 1,
-                offset_x: 0,
-                offset_y: 0,
-                native_color: false,
-            },
+        let mut runs = TextRunCache::default();
+        assert_eq!(
+            runs.insert(
+                TextRunKey::new(text, 14).unwrap(),
+                TextRunTexture {
+                    texture: 7,
+                    width: 1,
+                    height: 1,
+                    offset_x: 0,
+                    offset_y: 0,
+                    native_color: false,
+                },
+            ),
+            None
         );
         let mut deleted = Vec::new();
-        retire_text_runs(&mut runs, |texture| deleted.push(texture));
+        runs.drain_textures(|texture| deleted.push(texture));
         assert!(runs.is_empty());
         assert_eq!(deleted, [7]);
-        retire_text_runs(&mut runs, |texture| deleted.push(texture));
+        runs.drain_textures(|texture| deleted.push(texture));
         assert_eq!(deleted, [7]);
+    }
+
+    #[test]
+    fn text_run_cache_evicts_least_recently_used_entry_instead_of_clearing_hot_runs() {
+        use super::*;
+        let mut cache = TextRunCache::default();
+        let make_key = |label: &str| {
+            let text = Text {
+                content: label,
+                baseline: (0.0, 0.0),
+                style: TextStyle::new(FontStack::UI, 14.0, Color::TRANSPARENT),
+                constraint: None,
+                tints: &[],
+            };
+            TextRunKey::new(text, 14).unwrap()
+        };
+        let make_tex = |id: u32| TextRunTexture {
+            texture: id,
+            width: 8,
+            height: 8,
+            offset_x: 0,
+            offset_y: 0,
+            native_color: false,
+        };
+
+        for idx in 0..TEXT_RUN_CACHE_LIMIT {
+            let key = make_key(&format!("run-{idx}"));
+            assert_eq!(cache.insert(key, make_tex(idx as u32 + 1)), None);
+        }
+        assert_eq!(cache.len(), TEXT_RUN_CACHE_LIMIT);
+
+        // Touching run-0 keeps it hot, so run-1 is the least-recently-used entry.
+        let hot_key = make_key("run-0");
+        assert_eq!(cache.get(&hot_key).map(|t| t.texture), Some(1));
+
+        let overflow = make_key("run-overflow");
+        assert_eq!(cache.insert(overflow.clone(), make_tex(999)), Some(2));
+        assert_eq!(cache.len(), TEXT_RUN_CACHE_LIMIT);
+        assert_eq!(cache.get(&hot_key).map(|t| t.texture), Some(1));
+        assert!(cache.get(&make_key("run-1")).is_none());
+        assert_eq!(cache.get(&overflow).map(|t| t.texture), Some(999));
+    }
+
+    #[test]
+    fn raw_icon_key_tracks_pixel_content_and_dimensions() {
+        use super::*;
+        let a = IconPixels {
+            width: 2,
+            height: 2,
+            pixels: vec![
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 1, 2, 3, 255,
+            ],
+        };
+        let same = IconPixels {
+            width: 2,
+            height: 2,
+            pixels: a.pixels.clone(),
+        };
+        let mut changed_pixel = a.pixels.clone();
+        changed_pixel[7] = 254;
+        let diff_pixel = IconPixels {
+            width: 2,
+            height: 2,
+            pixels: changed_pixel,
+        };
+        let diff_dims = IconPixels {
+            width: 4,
+            height: 1,
+            pixels: a.pixels.clone(),
+        };
+
+        assert_eq!(IconTextureKey::raw(&a), IconTextureKey::raw(&same));
+        assert_ne!(IconTextureKey::raw(&a), IconTextureKey::raw(&diff_pixel));
+        assert_ne!(IconTextureKey::raw(&a), IconTextureKey::raw(&diff_dims));
+    }
+
+    #[test]
+    fn shader_program_location_validation_rejects_missing_locations() {
+        use super::*;
+        assert!(
+            RoundedRectProgram::from_locations(1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11).is_ok()
+        );
+        assert!(
+            RoundedRectProgram::from_locations(1, -1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11).is_err()
+        );
+        assert!(
+            RoundedRectProgram::from_locations(1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, -1).is_err()
+        );
+
+        assert!(TextProgram::from_locations(2, 0, 1, 2, 3, 4, 5).is_ok());
+        assert!(TextProgram::from_locations(2, 0, -1, 2, 3, 4, 5).is_err());
+        assert!(TextProgram::from_locations(2, 0, 1, 2, 3, 4, -1).is_err());
+
+        assert!(ImageProgram::from_locations(3, 0, 1, 2, 3, 4, 5, 6, 7, 8).is_ok());
+        assert!(ImageProgram::from_locations(3, 0, 1, 2, 3, 4, -1, 6, 7, 8).is_err());
     }
 
     #[test]
