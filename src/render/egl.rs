@@ -203,6 +203,14 @@ impl EglSession {
         Ok(Rc::clone(display))
     }
 
+    /// Marks the session's shared icon texture cache for clearing on the next current bind,
+    /// even while zero surface renderers are mapped.
+    pub(crate) fn invalidate_icon_cache(&self) {
+        if let Some(display) = &self.display {
+            display.shared().borrow_mut().icon_cache_invalidated = true;
+        }
+    }
+
     fn close(&mut self) -> Result<(), String> {
         if self
             .display
@@ -698,13 +706,79 @@ mod tests {
     fn icon_cache_invalidation_is_shared_across_sibling_renderers() {
         let (mut session, _) = fixture();
         // SAFETY: fake lifecycle and handles.
-        let mut a = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
+        let a = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
         let b = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
+        assert!(!a.owner.shared().borrow().icon_cache_invalidated);
         assert!(!b.owner.shared().borrow().icon_cache_invalidated);
-        a.invalidate_icon_cache();
+        session.invalidate_icon_cache();
+        assert!(a.owner.shared().borrow().icon_cache_invalidated);
         assert!(b.owner.shared().borrow().icon_cache_invalidated);
         drop(a);
         drop(b);
+        session.close().unwrap();
+    }
+
+    #[test]
+    fn session_icon_cache_invalidation_persists_with_zero_live_renderers() {
+        let (mut session, _) = fixture();
+        // Safe no-op before any EGL display is initialized.
+        session.invalidate_icon_cache();
+        // SAFETY: fake lifecycle and handles.
+        let first = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
+        assert!(!first.owner.shared().borrow().icon_cache_invalidated);
+        drop(first);
+        // With zero live renderers (e.g. hidden overlay), session invalidation still marks cache.
+        session.invalidate_icon_cache();
+        let remapped = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
+        assert!(remapped.owner.shared().borrow().icon_cache_invalidated);
+        drop(remapped);
+        session.close().unwrap();
+    }
+
+    #[test]
+    fn transient_render_with_nonpositive_dimensions_still_retires_shared_text_keys() {
+        let (mut session, _) = fixture();
+        // SAFETY: fake lifecycle and handles; non-positive size returns before native EGL/GL.
+        let mut renderer = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
+        let text = Text {
+            content: "echoed auth input",
+            baseline: (0.0, 0.0),
+            style: TextStyle::new(FontStack::UI, 14.0, Color::TRANSPARENT),
+            constraint: None,
+            tints: &[],
+        };
+        renderer.owner.shared().borrow_mut().text_runs.insert(
+            TextRunKey::new(text, 14).unwrap(),
+            TextRunTexture {
+                texture: 19,
+                width: 8,
+                height: 8,
+                offset_x: 0,
+                offset_y: 0,
+                native_color: false,
+            },
+        );
+        let empty = RenderScene {
+            shapes: &[],
+            text: &[],
+            icon_glyphs: &[],
+            confined_text: &[],
+            icons: &[],
+            images: &[],
+            overlays: &[],
+            editor_clip: None,
+            underlays: &[],
+            clipped_text: &[],
+            scissored_text: &[],
+            editor_overlays: &[],
+        };
+        unsafe { renderer.render_transient(ptr::null_mut(), 0, 100, empty) }.unwrap();
+        {
+            let shared = renderer.owner.shared().borrow();
+            assert!(shared.text_runs.is_empty());
+            assert_eq!(shared.retired_textures, [19]);
+        }
+        drop(renderer);
         session.close().unwrap();
     }
 

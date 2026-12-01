@@ -1460,9 +1460,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
     fn invalidate_icon_cache(&mut self) {
         self.icon_cache_generation = self.icon_cache_generation.saturating_add(1);
         self.icon_cache.clear();
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.invalidate_icon_cache();
-        }
+        self.egl.invalidate_icon_cache();
     }
 
     fn preferred_scale(&self) -> i32 {

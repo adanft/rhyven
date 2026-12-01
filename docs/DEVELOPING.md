@@ -671,7 +671,10 @@ wallpaper surfaces). Closing a panel or removing the last output drops only its
 surface, **not** the shared context or display. Polkit's startup probe also keeps
 that display and shared context initialized for the subsequent dialog, while
 `render_transient` retires cached text keys immediately (including on render
-error) so echo-on authentication text never lingers in session state.
+error or non-positive dimensions) so echo-on authentication text never lingers
+in session state. Because the shared context outlives individual surfaces,
+driver-level context loss (`EGL_CONTEXT_LOST`) is not recovered by per-surface
+renderer recreation and requires restarting the process.
 
 The destruction order is:
 

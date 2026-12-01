@@ -612,13 +612,15 @@ impl Renderer {
         height: i32,
         scene: RenderScene<'_>,
     ) -> Result<(), String> {
-        // SAFETY: forwarded caller contract. Successful rendering leaves the shared context current.
+        // SAFETY: forwarded caller contract. Successful positive-size rendering leaves the shared
+        // context current; non-positive dimensions return before eglMakeCurrent and must use the
+        // deferred retirement path rather than calling GL without a guaranteed current context.
         let result = unsafe { self.render(surface, width, height, scene) };
-        if result.is_ok() {
+        if result.is_ok() && width > 0 && height > 0 {
             unsafe { self.owner.shared().borrow_mut().clear_text_run_textures() };
         } else {
             // Retire every cached key immediately so echo-on authentication text cannot linger
-            // in the shared session cache if render() failed after rasterizing text.
+            // in the shared session cache if render() skipped or failed after rasterizing text.
             self.retire_text_runs_after_error();
         }
         result
@@ -627,7 +629,7 @@ impl Renderer {
     fn retire_text_runs_after_error(&mut self) {
         let shared = &mut *self.owner.shared().borrow_mut();
         shared.retire_text_runs_deferred();
-        if shared.has_pending_gpu_cleanup()
+        if !shared.retired_textures.is_empty()
             && !self.display.is_null()
             && !self.surface.is_null()
             && !self.context.is_null()
@@ -1017,11 +1019,6 @@ impl Renderer {
             color: style.color,
             tints: &[],
         })
-    }
-
-    /// Defers texture deletion until the session's shared EGL context is current.
-    pub fn invalidate_icon_cache(&mut self) {
-        self.owner.shared().borrow_mut().icon_cache_invalidated = true;
     }
 
     unsafe fn draw_rounded_rect(
