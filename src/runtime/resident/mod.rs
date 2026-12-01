@@ -6378,7 +6378,12 @@ impl ResidentRuntime {
         self.pointer_serial = 0;
         self.abandon_toast_hover();
         self.center_hover = None;
-        self.bars.set_hover(None);
+        let previous_bar = self.bars.hovered_output();
+        if self.bars.set_hover(None)
+            && let Some(output) = previous_bar
+        {
+            self.bars.mark_output_dirty(output);
+        }
         self.destroy_cursor_shape_device();
         let pointer = std::mem::replace(&mut self.pointer, ptr::null_mut());
         if self.uses_synthetic_proxies() {

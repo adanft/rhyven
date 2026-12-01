@@ -474,19 +474,20 @@ impl ResidentRuntime {
                     changed |= adoption == FocusAdoption::Changed;
                     adoptions.push(adoption);
                 }
-                if focus_requires_reconciliation(adoptions) {
-                    self.log.state(
-                        "bar.compositor",
-                        "focus event did not match cached workspaces; authoritative reconciliation needed",
-                    );
-                    self.refresh_workspaces();
-                } else if changed {
+                if changed {
                     let outputs = &self.outputs;
                     self.bars.mark_pending_workspace_outputs_dirty(
                         |global| output_name_in(outputs, global),
                         true,
                     );
                     self.try_render();
+                }
+                if focus_requires_reconciliation(adoptions) {
+                    self.log.state(
+                        "bar.compositor",
+                        "focus event did not match cached workspaces; authoritative reconciliation needed",
+                    );
+                    self.refresh_workspaces();
                 }
             }
         }
@@ -3631,10 +3632,16 @@ mod tests {
         runtime.resolve_bar_hover(hdmi_surface, hx, hy);
         assert_eq!(dirty_flags(&runtime), [true, true, false]);
 
-        // 3. Clearing hover only dirties HDMI-A-1.
+        // 3. Clearing hover only dirties HDMI-A-1; pointer capability loss behaves the same.
         clear_dirty(&mut runtime);
         runtime.clear_hover();
         assert_eq!(dirty_flags(&runtime), [false, true, false]);
+
+        clear_dirty(&mut runtime);
+        runtime.resolve_bar_hover(dp1_surface, hx, hy);
+        clear_dirty(&mut runtime);
+        runtime.release_pointer();
+        assert_eq!(dirty_flags(&runtime), [true, false, false]);
 
         // 4. Switching active workspace on DP-1 only dirties DP-1.
         clear_dirty(&mut runtime);
@@ -3685,7 +3692,11 @@ mod tests {
         );
 
         // Next stats ticks inside the 60s absent-hardware window must not queue new samples.
-        runtime.started -= Duration::from_secs(30);
+        assert!(
+            runtime
+                .backlight_next_sample_at
+                .is_some_and(|due| due >= BACKLIGHT_ABSENT_POLL_INTERVAL)
+        );
         runtime.advance_stats();
         assert_eq!(
             runtime.backlight_generation, 1,
@@ -3693,8 +3704,8 @@ mod tests {
         );
         assert!(runtime.pending_backlight_refresh.is_none());
 
-        // Past 60s, it probes once again.
-        runtime.started -= Duration::from_secs(31);
+        // Once the 60s backoff deadline expires, it probes once again.
+        runtime.backlight_next_sample_at = Some(Duration::ZERO);
         runtime.advance_stats();
         assert_eq!(runtime.backlight_generation, 2);
         let demand = runtime
@@ -3709,7 +3720,7 @@ mod tests {
                 brightness: Some(backlight::Brightness { percentage: 75 }),
             },
         );
-        runtime.started -= Duration::from_secs(1);
+        assert_eq!(runtime.backlight_next_sample_at, None);
         runtime.advance_stats();
         assert_eq!(runtime.backlight_generation, 3);
         assert!(runtime.pending_backlight_refresh.is_some());
