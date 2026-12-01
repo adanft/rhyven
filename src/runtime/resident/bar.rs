@@ -69,6 +69,9 @@ const HYPR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// How long to wait before restarting a dropped audio subscription.
 const AUDIO_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How long to wait before re-probing `/sys/class/backlight` once it reads absent (desktops).
+const BACKLIGHT_ABSENT_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
 /// How well this shell can hear the sound server.
 ///
 /// Three states rather than two, because the middle one existed and said nothing. When the
@@ -711,7 +714,12 @@ impl ResidentRuntime {
     /// Samples the kernel's CPU and memory counters, redrawing only when a displayed percentage
     /// actually moved, then rearms. An idle machine wakes every second and repaints none of them.
     pub(super) fn advance_stats(&mut self) {
-        self.request_backlight_snapshot();
+        let now = self.now();
+        if self.bar_config.shows(ModuleId::Backlight)
+            && self.backlight_next_sample_at.is_none_or(|due| now >= due)
+        {
+            self.request_backlight_snapshot();
+        }
         // Each reading is gathered only while some lane shows it. These five feed the bar's own
         // modules and nothing else in this process, so a file that dropped one made every read
         // and every redraw it caused pure waste — the throughput moves nearly every second, and
@@ -851,6 +859,10 @@ impl ResidentRuntime {
         }
         self.backlight_worker_retry = ServiceRetry::default();
         self.desired_backlight = None;
+        self.backlight_next_sample_at = match result.brightness {
+            Some(_) => None,
+            None => Some(self.now() + BACKLIGHT_ABSENT_POLL_INTERVAL),
+        };
         if result.brightness != self.backlight {
             self.backlight = result.brightness;
             self.bars.mark_all_dirty();
@@ -1566,6 +1578,7 @@ impl ResidentRuntime {
         }
         self.backlight_intent = self.backlight_intent.wrapping_add(1);
         self.desired_backlight = Some(target);
+        self.backlight_next_sample_at = None;
         self.queue_backlight_request(BacklightRequest::Target(target));
     }
 
@@ -3635,5 +3648,70 @@ mod tests {
         clear_dirty(&mut runtime);
         runtime.advance_bar_motion();
         assert_eq!(dirty_flags(&runtime), [true, false, false]);
+    }
+
+    #[test]
+    fn backlight_polling_gates_on_bar_config_and_backs_off_when_absent() {
+        // 1. A bar without ModuleId::Backlight must never queue or spawn the backlight worker.
+        let mut hidden = ResidentRuntime::isolated();
+        hidden.bar_config = crate::features::bar::config::parse("[bar]\nright = [\"date\"]").0;
+        let spawned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawned_flag = std::sync::Arc::clone(&spawned);
+        hidden.backlight_worker_start = Box::new(move || {
+            spawned_flag.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("should not spawn".into())
+        });
+        hidden.advance_stats();
+        assert_eq!(hidden.backlight_generation, 0);
+        assert!(hidden.pending_backlight_refresh.is_none());
+        assert_eq!(spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. When ModuleId::Backlight IS shown, an absent device (desktop) backs off for 60s,
+        // while a present device (laptop) keeps polling on every stats tick.
+        let mut runtime = ResidentRuntime::isolated();
+        assert!(runtime.bar_config.shows(ModuleId::Backlight));
+        runtime.backlight_worker_start = Box::new(|| Err("stubbed in test".into()));
+        runtime.advance_stats();
+        assert_eq!(runtime.backlight_generation, 1);
+        let demand = runtime
+            .pending_backlight_refresh
+            .take()
+            .expect("initial backlight sample queued");
+        runtime.apply_backlight_snapshot(
+            crate::platform::backlight_worker::BacklightSnapshotResult {
+                demand,
+                brightness: None,
+            },
+        );
+
+        // Next stats ticks inside the 60s absent-hardware window must not queue new samples.
+        runtime.started -= Duration::from_secs(30);
+        runtime.advance_stats();
+        assert_eq!(
+            runtime.backlight_generation, 1,
+            "absent desktop backlight must not repoll every second"
+        );
+        assert!(runtime.pending_backlight_refresh.is_none());
+
+        // Past 60s, it probes once again.
+        runtime.started -= Duration::from_secs(31);
+        runtime.advance_stats();
+        assert_eq!(runtime.backlight_generation, 2);
+        let demand = runtime
+            .pending_backlight_refresh
+            .take()
+            .expect("re-probe queued after 60s");
+
+        // When a laptop backlight IS present, subsequent stats ticks resume normal 1 Hz polling.
+        runtime.apply_backlight_snapshot(
+            crate::platform::backlight_worker::BacklightSnapshotResult {
+                demand,
+                brightness: Some(backlight::Brightness { percentage: 75 }),
+            },
+        );
+        runtime.started -= Duration::from_secs(1);
+        runtime.advance_stats();
+        assert_eq!(runtime.backlight_generation, 3);
+        assert!(runtime.pending_backlight_refresh.is_some());
     }
 }

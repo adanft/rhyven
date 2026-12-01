@@ -677,6 +677,8 @@ struct ResidentRuntime {
     desired_backlight: Option<u8>,
     pending_backlight_refresh: Option<BacklightSnapshotDemand>,
     backlight_worker_retry: ServiceRetry,
+    /// When the next periodic backlight sample may run after `/sys/class/backlight` read absent.
+    backlight_next_sample_at: Option<Duration>,
     #[cfg(test)]
     backlight_worker_start: Box<dyn FnMut() -> Result<BacklightSnapshotWorker, String>>,
     /// Absent on a machine with no backlight, which is an ordinary desktop rather than a fault.
@@ -1295,6 +1297,7 @@ impl ResidentRuntime {
             desired_backlight: None,
             pending_backlight_refresh: None,
             backlight_worker_retry: ServiceRetry::default(),
+            backlight_next_sample_at: None,
             #[cfg(test)]
             backlight_worker_start: Box::new(BacklightSnapshotWorker::new),
             backlight: None,
