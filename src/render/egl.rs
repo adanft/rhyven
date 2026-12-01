@@ -1,6 +1,7 @@
-//! One initialized EGL display per Wayland session; renderers borrow it with owner-thread leases.
+//! One initialized EGL display and shared ES 2 context per Wayland session; renderers borrow
+//! them with owner-thread leases and own only their surface and `wl_egl_window`.
 use super::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 const EGL_MIN_SWAP_INTERVAL: i32 = 0x303B;
 const EGL_MAX_SWAP_INTERVAL: i32 = 0x303C;
@@ -161,6 +162,8 @@ impl EglSession {
                 native,
                 api: Rc::clone(&self.api),
                 config: Cell::new(None),
+                context: Cell::new(ptr::null_mut()),
+                shared: RefCell::new(SharedResources::default()),
                 closed: Cell::new(false),
             }));
         }
@@ -187,6 +190,15 @@ impl EglSession {
                 ),
             );
             display.config.set(Some(config));
+        }
+        if display.context.get().is_null() {
+            // One context serves every surface in this session, avoiding duplicated driver
+            // threads, shaders, font rasterizers, and GPU textures across outputs and panels.
+            let context = self.api.create_context(display.raw, display.config());
+            if context.is_null() {
+                return Err("eglCreateContext(OpenGL ES 2) failed".into());
+            }
+            display.context.set(context);
         }
         Ok(Rc::clone(display))
     }
@@ -225,6 +237,8 @@ pub(super) struct Display {
     native: *mut wl_display,
     api: Rc<dyn Lifecycle>,
     config: Cell<Option<Config>>,
+    context: Cell<EglContext>,
+    shared: RefCell<SharedResources>,
     closed: Cell<bool>,
 }
 
@@ -235,8 +249,11 @@ impl Display {
     pub(super) fn interval(&self) -> i32 {
         self.config.get().map_or(0, |c| c.minimum)
     }
-    pub(super) fn create_context(&self) -> EglContext {
-        self.api.create_context(self.raw, self.config())
+    pub(super) fn context(&self) -> EglContext {
+        self.context.get()
+    }
+    pub(super) fn shared(&self) -> &RefCell<SharedResources> {
+        &self.shared
     }
 
     fn unbind(&self) -> Result<(), String> {
@@ -255,17 +272,13 @@ impl Display {
         }
     }
 
-    pub(super) fn destroy_target(
-        &self,
-        surface: EglSurface,
-        context: EglContext,
-    ) -> Result<(), String> {
-        self.unbind()?;
-        if !surface.is_null() && !self.api.destroy_surface(self.raw, surface) {
-            return Err("eglDestroySurface failed; native window must remain alive".into());
+    pub(super) fn destroy_surface(&self, surface: EglSurface) -> Result<(), String> {
+        if surface.is_null() {
+            return Ok(());
         }
-        if !context.is_null() && !self.api.destroy_context(self.raw, context) {
-            return Err("eglDestroyContext failed".into());
+        self.unbind()?;
+        if !self.api.destroy_surface(self.raw, surface) {
+            return Err("eglDestroySurface failed; native window must remain alive".into());
         }
         Ok(())
     }
@@ -277,9 +290,16 @@ impl Display {
         crate::platform::log::line(
             crate::platform::log::Level::Debug,
             "render.egl",
-            "session shutdown: unbind, terminate, release thread before Wayland disconnect",
+            "session shutdown: unbind, destroy context, terminate, release thread before Wayland disconnect",
         );
+        // Drop CPU-side caches and the font rasterizer before destroying the shared context;
+        // GL programs and textures owned by this context are reclaimed by eglDestroyContext.
+        self.shared.borrow_mut().reset_cpu_state();
         self.unbind()?;
+        let context = self.context.replace(ptr::null_mut());
+        if !context.is_null() && !self.api.destroy_context(self.raw, context) {
+            return Err("eglDestroyContext failed".into());
+        }
         let terminated = self.api.terminate(self.raw);
         // Release per-thread state even when terminate reports a failure. Do not query EGL errors
         // after a successful release: that would allocate the thread state again.
@@ -327,6 +347,7 @@ mod tests {
     struct Fake {
         calls: RefCell<Vec<Call>>,
         fail: RefCell<Vec<Call>>,
+        next_context: Cell<usize>,
     }
     impl Fake {
         fn call(&self, call: Call) -> bool {
@@ -361,7 +382,9 @@ mod tests {
         }
         fn create_context(&self, _: EglDisplay, _: EglConfig) -> EglContext {
             if self.call(Call::Create) {
-                handle()
+                let id = self.next_context.get() + 1;
+                self.next_context.set(id);
+                id as EglContext
             } else {
                 ptr::null_mut()
             }
@@ -399,6 +422,7 @@ mod tests {
         // SAFETY: the injected API uses inert handles; no native EGL or Wayland calls occur.
         let a = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
         let b = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
+        assert_eq!(a.context, b.context);
         assert!(
             session.close().is_err(),
             "live children prohibit native disconnect"
@@ -413,17 +437,19 @@ mod tests {
         }
         assert_eq!(api.count(Call::Initialize), 1);
         assert_eq!(api.count(Call::Configure), 1);
-        assert_eq!(api.count(Call::Create), 102);
-        assert_eq!(api.count(Call::Context), 102);
+        assert_eq!(api.count(Call::Create), 1);
+        assert_eq!(api.count(Call::Context), 0);
         assert_eq!(api.count(Call::Terminate), 0);
         session.close().unwrap();
-        assert!(
-            api.calls
-                .borrow()
-                .ends_with(&[Call::Unbind, Call::Terminate, Call::Release])
-        );
+        assert!(api.calls.borrow().ends_with(&[
+            Call::Unbind,
+            Call::Context,
+            Call::Terminate,
+            Call::Release
+        ]));
         session.close().unwrap();
         drop(session);
+        assert_eq!(api.count(Call::Context), 1);
         assert_eq!(api.count(Call::Terminate), 1);
         assert_eq!(api.count(Call::Release), 1);
     }
@@ -446,21 +472,27 @@ mod tests {
     }
 
     #[test]
-    fn context_failure_leaves_other_surfaces_and_owner_intact() {
+    fn context_failure_recovers_on_retry_and_siblings_reuse_the_live_context() {
         let (mut session, api) = fixture();
-        // SAFETY: the fixture backend never dereferences handles.
-        let a = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
         api.fail.borrow_mut().push(Call::Create);
+        // SAFETY: the fixture backend never dereferences handles.
         assert!(unsafe { Renderer::new(&mut session, handle()) }.is_err());
         assert_eq!(api.count(Call::Terminate), 0);
         api.fail.borrow_mut().clear();
-        // SAFETY: same injected API and still-live owner after the failed sibling allocation.
+        let a = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
+        // Once the session context exists, creating another surface renderer does not call
+        // eglCreateContext again even if context creation would fail.
+        api.fail.borrow_mut().push(Call::Create);
         let b = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
+        assert_eq!(a.context, b.context);
         drop(a);
         drop(b);
+        api.fail.borrow_mut().clear();
         session.close().unwrap();
-        assert_eq!(api.count(Call::Context), 2);
         assert_eq!(api.count(Call::Initialize), 1);
+        assert_eq!(api.count(Call::Configure), 1);
+        assert_eq!(api.count(Call::Create), 2);
+        assert_eq!(api.count(Call::Context), 1);
     }
 
     #[test]
@@ -477,6 +509,7 @@ mod tests {
         drop(unsafe { Renderer::new(&mut session, handle()) }.unwrap());
         assert_eq!(api.count(Call::Initialize), 1);
         assert_eq!(api.count(Call::Configure), 2);
+        assert_eq!(api.count(Call::Create), 1);
         session.close().unwrap();
     }
 
@@ -486,7 +519,8 @@ mod tests {
         // SAFETY: both EGL handles are inert and all lifetime operations are injected.
         let mut renderer = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
         renderer.surface = handle();
-        // No GL names or wl_egl_window exist, so Renderer::drop invokes only the lifetime seam.
+        // No pending GPU cleanup or wl_egl_window exists, so Renderer::drop invokes only the
+        // surface lifetime seam and keeps the shared session context alive until close().
         drop(renderer);
         session.close().unwrap();
         assert_eq!(
@@ -497,8 +531,8 @@ mod tests {
                 Call::Create,
                 Call::Unbind,
                 Call::Surface,
-                Call::Context,
                 Call::Unbind,
+                Call::Context,
                 Call::Terminate,
                 Call::Release
             ]
@@ -506,45 +540,58 @@ mod tests {
     }
 
     #[test]
-    fn failed_unbind_uses_release_thread_before_destroying_children() {
+    fn failed_unbind_uses_release_thread_before_destroying_surface_or_context() {
         let (mut session, api) = fixture();
         // SAFETY: fake lifecycle and handles.
         let mut renderer = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
         renderer.surface = handle();
         api.fail.borrow_mut().push(Call::Unbind);
         drop(renderer);
+        assert!(
+            api.calls
+                .borrow()
+                .ends_with(&[Call::Unbind, Call::Release, Call::Surface])
+        );
+        assert_eq!(api.count(Call::Context), 0);
+        session.close().unwrap();
         assert!(api.calls.borrow().ends_with(&[
             Call::Unbind,
             Call::Release,
-            Call::Surface,
-            Call::Context
+            Call::Context,
+            Call::Terminate,
+            Call::Release
         ]));
-        api.fail.borrow_mut().clear();
-        session.close().unwrap();
     }
 
     #[test]
     fn unknown_binding_or_failed_child_destruction_stops_native_cleanup() {
-        for failures in [
-            vec![Call::Unbind, Call::Release],
-            vec![Call::Surface],
-            vec![Call::Context],
-        ] {
+        for failures in [vec![Call::Unbind, Call::Release], vec![Call::Surface]] {
             let (mut session, api) = fixture();
             // SAFETY: fake lifecycle and handles.
             let display = unsafe { session.acquire(handle()) }.unwrap();
             *api.fail.borrow_mut() = failures.clone();
-            assert!(display.destroy_target(handle(), handle()).is_err());
+            assert!(display.destroy_surface(handle()).is_err());
+            assert_eq!(api.count(Call::Context), 0);
             assert_eq!(api.count(Call::Terminate), 0);
             if failures.contains(&Call::Unbind) {
                 assert_eq!(api.count(Call::Surface), 0);
             }
-            if failures.contains(&Call::Surface) {
-                assert_eq!(api.count(Call::Context), 0);
-            }
             api.fail.borrow_mut().clear();
             drop(display);
             session.close().unwrap();
+        }
+        for failures in [vec![Call::Unbind, Call::Release], vec![Call::Context]] {
+            let (mut session, api) = fixture();
+            // SAFETY: fake lifecycle and handles.
+            drop(unsafe { session.acquire(handle()) }.unwrap());
+            *api.fail.borrow_mut() = failures.clone();
+            assert!(session.close().is_err());
+            assert_eq!(api.count(Call::Terminate), 0);
+            if failures.contains(&Call::Unbind) {
+                assert_eq!(api.count(Call::Context), 0);
+            }
+            api.fail.borrow_mut().clear();
+            drop(session);
         }
     }
 
@@ -556,6 +603,7 @@ mod tests {
             drop(unsafe { session.acquire(handle()) }.unwrap());
             api.fail.borrow_mut().push(failure);
             assert!(session.close().is_err());
+            assert_eq!(api.count(Call::Context), 1);
             assert_eq!(api.count(Call::Terminate), 1);
             assert_eq!(api.count(Call::Release), 1);
             drop(session);
@@ -576,7 +624,14 @@ mod tests {
 
     #[test]
     fn unrecoverable_native_teardown_is_contained_in_the_process() {
-        for mode in ["unbind", "terminate", "release"] {
+        for mode in [
+            "surface_unbind",
+            "surface",
+            "context_unbind",
+            "context",
+            "terminate",
+            "release",
+        ] {
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command
                 .args([
@@ -602,11 +657,27 @@ mod tests {
         };
         let (mut session, api) = fixture();
         // SAFETY: the child uses only the fake lifetime API, never the actual GPU/session.
-        let renderer = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
+        let mut renderer = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
         match mode.as_str() {
-            "unbind" => {
+            "surface_unbind" => {
+                renderer.surface = handle();
                 *api.fail.borrow_mut() = vec![Call::Unbind, Call::Release];
                 drop(renderer);
+            }
+            "surface" => {
+                renderer.surface = handle();
+                api.fail.borrow_mut().push(Call::Surface);
+                drop(renderer);
+            }
+            "context_unbind" => {
+                drop(renderer);
+                *api.fail.borrow_mut() = vec![Call::Unbind, Call::Release];
+                session.shutdown();
+            }
+            "context" => {
+                drop(renderer);
+                api.fail.borrow_mut().push(Call::Context);
+                session.shutdown();
             }
             "terminate" => {
                 drop(renderer);
@@ -621,6 +692,55 @@ mod tests {
             _ => panic!("unknown fixture mode"),
         }
         panic!("fatal EGL cleanup returned to native teardown");
+    }
+
+    #[test]
+    fn icon_cache_invalidation_is_shared_across_sibling_renderers() {
+        let (mut session, _) = fixture();
+        // SAFETY: fake lifecycle and handles.
+        let mut a = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
+        let b = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
+        assert!(!b.owner.shared().borrow().icon_cache_invalidated);
+        a.invalidate_icon_cache();
+        assert!(b.owner.shared().borrow().icon_cache_invalidated);
+        drop(a);
+        drop(b);
+        session.close().unwrap();
+    }
+
+    #[test]
+    fn multiple_renderers_share_one_session_context_until_session_close() {
+        let (mut session, api) = fixture();
+        // SAFETY: the injected API uses inert handles; no native EGL or Wayland calls occur.
+        let mut a = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
+        let mut b = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
+        assert_eq!(a.context, b.context);
+        a.surface = handle();
+        b.surface = handle();
+        drop(a);
+        assert_eq!(api.count(Call::Create), 1);
+        assert_eq!(api.count(Call::Surface), 1);
+        assert_eq!(api.count(Call::Context), 0);
+        drop(b);
+        assert_eq!(api.count(Call::Surface), 2);
+        assert_eq!(api.count(Call::Context), 0);
+        for _ in 0..100 {
+            drop(unsafe { Renderer::new(&mut session, handle()) }.unwrap());
+        }
+        assert_eq!(api.count(Call::Initialize), 1);
+        assert_eq!(api.count(Call::Configure), 1);
+        assert_eq!(api.count(Call::Create), 1);
+        assert_eq!(api.count(Call::Context), 0);
+        session.close().unwrap();
+        assert!(api.calls.borrow().ends_with(&[
+            Call::Unbind,
+            Call::Context,
+            Call::Terminate,
+            Call::Release
+        ]));
+        assert_eq!(api.count(Call::Context), 1);
+        assert_eq!(api.count(Call::Terminate), 1);
+        assert_eq!(api.count(Call::Release), 1);
     }
 
     #[test]

@@ -662,18 +662,27 @@ wire fixture and regression tests as one unit. No protocol ABI or dependency cha
 ### Session-owned EGL and effective swap interval (MOTOR-06)
 
 Each resident, overlay, lock and polkit runtime owns one lazy `render::EglSession`
-for its Wayland connection. Renderers retain owner-thread `Rc` leases, with one
-context per surface as before. Closing a panel or removing the last output drops
-its context, **not** the shared display. Polkit's startup context probe also keeps
-that display initialized for the subsequent dialog.
+for its Wayland connection, holding one initialized `EGLDisplay`, one shared
+OpenGL ES 2 `EGLContext`, and the session's shared GL programs, `FontRasterizer`,
+and texture caches. Renderers retain owner-thread `Rc` leases and own only their
+`EGLSurface`, `wl_egl_window`, and visible-image cache pins (reference-counted
+across surfaces so a bar or toast never evicts textures still visible on sibling
+wallpaper surfaces). Closing a panel or removing the last output drops only its
+surface, **not** the shared context or display. Polkit's startup probe also keeps
+that display and shared context initialized for the subsequent dialog, while
+`render_transient` retires cached text keys immediately (including on render
+error) so echo-on authentication text never lingers in session state.
 
 The destruction order is:
 
-1. Make the renderer's context current when deleting its GL objects.
-2. Unbind; destroy its EGL surface and context, then its `wl_egl_window`.
+1. On `Renderer::drop`, release the surface's image pins and, while its
+   `EGLSurface` is still live, bind the shared context to drain any pending
+   retired/invalidated GL textures.
+2. Unbind; destroy that renderer's `EGLSurface`, then its `wl_egl_window`.
 3. Retire the associated Wayland surface through its existing runtime path.
-4. After all renderer leases are gone, unbind the session, call `eglTerminate`
-   once, then `eglReleaseThread`, before `wl_display_disconnect`.
+4. After all renderer leases are gone, drop CPU-side caches and the font
+   rasterizer, unbind the session, call `eglDestroyContext` once, call
+   `eglTerminate` once, then `eglReleaseThread`, before `wl_display_disconnect`.
 
 An initialized display remains owned even if API/configuration/context startup
 fails. Shutdown is idempotent and rejects outstanding renderer leases. The lock's

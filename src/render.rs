@@ -1,9 +1,11 @@
 //! EGL/OpenGL ES 2 renderer. It deliberately owns no Wayland state.
 //!
 //! The FFI calls in this module run on the single Wayland dispatch thread.
-//! Each runtime owns one `EglSession`; `Renderer` leases its display and owns its context,
-//! EGL surface and `wl_egl_window`. Renderers drop before their Wayland surfaces; the session
-//! terminates EGL and releases thread state only after all renderers and before disconnect.
+//! Each runtime owns one `EglSession` with a single shared EGL display, OpenGL ES 2 context,
+//! and GL/font cache; each `Renderer` leases that session and owns only its `EGLSurface`,
+//! `wl_egl_window`, and visible-image pins. Renderers drop before their Wayland surfaces; the
+//! session destroys the shared context, terminates EGL, and releases thread state only after all
+//! renderers and before disconnect.
 
 use crate::platform::font::{
     FontRasterizer, RasterizedText, TextPixelFormat, TextRunRequest, is_color_promoted,
@@ -16,7 +18,7 @@ use crate::shared::ui::{
     LineMetrics, Rect, RoundedRect, Text, TextAlignment, TextCursorMap, TextOverflow, TextStyle,
     Tint, cover_placement,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_void};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -260,6 +262,7 @@ impl TextRunKey {
     }
 }
 
+#[derive(Clone, Copy)]
 struct TextRunTexture {
     texture: u32,
     width: i32,
@@ -295,6 +298,7 @@ struct IconTexture {
     texture: u32,
 }
 
+#[derive(Clone, Copy)]
 struct ImageTexture {
     texture: u32,
     width: i32,
@@ -306,6 +310,201 @@ struct ImageTextureKey {
     source: PathBuf,
     width: u32,
     height: u32,
+}
+
+struct SharedImageEntry {
+    texture: Option<ImageTexture>,
+    refs: usize,
+}
+
+/// Session-wide image texture cache with per-surface reference counting.
+///
+/// Multiple surfaces (for example wallpapers across outputs) share one uploaded GPU texture, while
+/// a surface with no images (such as a status bar or toast) releases only its own pins and never
+/// evicts textures still visible on sibling surfaces.
+#[derive(Default)]
+struct SharedImageCache {
+    entries: HashMap<ImageTextureKey, SharedImageEntry>,
+}
+
+impl SharedImageCache {
+    /// Releases every key previously pinned by one surface that is absent from `next`.
+    /// Textures whose reference count reaches zero are moved into `retired`.
+    fn release_unused(
+        &mut self,
+        surface_visible: &mut HashSet<ImageTextureKey>,
+        next: &HashSet<ImageTextureKey>,
+        retired: &mut Vec<u32>,
+    ) {
+        surface_visible.retain(|key| {
+            if next.contains(key) {
+                return true;
+            }
+            self.decrement(key, retired);
+            false
+        });
+    }
+
+    /// Releases every key pinned by a retiring surface.
+    fn release_all(
+        &mut self,
+        surface_visible: &mut HashSet<ImageTextureKey>,
+        retired: &mut Vec<u32>,
+    ) {
+        for key in surface_visible.drain() {
+            self.decrement(&key, retired);
+        }
+    }
+
+    /// Pins `key` for one surface, invoking `load` only if no surface currently holds it.
+    fn pin_or_insert(
+        &mut self,
+        surface_visible: &mut HashSet<ImageTextureKey>,
+        key: ImageTextureKey,
+        load: impl FnOnce() -> Option<ImageTexture>,
+    ) -> Option<ImageTexture> {
+        if !surface_visible.contains(&key) {
+            match self.entries.get_mut(&key) {
+                Some(entry) => {
+                    entry.refs += 1;
+                }
+                None => {
+                    let texture = load();
+                    self.entries
+                        .insert(key.clone(), SharedImageEntry { texture, refs: 1 });
+                }
+            }
+            surface_visible.insert(key.clone());
+        }
+        self.entries.get(&key).and_then(|entry| entry.texture)
+    }
+
+    fn decrement(&mut self, key: &ImageTextureKey, retired: &mut Vec<u32>) {
+        let remove = match self.entries.get_mut(key) {
+            Some(entry) => {
+                entry.refs = entry.refs.saturating_sub(1);
+                entry.refs == 0
+            }
+            None => false,
+        };
+        if remove
+            && let Some(entry) = self.entries.remove(key)
+            && let Some(texture) = entry.texture
+            && texture.texture != 0
+        {
+            retired.push(texture.texture);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// GL programs, font rasterizer, and texture caches owned by one `EglSession`'s shared context.
+#[derive(Default)]
+struct SharedResources {
+    rounded_rect_program: u32,
+    text_program: u32,
+    image_program: u32,
+    /// Why the image program could not be built, once it has failed.
+    ///
+    /// Kept for two reasons. It is said out loud once instead of never: a program that will not
+    /// link takes every icon, every wallpaper thumbnail and the avatar down together, and all the
+    /// caller could see was the same fallback a missing icon draws. And it stops the retry: the
+    /// program name stays zero on failure, so without this the shell rebuilt the same shaders and
+    /// got the same refusal for every image in every frame, for the rest of the session.
+    image_program_failure: Option<String>,
+    /// Whether the sentence above has been said. One per session, not one per icon per frame.
+    reported_image_failure: bool,
+    fonts: Option<FontRasterizer>,
+    text_runs: HashMap<TextRunKey, TextRunTexture>,
+    icons: HashMap<IconTextureKey, Option<IconTexture>>,
+    images: SharedImageCache,
+    icon_cache_invalidated: bool,
+    /// What this session's context answered about mipmapping non-power-of-two textures. Asked
+    /// once, the first time the context is current, since a context cannot answer before then.
+    npot_mipmaps: Option<NpotMipmaps>,
+    /// GL texture names released when no context was current (or retired across surfaces),
+    /// drained on the next current bind or reclaimed when the shared context is destroyed.
+    retired_textures: Vec<u32>,
+}
+
+impl SharedResources {
+    fn fonts_mut(&mut self) -> Result<&mut FontRasterizer, String> {
+        if self.fonts.is_none() {
+            self.fonts = Some(FontRasterizer::new()?);
+        }
+        self.fonts
+            .as_mut()
+            .ok_or_else(|| "font rasterizer could not be initialized".into())
+    }
+
+    /// What `render` learned from this context once it was current; the ES 2 floor before then,
+    /// which no upload reaches since every upload happens inside `render`.
+    fn npot_mipmaps(&self) -> NpotMipmaps {
+        self.npot_mipmaps.unwrap_or(NpotMipmaps::Unsupported)
+    }
+
+    fn has_pending_gpu_cleanup(&self) -> bool {
+        !self.retired_textures.is_empty() || (self.icon_cache_invalidated && !self.icons.is_empty())
+    }
+
+    /// # Safety
+    /// The session's shared EGL context must be current on the calling thread.
+    unsafe fn drain_retired_textures(&mut self) {
+        for texture in self.retired_textures.drain(..) {
+            if texture != 0 {
+                // SAFETY: forwarded caller contract.
+                unsafe { glDeleteTextures(1, &texture) };
+            }
+        }
+    }
+
+    /// # Safety
+    /// The session's shared EGL context must be current on the calling thread.
+    unsafe fn clear_icon_textures(&mut self) {
+        for texture in self.icons.values().flatten() {
+            if texture.texture != 0 {
+                // SAFETY: forwarded caller contract.
+                unsafe { glDeleteTextures(1, &texture.texture) };
+            }
+        }
+        self.icons.clear();
+        self.icon_cache_invalidated = false;
+    }
+
+    /// # Safety
+    /// The session's shared EGL context must be current on the calling thread.
+    unsafe fn clear_text_run_textures(&mut self) {
+        retire_text_runs(&mut self.text_runs, |texture| {
+            // SAFETY: forwarded caller contract.
+            unsafe { glDeleteTextures(1, &texture) };
+        });
+    }
+
+    /// Immediately removes every cached text key from CPU memory and queues its GL texture for
+    /// deletion on the next current bind or shared-context teardown.
+    fn retire_text_runs_deferred(&mut self) {
+        let retired = &mut self.retired_textures;
+        retire_text_runs(&mut self.text_runs, |texture| retired.push(texture));
+    }
+
+    /// Drops CPU-side caches and the font rasterizer right before `eglDestroyContext`.
+    fn reset_cpu_state(&mut self) {
+        self.rounded_rect_program = 0;
+        self.text_program = 0;
+        self.image_program = 0;
+        self.image_program_failure = None;
+        self.reported_image_failure = false;
+        self.fonts = None;
+        self.text_runs.clear();
+        self.icons.clear();
+        self.images.clear();
+        self.icon_cache_invalidated = false;
+        self.npot_mipmaps = None;
+        self.retired_textures.clear();
+    }
 }
 
 /// A physical application icon and its glyph fallback.
@@ -374,27 +573,8 @@ pub struct Renderer {
     window: *mut WlEglWindow,
     width: i32,
     height: i32,
-    rounded_rect_program: u32,
-    text_program: u32,
-    image_program: u32,
-    /// Why the image program could not be built, once it has failed.
-    ///
-    /// Kept for two reasons. It is said out loud once instead of never: a program that will not
-    /// link takes every icon, every wallpaper thumbnail and the avatar down together, and all the
-    /// caller could see was the same fallback a missing icon draws. And it stops the retry: the
-    /// program name stays zero on failure, so without this the shell rebuilt the same shaders and
-    /// got the same refusal for every image in every frame, for the rest of the session.
-    image_program_failure: Option<String>,
-    /// Whether the sentence above has been said. One per session, not one per icon per frame.
-    reported_image_failure: bool,
-    fonts: Option<FontRasterizer>,
-    text_runs: HashMap<TextRunKey, TextRunTexture>,
-    icons: HashMap<IconTextureKey, Option<IconTexture>>,
-    images: HashMap<ImageTextureKey, Option<ImageTexture>>,
-    icon_cache_invalidated: bool,
-    /// What this context answered about mipmapping non-power-of-two textures. Asked once, the
-    /// first time the context is current, since a context cannot answer before then.
-    npot_mipmaps: Option<NpotMipmaps>,
+    /// Distinct image texture keys currently pinned by this surface in the session cache.
+    visible_images: HashSet<ImageTextureKey>,
 }
 
 /// Ordered render layers for one physical buffer.
@@ -420,7 +600,7 @@ pub struct RenderScene<'a> {
 }
 
 impl Renderer {
-    /// Authentication's echo-on text must not survive in the renderer's run cache.
+    /// Authentication's echo-on text must not survive in the session's shared run cache.
     ///
     /// # Safety
     /// Same live-surface/thread requirements as render. On error the caller must drop this
@@ -432,14 +612,35 @@ impl Renderer {
         height: i32,
         scene: RenderScene<'_>,
     ) -> Result<(), String> {
-        // SAFETY: forwarded caller contract. Successful rendering leaves our context current.
-        unsafe {
-            self.render(surface, width, height, scene)?;
-            self.clear_text_run_textures();
+        // SAFETY: forwarded caller contract. Successful rendering leaves the shared context current.
+        let result = unsafe { self.render(surface, width, height, scene) };
+        if result.is_ok() {
+            unsafe { self.owner.shared().borrow_mut().clear_text_run_textures() };
+        } else {
+            // Retire every cached key immediately so echo-on authentication text cannot linger
+            // in the shared session cache if render() failed after rasterizing text.
+            self.retire_text_runs_after_error();
         }
-        Ok(())
+        result
     }
-    /// Creates one context leased from the session's EGL display.
+
+    fn retire_text_runs_after_error(&mut self) {
+        let shared = &mut *self.owner.shared().borrow_mut();
+        shared.retire_text_runs_deferred();
+        if shared.has_pending_gpu_cleanup()
+            && !self.display.is_null()
+            && !self.surface.is_null()
+            && !self.context.is_null()
+            // SAFETY: display, surface and shared context remain owned and live here.
+            && unsafe { eglMakeCurrent(self.display, self.surface, self.surface, self.context) }
+                != 0
+        {
+            // SAFETY: the shared session context was made current just above.
+            unsafe { shared.drain_retired_textures() };
+        }
+    }
+
+    /// Creates one lightweight surface renderer leasing the session's shared EGL display and context.
     ///
     /// # Safety
     /// `display` remains connected until all renderers drop and `session.shutdown()` completes.
@@ -450,9 +651,8 @@ impl Renderer {
     ) -> Result<Self, String> {
         // SAFETY: forwarded native connection and thread ownership contract.
         let owner = unsafe { session.acquire(display) }?;
-        let context = owner.create_context();
+        let context = owner.context();
         if context.is_null() {
-            // SAFETY: EGL is initialized and context creation did not produce a child resource.
             return Err("eglCreateContext(OpenGL ES 2) failed".into());
         }
 
@@ -465,17 +665,7 @@ impl Renderer {
             window: ptr::null_mut(),
             width: 0,
             height: 0,
-            rounded_rect_program: 0,
-            text_program: 0,
-            image_program: 0,
-            image_program_failure: None,
-            reported_image_failure: false,
-            fonts: None,
-            text_runs: HashMap::new(),
-            icons: HashMap::new(),
-            images: HashMap::new(),
-            icon_cache_invalidated: false,
-            npot_mipmaps: None,
+            visible_images: HashSet::new(),
         })
     }
 
@@ -513,9 +703,12 @@ impl Renderer {
         if unsafe { eglMakeCurrent(self.display, self.surface, self.surface, self.context) } == 0 {
             return Err("eglMakeCurrent failed".into());
         }
-        if self.npot_mipmaps.is_none() {
-            // SAFETY: this renderer's context was made current just above.
-            self.npot_mipmaps = Some(unsafe { query_npot_mipmaps() });
+        {
+            let mut shared = self.owner.shared().borrow_mut();
+            if shared.npot_mipmaps.is_none() {
+                // SAFETY: the session's shared context was made current just above.
+                shared.npot_mipmaps = Some(unsafe { query_npot_mipmaps() });
+            }
         }
         // Prefer zero, but EGL silently clamps requests. The session queried this config's
         // bounds and reported its effective policy. Even zero does not guarantee a nonblocking
@@ -524,14 +717,28 @@ impl Renderer {
         if unsafe { eglSwapInterval(self.display, interval) } == 0 {
             return Err(format!("eglSwapInterval({interval}) failed"));
         }
-        if self.icon_cache_invalidated {
-            unsafe { self.clear_icon_textures() };
-            self.icon_cache_invalidated = false;
+        {
+            let shared = &mut *self.owner.shared().borrow_mut();
+            if shared.icon_cache_invalidated {
+                // SAFETY: the session's shared context is current.
+                unsafe { shared.clear_icon_textures() };
+            }
+            let next_images: HashSet<_> =
+                scene.images.iter().filter_map(image_texture_key).collect();
+            shared.images.release_unused(
+                &mut self.visible_images,
+                &next_images,
+                &mut shared.retired_textures,
+            );
+            // SAFETY: the session's shared context is current.
+            unsafe { shared.drain_retired_textures() };
         }
-        unsafe { self.retain_visible_image_textures(scene.images) };
 
         // The full-screen surface stays transparent; the shader writes only panel pixels.
         unsafe {
+            // Reset scissor state before clearing so an earlier mid-frame error on a sibling
+            // surface sharing this context cannot clip this frame.
+            glDisable(GL_SCISSOR_TEST);
             glViewport(0, 0, width, height);
             glClearColor(0.0, 0.0, 0.0, 0.0);
             glClear(GL_COLOR_BUFFER_BIT);
@@ -636,13 +843,8 @@ impl Renderer {
             return Err("text size must be positive".into());
         }
         let pixel_size = text.style.size.round().max(1.0) as u32;
-        if self.fonts.is_none() {
-            self.fonts = Some(FontRasterizer::new()?);
-        }
-        let Some(fonts) = self.fonts.as_mut() else {
-            return Err("font rasterizer could not be initialized".into());
-        };
-        fonts.cursor_map(
+        let mut shared = self.owner.shared().borrow_mut();
+        shared.fonts_mut()?.cursor_map(
             TextRunRequest {
                 weight: text.style.weight,
                 content: text.content,
@@ -668,14 +870,9 @@ impl Renderer {
             return Err("text size must be positive".into());
         }
         let pixel_size = text.style.size.round().max(1.0) as u32;
-        if self.fonts.is_none() {
-            self.fonts = Some(FontRasterizer::new()?);
-        }
-        let Some(fonts) = self.fonts.as_mut() else {
-            return Err("font rasterizer could not be initialized".into());
-        };
         let constraint = text.constraint;
-        fonts.cursor_map(
+        let mut shared = self.owner.shared().borrow_mut();
+        shared.fonts_mut()?.cursor_map(
             TextRunRequest {
                 weight: text.style.weight,
                 content: text.content,
@@ -699,11 +896,8 @@ impl Renderer {
         if text.style.size <= 0.0 || !text.style.size.is_finite() {
             return Err("text size must be positive".into());
         }
-        if self.fonts.is_none() {
-            self.fonts = Some(FontRasterizer::new()?);
-        }
-        let fonts = self.fonts.as_mut().ok_or("font rasterizer unavailable")?;
-        fonts.tail_cursor_x(text_run_request(
+        let mut shared = self.owner.shared().borrow_mut();
+        shared.fonts_mut()?.tail_cursor_x(text_run_request(
             text,
             text.style.size.round().max(1.0) as u32,
         )?)
@@ -714,11 +908,8 @@ impl Renderer {
         if text.style.size <= 0.0 || !text.style.size.is_finite() {
             return Err("text size must be positive".into());
         }
-        if self.fonts.is_none() {
-            self.fonts = Some(FontRasterizer::new()?);
-        }
-        let fonts = self.fonts.as_mut().ok_or("font rasterizer unavailable")?;
-        fonts.run_ink_center(text_run_request(
+        let mut shared = self.owner.shared().borrow_mut();
+        shared.fonts_mut()?.run_ink_center(text_run_request(
             text,
             text.style.size.round().max(1.0) as u32,
         )?)
@@ -729,11 +920,8 @@ impl Renderer {
         &mut self,
         text: Text<'_>,
     ) -> Result<Vec<Range<usize>>, String> {
-        if self.fonts.is_none() {
-            self.fonts = Some(FontRasterizer::new()?);
-        }
-        let fonts = self.fonts.as_mut().ok_or("font rasterizer unavailable")?;
-        fonts.wrapped_line_ranges(text_run_request(
+        let mut shared = self.owner.shared().borrow_mut();
+        shared.fonts_mut()?.wrapped_line_ranges(text_run_request(
             text,
             text.style.size.round().max(1.0) as u32,
         )?)
@@ -748,13 +936,10 @@ impl Renderer {
             return Err("text size must be positive".into());
         }
         let pixel_size = text.style.size.round().max(1.0) as u32;
-        if self.fonts.is_none() {
-            self.fonts = Some(FontRasterizer::new()?);
-        }
-        let Some(fonts) = self.fonts.as_mut() else {
-            return Err("font rasterizer could not be initialized".into());
-        };
-        fonts.constrained_geometry(text_run_request(text, pixel_size)?)
+        let mut shared = self.owner.shared().borrow_mut();
+        shared
+            .fonts_mut()?
+            .constrained_geometry(text_run_request(text, pixel_size)?)
     }
 
     /// How many lines a run wraps onto at its own constraint, capped by that constraint's line
@@ -764,13 +949,10 @@ impl Renderer {
             return Err("text size must be positive".into());
         }
         let pixel_size = text.style.size.round().max(1.0) as u32;
-        if self.fonts.is_none() {
-            self.fonts = Some(FontRasterizer::new()?);
-        }
-        let Some(fonts) = self.fonts.as_mut() else {
-            return Err("font rasterizer could not be initialized".into());
-        };
-        fonts.line_count(text_run_request(text, pixel_size)?)
+        let mut shared = self.owner.shared().borrow_mut();
+        shared
+            .fonts_mut()?
+            .line_count(text_run_request(text, pixel_size)?)
     }
 
     /// Returns renderer-owned Pango line metrics for a physical text style.
@@ -779,13 +961,8 @@ impl Renderer {
             return Err("text size must be positive".into());
         }
         let pixel_size = style.size.round().max(1.0) as u32;
-        if self.fonts.is_none() {
-            self.fonts = Some(FontRasterizer::new()?);
-        }
-        let Some(fonts) = self.fonts.as_mut() else {
-            return Err("font rasterizer could not be initialized".into());
-        };
-        fonts.line_metrics(TextRunRequest {
+        let mut shared = self.owner.shared().borrow_mut();
+        shared.fonts_mut()?.line_metrics(TextRunRequest {
             weight: style.weight,
             content: "Ag",
             font_stack: style.font_stack,
@@ -805,13 +982,8 @@ impl Renderer {
             return Err("text size must be positive".into());
         }
         let pixel_size = style.size.round().max(1.0) as u32;
-        if self.fonts.is_none() {
-            self.fonts = Some(FontRasterizer::new()?);
-        }
-        let Some(fonts) = self.fonts.as_mut() else {
-            return Err("font rasterizer could not be initialized".into());
-        };
-        fonts.run_width(TextRunRequest {
+        let mut shared = self.owner.shared().borrow_mut();
+        shared.fonts_mut()?.run_width(TextRunRequest {
             weight: style.weight,
             content,
             font_stack: style.font_stack,
@@ -832,13 +1004,8 @@ impl Renderer {
             return Err("text size must be positive".into());
         }
         let pixel_size = style.size.round().max(1.0) as u32;
-        if self.fonts.is_none() {
-            self.fonts = Some(FontRasterizer::new()?);
-        }
-        let Some(fonts) = self.fonts.as_mut() else {
-            return Err("font rasterizer could not be initialized".into());
-        };
-        fonts.run_ink_center(TextRunRequest {
+        let mut shared = self.owner.shared().borrow_mut();
+        shared.fonts_mut()?.run_ink_center(TextRunRequest {
             weight: style.weight,
             content,
             font_stack: style.font_stack,
@@ -852,40 +1019,9 @@ impl Renderer {
         })
     }
 
-    /// Defers texture deletion until the renderer has made its EGL context current.
+    /// Defers texture deletion until the session's shared EGL context is current.
     pub fn invalidate_icon_cache(&mut self) {
-        self.icon_cache_invalidated = true;
-    }
-
-    unsafe fn clear_icon_textures(&mut self) {
-        for texture in self.icons.values().flatten() {
-            if texture.texture != 0 {
-                // SAFETY: the EGL context is current for this render call and owns these textures.
-                unsafe { glDeleteTextures(1, &texture.texture) };
-            }
-        }
-        self.icons.clear();
-    }
-
-    unsafe fn retain_visible_image_textures(&mut self, images: &[RenderImage<'_>]) {
-        let visible: Vec<_> = images.iter().filter_map(image_texture_key).collect();
-        self.images.retain(|key, texture| {
-            if visible.contains(key) {
-                return true;
-            }
-            if let Some(texture) = texture.as_ref().filter(|texture| texture.texture != 0) {
-                // SAFETY: The EGL context is current for this render call and owns these textures.
-                unsafe { glDeleteTextures(1, &texture.texture) };
-            }
-            false
-        });
-    }
-
-    unsafe fn clear_text_run_textures(&mut self) {
-        retire_text_runs(&mut self.text_runs, |texture| {
-            // SAFETY: the caller has made this renderer's context current.
-            unsafe { glDeleteTextures(1, &texture) };
-        });
+        self.owner.shared().borrow_mut().icon_cache_invalidated = true;
     }
 
     unsafe fn draw_rounded_rect(
@@ -895,10 +1031,13 @@ impl Renderer {
         rounded_rect: RoundedRect,
     ) -> Result<(), String> {
         let rounded_rect = rounded_rect.sanitized();
-        if self.rounded_rect_program == 0 {
-            self.rounded_rect_program = unsafe { create_rounded_rect_program()? };
-        }
-        let program = self.rounded_rect_program;
+        let program = {
+            let mut shared = self.owner.shared().borrow_mut();
+            if shared.rounded_rect_program == 0 {
+                shared.rounded_rect_program = unsafe { create_rounded_rect_program()? };
+            }
+            shared.rounded_rect_program
+        };
         unsafe { glUseProgram(program) };
 
         let position = unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) };
@@ -1021,31 +1160,30 @@ impl Renderer {
         if has_no_room(text) {
             return Ok(());
         }
-        if self.text_program == 0 {
-            self.text_program = unsafe { create_text_program()? };
-        }
         let pixel_size = text.style.size.round().max(1.0) as u32;
         let key = TextRunKey::new(text, pixel_size)?;
-        if self.fonts.is_none() {
-            self.fonts = Some(FontRasterizer::new()?);
-        }
-        if !self.text_runs.contains_key(&key) {
-            if should_evict_text_run_cache(self.text_runs.len()) {
-                unsafe { self.clear_text_run_textures() };
+        let (program, texture) = {
+            let mut shared = self.owner.shared().borrow_mut();
+            if shared.text_program == 0 {
+                shared.text_program = unsafe { create_text_program()? };
             }
-            let fonts = self
-                .fonts
-                .as_mut()
-                .ok_or("font rasterizer could not be initialized")?;
-            let run = fonts.rasterize(text_run_request(text, pixel_size)?)?;
-            let texture = unsafe { upload_text_run_texture(run) }?;
-            self.text_runs.insert(key.clone(), texture);
-        }
-        let texture = self
-            .text_runs
-            .get(&key)
-            .ok_or("text run cache insertion failed")?;
-        unsafe { self.draw_text_run(surface_width, surface_height, texture, text) }?;
+            if !shared.text_runs.contains_key(&key) {
+                if should_evict_text_run_cache(shared.text_runs.len()) {
+                    unsafe { shared.clear_text_run_textures() };
+                }
+                let run = shared
+                    .fonts_mut()?
+                    .rasterize(text_run_request(text, pixel_size)?)?;
+                let texture = unsafe { upload_text_run_texture(run) }?;
+                shared.text_runs.insert(key.clone(), texture);
+            }
+            let texture = *shared
+                .text_runs
+                .get(&key)
+                .ok_or("text run cache insertion failed")?;
+            (shared.text_program, texture)
+        };
+        unsafe { self.draw_text_run(program, surface_width, surface_height, &texture, text) }?;
         Ok(())
     }
 
@@ -1056,10 +1194,11 @@ impl Renderer {
     /// stderr rather than through a logger because a renderer owns none: it is handed a scene and
     /// a surface, and adding a logger to it to say one sentence would be the wrong trade.
     fn report_image_failure(&mut self, error: &str) {
-        if self.reported_image_failure {
+        let mut shared = self.owner.shared().borrow_mut();
+        if shared.reported_image_failure {
             return;
         }
-        self.reported_image_failure = true;
+        shared.reported_image_failure = true;
         eprintln!(
             "rhyven: no picture can be drawn on this display — {error}\n\
              rhyven: every icon, wallpaper and avatar will fall back to a glyph"
@@ -1075,35 +1214,37 @@ impl Renderer {
         if icon_glyph.style.size <= 0.0 || !icon_glyph.style.size.is_finite() {
             return Ok(());
         }
-        if self.text_program == 0 {
-            self.text_program = unsafe { create_text_program()? };
-        }
         let pixel_size = icon_glyph.style.size.round().max(1.0) as u32;
         let key = icon_glyph_run_key(icon_glyph, pixel_size);
-        if self.fonts.is_none() {
-            self.fonts = Some(FontRasterizer::new()?);
-        }
-        if !self.text_runs.contains_key(&key) {
-            if should_evict_text_run_cache(self.text_runs.len()) {
-                unsafe { self.clear_text_run_textures() };
+        let (program, texture) = {
+            let mut shared = self.owner.shared().borrow_mut();
+            if shared.text_program == 0 {
+                shared.text_program = unsafe { create_text_program()? };
             }
-            let fonts = self
-                .fonts
-                .as_mut()
-                .ok_or("font rasterizer could not be initialized")?;
-            let run = fonts.rasterize(icon_glyph_run_request(icon_glyph, pixel_size))?;
-            let texture = unsafe { upload_text_run_texture(run) }?;
-            self.text_runs.insert(key.clone(), texture);
+            if !shared.text_runs.contains_key(&key) {
+                if should_evict_text_run_cache(shared.text_runs.len()) {
+                    unsafe { shared.clear_text_run_textures() };
+                }
+                let run = shared
+                    .fonts_mut()?
+                    .rasterize(icon_glyph_run_request(icon_glyph, pixel_size))?;
+                let texture = unsafe { upload_text_run_texture(run) }?;
+                shared.text_runs.insert(key.clone(), texture);
+            }
+            let texture = *shared
+                .text_runs
+                .get(&key)
+                .ok_or("icon glyph cache insertion failed")?;
+            (shared.text_program, texture)
+        };
+        unsafe {
+            self.draw_icon_glyph_run(program, surface_width, surface_height, &texture, icon_glyph)
         }
-        let texture = self
-            .text_runs
-            .get(&key)
-            .ok_or("icon glyph cache insertion failed")?;
-        unsafe { self.draw_icon_glyph_run(surface_width, surface_height, texture, icon_glyph) }
     }
 
     unsafe fn draw_text_run(
         &self,
+        program: u32,
         surface_width: i32,
         surface_height: i32,
         text_run: &TextRunTexture,
@@ -1112,7 +1253,6 @@ impl Renderer {
         if text_run.texture == 0 || text_run.width == 0 || text_run.height == 0 {
             return Ok(());
         }
-        let program = self.text_program;
         unsafe { glUseProgram(program) };
         let position = unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) };
         let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
@@ -1191,6 +1331,7 @@ impl Renderer {
 
     unsafe fn draw_icon_glyph_run(
         &self,
+        program: u32,
         surface_width: i32,
         surface_height: i32,
         text_run: &TextRunTexture,
@@ -1202,7 +1343,6 @@ impl Renderer {
         let Some(bounds) = composed_icon_ink_bounds(icon_glyph.visual_bounds, text_run) else {
             return Ok(());
         };
-        let program = self.text_program;
         unsafe { glUseProgram(program) };
         let position = unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) };
         let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
@@ -1268,10 +1408,22 @@ impl Renderer {
         Ok(())
     }
 
-    /// What `render` learned from this context once it was current; the ES 2 floor before then,
-    /// which no upload reaches since every upload happens inside `render`.
-    fn npot_mipmaps(&self) -> NpotMipmaps {
-        self.npot_mipmaps.unwrap_or(NpotMipmaps::Unsupported)
+    unsafe fn ensure_image_program(&mut self) -> Result<u32, String> {
+        let mut shared = self.owner.shared().borrow_mut();
+        if let Some(failure) = &shared.image_program_failure {
+            return Err(failure.clone());
+        }
+        if shared.image_program == 0 {
+            match unsafe { create_image_program() } {
+                Ok(program) => shared.image_program = program,
+                Err(error) => {
+                    let failure = format!("image program failure: {error}");
+                    shared.image_program_failure = Some(failure.clone());
+                    return Err(failure);
+                }
+            }
+        }
+        Ok(shared.image_program)
     }
 
     unsafe fn draw_icon(
@@ -1293,30 +1445,34 @@ impl Renderer {
         // and released after it — they live on the item that published them and change only
         // when it does, which already forces a redraw, so a cache entry would save nothing and
         // could go stale under a fixed key.
-        let npot = self.npot_mipmaps();
         let (texture, cached) = match icon.bitmap {
             Some(bitmap) => {
                 let key = IconTextureKey::new(bitmap);
-                if !self.icons.contains_key(&key) {
-                    if self.icons.len() >= 64 {
-                        unsafe { self.clear_icon_textures() };
+                let mut shared = self.owner.shared().borrow_mut();
+                let npot = shared.npot_mipmaps();
+                if !shared.icons.contains_key(&key) {
+                    if shared.icons.len() >= 64 {
+                        unsafe { shared.clear_icon_textures() };
                     }
                     match unsafe { upload_icon_texture(pixels, npot) } {
                         Ok(texture) => {
-                            self.icons.insert(key.clone(), Some(texture));
+                            shared.icons.insert(key.clone(), Some(texture));
                         }
                         Err(error) => {
-                            self.icons.insert(key.clone(), None);
+                            shared.icons.insert(key.clone(), None);
                             return Err(error);
                         }
                     }
                 }
-                let Some(texture) = self.icons.get(&key).and_then(Option::as_ref) else {
+                let Some(texture) = shared.icons.get(&key).and_then(Option::as_ref) else {
                     return Ok(false);
                 };
                 (texture.texture, true)
             }
-            None => (unsafe { upload_icon_texture(pixels, npot) }?.texture, false),
+            None => {
+                let npot = self.owner.shared().borrow().npot_mipmaps();
+                (unsafe { upload_icon_texture(pixels, npot) }?.texture, false)
+            }
         };
         // Released on every path out, including the error ones: a texture uploaded for one draw
         // and left behind is a leak that grows with every frame the icon is on screen.
@@ -1337,20 +1493,7 @@ impl Renderer {
         pixels: &IconPixels,
         texture: u32,
     ) -> Result<bool, String> {
-        if let Some(failure) = &self.image_program_failure {
-            return Err(failure.clone());
-        }
-        if self.image_program == 0 {
-            match unsafe { create_image_program() } {
-                Ok(program) => self.image_program = program,
-                Err(error) => {
-                    let failure = format!("image program failure: {error}");
-                    self.image_program_failure = Some(failure.clone());
-                    return Err(failure);
-                }
-            }
-        }
-        let program = self.image_program;
+        let program = unsafe { self.ensure_image_program()? };
         unsafe { glUseProgram(program) };
         let position = unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) };
         let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
@@ -1454,35 +1597,29 @@ impl Renderer {
         let Some(key) = image_texture_key(image) else {
             return Ok(());
         };
-        if !self.images.contains_key(&key) {
-            let npot = self.npot_mipmaps();
-            let texture = match image.pixels {
-                Some(pixels) => unsafe { upload_image_texture(pixels, npot) },
-                None => decode_local_image(image.source, key.width, key.height)
-                    .and_then(|pixels| unsafe { upload_image_texture(&pixels, npot) }),
-            };
-            self.images.insert(key.clone(), texture.ok());
-        }
-        let Some(texture) = self.images.get(&key).and_then(Option::as_ref) else {
+        let texture = {
+            let shared = &mut *self.owner.shared().borrow_mut();
+            let npot = shared.npot_mipmaps();
+            let width = key.width;
+            let height = key.height;
+            shared
+                .images
+                .pin_or_insert(&mut self.visible_images, key, || {
+                    match image.pixels {
+                        Some(pixels) => unsafe { upload_image_texture(pixels, npot) },
+                        None => decode_local_image(image.source, width, height)
+                            .and_then(|pixels| unsafe { upload_image_texture(&pixels, npot) }),
+                    }
+                    .ok()
+                })
+        };
+        let Some(texture) = texture else {
             return Ok(());
         };
         let Some(placement) = cover_placement(image.bounds, texture.width, texture.height) else {
             return Ok(());
         };
-        if let Some(failure) = &self.image_program_failure {
-            return Err(failure.clone());
-        }
-        if self.image_program == 0 {
-            match unsafe { create_image_program() } {
-                Ok(program) => self.image_program = program,
-                Err(error) => {
-                    let failure = format!("image program failure: {error}");
-                    self.image_program_failure = Some(failure.clone());
-                    return Err(failure);
-                }
-            }
-        }
-        let program = self.image_program;
+        let program = unsafe { self.ensure_image_program()? };
         unsafe { glUseProgram(program) };
         let position = unsafe { glGetAttribLocation(program, c"a_position".as_ptr()) };
         let texcoord = unsafe { glGetAttribLocation(program, c"a_texcoord".as_ptr()) };
@@ -2277,76 +2414,54 @@ impl Drop for Renderer {
             crate::platform::log::Level::Debug,
             "render.teardown",
             &format!(
-                "pid={} begin context={:p}",
+                "pid={} begin surface={:p} context={:p}",
                 std::process::id(),
+                self.surface,
                 self.context
             ),
         );
-        let has_gl_objects = self.rounded_rect_program != 0
-            || self.text_program != 0
-            || self.image_program != 0
-            || self
-                .text_runs
-                .values()
-                .any(|text_run| text_run.texture != 0)
-            || self.icons.values().flatten().any(|icon| icon.texture != 0)
-            || self
+        {
+            let shared = &mut *self.owner.shared().borrow_mut();
+            shared
                 .images
-                .values()
-                .flatten()
-                .any(|image| image.texture != 0);
-        let gl_context_current = has_gl_objects
-            && !self.display.is_null()
-            && !self.surface.is_null()
-            && !self.context.is_null()
-            // SAFETY: These EGL handles are exclusively owned by this Renderer and remain live
-            // until the EGL destruction steps below.
-            && unsafe { eglMakeCurrent(self.display, self.surface, self.surface, self.context) } != 0;
-
-        if gl_context_current {
-            // SAFETY: This Renderer made its own EGL context current immediately above, so all
-            // program and texture names below belong to the current context.
-            unsafe {
-                if self.rounded_rect_program != 0 {
-                    glDeleteProgram(self.rounded_rect_program);
-                }
-                if self.text_program != 0 {
-                    glDeleteProgram(self.text_program);
-                }
-                if self.image_program != 0 {
-                    glDeleteProgram(self.image_program);
-                }
-                for text_run in self.text_runs.values() {
-                    if text_run.texture != 0 {
-                        glDeleteTextures(1, &text_run.texture);
-                    }
-                }
-                for icon in self.icons.values().flatten() {
-                    if icon.texture != 0 {
-                        glDeleteTextures(1, &icon.texture);
-                    }
-                }
-                for image in self.images.values().flatten() {
-                    if image.texture != 0 {
-                        glDeleteTextures(1, &image.texture);
+                .release_all(&mut self.visible_images, &mut shared.retired_textures);
+            if shared.has_pending_gpu_cleanup()
+                && !self.display.is_null()
+                && !self.surface.is_null()
+                && !self.context.is_null()
+                // SAFETY: these EGL handles remain live until destroy_surface below.
+                && unsafe { eglMakeCurrent(self.display, self.surface, self.surface, self.context) }
+                    != 0
+            {
+                // SAFETY: the shared session context was made current just above.
+                unsafe {
+                    shared.drain_retired_textures();
+                    if shared.icon_cache_invalidated {
+                        shared.clear_icon_textures();
                     }
                 }
             }
         }
 
-        // Per-surface retirement never terminates the session's shared display. On unrecoverable
-        // native cleanup failure, stop this process before callers destroy its Wayland surface.
-        if let Err(error) = self.owner.destroy_target(self.surface, self.context) {
+        // Per-surface retirement destroys only this surface and never the shared context or
+        // display. On unrecoverable native cleanup failure, stop this process before callers
+        // destroy its Wayland surface.
+        if let Err(error) = self.owner.destroy_surface(self.surface) {
             egl::teardown_failed(&error);
         }
         if !self.window.is_null() {
-            // SAFETY: all EGL children referencing this owned native window have been released.
+            // SAFETY: this surface's EGLSurface has been released above.
             unsafe { wl_egl_window_destroy(self.window) };
         }
         crate::platform::log::line(
             crate::platform::log::Level::Debug,
             "render.teardown",
-            &format!("pid={} end context={:p}", std::process::id(), self.context),
+            &format!(
+                "pid={} end surface={:p} context={:p}",
+                std::process::id(),
+                self.surface,
+                self.context
+            ),
         );
     }
 }
@@ -2691,6 +2806,171 @@ mod tests {
         assert_eq!(deleted, [7]);
         retire_text_runs(&mut runs, |texture| deleted.push(texture));
         assert_eq!(deleted, [7]);
+    }
+
+    #[test]
+    fn deferred_text_retirement_clears_keys_immediately_and_queues_nonzero_textures() {
+        use super::*;
+        let text = Text {
+            content: "echoed auth token",
+            baseline: (0.0, 0.0),
+            style: TextStyle::new(FontStack::UI, 14.0, Color::TRANSPARENT),
+            constraint: None,
+            tints: &[],
+        };
+        let mut shared = SharedResources::default();
+        shared.text_runs.insert(
+            TextRunKey::new(text, 14).unwrap(),
+            TextRunTexture {
+                texture: 11,
+                width: 10,
+                height: 10,
+                offset_x: 0,
+                offset_y: 0,
+                native_color: false,
+            },
+        );
+        shared.text_runs.insert(
+            TextRunKey::new(
+                Text {
+                    content: " ",
+                    ..text
+                },
+                14,
+            )
+            .unwrap(),
+            TextRunTexture {
+                texture: 0,
+                width: 0,
+                height: 0,
+                offset_x: 0,
+                offset_y: 0,
+                native_color: false,
+            },
+        );
+
+        shared.retire_text_runs_deferred();
+        assert!(shared.text_runs.is_empty());
+        assert_eq!(shared.retired_textures, [11]);
+        assert!(shared.has_pending_gpu_cleanup());
+    }
+
+    #[test]
+    fn shared_image_cache_shares_one_upload_and_isolates_unrelated_surfaces() {
+        use super::*;
+        let wp = ImageTextureKey {
+            source: PathBuf::from("/wallpapers/main.png"),
+            width: 2560,
+            height: 1440,
+        };
+        let wp_next = ImageTextureKey {
+            source: PathBuf::from("/wallpapers/next.png"),
+            width: 2560,
+            height: 1440,
+        };
+        let mut cache = SharedImageCache::default();
+        let mut retired = Vec::new();
+        let mut monitor_a = HashSet::new();
+        let mut monitor_b = HashSet::new();
+        let mut bar = HashSet::new();
+        let mut uploads = 0_u32;
+
+        // Monitor A uploads the wallpaper once; Monitor B reuses it without uploading again.
+        let tex_a = cache
+            .pin_or_insert(&mut monitor_a, wp.clone(), || {
+                uploads += 1;
+                Some(ImageTexture {
+                    texture: 101,
+                    width: 2560,
+                    height: 1440,
+                })
+            })
+            .unwrap();
+        let tex_b = cache
+            .pin_or_insert(&mut monitor_b, wp.clone(), || {
+                uploads += 1;
+                Some(ImageTexture {
+                    texture: 102,
+                    width: 2560,
+                    height: 1440,
+                })
+            })
+            .unwrap();
+        // Drawing the same key twice on one surface does not double-count its reference.
+        let tex_b_dup = cache
+            .pin_or_insert(&mut monitor_b, wp.clone(), || {
+                uploads += 1;
+                None
+            })
+            .unwrap();
+        assert_eq!(uploads, 1);
+        assert_eq!(tex_a.texture, 101);
+        assert_eq!(tex_b.texture, 101);
+        assert_eq!(tex_b_dup.texture, 101);
+
+        // A status bar or toast rendering with no images must not evict wallpaper textures.
+        let empty = HashSet::new();
+        cache.release_unused(&mut bar, &empty, &mut retired);
+        assert!(retired.is_empty());
+        assert!(cache.entries.contains_key(&wp));
+
+        // Crossfade: Monitor A adds wp_next, then hot-unplugs before Monitor B finishes.
+        let _ = cache.pin_or_insert(&mut monitor_a, wp_next.clone(), || {
+            uploads += 1;
+            Some(ImageTexture {
+                texture: 202,
+                width: 2560,
+                height: 1440,
+            })
+        });
+        assert_eq!(uploads, 2);
+        cache.release_all(&mut monitor_a, &mut retired);
+        // wp_next was only pinned by A so it retires; wp stays alive for B.
+        assert_eq!(retired, [202]);
+        assert!(cache.entries.contains_key(&wp));
+
+        // Once Monitor B drops or stops drawing wp, wp retires cleanly.
+        cache.release_unused(&mut monitor_b, &empty, &mut retired);
+        assert_eq!(retired, [202, 101]);
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn shared_image_cache_retires_failed_entries_when_unreferenced() {
+        use super::*;
+        let missing = ImageTextureKey {
+            source: PathBuf::from("/wallpapers/broken.png"),
+            width: 1920,
+            height: 1080,
+        };
+        let mut cache = SharedImageCache::default();
+        let mut retired = Vec::new();
+        let mut surface = HashSet::new();
+        let mut attempts = 0;
+
+        assert!(
+            cache
+                .pin_or_insert(&mut surface, missing.clone(), || {
+                    attempts += 1;
+                    None
+                })
+                .is_none()
+        );
+        // Repeated draw on the same surface reuses the negative entry without retrying.
+        assert!(
+            cache
+                .pin_or_insert(&mut surface, missing.clone(), || {
+                    attempts += 1;
+                    None
+                })
+                .is_none()
+        );
+        assert_eq!(attempts, 1);
+
+        // Once unreferenced, the negative entry is removed cleanly with no GL texture to retire.
+        cache.release_all(&mut surface, &mut retired);
+        assert!(retired.is_empty());
+        assert!(cache.entries.is_empty());
     }
 
     /// Anything named in both stages carries its own precision in both.
