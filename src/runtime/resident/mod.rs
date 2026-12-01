@@ -4584,6 +4584,7 @@ impl ResidentRuntime {
         self.pointer_focus = PointerFocus::None;
         let toast_changed = self.abandon_toast_hover();
         let center_changed = self.center_hover.take().is_some();
+        let previous_bar = self.bars.hovered_output();
         let bar_changed = self.bars.set_hover(None);
         if !toast_changed && !center_changed && !bar_changed {
             return;
@@ -4595,7 +4596,11 @@ impl ResidentRuntime {
             self.center.pacing.mark_dirty();
         }
         if bar_changed {
-            self.bars.mark_all_dirty();
+            if let Some(output) = previous_bar {
+                self.bars.mark_output_dirty(output);
+            } else {
+                self.bars.mark_all_dirty();
+            }
         }
         self.apply_cursor_shape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
         self.try_render();
@@ -7751,8 +7756,11 @@ unsafe extern "C" fn output_name(data: *mut c_void, output: *mut wl_output, name
         && !name.is_null()
         && let Ok(name) = unsafe { CStr::from_ptr(name) }.to_str()
         && let Some(entry) = app.outputs.iter_mut().find(|entry| entry.proxy == output)
+        && entry.name != name
     {
+        let global = entry.global;
         entry.name = name.to_owned();
+        app.bars.mark_output_dirty(global);
     }
 }
 unsafe extern "C" fn output_description(_: *mut c_void, _: *mut wl_output, _: *const c_char) {}

@@ -67,6 +67,8 @@ pub(crate) struct Bars {
     /// One movement at a time. Focus is one thing: two pills change and no third does, so a
     /// movement per workspace would be a list whose entries are all finished except two.
     focus_motion: FocusMotion,
+    /// Output names whose displayed workspace state changed since the last selective dirty pass.
+    dirty_workspace_outputs: std::collections::HashSet<String>,
 }
 
 /// The width changes the bars are part-way through, one output at a time.
@@ -93,22 +95,44 @@ struct OutputFocus {
 }
 
 impl FocusMotion {
-    /// Notes which workspace is active on each output, and reports whether anything has to be
-    /// redrawn for it.
-    fn focus(&mut self, next: &[Workspace], now: Duration) -> bool {
-        let mut moved = false;
+    /// Notes which workspace is active on each output, and reports every output whose pill began
+    /// moving for it.
+    fn focus(&mut self, next: &[Workspace], now: Duration) -> Vec<String> {
+        let mut moved = Vec::new();
         for workspace in next {
             let active = next
                 .iter()
                 .find(|other| other.output == workspace.output && other.focused)
                 .map(|other| other.id);
-            moved |= self.settle(&workspace.output, active, now);
+            if self.settle(&workspace.output, active, now)
+                && !moved.iter().any(|output| output == &workspace.output)
+            {
+                moved.push(workspace.output.clone());
+            }
         }
         // A monitor that went away takes its movement with it, so one plugged back in later
         // starts from rest rather than resuming a movement nobody saw.
         self.outputs
             .retain(|output, _| next.iter().any(|workspace| workspace.output == *output));
         moved
+    }
+
+    /// Collects every output currently mid-animation, plus any output whose motion just finished
+    /// (clearing its completed `Motion` so it receives one final settled frame and stops waking).
+    fn take_dirty_outputs(&mut self, now: Duration) -> Vec<String> {
+        let mut dirty = Vec::new();
+        for (output, entry) in &mut self.outputs {
+            let Some(motion) = entry.motion else {
+                continue;
+            };
+            if motion.remaining(now).is_some() {
+                dirty.push(output.clone());
+            } else {
+                entry.motion = None;
+                dirty.push(output.clone());
+            }
+        }
+        dirty
     }
 
     /// Moves one output's pill, and reports whether that is worth a redraw.
@@ -336,17 +360,21 @@ impl Bars {
             })
             .collect();
 
-        let mut urgency_cleared = false;
+        let mut cleared_urgent = Vec::new();
         for workspace in next.iter().filter(|workspace| workspace.focused) {
-            urgency_cleared |= self.urgent_workspaces.remove(&workspace.id);
+            if self.urgent_workspaces.remove(&workspace.id) {
+                cleared_urgent.push(workspace.id);
+            }
         }
         // Every output moves its own pill, and only when the active workspace on that output
         // actually changed. Focus crossing between monitors changes neither one's.
-        let moved = self.focus_motion.focus(&next, now);
+        let moved_outputs = self.focus_motion.focus(&next, now);
+        let moved = !moved_outputs.is_empty();
 
-        if next == self.workspaces && !urgency_cleared && !moved {
+        if next == self.workspaces && cleared_urgent.is_empty() && !moved {
             return false;
         }
+        self.record_changed_workspace_outputs(&next, &cleared_urgent, &moved_outputs);
         self.workspaces = next;
         true
     }
@@ -381,10 +409,14 @@ impl Bars {
         if !changed {
             return FocusAdoption::Unchanged;
         }
+        let mut cleared_urgent = Vec::new();
         for workspace in next.iter().filter(|workspace| workspace.focused) {
-            self.urgent_workspaces.remove(&workspace.id);
+            if self.urgent_workspaces.remove(&workspace.id) {
+                cleared_urgent.push(workspace.id);
+            }
         }
-        let _ = self.focus_motion.focus(&next, now);
+        let moved_outputs = self.focus_motion.focus(&next, now);
+        self.record_changed_workspace_outputs(&next, &cleared_urgent, &moved_outputs);
         self.workspaces = next;
         FocusAdoption::Changed
     }
@@ -422,12 +454,57 @@ impl Bars {
         if next == self.workspaces {
             return FocusAdoption::Unchanged;
         }
+        let mut cleared_urgent = Vec::new();
         for workspace in next.iter().filter(|workspace| workspace.focused) {
-            self.urgent_workspaces.remove(&workspace.id);
+            if self.urgent_workspaces.remove(&workspace.id) {
+                cleared_urgent.push(workspace.id);
+            }
         }
-        let _ = self.focus_motion.focus(&next, now);
+        let moved_outputs = self.focus_motion.focus(&next, now);
+        self.record_changed_workspace_outputs(&next, &cleared_urgent, &moved_outputs);
         self.workspaces = next;
         FocusAdoption::Changed
+    }
+
+    fn record_changed_workspace_outputs(
+        &mut self,
+        next: &[Workspace],
+        cleared_urgent: &[i32],
+        moved_outputs: &[String],
+    ) {
+        let mut outputs = std::collections::HashSet::new();
+        for workspace in self.workspaces.iter().chain(next.iter()) {
+            outputs.insert(workspace.output.as_str());
+        }
+        for output in outputs {
+            let mut before_for: Vec<&Workspace> = self
+                .workspaces
+                .iter()
+                .filter(|workspace| workspace.output == output)
+                .collect();
+            let mut after_for: Vec<&Workspace> = next
+                .iter()
+                .filter(|workspace| workspace.output == output)
+                .collect();
+            before_for.sort_by_key(|workspace| workspace.id);
+            after_for.sort_by_key(|workspace| workspace.id);
+            if before_for != after_for {
+                self.dirty_workspace_outputs.insert(output.to_owned());
+            }
+        }
+        for workspace_id in cleared_urgent {
+            if let Some(workspace) = next
+                .iter()
+                .chain(self.workspaces.iter())
+                .find(|workspace| workspace.id == *workspace_id)
+            {
+                self.dirty_workspace_outputs
+                    .insert(workspace.output.clone());
+            }
+        }
+        for output in moved_outputs {
+            self.dirty_workspace_outputs.insert(output.clone());
+        }
     }
 
     /// How long until the pills have stopped moving, or nothing when they already have.
@@ -467,7 +544,17 @@ impl Bars {
             {
                 continue;
             }
-            changed |= self.urgent_workspaces.insert(*workspace_id);
+            if self.urgent_workspaces.insert(*workspace_id) {
+                changed = true;
+                if let Some(workspace) = self
+                    .workspaces
+                    .iter()
+                    .find(|workspace| workspace.id == *workspace_id)
+                {
+                    self.dirty_workspace_outputs
+                        .insert(workspace.output.clone());
+                }
+            }
         }
         changed
     }
@@ -481,7 +568,17 @@ impl Bars {
         {
             return false;
         }
-        self.urgent_workspaces.insert(workspace_id)
+        let inserted = self.urgent_workspaces.insert(workspace_id);
+        if inserted
+            && let Some(workspace) = self
+                .workspaces
+                .iter()
+                .find(|workspace| workspace.id == workspace_id)
+        {
+            self.dirty_workspace_outputs
+                .insert(workspace.output.clone());
+        }
+        inserted
     }
 
     /// Forgets compositor-sourced state without touching the clock or the surfaces. Urgency goes
@@ -490,19 +587,82 @@ impl Bars {
         let had = !self.workspaces.is_empty() || !self.urgent_workspaces.is_empty();
         self.workspaces.clear();
         self.urgent_workspaces.clear();
+        self.dirty_workspace_outputs.clear();
         had
     }
 
     /// Workspace updates may spend the surface's single recovery allowance early. Repeated
     /// updates still coalesce behind the same callback instead of cancelling compositor pacing.
     pub(crate) fn mark_workspaces_dirty(&mut self) {
+        self.dirty_workspace_outputs.clear();
         for bar in &mut self.bars {
             bar.surface.grant_frame_recovery();
             bar.surface.pacing.mark_dirty();
         }
     }
 
+    /// Marks only bars whose output's workspace state changed since the last selective dirty pass.
+    pub(crate) fn mark_pending_workspace_outputs_dirty<'a>(
+        &mut self,
+        output_name: impl Fn(u32) -> &'a str,
+        grant_recovery: bool,
+    ) {
+        if self.dirty_workspace_outputs.is_empty() {
+            return;
+        }
+        let dirty_outputs = std::mem::take(&mut self.dirty_workspace_outputs);
+        for bar in &mut self.bars {
+            let name = output_name(bar.output_global);
+            if !name.is_empty() && dirty_outputs.contains(name) {
+                if grant_recovery {
+                    bar.surface.grant_frame_recovery();
+                }
+                bar.surface.pacing.mark_dirty();
+            }
+        }
+    }
+
+    /// Marks only bars whose output currently has active (or just-finished) workspace pill motion.
+    pub(crate) fn mark_moving_outputs_dirty<'a>(
+        &mut self,
+        now: Duration,
+        output_name: impl Fn(u32) -> &'a str,
+    ) {
+        let moving = self.focus_motion.take_dirty_outputs(now);
+        if moving.is_empty() {
+            return;
+        }
+        for bar in &mut self.bars {
+            let name = output_name(bar.output_global);
+            if !name.is_empty() && moving.iter().any(|output| output == name) {
+                bar.surface.pacing.mark_dirty();
+            }
+        }
+    }
+
+    pub(crate) fn mark_output_dirty(&mut self, output_global: u32) {
+        if let Some(bar) = self
+            .bars
+            .iter_mut()
+            .find(|bar| bar.output_global == output_global)
+        {
+            bar.surface.pacing.mark_dirty();
+        }
+    }
+
+    pub(crate) fn mark_hover_change_dirty(&mut self, previous: Option<u32>, current: Option<u32>) {
+        if let Some(output) = previous {
+            self.mark_output_dirty(output);
+        }
+        if let Some(output) = current
+            && Some(output) != previous
+        {
+            self.mark_output_dirty(output);
+        }
+    }
+
     pub(crate) fn mark_all_dirty(&mut self) {
+        self.dirty_workspace_outputs.clear();
         for bar in &mut self.bars {
             bar.surface.pacing.mark_dirty();
         }
@@ -516,6 +676,10 @@ impl Bars {
         }
         self.hover = hover;
         true
+    }
+
+    pub(crate) fn hovered_output(&self) -> Option<u32> {
+        self.hover.map(|(output, _)| output)
     }
 
     /// The hovered zone of one bar's own output, or none — what that bar's own render pass asks
@@ -1267,5 +1431,88 @@ mod tests {
         assert!(bars.find_surface(std::ptr::null_mut()).is_none());
         assert!(bars.find_layer(std::ptr::null_mut()).is_none());
         assert!(!bars.retire_frame(std::ptr::null_mut()));
+    }
+
+    #[test]
+    fn selective_workspace_and_motion_dirtying_only_marks_affected_outputs() {
+        let mut bars = Bars::default();
+        for global in [1_u32, 2, 3] {
+            bars.push(Bar {
+                output_global: global,
+                surface: LayerSurface::default(),
+            });
+        }
+        let name_of = |global: u32| match global {
+            1 => "DP-1",
+            2 => "HDMI-A-1",
+            3 => "DP-2",
+            _ => "",
+        };
+        let clear = |bars: &mut Bars| {
+            for bar in bars.bars_mut() {
+                bar.surface.pacing.mark_render_succeeded();
+            }
+        };
+        let dirty = |bars: &Bars| -> [bool; 3] {
+            [
+                bars.bars()[0].surface.pacing.is_dirty(),
+                bars.bars()[1].surface.pacing.is_dirty(),
+                bars.bars()[2].surface.pacing.is_dirty(),
+            ]
+        };
+
+        let workspaces = r#"[
+            {"id":1,"name":"1","monitor":"DP-1","windows":1},
+            {"id":2,"name":"2","monitor":"DP-1","windows":0},
+            {"id":3,"name":"3","monitor":"HDMI-A-1","windows":1},
+            {"id":4,"name":"4","monitor":"DP-2","windows":1}
+        ]"#;
+        let monitors = r#"[
+            {"name":"DP-1","activeWorkspace":{"id":1},"focused":true},
+            {"name":"HDMI-A-1","activeWorkspace":{"id":3},"focused":false},
+            {"name":"DP-2","activeWorkspace":{"id":4},"focused":false}
+        ]"#;
+        assert!(bars.adopt_workspaces(workspaces, monitors, Some("DP-1"), Duration::ZERO));
+        bars.mark_pending_workspace_outputs_dirty(name_of, false);
+        assert_eq!(dirty(&bars), [true, true, true]);
+
+        // Switching workspace on DP-1 while DP-1 stays focused dirties only DP-1.
+        clear(&mut bars);
+        let t1 = Duration::from_millis(50);
+        assert_eq!(
+            bars.adopt_focus_event("DP-1", 2, Some("DP-1"), t1),
+            FocusAdoption::Changed
+        );
+        bars.mark_pending_workspace_outputs_dirty(name_of, true);
+        assert_eq!(dirty(&bars), [true, false, false]);
+
+        // While DP-1's pill animates, only DP-1 is marked dirty; when motion ends, DP-1 gets one
+        // final settled redraw and subsequent ticks dirty nothing.
+        clear(&mut bars);
+        bars.mark_moving_outputs_dirty(t1 + Duration::from_millis(20), name_of);
+        assert_eq!(dirty(&bars), [true, false, false]);
+
+        clear(&mut bars);
+        bars.mark_moving_outputs_dirty(t1 + motion::SHORT + Duration::from_millis(1), name_of);
+        assert_eq!(dirty(&bars), [true, false, false]);
+
+        clear(&mut bars);
+        bars.mark_moving_outputs_dirty(t1 + motion::SHORT + Duration::from_millis(20), name_of);
+        assert_eq!(dirty(&bars), [false, false, false]);
+
+        // Moving monitor focus from DP-1 to HDMI-A-1 dirties DP-1 and HDMI-A-1, never DP-2.
+        clear(&mut bars);
+        assert_eq!(
+            bars.adopt_focus_event("HDMI-A-1", 3, Some("HDMI-A-1"), t1 + motion::SHORT),
+            FocusAdoption::Changed
+        );
+        bars.mark_pending_workspace_outputs_dirty(name_of, true);
+        assert_eq!(dirty(&bars), [true, true, false]);
+
+        // Resolving urgency on workspace 1 (DP-1) dirties only DP-1.
+        clear(&mut bars);
+        assert!(bars.resolve_urgent(&[1]));
+        bars.mark_pending_workspace_outputs_dirty(name_of, false);
+        assert_eq!(dirty(&bars), [true, false, false]);
     }
 }

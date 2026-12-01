@@ -195,6 +195,14 @@ pub(super) fn snapshot_matches_connection(
     snapshot.connection_epoch == connection_epoch
 }
 
+fn output_name_in(outputs: &[super::NamedOutput], output_global: u32) -> &str {
+    outputs
+        .iter()
+        .find(|output| output.global == output_global)
+        .map(|output| output.name.as_str())
+        .unwrap_or("")
+}
+
 impl ResidentRuntime {
     /// Opens the event stream and takes an initial reading. Without a compositor this leaves the
     /// workspace module empty and touches nothing else.
@@ -334,9 +342,10 @@ impl ResidentRuntime {
     /// compositor is ready for, and a movement that drew regardless would queue frames nobody
     /// asked for on a surface that has not finished the last.
     pub(super) fn advance_bar_motion(&mut self) {
-        if self.bars.motion_remaining(self.now()).is_some() {
-            self.bars.mark_all_dirty();
-        }
+        let now = self.now();
+        let outputs = &self.outputs;
+        self.bars
+            .mark_moving_outputs_dirty(now, |global| output_name_in(outputs, global));
         if self.toast_column_owes_a_frame() {
             self.toasts.mark_all_dirty();
         }
@@ -469,7 +478,11 @@ impl ResidentRuntime {
                     );
                     self.refresh_workspaces();
                 } else if changed {
-                    self.bars.mark_workspaces_dirty();
+                    let outputs = &self.outputs;
+                    self.bars.mark_pending_workspace_outputs_dirty(
+                        |global| output_name_in(outputs, global),
+                        true,
+                    );
                     self.try_render();
                 }
             }
@@ -629,7 +642,11 @@ impl ResidentRuntime {
                         &snapshot.urgent_addresses,
                     ))
             {
-                self.bars.mark_all_dirty();
+                let outputs = &self.outputs;
+                self.bars.mark_pending_workspace_outputs_dirty(
+                    |global| output_name_in(outputs, global),
+                    false,
+                );
                 self.try_render();
             }
             if let (Some(workspaces), Some(monitors)) =
@@ -646,7 +663,11 @@ impl ResidentRuntime {
                 self.resolve_presentation();
                 let replayed = self.replay_latest_focus(snapshot.epoch);
                 if changed || replayed {
-                    self.bars.mark_all_dirty();
+                    let outputs = &self.outputs;
+                    self.bars.mark_pending_workspace_outputs_dirty(
+                        |global| output_name_in(outputs, global),
+                        false,
+                    );
                     self.try_render();
                 }
             } else if let Some(monitors) = snapshot.monitors.as_deref() {
@@ -661,7 +682,11 @@ impl ResidentRuntime {
                 }
                 let replayed = self.replay_latest_focus(snapshot.epoch);
                 if adoption == FocusAdoption::Changed || replayed {
-                    self.bars.mark_all_dirty();
+                    let outputs = &self.outputs;
+                    self.bars.mark_pending_workspace_outputs_dirty(
+                        |global| output_name_in(outputs, global),
+                        false,
+                    );
                     self.try_render();
                 }
             }
@@ -1864,11 +1889,7 @@ impl ResidentRuntime {
     }
 
     fn output_name(&self, output_global: u32) -> String {
-        self.outputs
-            .iter()
-            .find(|output| output.global == output_global)
-            .map(|output| output.name.clone())
-            .unwrap_or_default()
+        output_name_in(&self.outputs, output_global).to_owned()
     }
 
     /// The bar carries no text-shaping cost, so unlike the toast and center it hit-tests fresh
@@ -1895,11 +1916,13 @@ impl ResidentRuntime {
                 BarZone::Module(id) => id.is_control(),
                 BarZone::WorkspacePill(_) => true,
             });
+        let previous = self.bars.hovered_output();
         if !self.bars.set_hover(hover.map(|zone| (output_global, zone))) {
             return;
         }
         self.apply_cursor_shape(cursor_shape_for_hover(hover.is_some()));
-        self.bars.mark_all_dirty();
+        self.bars
+            .mark_hover_change_dirty(previous, self.bars.hovered_output());
         self.try_render();
     }
 
@@ -3506,5 +3529,111 @@ mod tests {
         runtime.request_audio_refresh();
         let fresh = runtime.pending_audio_refresh.expect("fresh demand");
         assert_ne!(fresh.connection_epoch, stale.connection_epoch);
+    }
+
+    #[test]
+    fn bar_hover_and_workspace_motion_only_dirty_affected_outputs() {
+        let mut runtime = ResidentRuntime::isolated();
+        runtime.synthetic_proxies = true;
+        let mut tokens = [0u8; 3];
+        for (idx, (global, name)) in [(1_u32, "DP-1"), (2_u32, "HDMI-A-1"), (3_u32, "DP-2")]
+            .into_iter()
+            .enumerate()
+        {
+            runtime.outputs.push(crate::runtime::resident::NamedOutput {
+                global,
+                proxy: std::ptr::null_mut(),
+                name: name.into(),
+                scale: 1,
+                height: 1080,
+            });
+            runtime.bars.push(crate::runtime::bar::Bar {
+                output_global: global,
+                surface: LayerSurface {
+                    surface: (&mut tokens[idx] as *mut u8).cast(),
+                    width: 1920,
+                    height: 42,
+                    ..LayerSurface::default()
+                },
+            });
+        }
+        let workspaces = r#"[
+            {"id":1,"name":"1","monitor":"DP-1","windows":1},
+            {"id":2,"name":"2","monitor":"DP-1","windows":0},
+            {"id":3,"name":"3","monitor":"HDMI-A-1","windows":1},
+            {"id":4,"name":"4","monitor":"DP-2","windows":1}
+        ]"#;
+        let monitors = r#"[
+            {"name":"DP-1","activeWorkspace":{"id":1},"focused":true},
+            {"name":"HDMI-A-1","activeWorkspace":{"id":3},"focused":false},
+            {"name":"DP-2","activeWorkspace":{"id":4},"focused":false}
+        ]"#;
+        assert!(
+            runtime
+                .bars
+                .adopt_workspaces(workspaces, monitors, Some("DP-1"), Duration::ZERO)
+        );
+        runtime.bars.mark_all_dirty();
+        let clear_dirty = |rt: &mut ResidentRuntime| {
+            for bar in rt.bars.bars_mut() {
+                bar.surface.pacing.mark_render_succeeded();
+            }
+        };
+        let dirty_flags = |rt: &ResidentRuntime| -> [bool; 3] {
+            [
+                rt.bars.bars()[0].surface.pacing.is_dirty(),
+                rt.bars.bars()[1].surface.pacing.is_dirty(),
+                rt.bars.bars()[2].surface.pacing.is_dirty(),
+            ]
+        };
+
+        // Find a real interactive control coordinate on DP-1's bar layout (workspace pill 0).
+        let dp1_ws = runtime.bars.workspaces_for("DP-1", Duration::ZERO);
+        let arranged = runtime.bar_modules(dp1_ws);
+        let layout = runtime.bar_layout(1920.0);
+        let (hx, hy) = (0..1920)
+            .step_by(4)
+            .find_map(|x| {
+                let xf = x as f32;
+                let yf = 21.0;
+                layout
+                    .hover(xf, yf, arranged.modules())
+                    .filter(|zone| match zone {
+                        BarZone::Module(id) => id.is_control(),
+                        BarZone::WorkspacePill(_) => true,
+                    })
+                    .map(|_| (xf, yf))
+            })
+            .expect("bar must have at least one interactive zone");
+
+        // 1. Hover on DP-1 only dirties DP-1.
+        clear_dirty(&mut runtime);
+        let dp1_surface = runtime.bars.bars()[0].surface.surface;
+        let hdmi_surface = runtime.bars.bars()[1].surface.surface;
+        runtime.resolve_bar_hover(dp1_surface, hx, hy);
+        assert_eq!(dirty_flags(&runtime), [true, false, false]);
+
+        // 2. Moving hover from DP-1 to HDMI-A-1 dirties DP-1 and HDMI-A-1, never DP-2.
+        clear_dirty(&mut runtime);
+        runtime.resolve_bar_hover(hdmi_surface, hx, hy);
+        assert_eq!(dirty_flags(&runtime), [true, true, false]);
+
+        // 3. Clearing hover only dirties HDMI-A-1.
+        clear_dirty(&mut runtime);
+        runtime.clear_hover();
+        assert_eq!(dirty_flags(&runtime), [false, true, false]);
+
+        // 4. Switching active workspace on DP-1 only dirties DP-1.
+        clear_dirty(&mut runtime);
+        runtime.handle_compositor_events(&[HyprEvent::FocusedWorkspace {
+            output: "DP-1".into(),
+            workspace: 2,
+        }]);
+        assert_eq!(dirty_flags(&runtime), [true, false, false]);
+
+        // 5. While DP-1's pill animation runs, advance_bar_motion only dirties DP-1.
+        clear_dirty(&mut runtime);
+        runtime.advance_bar_motion();
+        assert_eq!(dirty_flags(&runtime), [true, false, false]);
     }
 }
