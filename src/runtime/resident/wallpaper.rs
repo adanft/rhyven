@@ -807,6 +807,63 @@ mod tests {
             } if w == width && h == height
         ));
     }
+
+    #[test]
+    fn evicted_gpu_cached_wallpaper_skips_fade_and_blocks_blank_draw() {
+        let first = TempFile::picture("evicted-first");
+        let second = TempFile::picture("evicted-second");
+        let mut runtime = runtime_covering(&[(16, 9)], &first.0);
+        let now = Duration::ZERO;
+
+        assert!(!runtime.wallpaper_ready(now));
+        answer(&mut runtime, now);
+        let (width, height) = {
+            let decoded = runtime.wallpaper_image.as_ref().expect("decoded");
+            (decoded.width, decoded.height)
+        };
+        runtime.egl =
+            crate::render::EglSession::test_session_with_cached_image(&first.0, width, height);
+        runtime.release_uploaded_wallpaper_pixels();
+
+        // Evict the shared GPU texture (e.g. all outputs dropped or renderer failed).
+        runtime.egl.clear_test_cached_images();
+        runtime.wallpapers.mark_all_dirty();
+
+        // Direct render_wallpaper must refuse to draw a blank frame and keep the surface dirty.
+        runtime.render_wallpaper(0);
+        assert!(
+            runtime.wallpapers.wallpapers_mut()[0]
+                .surface
+                .pacing
+                .is_dirty()
+        );
+        // render_wallpapers must immediately re-queue a fresh decode on the same turn.
+        runtime.render_wallpapers();
+        assert_eq!(runtime.wallpaper_requests, 2);
+
+        // Switching to a new wallpaper while the previous GPU-cached image is already evicted
+        // must not start a 400ms fade from a missing texture.
+        runtime.adopt_wallpaper(Some(second.0.clone()));
+        assert!(!runtime.wallpaper_ready(now));
+        answer(&mut runtime, now);
+        assert!(
+            runtime.wallpaper_fade.is_none(),
+            "an evicted leaving wallpaper has no texture to fade from"
+        );
+
+        // If an active GPU-cached fade loses its leaving texture while the arriving picture is
+        // still live, render_wallpaper clears the dead fade before drawing.
+        runtime.wallpaper_fade = Some(Fade {
+            from: None,
+            width,
+            height,
+            source: first.0.clone(),
+            started: Instant::now(),
+            reveal: crate::render::ImageReveal::Fade,
+        });
+        runtime.render_wallpaper(0);
+        assert!(runtime.wallpaper_fade.is_none());
+    }
 }
 
 /// One background, bound to the output it belongs to.
@@ -1037,15 +1094,44 @@ impl ResidentRuntime {
         // Nothing is copied to get here. The settled choice is a field, and the decoded image
         // holds the path it was decoded from, so drawing needs neither the file it came from nor
         // a copy of its name — both of which this asked for once a frame.
-        if !self.wallpaper_ready(self.now()) {
-            return;
-        }
+        let now = self.now();
         for index in 0..self.wallpapers.len() {
+            if !self.wallpaper_ready(now) {
+                return;
+            }
             self.render_wallpaper(index);
         }
     }
 
+    fn wallpaper_has_pixels(&self, wallpaper: &DecodedWallpaper) -> bool {
+        wallpaper.has_cpu_pixels()
+            || self
+                .egl
+                .has_cached_image(&wallpaper.path, wallpaper.width, wallpaper.height)
+    }
+
+    fn fade_has_pixels(&self, fade: &Fade) -> bool {
+        fade.from.is_some()
+            || self
+                .egl
+                .has_cached_image(&fade.source, fade.width, fade.height)
+    }
+
     fn render_wallpaper(&mut self, index: usize) {
+        if !self
+            .wallpaper_image
+            .as_ref()
+            .is_some_and(|decoded| self.wallpaper_has_pixels(decoded))
+        {
+            return;
+        }
+        if self
+            .wallpaper_fade
+            .as_ref()
+            .is_some_and(|fade| !self.fade_has_pixels(fade))
+        {
+            self.wallpaper_fade = None;
+        }
         let now = self.now();
         let data = (self as *mut Self).cast();
         let listener = &self.frame_listener;
@@ -1202,10 +1288,7 @@ impl ResidentRuntime {
         if self.wallpaper_image.as_ref().is_some_and(|kept| {
             kept.path == path
                 && self.wallpapers.cover_the_same(&kept.outputs)
-                && (kept.has_cpu_pixels()
-                    || self
-                        .egl
-                        .has_cached_image(&kept.path, kept.width, kept.height))
+                && self.wallpaper_has_pixels(kept)
         }) {
             return true;
         }
@@ -1288,14 +1371,16 @@ impl ResidentRuntime {
                     let chosen = reveal_after(self.wallpaper_reveal_last, roll());
                     self.wallpaper_reveal_last = chosen;
                     self.wallpaper_fade = self.wallpaper_image.take().and_then(|leaving| {
-                        (leaving.path != decoded.path).then(|| Fade {
-                            from: leaving.pixels,
-                            width: leaving.width,
-                            height: leaving.height,
-                            source: leaving.path,
-                            started: Instant::now(),
-                            reveal: chosen,
-                        })
+                        (leaving.path != decoded.path && self.wallpaper_has_pixels(&leaving)).then(
+                            || Fade {
+                                from: leaving.pixels,
+                                width: leaving.width,
+                                height: leaving.height,
+                                source: leaving.path,
+                                started: Instant::now(),
+                                reveal: chosen,
+                            },
+                        )
                     });
                     self.wallpaper_image = Some(decoded);
                     self.wallpapers.mark_all_dirty();
