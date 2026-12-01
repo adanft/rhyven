@@ -667,7 +667,12 @@ OpenGL ES 2 `EGLContext`, and the session's shared GL programs, `FontRasterizer`
 and texture caches. Renderers retain owner-thread `Rc` leases and own only their
 `EGLSurface`, `wl_egl_window`, and visible-image cache pins (reference-counted
 across surfaces so a bar or toast never evicts textures still visible on sibling
-wallpaper surfaces). Closing a panel or removing the last output drops only its
+wallpaper surfaces). Once a wallpaper texture is pinned in that shared GPU
+cache, the resident releases its decoded CPU RGBA buffer and draws subsequent
+outputs and crossfade frames via `ImageData::GpuCached`, scheduling one final
+settled frame when a fade finishes so the leaving texture unpins, and
+automatically re-decoding if all outputs retire and evict the shared texture.
+Closing a panel or removing the last output drops only its
 surface, **not** the shared context or display. Polkit's startup probe also keeps
 that display and shared context initialized for the subsequent dialog, while
 `render_transient` retires cached text keys immediately (including on render

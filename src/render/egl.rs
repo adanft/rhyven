@@ -211,6 +211,56 @@ impl EglSession {
         }
     }
 
+    /// Whether a live GPU texture for `(source, width, height)` is currently pinned in the
+    /// session's shared image cache.
+    pub(crate) fn has_cached_image(&self, source: &Path, width: u32, height: u32) -> bool {
+        let Some(display) = &self.display else {
+            return false;
+        };
+        let key = ImageTextureKey {
+            source: source.to_path_buf(),
+            width,
+            height,
+        };
+        display.shared().borrow().images.contains_live(&key)
+    }
+
+    /// Seeds a fake-backed EGL session with one live image cache entry so resident wallpaper
+    /// lifecycle tests can exercise GPU-cached paths without touching a real GPU.
+    #[cfg(test)]
+    pub(crate) fn test_session_with_cached_image(source: &Path, width: u32, height: u32) -> Self {
+        let (mut session, _) = tests::fixture();
+        // SAFETY: tests::fixture uses an inert fake Lifecycle backend.
+        let display = unsafe { session.acquire(tests::handle()) }.expect("fake EGL acquire");
+        let key = ImageTextureKey {
+            source: source.to_path_buf(),
+            width,
+            height,
+        };
+        let mut pins = HashSet::new();
+        display
+            .shared()
+            .borrow_mut()
+            .images
+            .pin_or_insert(&mut pins, key, || {
+                Some(ImageTexture {
+                    texture: 1,
+                    width: i32::try_from(width).unwrap_or(1),
+                    height: i32::try_from(height).unwrap_or(1),
+                })
+            });
+        session
+    }
+
+    /// Clears all entries in a test session's shared image cache, simulating every output
+    /// unplugging and evicting its GPU textures.
+    #[cfg(test)]
+    pub(crate) fn clear_test_cached_images(&self) {
+        if let Some(display) = &self.display {
+            display.shared().borrow_mut().images.clear();
+        }
+    }
+
     fn close(&mut self) -> Result<(), String> {
         if self
             .display
@@ -352,7 +402,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Fake {
+    pub(super) struct Fake {
         calls: RefCell<Vec<Call>>,
         fail: RefCell<Vec<Call>>,
         next_context: Cell<usize>,
@@ -370,7 +420,7 @@ mod tests {
                 .count()
         }
     }
-    fn handle<T>() -> *mut T {
+    pub(super) fn handle<T>() -> *mut T {
         std::ptr::NonNull::dangling().as_ptr()
     }
     impl Lifecycle for Fake {
@@ -413,7 +463,7 @@ mod tests {
             self.call(Call::Release)
         }
     }
-    fn fixture() -> (EglSession, Rc<Fake>) {
+    pub(super) fn fixture() -> (EglSession, Rc<Fake>) {
         let api = Rc::new(Fake::default());
         (
             EglSession {

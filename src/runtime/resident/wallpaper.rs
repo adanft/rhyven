@@ -18,8 +18,7 @@ use crate::platform::wayland::{
     layer_set_keyboard_interactivity, layer_set_margin, layer_set_size, layer_shell_get_surface,
     surface_commit, surface_set_buffer_scale, wl_callback, wl_surface, zwlr_layer_surface_v1,
 };
-use crate::render::RenderImage;
-use crate::render::RenderScene;
+use crate::render::{ImageData, RenderImage, RenderScene};
 use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
 use crate::runtime::surface_scale::SurfaceScale;
 use crate::shared::ui::Rect;
@@ -36,13 +35,59 @@ const WALLPAPER_EXCLUSIVE_ZONE: i32 = -1;
 
 /// The one decoded background and what it was decoded for.
 ///
-/// Named rather than a tuple because three of its four parts are only meaningful next to a
-/// label: a path, a list of output sizes and an image are not self-describing in that order.
+/// Named rather than a tuple because three of its parts are only meaningful next to a label:
+/// a path, a list of output sizes and an image are not self-describing in that order. Once the
+/// session's shared GPU cache holds a live texture for `(path, width, height)`, `pixels` is
+/// released back to the OS so multi-megabyte RGBA buffers are not retained in CPU memory.
 pub(super) struct DecodedWallpaper {
     pub(super) path: std::path::PathBuf,
     /// The outputs this was sized to cover. A set that has since changed means it is stale.
     pub(super) outputs: Vec<(i32, i32)>,
-    pub(super) pixels: crate::platform::icon::IconPixels,
+    /// Decoded pixel dimensions, kept after CPU pixels are released so surfaces keep addressing
+    /// the same shared GPU texture key.
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) pixels: Option<crate::platform::icon::IconPixels>,
+}
+
+impl DecodedWallpaper {
+    fn new(
+        path: std::path::PathBuf,
+        outputs: Vec<(i32, i32)>,
+        pixels: crate::platform::icon::IconPixels,
+    ) -> Option<Self> {
+        let width = u32::try_from(pixels.width)
+            .ok()
+            .filter(|&width| width > 0)?;
+        let height = u32::try_from(pixels.height)
+            .ok()
+            .filter(|&height| height > 0)?;
+        Some(Self {
+            path,
+            outputs,
+            width,
+            height,
+            pixels: Some(pixels),
+        })
+    }
+
+    pub(super) fn has_cpu_pixels(&self) -> bool {
+        self.pixels.is_some()
+    }
+
+    fn image_data(&self) -> ImageData<'_> {
+        match self.pixels.as_ref() {
+            Some(pixels) => ImageData::Decoded(pixels),
+            None => ImageData::GpuCached {
+                width: self.width,
+                height: self.height,
+            },
+        }
+    }
+
+    fn release_cpu_pixels(&mut self) {
+        self.pixels = None;
+    }
 }
 
 /// Every shape a change can take, which is what a change picks from.
@@ -93,7 +138,9 @@ pub(super) const FADE: Duration = Duration::from_millis(400);
 
 /// The picture being replaced, and how far along its replacement is.
 pub(super) struct Fade {
-    pub(super) from: crate::platform::icon::IconPixels,
+    pub(super) from: Option<crate::platform::icon::IconPixels>,
+    pub(super) width: u32,
+    pub(super) height: u32,
     pub(super) source: std::path::PathBuf,
     pub(super) started: Instant,
     /// Read once when the change begins, so editing the preference mid-change cannot make one
@@ -102,6 +149,20 @@ pub(super) struct Fade {
 }
 
 impl Fade {
+    fn image_data(&self) -> ImageData<'_> {
+        match self.from.as_ref() {
+            Some(pixels) => ImageData::Decoded(pixels),
+            None => ImageData::GpuCached {
+                width: self.width,
+                height: self.height,
+            },
+        }
+    }
+
+    fn release_cpu_pixels(&mut self) {
+        self.from = None;
+    }
+
     /// How much of the arriving picture is showing, from none of it to all of it.
     ///
     /// Eased rather than linear: a crossfade at a constant rate spends its middle at half of
@@ -187,11 +248,13 @@ mod tests {
         let started = Instant::now();
         (
             Fade {
-                from: crate::platform::icon::IconPixels {
+                from: Some(crate::platform::icon::IconPixels {
                     width: 1,
                     height: 1,
                     pixels: vec![0, 0, 0, 255],
-                },
+                }),
+                width: 1,
+                height: 1,
                 source: std::path::PathBuf::from("/leaving.png"),
                 started,
                 reveal: crate::render::ImageReveal::Fade,
@@ -629,6 +692,121 @@ mod tests {
         runtime.started -= Duration::from_secs(31);
         assert_eq!(runtime.bounded_timeout(60_000), 60_000);
     }
+
+    #[test]
+    fn finishing_a_wallpaper_fade_marks_backgrounds_dirty_once_to_unpin_leaving_texture() {
+        let mut runtime = runtime_covering(&[(1920, 1080)], std::path::Path::new("/arriving.png"));
+        let expired = Instant::now() - FADE * 2;
+        runtime.wallpaper_fade = Some(Fade {
+            from: None,
+            width: 1920,
+            height: 1080,
+            source: std::path::PathBuf::from("/leaving.png"),
+            started: expired,
+            reveal: crate::render::ImageReveal::Fade,
+        });
+        assert!(
+            !runtime.wallpapers.wallpapers_mut()[0]
+                .surface
+                .pacing
+                .is_dirty()
+        );
+
+        runtime.advance_bar_motion();
+        assert!(runtime.wallpaper_fade.is_none());
+        assert!(
+            runtime.wallpapers.wallpapers_mut()[0]
+                .surface
+                .pacing
+                .is_dirty(),
+            "finishing a fade must schedule one settled frame so the leaving GPU texture unpins"
+        );
+        // Clearing dirty and advancing again must not keep re-marking wallpapers dirty.
+        runtime.wallpapers.wallpapers_mut()[0]
+            .surface
+            .pacing
+            .mark_render_succeeded();
+        runtime.advance_bar_motion();
+        assert!(
+            !runtime.wallpapers.wallpapers_mut()[0]
+                .surface
+                .pacing
+                .is_dirty()
+        );
+    }
+
+    #[test]
+    fn gpu_cached_wallpaper_releases_cpu_pixels_fades_and_recovers_after_cache_eviction() {
+        let first = TempFile::picture("gpu-cached-first");
+        let second = TempFile::picture("gpu-cached-second");
+        let mut runtime = runtime_covering(&[(16, 9)], &first.0);
+        let now = Duration::ZERO;
+
+        assert!(!runtime.wallpaper_ready(now));
+        answer(&mut runtime, now);
+        assert!(runtime.wallpaper_ready(now));
+        let (width, height) = {
+            let decoded = runtime.wallpaper_image.as_ref().expect("decoded");
+            assert!(decoded.has_cpu_pixels());
+            (decoded.width, decoded.height)
+        };
+
+        // Before the shared GPU cache holds a live texture, releasing is a no-op.
+        runtime.release_uploaded_wallpaper_pixels();
+        assert!(
+            runtime
+                .wallpaper_image
+                .as_ref()
+                .expect("decoded")
+                .has_cpu_pixels()
+        );
+
+        // Once the session's shared GPU cache holds the texture, CPU pixels drop while
+        // wallpaper_ready stays true and switches to ImageData::GpuCached.
+        runtime.egl =
+            crate::render::EglSession::test_session_with_cached_image(&first.0, width, height);
+        runtime.release_uploaded_wallpaper_pixels();
+        {
+            let decoded = runtime.wallpaper_image.as_ref().expect("decoded");
+            assert!(!decoded.has_cpu_pixels());
+            assert!(matches!(
+                decoded.image_data(),
+                ImageData::GpuCached {
+                    width: w,
+                    height: h
+                } if w == width && h == height
+            ));
+        }
+        assert!(runtime.wallpaper_ready(now));
+        assert_eq!(runtime.wallpaper_requests, 1);
+
+        // If every monitor unplugs and evicts the GPU texture, the same resolution automatically
+        // triggers a fresh decode rather than drawing a blank background.
+        runtime.egl.clear_test_cached_images();
+        assert!(!runtime.wallpaper_ready(now));
+        assert_eq!(runtime.wallpaper_requests, 2);
+        answer(&mut runtime, now);
+        assert!(runtime.wallpaper_ready(now));
+
+        // Re-pin first in GPU cache, drop its CPU pixels, then switch to second: crossfade must
+        // carry the leaving image as GpuCached without requiring CPU pixels.
+        runtime.egl =
+            crate::render::EglSession::test_session_with_cached_image(&first.0, width, height);
+        runtime.release_uploaded_wallpaper_pixels();
+        runtime.adopt_wallpaper(Some(second.0.clone()));
+        assert!(!runtime.wallpaper_ready(now));
+        answer(&mut runtime, now);
+        let fade = runtime.wallpaper_fade.as_ref().expect("fade");
+        assert_eq!(fade.source, first.0);
+        assert!(fade.from.is_none());
+        assert!(matches!(
+            fade.image_data(),
+            ImageData::GpuCached {
+                width: w,
+                height: h
+            } if w == width && h == height
+        ));
+    }
 }
 
 /// One background, bound to the output it belongs to.
@@ -900,7 +1078,7 @@ impl ResidentRuntime {
         let Some(decoded) = self.wallpaper_image.as_ref() else {
             return;
         };
-        let (pixels, path) = (&decoded.pixels, decoded.path.as_path());
+        let path = decoded.path.as_path();
         // Framed by the renderer rather than here. `cover_placement` already crops an image to
         // the proportions of the rectangle it is given, so handing it the surface says exactly
         // what oversized bounds said — and this way the geometry stays on screen instead of
@@ -914,7 +1092,7 @@ impl ResidentRuntime {
             .map_or(1.0, |fade| fade.progress(Instant::now()));
         let leaving = self.wallpaper_fade.as_ref().map(|fade| RenderImage {
             source: fade.source.as_path(),
-            pixels: Some(&fade.from),
+            data: fade.image_data(),
             bounds: Rect::new(0.0, 0.0, width as f32, height as f32),
             corner_radius: 0.0,
             opacity: 1.0,
@@ -923,7 +1101,7 @@ impl ResidentRuntime {
         });
         let image = RenderImage {
             source: path,
-            pixels: Some(pixels),
+            data: decoded.image_data(),
             bounds: Rect::new(0.0, 0.0, width as f32, height as f32),
             corner_radius: 0.0,
             opacity: 1.0,
@@ -969,6 +1147,10 @@ impl ResidentRuntime {
         };
         if result.is_ok() {
             wallpaper.surface.pacing.mark_render_succeeded();
+            // Once the session's shared GPU cache holds a live texture, drop the CPU RGBA buffer
+            // so sibling outputs and subsequent frames reuse the GPU upload with zero retained
+            // wallpaper bytes in RAM.
+            self.release_uploaded_wallpaper_pixels();
             // The whole wait, from noticing the choice moved to the last background showing it.
             // Reported once per change rather than once per output, because what a person waited
             // for is the picture arriving, not each monitor's share of it.
@@ -984,6 +1166,26 @@ impl ResidentRuntime {
         self.destroy_wallpaper(global);
     }
 
+    /// Drops decoded CPU wallpaper pixels once the session's shared GPU cache pins a live texture.
+    fn release_uploaded_wallpaper_pixels(&mut self) {
+        if let Some(decoded) = self.wallpaper_image.as_mut()
+            && decoded.has_cpu_pixels()
+            && self
+                .egl
+                .has_cached_image(&decoded.path, decoded.width, decoded.height)
+        {
+            decoded.release_cpu_pixels();
+        }
+        if let Some(fade) = self.wallpaper_fade.as_mut()
+            && fade.from.is_some()
+            && self
+                .egl
+                .has_cached_image(&fade.source, fade.width, fade.height)
+        {
+            fade.release_cpu_pixels();
+        }
+    }
+
     /// Whether the one decoded image is ready, and asks for it when it is not.
     ///
     /// One image for every output. The framing is per output and happens while drawing, so
@@ -994,13 +1196,17 @@ impl ResidentRuntime {
             return false;
         };
         // Compared without building anything, because the answer is almost always yes and this
-        // runs per frame. The list is only gathered on the rarer path that has to ask for a
-        // decode, which happens once per change rather than once per frame.
-        if self
-            .wallpaper_image
-            .as_ref()
-            .is_some_and(|kept| kept.path == path && self.wallpapers.cover_the_same(&kept.outputs))
-        {
+        // runs per frame. Once CPU pixels are dropped, readiness also requires the shared GPU
+        // texture to remain live — if every output unplugged and evicted it, re-plugging an
+        // output of the same size asks the worker for a fresh decode.
+        if self.wallpaper_image.as_ref().is_some_and(|kept| {
+            kept.path == path
+                && self.wallpapers.cover_the_same(&kept.outputs)
+                && (kept.has_cpu_pixels()
+                    || self
+                        .egl
+                        .has_cached_image(&kept.path, kept.width, kept.height))
+        }) {
             return true;
         }
         let outputs = self.wallpapers.sizes();
@@ -1057,13 +1263,24 @@ impl ResidentRuntime {
             self.wallpaper_awaiting = None;
             match result.pixels {
                 Ok(pixels) => {
+                    let Some(decoded) =
+                        DecodedWallpaper::new(result.path.clone(), result.outputs.clone(), pixels)
+                    else {
+                        self.log.error(
+                            "wallpaper.decode",
+                            &format!("{:?} decoded with invalid dimensions", result.path),
+                        );
+                        self.wallpaper_retry
+                            .failed(result.path, result.outputs, now);
+                        continue;
+                    };
                     // Whatever failed before, decoding works now, so a later failure backs off
                     // from one second rather than from wherever the last one had got to.
                     self.wallpaper_retry.forget();
                     crate::platform::log::slow(
                         "wallpaper.decode",
                         result.spent,
-                        &format!(" for {} output(s)", result.outputs.len()),
+                        &format!(" for {} output(s)", decoded.outputs.len()),
                     );
                     // The picture on screen becomes the one being left, unless there was none —
                     // the first background of a session arrives over nothing and has nothing to
@@ -1071,18 +1288,16 @@ impl ResidentRuntime {
                     let chosen = reveal_after(self.wallpaper_reveal_last, roll());
                     self.wallpaper_reveal_last = chosen;
                     self.wallpaper_fade = self.wallpaper_image.take().and_then(|leaving| {
-                        (leaving.path != result.path).then(|| Fade {
+                        (leaving.path != decoded.path).then(|| Fade {
                             from: leaving.pixels,
+                            width: leaving.width,
+                            height: leaving.height,
                             source: leaving.path,
                             started: Instant::now(),
                             reveal: chosen,
                         })
                     });
-                    self.wallpaper_image = Some(DecodedWallpaper {
-                        path: result.path,
-                        outputs: result.outputs,
-                        pixels,
-                    });
+                    self.wallpaper_image = Some(decoded);
                     self.wallpapers.mark_all_dirty();
                 }
                 Err(error) => {

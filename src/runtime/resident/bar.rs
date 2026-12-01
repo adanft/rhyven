@@ -345,10 +345,10 @@ impl ResidentRuntime {
         }
         if self.wallpaper_fade_remaining().is_some() {
             self.wallpapers.mark_all_dirty();
-        } else {
-            // Dropped once it is over, so the picture it was leaving stops being held in memory
-            // and nothing keeps asking for frames on its behalf.
-            self.wallpaper_fade = None;
+        } else if self.wallpaper_fade.take().is_some() {
+            // One final settled frame at progress = 1.0 with only the arriving picture,
+            // so every output unpins and retires the leaving GPU texture.
+            self.wallpapers.mark_all_dirty();
         }
         self.try_render();
     }

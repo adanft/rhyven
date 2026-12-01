@@ -1837,7 +1837,10 @@ pub(crate) fn physical_images(entries: &[OverlayImage], scale: f32) -> Vec<Rende
         .iter()
         .map(|image| RenderImage {
             source: &image.source,
-            pixels: image.pixels.as_deref(),
+            data: match image.pixels.as_deref() {
+                Some(pixels) => crate::render::ImageData::Decoded(pixels),
+                None => crate::render::ImageData::LocalPreview,
+            },
             bounds: scale_rect(image.bounds, scale),
             corner_radius: image.corner_radius * scale,
             opacity: image.opacity,

@@ -379,6 +379,28 @@ impl SharedImageCache {
         self.entries.get(&key).and_then(|entry| entry.texture)
     }
 
+    /// Pins `key` for one surface only if a live texture is already cached in the session.
+    /// A miss returns `None` without inserting a negative cache entry.
+    fn pin_existing(
+        &mut self,
+        surface_visible: &mut HashSet<ImageTextureKey>,
+        key: &ImageTextureKey,
+    ) -> Option<ImageTexture> {
+        let entry = self.entries.get_mut(key)?;
+        let texture = entry.texture?;
+        if !surface_visible.contains(key) {
+            entry.refs += 1;
+            surface_visible.insert(key.clone());
+        }
+        Some(texture)
+    }
+
+    pub(super) fn contains_live(&self, key: &ImageTextureKey) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|entry| entry.texture.is_some())
+    }
+
     fn decrement(&mut self, key: &ImageTextureKey, retired: &mut Vec<u32>) {
         let remove = match self.entries.get_mut(key) {
             Some(entry) => {
@@ -549,9 +571,24 @@ impl ImageReveal {
     }
 }
 
+/// Pixel source for one [`RenderImage`] draw.
+#[derive(Clone, Copy)]
+pub enum ImageData<'a> {
+    /// Caller-supplied decoded RGBA pixels, uploaded on first use and cached under
+    /// `(source, width, height)`.
+    Decoded(&'a IconPixels),
+    /// Already uploaded to the session's shared GPU image cache at `(width, height)`.
+    /// Reuses that GPU texture without retaining CPU pixels; a cache miss draws nothing
+    /// rather than decoding synchronously on the Wayland thread.
+    GpuCached { width: u32, height: u32 },
+    /// Local file path decoded synchronously at bounded preview dimensions if absent from
+    /// the GPU cache.
+    LocalPreview,
+}
+
 pub struct RenderImage<'a> {
     pub source: &'a Path,
-    pub pixels: Option<&'a IconPixels>,
+    pub data: ImageData<'a>,
     pub bounds: Rect,
     /// How much of this image reaches the surface, from nothing to all of it.
     ///
@@ -1599,16 +1636,27 @@ impl Renderer {
             let npot = shared.npot_mipmaps();
             let width = key.width;
             let height = key.height;
-            shared
-                .images
-                .pin_or_insert(&mut self.visible_images, key, || {
-                    match image.pixels {
-                        Some(pixels) => unsafe { upload_image_texture(pixels, npot) },
-                        None => decode_local_image(image.source, width, height)
-                            .and_then(|pixels| unsafe { upload_image_texture(&pixels, npot) }),
-                    }
-                    .ok()
-                })
+            match image.data {
+                ImageData::Decoded(pixels) => {
+                    shared
+                        .images
+                        .pin_or_insert(&mut self.visible_images, key, || {
+                            unsafe { upload_image_texture(pixels, npot) }.ok()
+                        })
+                }
+                ImageData::GpuCached { .. } => {
+                    shared.images.pin_existing(&mut self.visible_images, &key)
+                }
+                ImageData::LocalPreview => {
+                    shared
+                        .images
+                        .pin_or_insert(&mut self.visible_images, key, || {
+                            decode_local_image(image.source, width, height)
+                                .and_then(|pixels| unsafe { upload_image_texture(&pixels, npot) })
+                                .ok()
+                        })
+                }
+            }
         };
         let Some(texture) = texture else {
             return Ok(());
@@ -1726,12 +1774,18 @@ fn icon_is_ready(icon: &RenderIcon<'_>) -> bool {
 }
 
 fn image_texture_key(image: &RenderImage<'_>) -> Option<ImageTextureKey> {
-    let (width, height) = match image.pixels {
-        Some(pixels) => (
+    let (width, height) = match image.data {
+        ImageData::Decoded(pixels) => (
             u32::try_from(pixels.width).ok()?,
             u32::try_from(pixels.height).ok()?,
         ),
-        None => preview_dimensions(image.bounds)?,
+        ImageData::GpuCached { width, height } => {
+            if width == 0 || height == 0 {
+                return None;
+            }
+            (width, height)
+        }
+        ImageData::LocalPreview => preview_dimensions(image.bounds)?,
     };
     Some(ImageTextureKey {
         source: image.source.to_path_buf(),
@@ -2968,6 +3022,105 @@ mod tests {
         cache.release_all(&mut surface, &mut retired);
         assert!(retired.is_empty());
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn shared_image_cache_pin_existing_reuses_live_textures_and_never_caches_misses() {
+        use super::*;
+        let wp = ImageTextureKey {
+            source: PathBuf::from("/wallpapers/live.png"),
+            width: 2560,
+            height: 1440,
+        };
+        let failed = ImageTextureKey {
+            source: PathBuf::from("/wallpapers/failed.png"),
+            width: 2560,
+            height: 1440,
+        };
+        let missing = ImageTextureKey {
+            source: PathBuf::from("/wallpapers/absent.png"),
+            width: 2560,
+            height: 1440,
+        };
+        let mut cache = SharedImageCache::default();
+        let mut retired = Vec::new();
+        let mut monitor_a = HashSet::new();
+        let mut monitor_b = HashSet::new();
+
+        // Missing entry: pin_existing returns None and leaves the cache untouched.
+        assert!(cache.pin_existing(&mut monitor_b, &missing).is_none());
+        assert!(cache.entries.is_empty());
+        assert!(monitor_b.is_empty());
+        assert!(!cache.contains_live(&missing));
+
+        // Failed (None) entry: contains_live is false and pin_existing does not pin it.
+        assert!(
+            cache
+                .pin_or_insert(&mut monitor_a, failed.clone(), || None)
+                .is_none()
+        );
+        assert!(!cache.contains_live(&failed));
+        assert!(cache.pin_existing(&mut monitor_b, &failed).is_none());
+        assert!(monitor_b.is_empty());
+
+        // Live entry uploaded by monitor A is reused by monitor B via pin_existing.
+        let uploaded = cache
+            .pin_or_insert(&mut monitor_a, wp.clone(), || {
+                Some(ImageTexture {
+                    texture: 77,
+                    width: 2560,
+                    height: 1440,
+                })
+            })
+            .unwrap();
+        assert!(cache.contains_live(&wp));
+        let reused = cache.pin_existing(&mut monitor_b, &wp).unwrap();
+        assert_eq!(reused.texture, uploaded.texture);
+        assert_eq!(cache.entries[&wp].refs, 2);
+
+        // Dropping monitor A leaves texture live for monitor B; dropping B retires it.
+        cache.release_all(&mut monitor_a, &mut retired);
+        assert!(cache.contains_live(&wp));
+        assert!(retired.is_empty());
+        cache.release_all(&mut monitor_b, &mut retired);
+        assert!(!cache.contains_live(&wp));
+        assert_eq!(retired, [77]);
+    }
+
+    #[test]
+    fn gpu_cached_image_data_matches_decoded_key_and_rejects_zero_dimensions() {
+        use super::*;
+        let pixels = IconPixels {
+            width: 2560,
+            height: 1440,
+            pixels: Vec::new(),
+        };
+        let path = Path::new("/wallpapers/main.png");
+        let decoded = RenderImage {
+            source: path,
+            data: ImageData::Decoded(&pixels),
+            bounds: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            opacity: 1.0,
+            reveal: ImageReveal::Whole,
+            progress: 1.0,
+            corner_radius: 0.0,
+        };
+        let cached = RenderImage {
+            data: ImageData::GpuCached {
+                width: 2560,
+                height: 1440,
+            },
+            ..decoded
+        };
+        let zero = RenderImage {
+            data: ImageData::GpuCached {
+                width: 0,
+                height: 1440,
+            },
+            ..decoded
+        };
+        assert_eq!(image_texture_key(&decoded), image_texture_key(&cached));
+        assert_eq!(image_texture_key(&zero), None);
     }
 
     /// Anything named in both stages carries its own precision in both.
