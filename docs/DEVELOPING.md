@@ -672,7 +672,10 @@ cache, the resident releases its decoded CPU RGBA buffer and draws subsequent
 outputs and crossfade frames via `ImageData::GpuCached`, scheduling one final
 settled frame when a fade finishes so the leaving texture unpins, and
 automatically re-decoding if all outputs retire and evict the shared texture.
-Closing a panel or removing the last output drops only its
+At startup, the resident pins glibc's `M_MMAP_THRESHOLD` to 1 MiB
+(`src/platform/memory.rs`) so subsequent wallpaper switches also `munmap(2)`
+their decoded RGBA buffers instead of trapping them inside `rhyven-wallpaper`'s
+thread arena. Closing a panel or removing the last output drops only its
 surface, **not** the shared context or display. Polkit's startup probe also keeps
 that display and shared context initialized for the subsequent dialog, while
 `render_transient` retires cached text keys immediately (including on render

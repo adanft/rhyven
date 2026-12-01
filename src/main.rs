@@ -28,6 +28,7 @@ fn main() {
             }
         }
         cli::Command::Service => {
+            platform::memory::configure_large_buffer_reclaim();
             if let Err(error) = features::notifications::service::run() {
                 eprintln!("rhyven: {error}");
                 std::process::exit(1);

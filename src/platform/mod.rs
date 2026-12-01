@@ -27,6 +27,7 @@ pub mod log;
 pub mod logind;
 #[cfg(test)]
 pub mod machine_writes;
+pub(crate) mod memory;
 pub mod network;
 pub mod network_devices;
 pub mod notification_ipc;

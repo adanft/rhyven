@@ -840,12 +840,26 @@ mod tests {
         // render_wallpapers must immediately re-queue a fresh decode on the same turn.
         runtime.render_wallpapers();
         assert_eq!(runtime.wallpaper_requests, 2);
+        // Drain the queued re-decode before switching choices so the worker queue is empty,
+        // then drop CPU pixels and evict the shared GPU texture again.
+        answer(&mut runtime, now);
+        runtime.egl =
+            crate::render::EglSession::test_session_with_cached_image(&first.0, width, height);
+        runtime.release_uploaded_wallpaper_pixels();
+        runtime.egl.clear_test_cached_images();
 
         // Switching to a new wallpaper while the previous GPU-cached image is already evicted
         // must not start a 400ms fade from a missing texture.
         runtime.adopt_wallpaper(Some(second.0.clone()));
         assert!(!runtime.wallpaper_ready(now));
         answer(&mut runtime, now);
+        assert_eq!(
+            runtime
+                .wallpaper_image
+                .as_ref()
+                .map(|image| image.path.as_path()),
+            Some(second.0.as_path())
+        );
         assert!(
             runtime.wallpaper_fade.is_none(),
             "an evicted leaving wallpaper has no texture to fade from"
