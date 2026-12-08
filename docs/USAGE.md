@@ -39,13 +39,12 @@ Runtime services and helpers are separate from those library requirements:
 | NetworkManager and `nmcli` | Wi-Fi, Ethernet, saved profiles and connection prompts |
 | BlueZ | Bluetooth radio, devices and pairing |
 | `power-profiles-daemon` | Power-saver, balanced and performance profiles |
-| `brightnessctl` and a usable backlight device | Brightness changes |
-| logind | Session lock requests and automatic idle/suspend lock supervision |
-| `loginctl`, `systemctl`, `hyprctl` | Power-menu actions; Hyprland workspace/focus integration |
-| `grim`, `slurp`, `hyprctl`, `wl-copy` | Screenshots; helpers needed depend on capture target |
+| A usable `/sys/class/backlight` device | Brightness readings and changes (via logind `SetBrightness`, with direct sysfs write fallback) |
+| logind | Session lock/power actions, brightness changes and automatic idle/suspend lock supervision |
+| Hyprland IPC sockets | Workspaces, window title, theme reload, active-window capture and log-out dispatch |
+| `grim`, `slurp`, `wl-copy` | Screenshots; helpers needed depend on capture target |
 | Polkit authority | Optional `rhyven polkit` authentication agent |
 | AccountsService | Optional account names and portraits |
-| `notify-send` | Screenshot completion and feature-error notifications |
 | `xdg-open` | Opening notification links |
 
 Unavailable services disable or limit their own controls. Do not start a second
@@ -414,7 +413,7 @@ history-size or per-application notification rules.
 | --- | --- | --- |
 | All | All outputs | `grim` |
 | Monitor | The overlay's current named output | `grim` and output-name support |
-| Window | The active Hyprland window | `hyprctl` stable window ID and `grim` toplevel capture support |
+| Window | The active Hyprland window | Hyprland IPC `stableId` and `grim` toplevel capture support |
 | Area | A rectangle you select | `slurp` and `grim` |
 
 Choose a delay of **0, 3, 5, 10 or 15 seconds** and whether to include the cursor
@@ -541,7 +540,7 @@ selected key. After editing, select a valid key with `rhyven theme NAME`; use
 ### Sharing the theme with Hyprland
 
 Selecting a theme writes `$XDG_CONFIG_HOME/hypr/rhyven.lua` (normally
-`~/.config/hypr/rhyven.lua`) and requests a best-effort `hyprctl reload`.
+`~/.config/hypr/rhyven.lua`) and sends a best-effort `reload` over Hyprland's IPC socket.
 Rhyven replaces this generated file: do not keep personal edits in it.
 Read its three exported colors in `hyprland.lua`:
 
@@ -574,10 +573,12 @@ action asks for confirmation, initially focused on Cancel. Choose the action,
 then deliberately confirm; Escape backs out of confirmation or closes the menu.
 Save your work before logging out, rebooting or powering off.
 
-Lock sends `loginctl lock-session` and therefore needs the resident/logind
-integration. Suspend/reboot/power off use `systemctl`; log out uses Hyprland's
-exit dispatcher. These operations remain subject to system authorization.
-For a direct lock independent of the resident service, use `rhyven lock`.
+Lock invokes `org.freedesktop.login1.Session.Lock` over D-Bus and therefore
+needs the resident/logind integration. Suspend, reboot and power off call
+`org.freedesktop.login1.Manager` directly; log out sends Hyprland's exit
+dispatcher over its IPC socket. These operations remain subject to system
+authorization. For a direct lock independent of the resident service, use
+`rhyven lock`.
 
 ## Locking the screen
 
@@ -710,7 +711,7 @@ initialization because those diagnostics can expose authentication data.
 | No notifications | Resident running, session bus available, no competing notification server; DND for ordinary toasts |
 | No audio controls | Running PipeWire/WirePlumber services, not just their installed libraries |
 | Network/Bluetooth control fails | NetworkManager/BlueZ availability, hardware and system authorization |
-| Brightness will not change | Backlight device and `brightnessctl` permissions |
+| Brightness will not change | Backlight device, active logind session (`SetBrightness`) or sysfs write permissions |
 | Screenshot fails | Helper named in the error; window capture additionally needs compatible toplevel support |
 | Lock covers nothing | `ext-session-lock-v1` support and checker startup errors |
 | Password rejected | System PAM/account policy; look for the `login` fallback, which is not itself a rejection |
