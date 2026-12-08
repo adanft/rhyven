@@ -6495,12 +6495,9 @@ impl ResidentRuntime {
         if device.is_null() || self.uses_synthetic_proxies() {
             return;
         }
-        // SAFETY: the runtime owns this device proxy. The wire request tells the compositor the
-        // device is gone; freeing the local proxy is a separate step the marshal does not do.
-        unsafe {
-            cursor_shape_device_destroy(device);
-            proxy_destroy(device.cast());
-        }
+        // SAFETY: the runtime owns this device proxy; `cursor_shape_device_destroy` sends the
+        // destructor request and frees the local proxy.
+        unsafe { cursor_shape_device_destroy(device) };
     }
 
     /// Sets the pointer's cursor shape using the serial [`pointer_enter`] captured. A no-op
@@ -7548,12 +7545,15 @@ unsafe extern "C" fn registry_global(
     let Some(app) = (unsafe { app(data) }) else {
         return;
     };
+    if interface.is_null() {
+        return;
+    }
     let Ok(interface) = (unsafe { CStr::from_ptr(interface) }).to_str() else {
         return;
     };
     unsafe {
         match interface {
-            "wl_compositor" => {
+            "wl_compositor" if app.compositor.is_null() => {
                 let bound = version.min(3);
                 app.compositor = registry_bind(
                     registry,
@@ -7563,20 +7563,25 @@ unsafe extern "C" fn registry_global(
                     &raw const wl_compositor_interface,
                 )
                 .cast();
-                app.compositor_version = bound;
-                app.compositor_global = Some(global);
+                if !app.compositor.is_null() {
+                    app.compositor_version = bound;
+                    app.compositor_global = Some(global);
+                }
             }
-            "zwlr_layer_shell_v1" => {
-                app.layer_shell_version = version.min(4);
+            "zwlr_layer_shell_v1" if app.layer_shell.is_null() => {
+                let bound = version.min(4);
                 app.layer_shell = registry_bind(
                     registry,
                     global,
                     c"zwlr_layer_shell_v1".as_ptr(),
-                    app.layer_shell_version,
+                    bound,
                     &raw const ZWLR_LAYER_SHELL_V1_INTERFACE,
                 )
                 .cast();
-                app.layer_shell_global = Some(global);
+                if !app.layer_shell.is_null() {
+                    app.layer_shell_version = bound;
+                    app.layer_shell_global = Some(global);
+                }
             }
             "hyprland_focus_grab_manager_v1" if app.focus_grab_manager.is_null() => {
                 app.focus_grab_manager = registry_bind(
@@ -7635,12 +7640,12 @@ unsafe extern "C" fn registry_global(
                     app.sync_idle_notification();
                 }
             }
-            "wl_output" if version >= 4 => {
+            "wl_output" => {
                 let proxy: *mut wl_output = registry_bind(
                     registry,
                     global,
                     c"wl_output".as_ptr(),
-                    4,
+                    version.min(4),
                     &raw const wl_output_interface,
                 )
                 .cast();

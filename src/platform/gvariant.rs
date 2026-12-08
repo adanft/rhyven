@@ -245,9 +245,12 @@ impl Variant {
 
     /// The value a dictionary holds under `key`, unboxed from its variant.
     pub(crate) fn lookup(&self, key: &str) -> Option<Self> {
+        if !self.is("a{s*}") {
+            return None;
+        }
         let key = CString::new(key).ok()?;
-        // SAFETY: both pointers are live for the call; GLib returns an owned reference or null.
-        // SAFETY: both pointers are live for the call; GLib returns null or an owned reference.
+        // SAFETY: `self.0` was verified to be a string-keyed dictionary (`a{s*}`), both pointers
+        // are live for the call, and GLib returns null or an owned reference.
         let found = unsafe {
             Self::own(g_variant_lookup_value(
                 self.0,
@@ -323,12 +326,7 @@ impl Variant {
     /// A byte array decoded as text, which is how D-Bus carries a name that is not guaranteed to
     /// be valid UTF-8 — a wireless SSID being the example this client actually meets.
     pub(crate) fn as_byte_string(&self) -> Option<String> {
-        if !self.is("ay") {
-            return None;
-        }
-        let bytes: Vec<u8> = (0..self.count())
-            .filter_map(|index| self.child(index)?.as_u8())
-            .collect();
+        let bytes = self.as_bytes()?;
         // An SSID is arbitrary bytes by specification. One that is not text is refused rather
         // than shown as replacement characters, since a name nobody can read is not a name.
         String::from_utf8(bytes)
@@ -591,5 +589,28 @@ mod tests {
     fn owning_nothing_yields_nothing() {
         // SAFETY: null is exactly the input this guards against; nothing is dereferenced.
         assert!(unsafe { Variant::own(std::ptr::null_mut()) }.is_none());
+    }
+
+    #[test]
+    fn lookup_refuses_non_dictionaries_without_triggering_glib_criticals() {
+        for raw in ["42", "'hello'", "[1, 2, 3]", "{1: 'one'}", "(1, 'a')"] {
+            assert!(
+                parsed(raw).lookup("key").is_none(),
+                "non-string-dictionary {raw} must return None"
+            );
+        }
+        assert_eq!(
+            parsed("{'key': <'value'>}")
+                .lookup("key")
+                .and_then(|value| value.as_string()),
+            Some("value".to_owned())
+        );
+        assert_eq!(
+            parsed("{'iface': {'prop': <true>}}")
+                .lookup("iface")
+                .and_then(|inner| inner.lookup("prop"))
+                .and_then(|value| value.as_bool()),
+            Some(true)
+        );
     }
 }

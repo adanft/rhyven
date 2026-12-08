@@ -1533,13 +1533,15 @@ pub unsafe fn cursor_shape_manager_get_pointer(
         .cast()
     }
 }
-/// Destroys cursor-shape state while its manager global is still available.
+/// Destroys cursor-shape state while its manager global is still available and consumes the proxy.
 ///
 /// # Safety
-/// `device` must be a live cursor-shape device owned by this client.
+/// `device` must be null or a live cursor-shape device owned by this client; use local destruction
+/// via [`proxy_destroy`] after global loss.
 pub unsafe fn cursor_shape_device_destroy(device: *mut wp_cursor_shape_device_v1) {
-    unsafe {
-        marshal(device.cast(), 0, ptr::null(), 1, &mut []);
+    if !device.is_null() {
+        // SAFETY: cursor-shape-v1.xml, wp_cursor_shape_device_v1.destroy: opcode 0, version 1.
+        unsafe { marshal_destroy(device.cast(), 0, 1) };
     }
 }
 /// Requests a cursor shape for a pointer-enter serial.

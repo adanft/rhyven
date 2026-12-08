@@ -126,6 +126,7 @@ unsafe extern "C" {
         error_name: *const c_char,
         error_message: *const c_char,
     );
+    fn g_clear_error(error: *mut *mut c_void);
     fn g_object_ref(object: *mut c_void) -> *mut c_void;
     fn g_object_unref(object: *mut c_void);
 }
@@ -269,6 +270,8 @@ impl NotificationDbus {
         // SAFETY: The XML is static and NUL-terminated; GLib returns an owned node-info on success.
         let node = unsafe { g_dbus_node_info_new_for_xml(INTROSPECTION_XML.as_ptr(), &mut error) };
         if node.is_null() {
+            // SAFETY: `error` was initialized to null and may hold a GLib-allocated GError.
+            unsafe { g_clear_error(&mut error) };
             return Err("unable to initialize the notification D-Bus interface".into());
         }
         let state = Rc::new(CallbackState {
@@ -399,10 +402,11 @@ impl NotificationDbus {
     }
 
     pub(crate) fn return_server_information(&self, invocation: *mut c_void) {
+        const VERSION: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
         let mut children = [
             unsafe { g_variant_new_string(c"Rhyven".as_ptr()) },
             unsafe { g_variant_new_string(c"Rhyven".as_ptr()) },
-            unsafe { g_variant_new_string(c"0.1.0".as_ptr()) },
+            unsafe { g_variant_new_string(VERSION.as_ptr().cast()) },
             unsafe { g_variant_new_string(c"1.3".as_ptr()) },
         ];
         // SAFETY: The invocation is owned by the mailbox; GVariant consumes the floating child values.
@@ -519,6 +523,8 @@ unsafe extern "C" fn bus_acquired(connection: *mut c_void, _: *const c_char, dat
         )
     };
     if registration == 0 {
+        // SAFETY: `error` was initialized to null and may hold a GLib-allocated GError.
+        unsafe { g_clear_error(&mut error) };
         state.feature_lost.set(true);
         return;
     }

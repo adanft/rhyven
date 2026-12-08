@@ -32,7 +32,7 @@ use super::descriptor::{CLOEXEC, set_nonblocking};
 use super::secret::wipe;
 pub(crate) use super::secret::{PASSWORD_LIMIT, Secret};
 use std::collections::VecDeque;
-use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::ptr;
@@ -77,10 +77,14 @@ const PAM_PROMPT_ECHO_OFF: c_int = 1;
 const PAM_PROMPT_ECHO_ON: c_int = 2;
 const PAM_ERROR_MSG: c_int = 3;
 const PAM_TEXT_INFO: c_int = 4;
+const PAM_REFRESH_CRED: c_int = 0x0010;
 
 // Kernel ABI, the same numbers `mman-common.h`, `prctl.h`, `resource.h` and `waitflags.h` give.
 const PR_SET_DUMPABLE: c_int = 4;
 const RLIMIT_CORE: c_int = 4;
+const RLIMIT_NOFILE: c_int = 7;
+/// `close_range(2)`'s syscall number, unified across Linux architectures since Linux 5.9.
+const SYS_CLOSE_RANGE: c_long = 436;
 const WNOHANG: c_int = 1;
 const SIGKILL: c_int = 9;
 const PR_SET_PDEATHSIG: c_int = 1;
@@ -141,6 +145,7 @@ unsafe extern "C" {
         handle: *mut *mut PamHandle,
     ) -> c_int;
     fn pam_authenticate(handle: *mut PamHandle, flags: c_int) -> c_int;
+    fn pam_setcred(handle: *mut PamHandle, flags: c_int) -> c_int;
     fn pam_end(handle: *mut PamHandle, status: c_int) -> c_int;
     fn pam_strerror(handle: *mut PamHandle, error: c_int) -> *const c_char;
 }
@@ -158,7 +163,9 @@ unsafe extern "C" {
     fn getpid() -> c_int;
     fn getppid() -> c_int;
     fn prctl(option: c_int, argument: c_int) -> c_int;
+    fn getrlimit(resource: c_int, limit: *mut Rlimit) -> c_int;
     fn setrlimit(resource: c_int, limit: *const Rlimit) -> c_int;
+    fn syscall(number: c_long, ...) -> c_long;
     fn geteuid() -> u32;
     fn getpwuid_r(
         uid: u32,
@@ -702,17 +709,56 @@ struct Conversation {
 ///
 /// PAM modules run in this process afterwards, which is the other half of the reason: whatever
 /// they do, they do it holding nothing of the shell's.
-fn shed_inherited(request: RawFd, reply: RawFd) {
-    for fd in 3..MAX_INHERITED_FD {
-        if fd != request && fd != reply {
+/// Inclusive descriptor ranges above stderr that exclude `request` and `reply`.
+fn close_ranges(request: RawFd, reply: RawFd) -> [(c_uint, c_uint); 3] {
+    const FIRST: c_uint = 3;
+    let first_keep = c_uint::try_from(request.min(reply))
+        .ok()
+        .filter(|fd| *fd >= FIRST);
+    let second_keep = c_uint::try_from(request.max(reply))
+        .ok()
+        .filter(|fd| *fd >= FIRST);
+    match (first_keep, second_keep) {
+        (Some(lo), Some(hi)) if lo == hi => [(FIRST, lo - 1), (lo + 1, c_uint::MAX), (1, 0)],
+        (Some(lo), Some(hi)) => [(FIRST, lo - 1), (lo + 1, hi - 1), (hi + 1, c_uint::MAX)],
+        (None, Some(hi)) => [(FIRST, hi - 1), (hi + 1, c_uint::MAX), (1, 0)],
+        (Some(lo), None) => [(FIRST, lo - 1), (lo + 1, c_uint::MAX), (1, 0)],
+        (None, None) => [(FIRST, c_uint::MAX), (1, 0), (1, 0)],
+    }
+}
+
+fn close_between(first: c_uint, last: c_uint) {
+    const NO_FLAGS: c_uint = 0;
+    // SAFETY: `close_range(2)` closes open descriptors in `[first, last]` and skips unused slots.
+    if unsafe { syscall(SYS_CLOSE_RANGE, first, last, NO_FLAGS) } == 0 {
+        return;
+    }
+    let mut limit = Rlimit {
+        current: 0,
+        maximum: 0,
+    };
+    // SAFETY: `limit` is a live `struct rlimit` for the duration of the call.
+    if unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) } != 0 {
+        limit.current = MAX_INHERITED_FD as c_ulong;
+    }
+    let end = c_uint::try_from(limit.current).unwrap_or(c_uint::MAX);
+    for fd in first..end.min(last.saturating_add(1)) {
+        if let Ok(fd) = RawFd::try_from(fd) {
             // SAFETY: closing a descriptor that was never open answers EBADF and changes nothing.
             unsafe { close(fd) };
         }
     }
 }
 
-/// How far up to sweep. Higher than any descriptor a shell that has just started holds, and cheap
-/// to walk: a thousand refused closes cost less than one page fault.
+fn shed_inherited(request: RawFd, reply: RawFd) {
+    for (first, last) in close_ranges(request, reply) {
+        if first <= last {
+            close_between(first, last);
+        }
+    }
+}
+
+/// Fallback ceiling when both `close_range(2)` and `getrlimit(RLIMIT_NOFILE)` are unavailable.
 const MAX_INHERITED_FD: RawFd = 1024;
 
 /// The child's whole life: answer requests until the request pipe closes, then leave without
@@ -830,6 +876,14 @@ fn authenticate(service: &CStr, user: &CStr, password: &[u8]) -> Outcome {
     }
     // SAFETY: `handle` was just produced by a successful pam_start.
     let status = unsafe { pam_authenticate(handle, 0) };
+    if status == PAM_SUCCESS {
+        // Best-effort credential refresh (matching swaylock): keeps Kerberos/keyring credentials
+        // fresh after unlock without failing unlock when a module has no credentials to refresh,
+        // and without invoking `pam_acct_mgmt` against minimal `auth`-only `/etc/pam.d/rhyven`
+        // stacks that would fall through to `/etc/pam.d/other`'s `pam_deny.so`.
+        // SAFETY: `handle` is live and authentication just succeeded.
+        let _ = unsafe { pam_setcred(handle, PAM_REFRESH_CRED) };
+    }
     let message = if conversation.error_len > 0 {
         String::from_utf8_lossy(&conversation.error[..conversation.error_len]).into_owned()
     } else {
@@ -935,11 +989,20 @@ unsafe extern "C" fn converse(
     PAM_SUCCESS
 }
 
-/// Frees a half-built response array on the way out of a failed conversation.
+/// Frees a half-built response array on the way out of a failed conversation, wiping any
+/// password copies before returning them to the allocator.
 fn release(replies: *mut PamResponse, count: usize) {
     for index in 0..count {
-        // SAFETY: each slot is inside the array; a text is either null or calloc'd above.
-        unsafe { free((*replies.add(index)).text.cast()) };
+        // SAFETY: each slot is inside the array; a text is either null or NUL-terminated and
+        // `calloc`'d above.
+        unsafe {
+            let text = (*replies.add(index)).text;
+            if !text.is_null() {
+                let len = CStr::from_ptr(text).to_bytes().len();
+                wipe(text.cast(), len);
+                free(text.cast());
+            }
+        }
     }
     // SAFETY: `replies` was calloc'd above and nothing else holds it.
     unsafe { free(replies.cast()) };
@@ -1126,7 +1189,7 @@ mod tests {
     /// under `protocols/`: a copy hand-typed into this file would only ever agree with itself.
     const VENDORED: &str = include_str!("../../vendor/_pam_types.h");
 
-    fn declared() -> [(&'static str, c_int); 12] {
+    fn declared() -> [(&'static str, c_int); 13] {
         [
             ("PAM_SUCCESS", PAM_SUCCESS),
             ("PAM_PERM_DENIED", PAM_PERM_DENIED),
@@ -1140,10 +1203,11 @@ mod tests {
             ("PAM_PROMPT_ECHO_ON", PAM_PROMPT_ECHO_ON),
             ("PAM_ERROR_MSG", PAM_ERROR_MSG),
             ("PAM_TEXT_INFO", PAM_TEXT_INFO),
+            ("PAM_REFRESH_CRED", PAM_REFRESH_CRED),
         ]
     }
 
-    /// `#define NAME NUMBER` lines, the only shape the constants above take in the header.
+    /// `#define NAME NUMBER` lines (decimal or `0x...U` hex), matching `_pam_types.h`.
     fn defines(header: &str) -> Vec<(String, c_int)> {
         header
             .lines()
@@ -1151,10 +1215,30 @@ mod tests {
                 let mut words = line.split_whitespace();
                 (words.next()? == "#define").then_some(())?;
                 let name = words.next()?.to_owned();
-                let value = words.next()?.parse().ok()?;
+                let raw = words.next()?.trim_end_matches(['U', 'u']);
+                let value = match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+                    Some(hex) => c_int::from_str_radix(hex, 16).ok()?,
+                    None => raw.parse().ok()?,
+                };
                 Some((name, value))
             })
             .collect()
+    }
+
+    #[test]
+    fn close_ranges_exclude_kept_descriptors_at_every_boundary() {
+        let kept = |a: RawFd, b: RawFd, fd: c_uint| {
+            !close_ranges(a, b)
+                .into_iter()
+                .any(|(first, last)| first <= last && (first..=last).contains(&fd))
+        };
+        for (a, b) in [(3, 4), (4, 3), (5, 5), (3, 3), (10, 20), (-1, -1), (2, 7)] {
+            for fd in 3..=25_u32 {
+                let should_keep = fd as RawFd == a || fd as RawFd == b;
+                assert_eq!(kept(a, b, fd), should_keep, "({a}, {b}) fd={fd}");
+            }
+            assert!(!kept(a, b, 2000), "descriptors above 1024 must be closed");
+        }
     }
 
     /// Every number the module hard-codes, against the header that defines it.

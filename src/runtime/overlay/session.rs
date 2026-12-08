@@ -784,6 +784,13 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 );
             let requested = self.feature.prepare_sources();
             let deadline = bounded_deadline(deadline, self.input.now(), requested.timeout);
+            let deadline = bounded_deadline(
+                deadline,
+                self.input.now(),
+                self.control
+                    .as_ref()
+                    .and_then(|control| control.peer_remaining(std::time::Instant::now())),
+            );
             let Some(pump) = &self.pump else {
                 self.fail("input pump is unavailable");
                 break;
@@ -1625,10 +1632,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
 
     unsafe fn destroy_cursor_shape_device(&mut self) {
         if !self.cursor_shape_device.is_null() {
-            unsafe {
-                cursor_shape_device_destroy(self.cursor_shape_device);
-                proxy_destroy(self.cursor_shape_device.cast());
-            }
+            unsafe { cursor_shape_device_destroy(self.cursor_shape_device) };
             self.cursor_shape_device = ptr::null_mut();
         }
     }

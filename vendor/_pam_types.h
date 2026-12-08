@@ -27,6 +27,10 @@
 #define PAM_ERROR_MSG		3
 #define PAM_TEXT_INFO		4
 
+/* ---------- Credential flags: refreshing credentials on unlock ---------- */
+
+#define PAM_REFRESH_CRED                0x0010U
+
 /*
  * Copyright Theodore Ts'o, 1996.  All rights reserved.
  * Copyright (c) Andrew G. Morgan <morgan@linux.kernel.org>, 1996-8

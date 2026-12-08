@@ -315,10 +315,7 @@ unsafe extern "C" fn capabilities(data: *mut c_void, _: *mut wl_seat, caps: u32)
                 }
             },
             |object| match object {
-                PointerObject::Cursor(cursor) => {
-                    cursor_shape_device_destroy(cursor);
-                    proxy_destroy(cursor.cast());
-                }
+                PointerObject::Cursor(cursor) => cursor_shape_device_destroy(cursor),
                 PointerObject::Pointer(pointer) => pointer_release(pointer),
             },
         );

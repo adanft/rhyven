@@ -13,7 +13,7 @@
 //! The client is deliberately read-only. Rhyven reports what these daemons say and never asks
 //! them to change anything, so there is no method call here that could alter system state.
 
-use std::ffi::{CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::sync::Arc;
@@ -150,8 +150,22 @@ unsafe extern "C" {
         element_size: usize,
     ) -> *mut c_void;
     fn g_variant_type_checked_(kind: *const c_char) -> *const c_void;
+    fn g_variant_ref_sink(value: *mut c_void) -> *mut c_void;
+    fn g_variant_unref(value: *mut c_void);
     fn g_error_free(error: *mut GError);
     fn g_object_unref(object: *mut c_void);
+}
+
+/// Releases a floating `GVariant` when a call cannot hand it to GDBus.
+///
+/// # Safety
+/// `variant` must be null or a floating (unowned) `GVariant` created for a call that aborted
+/// before passing it to `g_dbus_connection_call_*` or `g_variant_new`.
+unsafe fn discard_floating(variant: *mut c_void) {
+    if !variant.is_null() {
+        // SAFETY: sinking turns the floating ref into a single owned ref, immediately released.
+        unsafe { g_variant_unref(g_variant_ref_sink(variant)) };
+    }
 }
 
 /// Names one property on one object, which is the only thing this client ever reads.
@@ -714,6 +728,8 @@ impl SystemBus {
                 CString::new("(ssv)").ok()?,
             ))
         })() else {
+            // SAFETY: `boxed` is a floating variant that was never handed to `g_variant_new`.
+            unsafe { discard_floating(boxed) };
             return false;
         };
 
@@ -722,6 +738,8 @@ impl SystemBus {
         let parameters =
             unsafe { g_variant_new(format.as_ptr(), interface.as_ptr(), name.as_ptr(), boxed) };
         if parameters.is_null() {
+            // SAFETY: `g_variant_new` failed before consuming `boxed`.
+            unsafe { discard_floating(boxed) };
             return false;
         }
 
@@ -768,6 +786,8 @@ impl SystemBus {
                 CString::new(target.method).ok()?,
             ))
         })() else {
+            // SAFETY: `parameters` is floating (or null) and was not handed to GDBus.
+            unsafe { discard_floating(parameters) };
             return false;
         };
 
@@ -833,6 +853,8 @@ impl SystemBus {
             CString::new(target.interface),
             CString::new(target.method),
         ) else {
+            // SAFETY: `parameters` is floating (or null) and was not handed to GDBus.
+            unsafe { discard_floating(parameters) };
             return None;
         };
         let mut error: *mut GError = ptr::null_mut();
@@ -887,6 +909,8 @@ impl SystemBus {
             CString::new(target.interface),
             CString::new(target.method),
         ) else {
+            // SAFETY: `parameters` is floating (or null) and was not handed to GDBus.
+            unsafe { discard_floating(parameters) };
             return None;
         };
         let mut error: *mut GError = ptr::null_mut();
@@ -911,8 +935,13 @@ impl SystemBus {
             )
         };
         if !error.is_null() {
-            // SAFETY: GLib set this error and transferred ownership of it.
-            unsafe { g_error_free(error) };
+            // SAFETY: GLib set this error and transferred ownership of it; release any out fd list.
+            unsafe {
+                g_error_free(error);
+                if !fd_list.is_null() {
+                    g_object_unref(fd_list);
+                }
+            }
             return None;
         }
         // SAFETY: the call above returned without setting an error, so `reply` is the owned
@@ -978,6 +1007,62 @@ impl SystemBus {
     /// through it. Everything else goes through the typed reads and writes above.
     pub(crate) fn connection(&self) -> *mut c_void {
         self.connection
+    }
+
+    /// Verifies that the D-Bus unique name `sender` currently owns well-known `service` on
+    /// `connection`. Fails closed on any bus error or mismatch.
+    ///
+    /// # Safety
+    /// `connection` must be a live `GDBusConnection` pointer, and `sender` must be null or a
+    /// NUL-terminated D-Bus unique name valid for the duration of this call.
+    pub(crate) unsafe fn sender_owns_service(
+        connection: *mut c_void,
+        sender: *const c_char,
+        service: &CStr,
+    ) -> bool {
+        if connection.is_null() || sender.is_null() {
+            return false;
+        }
+        // SAFETY: `sender` is non-null and NUL-terminated per the caller contract.
+        let Ok(sender) = (unsafe { CStr::from_ptr(sender) }).to_str() else {
+            return false;
+        };
+        if sender.is_empty() {
+            return false;
+        }
+        // SAFETY: `service` is a valid NUL-terminated string; `(s)` builds a floating tuple.
+        let parameters = unsafe { g_variant_new(c"(s)".as_ptr(), service.as_ptr()) };
+        if parameters.is_null() {
+            return false;
+        }
+        let mut error: *mut GError = ptr::null_mut();
+        // SAFETY: `connection` is live, `parameters` is floating and consumed by GDBus, and
+        // `reply` / `error` are owned by this call and released before returning.
+        let reply = unsafe {
+            g_dbus_connection_call_sync(
+                connection,
+                c"org.freedesktop.DBus".as_ptr(),
+                c"/org/freedesktop/DBus".as_ptr(),
+                c"org.freedesktop.DBus".as_ptr(),
+                c"GetNameOwner".as_ptr(),
+                parameters,
+                ptr::null(),
+                CALL_FLAGS_NONE,
+                CALL_TIMEOUT_MS,
+                ptr::null_mut(),
+                &mut error,
+            )
+        };
+        if !error.is_null() {
+            // SAFETY: GLib set this error and transferred ownership of it.
+            unsafe { g_error_free(error) };
+            return false;
+        }
+        // SAFETY: the call succeeded, so `reply` is an owned `(s)` GVariant.
+        let owner = unsafe { Variant::own(reply) }
+            .and_then(|tuple| tuple.child(0))
+            .and_then(|name| name.as_string());
+        owner.as_deref() == Some(sender)
     }
 
     /// Builds a tuple of three object paths, which is what activating a connection takes: the
@@ -1501,5 +1586,37 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn sender_owns_service_fails_closed_on_null_or_unowned_service() {
+        // SAFETY: null connection/sender must be rejected before calling GDBus.
+        assert!(!unsafe {
+            SystemBus::sender_owns_service(ptr::null_mut(), c":1.1".as_ptr(), c"org.bluez")
+        });
+        if let Some(bus) = SystemBus::connect_session_private() {
+            // SAFETY: `bus.connection()` is live; null and empty senders fail closed.
+            assert!(!unsafe {
+                SystemBus::sender_owns_service(bus.connection(), ptr::null(), c"org.bluez")
+            });
+            assert!(!unsafe {
+                SystemBus::sender_owns_service(bus.connection(), c"".as_ptr(), c"org.bluez")
+            });
+            assert!(!unsafe {
+                SystemBus::sender_owns_service(
+                    bus.connection(),
+                    c":1.999999".as_ptr(),
+                    c"org.freedesktop.DBus",
+                )
+            });
+            // `org.freedesktop.DBus` owns itself on every D-Bus daemon.
+            assert!(unsafe {
+                SystemBus::sender_owns_service(
+                    bus.connection(),
+                    c"org.freedesktop.DBus".as_ptr(),
+                    c"org.freedesktop.DBus",
+                )
+            });
+        }
     }
 }

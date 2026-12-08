@@ -284,9 +284,19 @@ impl Session {
                     unsafe { g_object_unref(core) };
                     return None;
                 }
-                Some((core, unsafe { wp_object_manager_new() }, unsafe {
-                    wp_object_manager_new()
-                }))
+                let manager = unsafe { wp_object_manager_new() };
+                let clients = unsafe { wp_object_manager_new() };
+                if manager.is_null() || clients.is_null() {
+                    if !clients.is_null() {
+                        unsafe { g_object_unref(clients) };
+                    }
+                    if !manager.is_null() {
+                        unsafe { g_object_unref(manager) };
+                    }
+                    unsafe { g_object_unref(core) };
+                    return None;
+                }
+                Some((core, manager, clients))
             })
             .map(|(core, manager, clients)| Self {
                 owned: None,

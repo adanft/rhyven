@@ -370,8 +370,8 @@ unsafe extern "C" fn drop_mailbox(data: *mut c_void) {
 /// # Safety
 /// Called by GDBus with a live invocation and the mailbox this object was registered with.
 unsafe extern "C" fn on_method_call(
-    _connection: *mut c_void,
-    _sender: *const c_char,
+    connection: *mut c_void,
+    sender: *const c_char,
     _path: *const c_char,
     _interface: *const c_char,
     method: *const c_char,
@@ -380,6 +380,19 @@ unsafe extern "C" fn on_method_call(
     user_data: *mut c_void,
 ) {
     if user_data.is_null() {
+        return;
+    }
+    // Defense in depth beyond the system-bus XML policy: only NetworkManager itself may ask this
+    // agent for Wi-Fi secrets or cancel an active prompt.
+    // SAFETY: `connection` and `sender` are supplied live by GDBus for this invocation.
+    if !unsafe {
+        super::system_bus::SystemBus::sender_owns_service(
+            connection,
+            sender,
+            c"org.freedesktop.NetworkManager",
+        )
+    } {
+        refuse(invocation, ERROR_NO_SECRETS);
         return;
     }
     // SAFETY: the mailbox outlives this call; it is released by `drop_mailbox`.

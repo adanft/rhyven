@@ -1,10 +1,13 @@
 //! Local runtime control socket for mutually exclusive overlays.
 
-use std::env;
+use crate::platform::secure_dir::{
+    DirectoryAccess, effective_uid, literal_name, open_or_create_directory, open_root, unlink_child,
+};
+use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -16,6 +19,27 @@ const MENU_SOCKET_NAME: &str = "control-center.sock";
 const SOCKET_NAME: &str = "control.sock";
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 const HANDOFF_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+const MAX_BIND_ATTEMPTS: usize = 4;
+const SOL_SOCKET: c_int = 1;
+const SO_PEERCRED: c_int = 17;
+
+#[repr(C)]
+struct UCred {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+}
+
+unsafe extern "C" {
+    fn fchmodat(dirfd: c_int, pathname: *const c_char, mode: c_uint, flags: c_int) -> c_int;
+    fn getsockopt(
+        fd: c_int,
+        level: c_int,
+        option: c_int,
+        value: *mut c_void,
+        len: *mut u32,
+    ) -> c_int;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -206,28 +230,63 @@ pub(crate) enum Acquire {
     Owner(Server),
 }
 
+struct RuntimeDirectory {
+    _root: OwnedFd,
+    directory: OwnedFd,
+}
+
+impl RuntimeDirectory {
+    fn open() -> Result<Self, String> {
+        let root = open_root("XDG_RUNTIME_DIR", DirectoryAccess::Private)?;
+        let directory = open_or_create_directory(
+            root.as_raw_fd(),
+            APPLICATION_DIRECTORY,
+            DirectoryAccess::Private,
+        )?;
+        Ok(Self {
+            _root: root,
+            directory,
+        })
+    }
+
+    fn socket_proc_path(&self, name: &str) -> Result<PathBuf, String> {
+        let path = format!("/proc/self/fd/{}/{name}", self.directory.as_raw_fd());
+        if path.len() >= 108 {
+            return Err("runtime control socket path exceeds AF_UNIX limit".into());
+        }
+        Ok(PathBuf::from(path))
+    }
+}
+
 /// Acquires the per-session socket or asks its current owner to dismiss or hand off.
 ///
-/// The identity travels only with a tray menu, naming which item's menu this process is: the
-/// slot is one whichever icon was pressed, and the identity is what lets its holder tell a
-/// second press on the same icon from a press on a different one.
+/// The identity travels with commands that share one slot across distinct targets (tray menus and
+/// control-center quick-cards), letting the holder tell a repeat press from a switch.
 pub(crate) fn acquire(command: Command, identity: Option<&str>) -> Result<Acquire, String> {
-    let socket_path = socket_path(command)?;
+    let runtime = RuntimeDirectory::open()?;
+    let socket_name = socket_name(command);
+    let socket_path = runtime.socket_proc_path(socket_name)?;
     match request_existing(&socket_path, command, identity) {
         Ok(Response::Toggle) => Ok(Acquire::Existing),
-        Ok(Response::Handoff) => Server::bind_after_handoff(&socket_path, command, identity),
-        Err(error) if is_absent_server(&error) => Server::bind(socket_path, command, identity),
+        Ok(Response::Handoff) => {
+            Server::bind_after_handoff(runtime, socket_name, &socket_path, command, identity)
+        }
+        Err(error) if is_absent_server(&error) => {
+            Server::bind(runtime, socket_name, &socket_path, command, identity)
+        }
         Err(error) => Err(format!("unable to contact the active overlay: {error}")),
     }
 }
 
 pub(crate) struct Server {
+    _runtime: RuntimeDirectory,
+    socket_name: &'static str,
     listener: UnixListener,
-    socket_path: PathBuf,
     current_command: Command,
-    /// Which item's menu this owner is showing, when it is a tray menu.
+    /// Which target this owner is showing, when the command carries an identity.
     current_identity: Option<String>,
     connection: Option<UnixStream>,
+    connection_since: Option<Instant>,
     /// What the current connection has sent so far, until it parses as a whole request.
     request: Vec<u8>,
     acknowledgement_queued: Option<Response>,
@@ -235,58 +294,122 @@ pub(crate) struct Server {
 
 impl Server {
     fn bind(
-        socket_path: PathBuf,
-        command: Command,
-        identity: Option<&str>,
-    ) -> Result<Acquire, String> {
-        match Self::try_bind(&socket_path, command, identity) {
-            Ok(server) => Ok(Acquire::Owner(server)),
-            Err(error) if error.kind() == ErrorKind::AddrInUse => {
-                match request_existing(&socket_path, command, identity) {
-                    Ok(Response::Toggle) => Ok(Acquire::Existing),
-                    Ok(Response::Handoff) => {
-                        Self::bind_after_handoff(&socket_path, command, identity)
-                    }
-                    Err(existing) if is_absent_server(&existing) => {
-                        remove_stale_socket(&socket_path)?;
-                        Self::bind(socket_path, command, identity)
-                    }
-                    Err(existing) => {
-                        Err(format!("unable to contact the active overlay: {existing}"))
-                    }
-                }
-            }
-            Err(error) => Err(format!("unable to create runtime control socket: {error}")),
-        }
-    }
-
-    fn try_bind(
+        runtime: RuntimeDirectory,
+        socket_name: &'static str,
         socket_path: &Path,
         command: Command,
         identity: Option<&str>,
-    ) -> std::io::Result<Self> {
-        let listener = UnixListener::bind(socket_path)?;
-        listener.set_nonblocking(true)?;
-        Ok(Self {
+    ) -> Result<Acquire, String> {
+        for attempt in 0..MAX_BIND_ATTEMPTS {
+            match Self::try_bind_in(&runtime, socket_name, socket_path, command, identity) {
+                Ok(listener) => {
+                    return Ok(Acquire::Owner(Self::from_listener(
+                        runtime,
+                        socket_name,
+                        listener,
+                        command,
+                        identity,
+                    )));
+                }
+                Err(error) if error.kind() == ErrorKind::AddrInUse => {
+                    match request_existing(socket_path, command, identity) {
+                        Ok(Response::Toggle) => return Ok(Acquire::Existing),
+                        Ok(Response::Handoff) => {
+                            return Self::bind_after_handoff(
+                                runtime,
+                                socket_name,
+                                socket_path,
+                                command,
+                                identity,
+                            );
+                        }
+                        Err(existing) if is_absent_server(&existing) => {
+                            if attempt + 1 == MAX_BIND_ATTEMPTS {
+                                return Err(
+                                    "unable to reclaim stale runtime control socket after retries"
+                                        .into(),
+                                );
+                            }
+                            remove_stale_socket(
+                                runtime.directory.as_raw_fd(),
+                                socket_name,
+                                socket_path,
+                            )?;
+                        }
+                        Err(existing) => {
+                            return Err(format!(
+                                "unable to contact the active overlay: {existing}"
+                            ));
+                        }
+                    }
+                }
+                Err(error) => {
+                    return Err(format!("unable to create runtime control socket: {error}"));
+                }
+            }
+        }
+        Err("unable to create runtime control socket".into())
+    }
+
+    fn from_listener(
+        runtime: RuntimeDirectory,
+        socket_name: &'static str,
+        listener: UnixListener,
+        command: Command,
+        identity: Option<&str>,
+    ) -> Self {
+        Self {
+            _runtime: runtime,
+            socket_name,
             listener,
-            socket_path: socket_path.to_path_buf(),
             current_command: command,
             current_identity: normalized_identity(command, identity),
             connection: None,
+            connection_since: None,
             request: Vec::new(),
             acknowledgement_queued: None,
-        })
+        }
+    }
+
+    fn try_bind_in(
+        runtime: &RuntimeDirectory,
+        socket_name: &'static str,
+        socket_path: &Path,
+        _command: Command,
+        _identity: Option<&str>,
+    ) -> std::io::Result<UnixListener> {
+        let listener = UnixListener::bind(socket_path)?;
+        let name = literal_name(socket_name)
+            .map_err(|error| std::io::Error::new(ErrorKind::InvalidInput, error))?;
+        // SAFETY: `runtime.directory` is a validated private directory FD and `name` is literal.
+        if unsafe { fchmodat(runtime.directory.as_raw_fd(), name.as_ptr(), 0o600, 0) } < 0 {
+            let error = std::io::Error::last_os_error();
+            let _ = unlink_child(runtime.directory.as_raw_fd(), socket_name);
+            return Err(error);
+        }
+        listener.set_nonblocking(true)?;
+        Ok(listener)
     }
 
     fn bind_after_handoff(
+        runtime: RuntimeDirectory,
+        socket_name: &'static str,
         socket_path: &Path,
         command: Command,
         identity: Option<&str>,
     ) -> Result<Acquire, String> {
         let started = Instant::now();
         loop {
-            match Self::try_bind(socket_path, command, identity) {
-                Ok(server) => return Ok(Acquire::Owner(server)),
+            match Self::try_bind_in(&runtime, socket_name, socket_path, command, identity) {
+                Ok(listener) => {
+                    return Ok(Acquire::Owner(Self::from_listener(
+                        runtime,
+                        socket_name,
+                        listener,
+                        command,
+                        identity,
+                    )));
+                }
                 Err(error) if error.kind() == ErrorKind::AddrInUse => {
                     let Some(delay) = handoff_retry_delay(started.elapsed()) else {
                         return Err(
@@ -299,6 +422,28 @@ impl Server {
                     return Err(format!("unable to create runtime control socket: {error}"));
                 }
             }
+        }
+    }
+
+    /// Remaining wait before an active, incomplete peer connection is dropped as stalled.
+    pub(crate) fn peer_remaining(&self, now: Instant) -> Option<Duration> {
+        let since = self.connection_since?;
+        Some(CLIENT_TIMEOUT.saturating_sub(now.saturating_duration_since(since)))
+    }
+
+    fn drop_connection(&mut self) {
+        self.connection = None;
+        self.connection_since = None;
+        self.request.clear();
+        self.acknowledgement_queued = None;
+    }
+
+    /// Evicts a peer that connected and stopped sending before completing its request.
+    fn expire_stalled(&mut self, now: Instant) {
+        if let Some(since) = self.connection_since
+            && now.saturating_duration_since(since) >= CLIENT_TIMEOUT
+        {
+            self.drop_connection();
         }
     }
 
@@ -318,14 +463,14 @@ impl Server {
 
     /// Returns a complete typed response without blocking the Wayland loop.
     pub(crate) fn receive(&mut self, revents: i16) -> Option<Response> {
+        self.expire_stalled(Instant::now());
         if revents
             & (crate::platform::timer::POLLERR
                 | crate::platform::timer::POLLHUP
                 | crate::platform::timer::POLLNVAL)
             != 0
         {
-            self.connection = None;
-            self.acknowledgement_queued = None;
+            self.drop_connection();
             return None;
         }
         if self.connection.is_none() {
@@ -335,10 +480,14 @@ impl Server {
             let Ok((connection, _)) = self.listener.accept() else {
                 return None;
             };
+            if peer_uid(connection.as_raw_fd()) != Some(effective_uid()) {
+                return None;
+            }
             if connection.set_nonblocking(true).is_err() {
                 return None;
             }
             self.connection = Some(connection);
+            self.connection_since = Some(Instant::now());
             self.request.clear();
             return None;
         }
@@ -349,8 +498,7 @@ impl Server {
         let result = self.connection.as_mut()?.read(&mut chunk);
         match result {
             Ok(0) => {
-                self.connection = None;
-                self.request.clear();
+                self.drop_connection();
                 None
             }
             Ok(read) => {
@@ -360,14 +508,12 @@ impl Server {
                         // A stream that never completes a frame is bounded here rather than
                         // trusted to stop on its own.
                         if self.request.len() > 3 + IDENTITY_LIMIT {
-                            self.connection = None;
-                            self.request.clear();
+                            self.drop_connection();
                         }
                         None
                     }
                     ParsedRequest::Invalid => {
-                        self.connection = None;
-                        self.request.clear();
+                        self.drop_connection();
                         None
                     }
                     ParsedRequest::Complete { command, identity } => {
@@ -383,8 +529,7 @@ impl Server {
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => None,
             Err(_) => {
-                self.connection = None;
-                self.request.clear();
+                self.drop_connection();
                 None
             }
         }
@@ -405,13 +550,12 @@ impl Server {
         };
         match connection.write(&[response.byte()]) {
             Ok(_) => {
-                self.acknowledgement_queued = None;
+                self.drop_connection();
                 true
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => false,
             Err(_) => {
-                self.connection = None;
-                self.acknowledgement_queued = None;
+                self.drop_connection();
                 true
             }
         }
@@ -420,7 +564,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.socket_path);
+        let _ = unlink_child(self._runtime.directory.as_raw_fd(), self.socket_name);
     }
 }
 
@@ -430,6 +574,12 @@ fn request_existing(
     identity: Option<&str>,
 ) -> std::io::Result<Response> {
     let mut connection = UnixStream::connect(socket_path)?;
+    if peer_uid(connection.as_raw_fd()) != Some(effective_uid()) {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "runtime control socket is not owned by this user",
+        ));
+    }
     connection.set_read_timeout(Some(CLIENT_TIMEOUT))?;
     connection.set_write_timeout(Some(CLIENT_TIMEOUT))?;
     connection.write_all(&encode_request(command, identity))?;
@@ -447,89 +597,48 @@ fn handoff_retry_delay(elapsed: Duration) -> Option<Duration> {
     (elapsed < CLIENT_TIMEOUT).then(|| HANDOFF_RETRY_INTERVAL.min(CLIENT_TIMEOUT - elapsed))
 }
 
-fn socket_path(command: Command) -> Result<PathBuf, String> {
-    let runtime = env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .ok_or_else(|| "XDG_RUNTIME_DIR is required for runtime control".to_string())?;
-    if !runtime.is_absolute() {
-        return Err("XDG_RUNTIME_DIR must be an absolute path".into());
-    }
-    validate_runtime_directory(&runtime)?;
-    let application = runtime.join(APPLICATION_DIRECTORY);
-    match fs::create_dir(&application) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-        Err(error) => {
-            return Err(format!(
-                "unable to create runtime application directory: {error}"
-            ));
-        }
-    }
-    fs::set_permissions(&application, fs::Permissions::from_mode(0o700))
-        .map_err(|error| format!("unable to secure runtime application directory: {error}"))?;
-    validate_runtime_directory(&application)?;
-    Ok(runtime_socket_path(&application, command))
-}
-
-fn runtime_socket_path(application_directory: &Path, command: Command) -> PathBuf {
+const fn socket_name(command: Command) -> &'static str {
     // A menu's socket is its own: the modal slot must not reach it.
     if command.coexists() {
-        application_directory.join(MENU_SOCKET_NAME)
+        MENU_SOCKET_NAME
     } else {
-        application_directory.join(SOCKET_NAME)
+        SOCKET_NAME
     }
 }
 
-fn validate_runtime_directory(path: &Path) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| {
-        format!(
-            "unable to inspect runtime directory {}: {error}",
-            path.display()
-        )
-    })?;
-    if metadata.file_type().is_symlink() {
-        return Err(format!(
-            "runtime directory {} must not be a symlink",
-            path.display()
-        ));
-    }
-    if !metadata.is_dir() {
-        return Err(format!(
-            "runtime path {} is not a directory",
-            path.display()
-        ));
-    }
-    if metadata.uid() != effective_uid() {
-        return Err(format!(
-            "runtime directory {} is not owned by this user",
-            path.display()
-        ));
-    }
-    if metadata.mode() & 0o077 != 0 {
-        return Err(format!(
-            "runtime directory {} is accessible by other users",
-            path.display()
-        ));
-    }
-    Ok(())
+#[cfg(test)]
+fn runtime_socket_path(application_directory: &Path, command: Command) -> PathBuf {
+    application_directory.join(socket_name(command))
 }
 
-fn remove_stale_socket(path: &Path) -> Result<(), String> {
+fn remove_stale_socket(dirfd: RawFd, name: &str, path: &Path) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| format!("unable to inspect runtime control socket: {error}"))?;
     if !metadata.file_type().is_socket() || metadata.uid() != effective_uid() {
         return Err("runtime control path is not this user's socket".into());
     }
-    fs::remove_file(path)
+    unlink_child(dirfd, name)
         .map_err(|error| format!("unable to remove stale runtime control socket: {error}"))
 }
 
-fn effective_uid() -> u32 {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: geteuid has no arguments and cannot violate Rust memory safety.
-    unsafe { geteuid() }
+fn peer_uid(fd: RawFd) -> Option<u32> {
+    let mut credentials = UCred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = std::mem::size_of::<UCred>() as u32;
+    // SAFETY: `fd` is a live AF_UNIX socket descriptor and `credentials` is writable for `length`.
+    let result = unsafe {
+        getsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_PEERCRED,
+            (&raw mut credentials).cast(),
+            &raw mut length,
+        )
+    };
+    (result == 0 && length as usize == std::mem::size_of::<UCred>()).then_some(credentials.uid)
 }
 
 fn is_absent_server(error: &std::io::Error) -> bool {
@@ -780,5 +889,66 @@ mod tests {
             runtime_socket_path(&application, Command::ControlCenter),
             application.join(MENU_SOCKET_NAME)
         );
+    }
+
+    #[test]
+    fn peer_uid_matches_current_user_on_local_socket_pair() {
+        let (a, _b) = super::UnixStream::pair().expect("local unix stream pair");
+        assert_eq!(
+            super::peer_uid(super::AsRawFd::as_raw_fd(&a)),
+            Some(super::effective_uid())
+        );
+    }
+
+    #[test]
+    fn stalled_peer_is_evicted_after_client_timeout() {
+        let root = std::env::temp_dir().join(format!(
+            "rhyven-control-stall-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temp dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                .expect("private mode");
+        }
+        let root_fd = crate::platform::secure_dir::open_root_path(
+            "TMPDIR",
+            root.to_str().expect("utf8"),
+            super::DirectoryAccess::Private,
+        )
+        .expect("open root");
+        let app_fd = super::open_or_create_directory(
+            super::AsRawFd::as_raw_fd(&root_fd),
+            APPLICATION_DIRECTORY,
+            super::DirectoryAccess::Private,
+        )
+        .expect("open app");
+        let runtime = super::RuntimeDirectory {
+            _root: root_fd,
+            directory: app_fd,
+        };
+        let path = runtime.socket_proc_path(SOCKET_NAME).expect("socket path");
+        let listener =
+            super::Server::try_bind_in(&runtime, SOCKET_NAME, &path, Command::Launcher, None)
+                .expect("bind");
+        let mut server =
+            super::Server::from_listener(runtime, SOCKET_NAME, listener, Command::Launcher, None);
+        let _stalled_peer = super::UnixStream::connect(&path).expect("connect");
+        assert!(server.receive(crate::platform::timer::POLLIN).is_none());
+        assert!(server.connection.is_some());
+        let started = server.connection_since.expect("connection timestamp");
+        assert!(server.peer_remaining(started).is_some());
+        server.expire_stalled(started + CLIENT_TIMEOUT);
+        assert!(
+            server.connection.is_none(),
+            "stalled peer must be evicted after CLIENT_TIMEOUT"
+        );
+        assert!(server.peer_remaining(started + CLIENT_TIMEOUT).is_none());
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -355,8 +355,8 @@ unsafe extern "C" fn drop_mailbox(data: *mut c_void) {
 
 /// Decodes one call and queues it. Decides nothing.
 unsafe extern "C" fn on_method_call(
-    _connection: *mut c_void,
-    _sender: *const c_char,
+    connection: *mut c_void,
+    sender: *const c_char,
     _path: *const c_char,
     _interface: *const c_char,
     method: *const c_char,
@@ -368,6 +368,22 @@ unsafe extern "C" fn on_method_call(
     let Some(mailbox) = (unsafe { data.cast::<RefCell<VecDeque<AgentEvent>>>().as_ref() }) else {
         return;
     };
+    // Defense in depth beyond the system-bus XML policy: only accept BlueZ pairing calls from the
+    // actual owner of `org.bluez`.
+    // SAFETY: `connection` and `sender` are supplied live by GDBus for this invocation.
+    if !unsafe {
+        super::system_bus::SystemBus::sender_owns_service(connection, sender, c"org.bluez")
+    } {
+        // SAFETY: the invocation is live and answered exactly once.
+        unsafe {
+            g_dbus_method_invocation_return_dbus_error(
+                invocation,
+                ERROR_REJECTED.as_ptr(),
+                c"unexpected sender".as_ptr(),
+            );
+        }
+        return;
+    }
     // SAFETY: GLib passes a NUL-terminated method name.
     let method = unsafe { CStr::from_ptr(method) }
         .to_str()

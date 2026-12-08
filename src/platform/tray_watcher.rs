@@ -106,6 +106,7 @@ unsafe extern "C" {
         error: *mut *mut c_void,
     ) -> c_uint;
     fn g_dbus_connection_unregister_object(connection: *mut c_void, id: c_uint) -> c_int;
+    fn g_clear_error(error: *mut *mut c_void);
     fn g_dbus_connection_signal_subscribe(
         connection: *mut c_void,
         sender: *const c_char,
@@ -235,6 +236,8 @@ impl TrayWatcher {
         // SAFETY: the XML is static and NUL-terminated; GLib returns an owned node on success.
         let node = unsafe { g_dbus_node_info_new_for_xml(WATCHER_XML.as_ptr(), &mut error) };
         if node.is_null() {
+            // SAFETY: `error` was initialized to null and may hold a GLib-allocated GError.
+            unsafe { g_clear_error(&mut error) };
             return None;
         }
         // SAFETY: the node is live and the interface name is the one it declares.
@@ -272,8 +275,12 @@ impl TrayWatcher {
         };
         if registration == 0 {
             // SAFETY: nothing took ownership of the node; the leaked clone was reclaimed by the
-            // failed registration's free func or never taken, so only the node is released here.
-            unsafe { g_dbus_node_info_unref(node) };
+            // failed registration's free func or never taken, so only the error and node are
+            // released here.
+            unsafe {
+                g_clear_error(&mut error);
+                g_dbus_node_info_unref(node);
+            }
             return None;
         }
 
@@ -441,7 +448,8 @@ unsafe fn emit(connection: *mut c_void, name: &CStr, parameters: *mut c_void) {
         );
     }
     // A failed broadcast is a host missing one nudge, and the next poll corrects it.
-    let _ = error;
+    // SAFETY: `error` was initialized to null and may hold a GLib-allocated GError.
+    unsafe { g_clear_error(&mut error) };
 }
 
 /// Whether one more item may be registered, and why not when it may not.

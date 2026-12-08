@@ -1,11 +1,14 @@
 //! Bounded response memory. This protects our allocation, not input-library or kernel copies.
 
-use std::ffi::{CStr, c_int, c_void};
+use std::ffi::{CStr, c_int, c_long, c_void};
 use std::ptr;
+use std::sync::OnceLock;
 use std::sync::atomic::{Ordering, compiler_fence};
 
 pub(crate) const PASSWORD_LIMIT: usize = 1024;
-const SECRET_PAGE: usize = 4096;
+const FALLBACK_PAGE_SIZE: usize = 4096;
+/// `_SC_PAGESIZE` on Linux glibc (`<bits/confname.h>`).
+const SC_PAGESIZE: c_int = 30;
 const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
 const MAP_PRIVATE: c_int = 2;
@@ -14,6 +17,7 @@ const MADV_DONTDUMP: c_int = 16;
 const MADV_WIPEONFORK: c_int = 18;
 
 unsafe extern "C" {
+    fn sysconf(name: c_int) -> c_long;
     fn mmap(
         address: *mut c_void,
         length: usize,
@@ -27,9 +31,24 @@ unsafe extern "C" {
     fn madvise(address: *mut c_void, length: usize, advice: c_int) -> c_int;
 }
 
+/// Runtime page size for one locked secret mapping, always at least `PASSWORD_LIMIT + 1`.
+fn secret_page_size() -> usize {
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` takes a constant selector and queries kernel page size.
+        let reported = unsafe { sysconf(SC_PAGESIZE) };
+        let page = usize::try_from(reported)
+            .ok()
+            .filter(|&size| size >= FALLBACK_PAGE_SIZE && size.is_power_of_two())
+            .unwrap_or(FALLBACK_PAGE_SIZE);
+        page.max(PASSWORD_LIMIT + 1)
+    })
+}
+
 /// An exclusively owned mapping; never cloned, formatted, or shared between threads.
 pub(crate) struct Secret {
     page: *mut u8,
+    page_size: usize,
     len: usize,
     locked: bool,
     advised: bool,
@@ -42,11 +61,12 @@ unsafe impl Send for Secret {}
 impl Secret {
     /// Preserves the lock screen's historical best-effort protection behavior.
     pub(crate) fn new() -> Option<Self> {
+        let page_size = secret_page_size();
         // SAFETY: anonymous mmap takes no input pointer and returns a fresh owned mapping.
         let page = unsafe {
             mmap(
                 ptr::null_mut(),
-                SECRET_PAGE,
+                page_size,
                 PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS,
                 -1,
@@ -58,13 +78,14 @@ impl Secret {
         }
         // SAFETY: all operations are confined to the fresh mapping.
         let (locked, advised) = unsafe {
-            let locked = mlock(page, SECRET_PAGE) == 0;
-            let no_dump = madvise(page, SECRET_PAGE, MADV_DONTDUMP) == 0;
-            let no_inherit = madvise(page, SECRET_PAGE, MADV_WIPEONFORK) == 0;
+            let locked = mlock(page, page_size) == 0;
+            let no_dump = madvise(page, page_size, MADV_DONTDUMP) == 0;
+            let no_inherit = madvise(page, page_size, MADV_WIPEONFORK) == 0;
             (locked, no_dump && no_inherit)
         };
         Some(Self {
             page: page.cast(),
+            page_size,
             len: 0,
             locked,
             advised,
@@ -138,7 +159,7 @@ impl Secret {
     pub(super) fn allocation_is_zeroed(&self) -> bool {
         // SAFETY: inspect the owned live mapping directly, not memory beyond an empty borrowed
         // response slice and never memory after munmap.
-        unsafe { std::slice::from_raw_parts(self.page, SECRET_PAGE) }
+        unsafe { std::slice::from_raw_parts(self.page, self.page_size) }
             .iter()
             .all(|byte| *byte == 0)
     }
@@ -155,9 +176,9 @@ impl Secret {
 
 impl Drop for Secret {
     fn drop(&mut self) {
-        wipe(self.page, SECRET_PAGE);
+        wipe(self.page, self.page_size);
         // SAFETY: exclusively owned mapping, wiped while live; munmap also releases its lock.
-        let _ = unsafe { munmap(self.page.cast(), SECRET_PAGE) };
+        let _ = unsafe { munmap(self.page.cast(), self.page_size) };
     }
 }
 
@@ -195,7 +216,7 @@ mod tests {
         }
         value.pop_char();
         assert_eq!(value.as_bytes(), "aé".as_bytes());
-        // SAFETY: the allocation remains live and is at least SECRET_PAGE bytes long.
+        // SAFETY: the allocation remains live and is at least `value.page_size` bytes long.
         assert!(
             unsafe { std::slice::from_raw_parts(value.page.add(3), 4) }
                 .iter()
@@ -204,10 +225,18 @@ mod tests {
         value.clear();
         // SAFETY: inspect before free, never a dangling allocation.
         assert!(
-            unsafe { std::slice::from_raw_parts(value.page, SECRET_PAGE) }
+            unsafe { std::slice::from_raw_parts(value.page, value.page_size) }
                 .iter()
                 .all(|b| *b == 0)
         );
+    }
+
+    #[test]
+    fn runtime_page_size_is_a_valid_power_of_two_covering_password_limit() {
+        let size = secret_page_size();
+        assert!(size >= FALLBACK_PAGE_SIZE);
+        assert!(size > PASSWORD_LIMIT);
+        assert!(size.is_power_of_two());
     }
 
     #[test]

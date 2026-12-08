@@ -285,52 +285,60 @@ fn is_safe_socket_metadata(metadata: &Metadata, uid: u32) -> bool {
     metadata.file_type().is_socket() && metadata.uid() == uid && metadata.mode() & 0o077 == 0
 }
 
+const MAX_BIND_ATTEMPTS: usize = 4;
+
 fn bind_listener(dirfd: RawFd) -> Result<OwnedFd, String> {
     let path = child_proc_path(dirfd, SOCKET_NAME)?;
-    let listener = new_socket()?;
     let address = socket_address(&path)?;
-    let bind_result = unsafe {
-        // SAFETY: address is initialized for this call and listener is an AF_UNIX socket.
-        bind(
-            listener.as_raw_fd(),
-            (&address as *const SockAddrUn).cast(),
-            std::mem::size_of::<SockAddrUn>() as u32,
-        )
-    };
-    if bind_result < 0 && io::Error::last_os_error().kind() == io::ErrorKind::AddrInUse {
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|error| format!("unable to inspect notification socket: {error}"))?;
-        if !should_recover_stale_socket(
-            true,
-            is_safe_socket_metadata(&metadata, effective_uid()),
-            socket_refused(&path)?,
-        ) {
-            return Err("active notification service already owns the runtime socket".into());
+    for attempt in 0..MAX_BIND_ATTEMPTS {
+        let listener = new_socket()?;
+        let bind_result = unsafe {
+            // SAFETY: address is initialized for this call and listener is an AF_UNIX socket.
+            bind(
+                listener.as_raw_fd(),
+                (&address as *const SockAddrUn).cast(),
+                std::mem::size_of::<SockAddrUn>() as u32,
+            )
+        };
+        if bind_result < 0 && io::Error::last_os_error().kind() == io::ErrorKind::AddrInUse {
+            let metadata = fs::symlink_metadata(&path)
+                .map_err(|error| format!("unable to inspect notification socket: {error}"))?;
+            if !should_recover_stale_socket(
+                true,
+                is_safe_socket_metadata(&metadata, effective_uid()),
+                socket_refused(&path)?,
+            ) {
+                return Err("active notification service already owns the runtime socket".into());
+            }
+            if attempt + 1 == MAX_BIND_ATTEMPTS {
+                return Err("unable to reclaim stale notification socket after retries".into());
+            }
+            unlink_child(dirfd, SOCKET_NAME)?;
+            continue;
         }
-        unlink_child(dirfd, SOCKET_NAME)?;
-        return bind_listener(dirfd);
+        if bind_result < 0 {
+            return Err(format!(
+                "unable to bind notification socket: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let name = literal_name(SOCKET_NAME).map_err(|error| error.to_string())?;
+        let chmod_result = libc_fchmodat(dirfd, name.as_ptr(), 0o600, 0);
+        if chmod_result < 0 {
+            return Err(format!(
+                "unable to secure notification socket: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        if unsafe { listen(listener.as_raw_fd(), MAX_PEERS as c_int) } < 0 {
+            return Err(format!(
+                "unable to listen for notification requests: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        return Ok(listener);
     }
-    if bind_result < 0 {
-        return Err(format!(
-            "unable to bind notification socket: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    let name = literal_name(SOCKET_NAME).map_err(|error| error.to_string())?;
-    let chmod_result = libc_fchmodat(dirfd, name.as_ptr(), 0o600, 0);
-    if chmod_result < 0 {
-        return Err(format!(
-            "unable to secure notification socket: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    if unsafe { listen(listener.as_raw_fd(), MAX_PEERS as c_int) } < 0 {
-        return Err(format!(
-            "unable to listen for notification requests: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    Ok(listener)
+    Err("unable to bind notification socket".into())
 }
 
 unsafe extern "C" {
