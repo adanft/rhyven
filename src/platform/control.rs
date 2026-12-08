@@ -42,6 +42,14 @@ impl Command {
         matches!(self, Self::ControlCenter | Self::Calendar)
     }
 
+    /// Whether this command frames an optional identity beside its command byte.
+    ///
+    /// Tray menus share one slot across every icon, and the control center shares its menu slot
+    /// between the full panel (`None`) and each compact quick-card (`Some("wifi")`, etc.).
+    const fn carries_identity(self) -> bool {
+        matches!(self, Self::TrayMenu | Self::ControlCenter)
+    }
+
     fn byte(self) -> u8 {
         match self {
             Self::Launcher => b'L',
@@ -87,16 +95,31 @@ enum ParsedRequest {
     },
 }
 
-/// Encodes one request: the command's byte, and for a tray menu the identity of the item whose
-/// menu is wanted — because that slot is shared by every icon, and the identity is what lets
-/// the holder tell "press me again" from "open the other one".
+fn bounded_utf8(text: &str, limit: usize) -> &str {
+    let mut end = text.len().min(limit);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn normalized_identity(command: Command, identity: Option<&str>) -> Option<String> {
+    if !command.carries_identity() {
+        return None;
+    }
+    let trimmed = bounded_utf8(identity?, IDENTITY_LIMIT);
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Encodes one request: the command's byte, plus a length-prefixed UTF-8 identity for commands
+/// that share one slot across distinct targets (tray items and control-center quick-cards).
 fn encode_request(command: Command, identity: Option<&str>) -> Vec<u8> {
     let mut message = vec![command.byte()];
-    if command == Command::TrayMenu {
-        let bytes = identity.unwrap_or("").as_bytes();
-        let taken = bytes.len().min(IDENTITY_LIMIT);
-        message.extend_from_slice(&(taken as u16).to_be_bytes());
-        message.extend_from_slice(&bytes[..taken]);
+    if command.carries_identity() {
+        let bounded = identity.map_or("", |value| bounded_utf8(value, IDENTITY_LIMIT));
+        let bytes = bounded.as_bytes();
+        message.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        message.extend_from_slice(bytes);
     }
     message
 }
@@ -112,7 +135,7 @@ fn parse_request(buffer: &[u8]) -> ParsedRequest {
     let Some(command) = Command::from_byte(first) else {
         return ParsedRequest::Invalid;
     };
-    if command != Command::TrayMenu {
+    if !command.carries_identity() {
         return ParsedRequest::Complete {
             command,
             identity: None,
@@ -248,7 +271,7 @@ impl Server {
             listener,
             socket_path: socket_path.to_path_buf(),
             current_command: command,
-            current_identity: identity.map(str::to_owned),
+            current_identity: normalized_identity(command, identity),
             connection: None,
             request: Vec::new(),
             acknowledgement_queued: None,
@@ -601,6 +624,98 @@ mod tests {
                 identity: Some(identity.to_owned()),
             }
         );
+    }
+
+    #[test]
+    fn control_center_quick_card_identities_round_trip_and_classify_correctly() {
+        let wifi = super::encode_request(Command::ControlCenter, Some("wifi"));
+        let audio = super::encode_request(Command::ControlCenter, Some("audio"));
+        let full = super::encode_request(Command::ControlCenter, None);
+
+        let parsed_wifi = super::parse_request(&wifi);
+        let parsed_audio = super::parse_request(&audio);
+        let parsed_full = super::parse_request(&full);
+
+        assert_eq!(
+            parsed_wifi,
+            super::ParsedRequest::Complete {
+                command: Command::ControlCenter,
+                identity: Some("wifi".to_owned()),
+            }
+        );
+        assert_eq!(
+            parsed_audio,
+            super::ParsedRequest::Complete {
+                command: Command::ControlCenter,
+                identity: Some("audio".to_owned()),
+            }
+        );
+        assert_eq!(
+            parsed_full,
+            super::ParsedRequest::Complete {
+                command: Command::ControlCenter,
+                identity: None,
+            }
+        );
+
+        assert_eq!(
+            Response::for_request(
+                Command::ControlCenter,
+                Some("wifi"),
+                Command::ControlCenter,
+                Some("wifi"),
+            ),
+            Response::Toggle
+        );
+        assert_eq!(
+            Response::for_request(
+                Command::ControlCenter,
+                Some("wifi"),
+                Command::ControlCenter,
+                Some("audio"),
+            ),
+            Response::Handoff
+        );
+        assert_eq!(
+            Response::for_request(
+                Command::ControlCenter,
+                None,
+                Command::ControlCenter,
+                Some("wifi")
+            ),
+            Response::Handoff
+        );
+        assert_eq!(
+            Response::for_request(
+                Command::ControlCenter,
+                Some("wifi"),
+                Command::ControlCenter,
+                None
+            ),
+            Response::Handoff
+        );
+        assert_eq!(
+            Response::for_request(Command::ControlCenter, None, Command::ControlCenter, None),
+            Response::Toggle
+        );
+    }
+
+    #[test]
+    fn oversized_multibyte_identity_truncates_on_a_utf8_boundary() {
+        // Every character is 4 bytes, so a naive byte slice at IDENTITY_LIMIT + 1 or misaligned
+        // boundary would break UTF-8 and drop the whole identity to None on decode.
+        let oversized = format!("a{}", "😀".repeat(super::IDENTITY_LIMIT / 4 + 2));
+        let framed = super::encode_request(Command::TrayMenu, Some(&oversized));
+        match super::parse_request(&framed) {
+            super::ParsedRequest::Complete {
+                command: Command::TrayMenu,
+                identity: Some(decoded),
+            } => {
+                assert!(decoded.len() <= super::IDENTITY_LIMIT);
+                assert!(oversized.starts_with(&decoded));
+            }
+            other => panic!("expected valid truncated UTF-8 identity, got {other:?}"),
+        }
     }
 
     #[test]

@@ -258,31 +258,109 @@ impl Drop for EventQueue {
     }
 }
 
-const fn message(name: &'static [u8], signature: &'static [u8]) -> wl_message {
+/// C-layout `const struct wl_interface *types[N]` backing [`wl_message::types`].
+///
+/// `libwayland-client` indexes `message->types[i]` for every argument slot when marshaling,
+/// demarshaling, or printing under `WAYLAND_DEBUG=1`. Leaving `types` null crashes inside
+/// `wl_closure_print` on any request or event with arguments.
+#[repr(transparent)]
+struct InterfaceTypes<const N: usize>([*const wl_interface; N]);
+
+// SAFETY: `InterfaceTypes` holds immutable static pointers to C `wl_interface` descriptors
+// that Wayland never mutates.
+unsafe impl<const N: usize> Sync for InterfaceTypes<N> {}
+
+impl<const N: usize> InterfaceTypes<N> {
+    const fn as_ptr(&self) -> *const *const wl_interface {
+        self.0.as_ptr()
+    }
+}
+
+/// Shared null-entry table for messages carrying only primitive arguments (at most four),
+/// matching what `wayland-scanner` emits for requests and events without object arguments.
+static PRIMITIVE_TYPES: InterfaceTypes<4> = InterfaceTypes([ptr::null(); 4]);
+
+const fn signature_arg_count(signature: &[u8]) -> usize {
+    let mut count = 0;
+    let mut index = 0;
+    while index < signature.len() {
+        match signature[index] {
+            b'i' | b'u' | b'f' | b's' | b'o' | b'n' | b'a' | b'h' => count += 1,
+            b'?' | b'0'..=b'9' | 0 => {}
+            _ => panic!("invalid Wayland signature character"),
+        }
+        index += 1;
+    }
+    count
+}
+
+const fn signature_has_object(signature: &[u8]) -> bool {
+    let mut index = 0;
+    while index < signature.len() {
+        if matches!(signature[index], b'o' | b'n') {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+const fn message<const N: usize>(
+    name: &'static [u8],
+    signature: &'static [u8],
+    types: &'static InterfaceTypes<N>,
+) -> wl_message {
+    assert!(
+        N >= signature_arg_count(signature),
+        "wl_message types table is shorter than its signature"
+    );
     wl_message {
         name: name.as_ptr().cast(),
         signature: signature.as_ptr().cast(),
-        types: ptr::null(),
+        types: types.as_ptr(),
     }
 }
+
+const fn primitive_message(name: &'static [u8], signature: &'static [u8]) -> wl_message {
+    assert!(
+        !signature_has_object(signature),
+        "messages with object or new_id arguments must supply an explicit InterfaceTypes table"
+    );
+    message(name, signature, &PRIMITIVE_TYPES)
+}
+
+static LAYER_SHELL_GET_LAYER_SURFACE_TYPES: InterfaceTypes<5> = InterfaceTypes([
+    &raw const ZWLR_LAYER_SURFACE_V1_INTERFACE,
+    &raw const wl_surface_interface,
+    &raw const wl_output_interface,
+    ptr::null(),
+    ptr::null(),
+]);
+// `zwlr_layer_surface_v1.get_popup` takes an `xdg_popup` object; Rhyven does not bind xdg-shell
+// and never calls this request, so a null slot in a non-null table is valid in libwayland.
+static LAYER_SURFACE_GET_POPUP_TYPES: InterfaceTypes<1> = InterfaceTypes([ptr::null()]);
 static LAYER_SHELL_METHODS: [wl_message; 2] = [
-    message(b"get_layer_surface\0", b"no?ous\0"),
-    message(b"destroy\0", b"\0"),
+    message(
+        b"get_layer_surface\0",
+        b"no?ous\0",
+        &LAYER_SHELL_GET_LAYER_SURFACE_TYPES,
+    ),
+    primitive_message(b"destroy\0", b"\0"),
 ];
 static LAYER_SURFACE_METHODS: [wl_message; 9] = [
-    message(b"set_size\0", b"uu\0"),
-    message(b"set_anchor\0", b"u\0"),
-    message(b"set_exclusive_zone\0", b"i\0"),
-    message(b"set_margin\0", b"iiii\0"),
-    message(b"set_keyboard_interactivity\0", b"u\0"),
-    message(b"get_popup\0", b"o\0"),
-    message(b"ack_configure\0", b"u\0"),
-    message(b"destroy\0", b"\0"),
-    message(b"set_layer\0", b"u\0"),
+    primitive_message(b"set_size\0", b"uu\0"),
+    primitive_message(b"set_anchor\0", b"u\0"),
+    primitive_message(b"set_exclusive_zone\0", b"i\0"),
+    primitive_message(b"set_margin\0", b"iiii\0"),
+    primitive_message(b"set_keyboard_interactivity\0", b"u\0"),
+    message(b"get_popup\0", b"o\0", &LAYER_SURFACE_GET_POPUP_TYPES),
+    primitive_message(b"ack_configure\0", b"u\0"),
+    primitive_message(b"destroy\0", b"\0"),
+    primitive_message(b"set_layer\0", b"u\0"),
 ];
 static LAYER_SURFACE_EVENTS: [wl_message; 2] = [
-    message(b"configure\0", b"uuu\0"),
-    message(b"closed\0", b"\0"),
+    primitive_message(b"configure\0", b"uuu\0"),
+    primitive_message(b"closed\0", b"\0"),
 ];
 pub static ZWLR_LAYER_SHELL_V1_INTERFACE: wl_interface = wl_interface {
     name: c"zwlr_layer_shell_v1".as_ptr(),
@@ -300,17 +378,21 @@ pub static ZWLR_LAYER_SURFACE_V1_INTERFACE: wl_interface = wl_interface {
     event_count: 2,
     events: LAYER_SURFACE_EVENTS.as_ptr(),
 };
+static FOCUS_GRAB_CREATE_TYPES: InterfaceTypes<1> =
+    InterfaceTypes([&raw const HYPRLAND_FOCUS_GRAB_V1_INTERFACE]);
+static FOCUS_GRAB_SURFACE_TYPES: InterfaceTypes<1> =
+    InterfaceTypes([&raw const wl_surface_interface]);
 static FOCUS_GRAB_MANAGER_METHODS: [wl_message; 2] = [
-    message(b"create_grab\0", b"n\0"),
-    message(b"destroy\0", b"\0"),
+    message(b"create_grab\0", b"n\0", &FOCUS_GRAB_CREATE_TYPES),
+    primitive_message(b"destroy\0", b"\0"),
 ];
 static FOCUS_GRAB_METHODS: [wl_message; 4] = [
-    message(b"add_surface\0", b"o\0"),
-    message(b"remove_surface\0", b"o\0"),
-    message(b"commit\0", b"\0"),
-    message(b"destroy\0", b"\0"),
+    message(b"add_surface\0", b"o\0", &FOCUS_GRAB_SURFACE_TYPES),
+    message(b"remove_surface\0", b"o\0", &FOCUS_GRAB_SURFACE_TYPES),
+    primitive_message(b"commit\0", b"\0"),
+    primitive_message(b"destroy\0", b"\0"),
 ];
-static FOCUS_GRAB_EVENTS: [wl_message; 1] = [message(b"cleared\0", b"\0")];
+static FOCUS_GRAB_EVENTS: [wl_message; 1] = [primitive_message(b"cleared\0", b"\0")];
 pub static HYPRLAND_FOCUS_GRAB_MANAGER_V1_INTERFACE: wl_interface = wl_interface {
     name: c"hyprland_focus_grab_manager_v1".as_ptr(),
     version: 1,
@@ -381,14 +463,22 @@ pub struct FocusGrabListener {
     pub cleared: unsafe extern "C" fn(*mut c_void, *mut hyprland_focus_grab_v1),
 }
 
+static WP_VIEWPORTER_GET_VIEWPORT_TYPES: InterfaceTypes<2> = InterfaceTypes([
+    &raw const WP_VIEWPORT_INTERFACE,
+    &raw const wl_surface_interface,
+]);
 static WP_VIEWPORTER_METHODS: [wl_message; 2] = [
-    message(b"destroy\0", b"\0"),
-    message(b"get_viewport\0", b"no\0"),
+    primitive_message(b"destroy\0", b"\0"),
+    message(
+        b"get_viewport\0",
+        b"no\0",
+        &WP_VIEWPORTER_GET_VIEWPORT_TYPES,
+    ),
 ];
 static WP_VIEWPORT_METHODS: [wl_message; 3] = [
-    message(b"destroy\0", b"\0"),
-    message(b"set_source\0", b"ffff\0"),
-    message(b"set_destination\0", b"ii\0"),
+    primitive_message(b"destroy\0", b"\0"),
+    primitive_message(b"set_source\0", b"ffff\0"),
+    primitive_message(b"set_destination\0", b"ii\0"),
 ];
 pub static WP_VIEWPORTER_INTERFACE: wl_interface = wl_interface {
     name: c"wp_viewporter".as_ptr(),
@@ -406,12 +496,21 @@ pub static WP_VIEWPORT_INTERFACE: wl_interface = wl_interface {
     event_count: 0,
     events: ptr::null(),
 };
+static WP_FRACTIONAL_SCALE_GET_TYPES: InterfaceTypes<2> = InterfaceTypes([
+    &raw const WP_FRACTIONAL_SCALE_V1_INTERFACE,
+    &raw const wl_surface_interface,
+]);
 static WP_FRACTIONAL_SCALE_MANAGER_V1_METHODS: [wl_message; 2] = [
-    message(b"destroy\0", b"\0"),
-    message(b"get_fractional_scale\0", b"no\0"),
+    primitive_message(b"destroy\0", b"\0"),
+    message(
+        b"get_fractional_scale\0",
+        b"no\0",
+        &WP_FRACTIONAL_SCALE_GET_TYPES,
+    ),
 ];
-static WP_FRACTIONAL_SCALE_V1_METHODS: [wl_message; 1] = [message(b"destroy\0", b"\0")];
-static WP_FRACTIONAL_SCALE_V1_EVENTS: [wl_message; 1] = [message(b"preferred_scale\0", b"u\0")];
+static WP_FRACTIONAL_SCALE_V1_METHODS: [wl_message; 1] = [primitive_message(b"destroy\0", b"\0")];
+static WP_FRACTIONAL_SCALE_V1_EVENTS: [wl_message; 1] =
+    [primitive_message(b"preferred_scale\0", b"u\0")];
 pub static WP_FRACTIONAL_SCALE_MANAGER_V1_INTERFACE: wl_interface = wl_interface {
     name: c"wp_fractional_scale_manager_v1".as_ptr(),
     version: 1,
@@ -428,13 +527,21 @@ pub static WP_FRACTIONAL_SCALE_V1_INTERFACE: wl_interface = wl_interface {
     event_count: 1,
     events: WP_FRACTIONAL_SCALE_V1_EVENTS.as_ptr(),
 };
+static WP_CURSOR_SHAPE_GET_POINTER_TYPES: InterfaceTypes<2> = InterfaceTypes([
+    &raw const WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE,
+    &raw const wl_pointer_interface,
+]);
 static WP_CURSOR_SHAPE_MANAGER_V1_METHODS: [wl_message; 2] = [
-    message(b"destroy\0", b"\0"),
-    message(b"get_pointer\0", b"no\0"),
+    primitive_message(b"destroy\0", b"\0"),
+    message(
+        b"get_pointer\0",
+        b"no\0",
+        &WP_CURSOR_SHAPE_GET_POINTER_TYPES,
+    ),
 ];
 static WP_CURSOR_SHAPE_DEVICE_V1_METHODS: [wl_message; 2] = [
-    message(b"destroy\0", b"\0"),
-    message(b"set_shape\0", b"uu\0"),
+    primitive_message(b"destroy\0", b"\0"),
+    primitive_message(b"set_shape\0", b"uu\0"),
 ];
 pub static WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE: wl_interface = wl_interface {
     name: c"wp_cursor_shape_manager_v1".as_ptr(),
@@ -469,20 +576,36 @@ const SESSION_LOCK_GET_LOCK_SURFACE_OPCODE: u32 = 1;
 const SESSION_LOCK_UNLOCK_AND_DESTROY_OPCODE: u32 = 2;
 const SESSION_LOCK_SURFACE_DESTROY_OPCODE: u32 = 0;
 const SESSION_LOCK_SURFACE_ACK_CONFIGURE_OPCODE: u32 = 1;
-static EXT_SESSION_LOCK_MANAGER_V1_METHODS: [wl_message; 2] =
-    [message(b"destroy\0", b"\0"), message(b"lock\0", b"n\0")];
+static EXT_SESSION_LOCK_LOCK_TYPES: InterfaceTypes<1> =
+    InterfaceTypes([&raw const EXT_SESSION_LOCK_V1_INTERFACE]);
+static EXT_SESSION_LOCK_GET_SURFACE_TYPES: InterfaceTypes<3> = InterfaceTypes([
+    &raw const EXT_SESSION_LOCK_SURFACE_V1_INTERFACE,
+    &raw const wl_surface_interface,
+    &raw const wl_output_interface,
+]);
+static EXT_SESSION_LOCK_MANAGER_V1_METHODS: [wl_message; 2] = [
+    primitive_message(b"destroy\0", b"\0"),
+    message(b"lock\0", b"n\0", &EXT_SESSION_LOCK_LOCK_TYPES),
+];
 static EXT_SESSION_LOCK_V1_METHODS: [wl_message; 3] = [
-    message(b"destroy\0", b"\0"),
-    message(b"get_lock_surface\0", b"noo\0"),
-    message(b"unlock_and_destroy\0", b"\0"),
+    primitive_message(b"destroy\0", b"\0"),
+    message(
+        b"get_lock_surface\0",
+        b"noo\0",
+        &EXT_SESSION_LOCK_GET_SURFACE_TYPES,
+    ),
+    primitive_message(b"unlock_and_destroy\0", b"\0"),
 ];
-static EXT_SESSION_LOCK_V1_EVENTS: [wl_message; 2] =
-    [message(b"locked\0", b"\0"), message(b"finished\0", b"\0")];
+static EXT_SESSION_LOCK_V1_EVENTS: [wl_message; 2] = [
+    primitive_message(b"locked\0", b"\0"),
+    primitive_message(b"finished\0", b"\0"),
+];
 static EXT_SESSION_LOCK_SURFACE_V1_METHODS: [wl_message; 2] = [
-    message(b"destroy\0", b"\0"),
-    message(b"ack_configure\0", b"u\0"),
+    primitive_message(b"destroy\0", b"\0"),
+    primitive_message(b"ack_configure\0", b"u\0"),
 ];
-static EXT_SESSION_LOCK_SURFACE_V1_EVENTS: [wl_message; 1] = [message(b"configure\0", b"uuu\0")];
+static EXT_SESSION_LOCK_SURFACE_V1_EVENTS: [wl_message; 1] =
+    [primitive_message(b"configure\0", b"uuu\0")];
 pub static EXT_SESSION_LOCK_MANAGER_V1_INTERFACE: wl_interface = wl_interface {
     name: c"ext_session_lock_manager_v1".as_ptr(),
     version: 1,
@@ -676,14 +799,29 @@ const IDLE_NOTIFICATION_DESTROY_OPCODE: u32 = 0;
 /// The version this client understands. `get_idle_notification` exists at every version, so a
 /// compositor advertising only version 1 is bound at 1 and loses nothing this shell asks for.
 pub const EXT_IDLE_NOTIFIER_V1_VERSION: u32 = 2;
+static EXT_IDLE_NOTIFIER_GET_NOTIFICATION_TYPES: InterfaceTypes<3> = InterfaceTypes([
+    &raw const EXT_IDLE_NOTIFICATION_V1_INTERFACE,
+    ptr::null(),
+    &raw const wl_seat_interface,
+]);
 static EXT_IDLE_NOTIFIER_V1_METHODS: [wl_message; 3] = [
-    message(b"destroy\0", b"\0"),
-    message(b"get_idle_notification\0", b"nuo\0"),
-    message(b"get_input_idle_notification\0", b"nuo\0"),
+    primitive_message(b"destroy\0", b"\0"),
+    message(
+        b"get_idle_notification\0",
+        b"nuo\0",
+        &EXT_IDLE_NOTIFIER_GET_NOTIFICATION_TYPES,
+    ),
+    message(
+        b"get_input_idle_notification\0",
+        b"nuo\0",
+        &EXT_IDLE_NOTIFIER_GET_NOTIFICATION_TYPES,
+    ),
 ];
-static EXT_IDLE_NOTIFICATION_V1_METHODS: [wl_message; 1] = [message(b"destroy\0", b"\0")];
-static EXT_IDLE_NOTIFICATION_V1_EVENTS: [wl_message; 2] =
-    [message(b"idled\0", b"\0"), message(b"resumed\0", b"\0")];
+static EXT_IDLE_NOTIFICATION_V1_METHODS: [wl_message; 1] = [primitive_message(b"destroy\0", b"\0")];
+static EXT_IDLE_NOTIFICATION_V1_EVENTS: [wl_message; 2] = [
+    primitive_message(b"idled\0", b"\0"),
+    primitive_message(b"resumed\0", b"\0"),
+];
 pub static EXT_IDLE_NOTIFIER_V1_INTERFACE: wl_interface = wl_interface {
     name: c"ext_idle_notifier_v1".as_ptr(),
     version: 2,
@@ -2203,6 +2341,438 @@ mod tests {
             assert_eq!(args[2].o, output.cast());
             assert_eq!(args[3].u, 2);
             assert_eq!(CStr::from_ptr(args[4].s).to_bytes(), b"rhyven");
+        }
+    }
+
+    /// Reads the `types` slot names for one message, asserting a non-null `types` table.
+    fn message_type_names(message: &wl_message) -> Vec<Option<String>> {
+        assert!(
+            !message.types.is_null(),
+            "wl_message.types must never be null"
+        );
+        // SAFETY: `signature` is a static NUL-terminated Wayland signature string.
+        let signature = unsafe { CStr::from_ptr(message.signature) }.to_bytes();
+        let count = signature_arg_count(signature);
+        // SAFETY: `message` asserts at compile time that `types` backs at least `count` slots.
+        let slots = unsafe { std::slice::from_raw_parts(message.types, count) };
+        let mut arg_kinds = signature
+            .iter()
+            .copied()
+            .filter(|byte| matches!(byte, b'i' | b'u' | b'f' | b's' | b'o' | b'n' | b'a' | b'h'));
+        slots
+            .iter()
+            .map(|slot| {
+                let kind = arg_kinds.next().expect("slot matches signature argument");
+                if !matches!(kind, b'o' | b'n') {
+                    assert!(
+                        slot.is_null(),
+                        "primitive signature slot must hold a null wl_interface pointer"
+                    );
+                    return None;
+                }
+                if slot.is_null() {
+                    return None;
+                }
+                // SAFETY: non-null entries point to immutable static `wl_interface` descriptors.
+                let name = unsafe { CStr::from_ptr((**slot).name) };
+                Some(name.to_string_lossy().into_owned())
+            })
+            .collect()
+    }
+
+    fn protocol_message_types(xml: &str, interface: &str) -> Vec<(String, Vec<Option<String>>)> {
+        let start = xml
+            .find(&format!("<interface name=\"{interface}\""))
+            .unwrap_or_else(|| panic!("cannot read {interface} out of the vendored protocol XML"));
+        let body = &xml[start..];
+        let end = body
+            .find("</interface>")
+            .expect("interface tag closes in XML");
+        let mut rest = &body[..end];
+        let mut requests = Vec::new();
+        let mut events = Vec::new();
+        while let Some(open) = rest.find('<') {
+            let tag = &rest[open + 1..];
+            let is_request = tag.starts_with("request ");
+            let is_event = tag.starts_with("event ");
+            if !is_request && !is_event {
+                rest = &rest[open + 1..];
+                continue;
+            }
+            let close = tag.find(&format!(
+                "</{}>",
+                if is_request { "request" } else { "event" }
+            ));
+            let self_closing = tag.find("/>").filter(|at| !tag[..*at].contains('>'));
+            let element_end = match (close, self_closing) {
+                (_, Some(at)) => at + 2,
+                (Some(at), None) => at,
+                (None, None) => panic!("unterminated message tag in {interface}"),
+            };
+            let element = &tag[..element_end];
+            let name = attribute(element, "name").expect("message name");
+            let mut types = Vec::new();
+            let mut args = element;
+            while let Some(at) = args.find("<arg ") {
+                let arg = &args[at..];
+                let arg_end = arg.find("/>").expect("arg tag closes");
+                let arg = &arg[..arg_end];
+                types.push(attribute(arg, "interface"));
+                args = &args[at + arg_end..];
+            }
+            if is_request {
+                requests.push((name, types));
+            } else {
+                events.push((name, types));
+            }
+            rest = &rest[open + 1 + element_end..];
+        }
+        requests.extend(events);
+        requests
+    }
+
+    #[test]
+    fn all_handwritten_interfaces_have_valid_message_types() {
+        let interfaces: [&wl_interface; 15] = [
+            &ZWLR_LAYER_SHELL_V1_INTERFACE,
+            &ZWLR_LAYER_SURFACE_V1_INTERFACE,
+            &HYPRLAND_FOCUS_GRAB_MANAGER_V1_INTERFACE,
+            &HYPRLAND_FOCUS_GRAB_V1_INTERFACE,
+            &WP_VIEWPORTER_INTERFACE,
+            &WP_VIEWPORT_INTERFACE,
+            &WP_FRACTIONAL_SCALE_MANAGER_V1_INTERFACE,
+            &WP_FRACTIONAL_SCALE_V1_INTERFACE,
+            &WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE,
+            &WP_CURSOR_SHAPE_DEVICE_V1_INTERFACE,
+            &EXT_SESSION_LOCK_MANAGER_V1_INTERFACE,
+            &EXT_SESSION_LOCK_V1_INTERFACE,
+            &EXT_SESSION_LOCK_SURFACE_V1_INTERFACE,
+            &EXT_IDLE_NOTIFIER_V1_INTERFACE,
+            &EXT_IDLE_NOTIFICATION_V1_INTERFACE,
+        ];
+
+        let mut object_slots = Vec::new();
+        for interface in interfaces {
+            // SAFETY: every interface name is a static NUL-terminated string.
+            let interface_name = unsafe { CStr::from_ptr(interface.name) }
+                .to_string_lossy()
+                .into_owned();
+            for (ptr, count) in [
+                (interface.methods, interface.method_count),
+                (interface.events, interface.event_count),
+            ] {
+                if ptr.is_null() {
+                    assert_eq!(count, 0, "{interface_name} null table with nonzero count");
+                    continue;
+                }
+                // SAFETY: static interface descriptor owns `count` message entries.
+                let messages = unsafe { std::slice::from_raw_parts(ptr, count as usize) };
+                for entry in messages {
+                    // SAFETY: message name is a static NUL-terminated string.
+                    let message_name = unsafe { CStr::from_ptr(entry.name) }
+                        .to_string_lossy()
+                        .into_owned();
+                    let types = message_type_names(entry);
+                    if types.iter().any(Option::is_some) || message_name == "get_popup" {
+                        object_slots.push((interface_name.clone(), message_name, types));
+                    }
+                }
+            }
+        }
+
+        let expected: Vec<(&str, &str, Vec<Option<&str>>)> = vec![
+            (
+                "zwlr_layer_shell_v1",
+                "get_layer_surface",
+                vec![
+                    Some("zwlr_layer_surface_v1"),
+                    Some("wl_surface"),
+                    Some("wl_output"),
+                    None,
+                    None,
+                ],
+            ),
+            ("zwlr_layer_surface_v1", "get_popup", vec![None]),
+            (
+                "hyprland_focus_grab_manager_v1",
+                "create_grab",
+                vec![Some("hyprland_focus_grab_v1")],
+            ),
+            (
+                "hyprland_focus_grab_v1",
+                "add_surface",
+                vec![Some("wl_surface")],
+            ),
+            (
+                "hyprland_focus_grab_v1",
+                "remove_surface",
+                vec![Some("wl_surface")],
+            ),
+            (
+                "wp_viewporter",
+                "get_viewport",
+                vec![Some("wp_viewport"), Some("wl_surface")],
+            ),
+            (
+                "wp_fractional_scale_manager_v1",
+                "get_fractional_scale",
+                vec![Some("wp_fractional_scale_v1"), Some("wl_surface")],
+            ),
+            (
+                "wp_cursor_shape_manager_v1",
+                "get_pointer",
+                vec![Some("wp_cursor_shape_device_v1"), Some("wl_pointer")],
+            ),
+            (
+                "ext_session_lock_manager_v1",
+                "lock",
+                vec![Some("ext_session_lock_v1")],
+            ),
+            (
+                "ext_session_lock_v1",
+                "get_lock_surface",
+                vec![
+                    Some("ext_session_lock_surface_v1"),
+                    Some("wl_surface"),
+                    Some("wl_output"),
+                ],
+            ),
+            (
+                "ext_idle_notifier_v1",
+                "get_idle_notification",
+                vec![Some("ext_idle_notification_v1"), None, Some("wl_seat")],
+            ),
+            (
+                "ext_idle_notifier_v1",
+                "get_input_idle_notification",
+                vec![Some("ext_idle_notification_v1"), None, Some("wl_seat")],
+            ),
+        ];
+
+        let actual: Vec<(&str, &str, Vec<Option<&str>>)> = object_slots
+            .iter()
+            .map(|(iface, msg, types)| {
+                (
+                    iface.as_str(),
+                    msg.as_str(),
+                    types.iter().map(Option::as_deref).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn vendored_xml_object_argument_types_match_interface_tables() {
+        let cases: [(&str, &str, &wl_interface); 5] = [
+            (
+                include_str!("../../protocols/ext-session-lock-v1.xml"),
+                "ext_session_lock_manager_v1",
+                &EXT_SESSION_LOCK_MANAGER_V1_INTERFACE,
+            ),
+            (
+                include_str!("../../protocols/ext-session-lock-v1.xml"),
+                "ext_session_lock_v1",
+                &EXT_SESSION_LOCK_V1_INTERFACE,
+            ),
+            (
+                include_str!("../../protocols/ext-session-lock-v1.xml"),
+                "ext_session_lock_surface_v1",
+                &EXT_SESSION_LOCK_SURFACE_V1_INTERFACE,
+            ),
+            (
+                include_str!("../../protocols/ext-idle-notify-v1.xml"),
+                "ext_idle_notifier_v1",
+                &EXT_IDLE_NOTIFIER_V1_INTERFACE,
+            ),
+            (
+                include_str!("../../protocols/ext-idle-notify-v1.xml"),
+                "ext_idle_notification_v1",
+                &EXT_IDLE_NOTIFICATION_V1_INTERFACE,
+            ),
+        ];
+        for (xml, name, interface) in cases {
+            let mut actual = Vec::new();
+            for (ptr, count) in [
+                (interface.methods, interface.method_count),
+                (interface.events, interface.event_count),
+            ] {
+                if ptr.is_null() {
+                    continue;
+                }
+                // SAFETY: static interface descriptor owns `count` message entries.
+                let messages = unsafe { std::slice::from_raw_parts(ptr, count as usize) };
+                for entry in messages {
+                    // SAFETY: message name is a static NUL-terminated string.
+                    let msg = unsafe { CStr::from_ptr(entry.name) }
+                        .to_string_lossy()
+                        .into_owned();
+                    actual.push((msg, message_type_names(entry)));
+                }
+            }
+            assert_eq!(actual, protocol_message_types(xml, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn handwritten_protocol_marshaling_survives_wayland_debug() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::wayland::tests::wayland_debug_marshal_fixture",
+            ])
+            .env("WAYLAND_DEBUG", "1")
+            .env("RHYVEN_WAYLAND_DEBUG_FIXTURE", "1")
+            .output()
+            .expect("WAYLAND_DEBUG fixture runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "marshaling under WAYLAND_DEBUG=1 failed ({}): {stderr}",
+            output.status
+        );
+        for expected in [
+            "zwlr_layer_surface_v1",
+            "hyprland_focus_grab_v1",
+            "wp_viewport",
+            "wp_fractional_scale_v1",
+            "wp_cursor_shape_device_v1",
+            "ext_session_lock_v1",
+            "ext_session_lock_surface_v1",
+            "ext_idle_notification_v1",
+        ] {
+            assert!(
+                stderr.contains(expected),
+                "expected {expected} in WAYLAND_DEBUG output, got:\n{stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn wayland_debug_marshal_fixture() {
+        if std::env::var_os("RHYVEN_WAYLAND_DEBUG_FIXTURE").is_none() {
+            return;
+        }
+        let (client, _server) = UnixStream::pair().expect("local Wayland socket pair");
+        // SAFETY: libwayland takes ownership of the client socket descriptor and every proxy
+        // below is created and destroyed before `wl_display_disconnect`.
+        unsafe {
+            let display = wl_display_connect_to_fd(client.into_raw_fd());
+            assert!(!display.is_null());
+            let registry = display_get_registry(display);
+            let compositor: *mut wl_compositor = registry_bind(
+                registry,
+                1,
+                c"wl_compositor".as_ptr(),
+                4,
+                &raw const wl_compositor_interface,
+            )
+            .cast();
+            let output: *mut wl_output = registry_bind(
+                registry,
+                2,
+                c"wl_output".as_ptr(),
+                4,
+                &raw const wl_output_interface,
+            )
+            .cast();
+            let seat: *mut wl_seat = registry_bind(
+                registry,
+                3,
+                c"wl_seat".as_ptr(),
+                5,
+                &raw const wl_seat_interface,
+            )
+            .cast();
+            let layer_shell: *mut zwlr_layer_shell_v1 = registry_bind(
+                registry,
+                4,
+                c"zwlr_layer_shell_v1".as_ptr(),
+                4,
+                &raw const ZWLR_LAYER_SHELL_V1_INTERFACE,
+            )
+            .cast();
+            let grab_manager: *mut hyprland_focus_grab_manager_v1 = registry_bind(
+                registry,
+                5,
+                c"hyprland_focus_grab_manager_v1".as_ptr(),
+                1,
+                &raw const HYPRLAND_FOCUS_GRAB_MANAGER_V1_INTERFACE,
+            )
+            .cast();
+            let viewporter: *mut wp_viewporter = registry_bind(
+                registry,
+                6,
+                c"wp_viewporter".as_ptr(),
+                1,
+                &raw const WP_VIEWPORTER_INTERFACE,
+            )
+            .cast();
+            let fractional_manager: *mut wp_fractional_scale_manager_v1 = registry_bind(
+                registry,
+                7,
+                c"wp_fractional_scale_manager_v1".as_ptr(),
+                1,
+                &raw const WP_FRACTIONAL_SCALE_MANAGER_V1_INTERFACE,
+            )
+            .cast();
+            let cursor_manager: *mut wp_cursor_shape_manager_v1 = registry_bind(
+                registry,
+                8,
+                c"wp_cursor_shape_manager_v1".as_ptr(),
+                1,
+                &raw const WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE,
+            )
+            .cast();
+            let lock_manager = session_lock_manager_bind(registry, 9);
+            let idle_notifier = idle_notifier_bind(registry, 10, EXT_IDLE_NOTIFIER_V1_VERSION);
+
+            let surface = compositor_create_surface(compositor);
+            let pointer = seat_get_pointer(seat);
+
+            let layer_surface = layer_shell_get_surface(layer_shell, surface, output, 2, 4);
+            layer_set_size(layer_surface, 100, 32);
+            let grab = focus_grab_create(grab_manager);
+            focus_grab_add_surface(grab, surface);
+            focus_grab_commit(grab);
+            let viewport = viewporter_get_viewport(viewporter, surface);
+            viewport_set_destination(viewport, 100, 32);
+            let fractional =
+                fractional_scale_manager_get_fractional_scale(fractional_manager, surface);
+            let cursor_device = cursor_shape_manager_get_pointer(cursor_manager, pointer);
+            cursor_shape_device_set_shape(
+                cursor_device,
+                1,
+                WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
+            );
+            let lock = session_lock_manager_lock(lock_manager);
+            let lock_surface = session_lock_get_lock_surface(lock, surface, output);
+            session_lock_surface_ack_configure(lock_surface, 1);
+            let idle_notification =
+                idle_notifier_get_idle_notification(idle_notifier, 60_000, seat);
+
+            proxy_destroy(idle_notification.cast());
+            proxy_destroy(lock_surface.cast());
+            proxy_destroy(lock.cast());
+            proxy_destroy(cursor_device.cast());
+            proxy_destroy(fractional.cast());
+            proxy_destroy(viewport.cast());
+            proxy_destroy(grab.cast());
+            proxy_destroy(layer_surface.cast());
+            proxy_destroy(pointer.cast());
+            proxy_destroy(surface.cast());
+            proxy_destroy(idle_notifier.cast());
+            proxy_destroy(lock_manager.cast());
+            proxy_destroy(cursor_manager.cast());
+            proxy_destroy(fractional_manager.cast());
+            proxy_destroy(viewporter.cast());
+            proxy_destroy(grab_manager.cast());
+            proxy_destroy(layer_shell.cast());
+            proxy_destroy(seat.cast());
+            proxy_destroy(output.cast());
+            proxy_destroy(compositor.cast());
+            proxy_destroy(registry.cast());
+            wl_display_disconnect(display);
         }
     }
 }

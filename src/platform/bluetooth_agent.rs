@@ -103,6 +103,7 @@ unsafe extern "C" {
         message: *const c_char,
     );
     fn g_variant_new(format: *const c_char, ...) -> *mut c_void;
+    fn g_clear_error(error: *mut *mut c_void);
     fn g_object_ref(object: *mut c_void) -> *mut c_void;
     fn g_object_unref(object: *mut c_void);
 }
@@ -242,6 +243,8 @@ impl BluetoothAgent {
         // SAFETY: the XML is static and NUL-terminated; GLib returns an owned node on success.
         let node = unsafe { g_dbus_node_info_new_for_xml(AGENT_XML.as_ptr(), &mut error) };
         if node.is_null() {
+            // SAFETY: `error` was initialized to null and may now hold a GLib-allocated GError.
+            unsafe { g_clear_error(&mut error) };
             return None;
         }
         // SAFETY: the node is live and the interface name is the one it declares.
@@ -262,7 +265,8 @@ impl BluetoothAgent {
         };
         let user_data = Rc::into_raw(Rc::clone(&mailbox)).cast_mut().cast();
         // SAFETY: the vtable outlives the call because GLib copies it; `user_data` is a leaked
-        // `Rc` reclaimed by `drop_mailbox` when the object is unregistered.
+        // `Rc` reclaimed by `drop_mailbox` when the object is unregistered or when registration
+        // itself fails (GIO invokes `user_data_free_func` before returning 0).
         let registration = unsafe {
             g_dbus_connection_register_object(
                 connection,
@@ -275,9 +279,10 @@ impl BluetoothAgent {
             )
         };
         if registration == 0 {
-            // SAFETY: nothing took ownership, so both are released here.
+            // SAFETY: GIO already invoked `drop_mailbox(user_data)` before returning 0; calling it
+            // again here would drop `mailbox` while the local `Rc` is still live on the stack.
             unsafe {
-                drop_mailbox(user_data);
+                g_clear_error(&mut error);
                 g_dbus_node_info_unref(node);
             }
             return None;
@@ -722,5 +727,44 @@ mod tests {
                 .expect("text")
                 .starts_with("org.bluez.Error.")
         );
+    }
+
+    #[test]
+    fn a_duplicate_export_fails_cleanly_without_double_freeing_the_mailbox() {
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("the test binary's path"))
+                .args([
+                    "--exact",
+                    "platform::bluetooth_agent::tests::duplicate_export_fixture",
+                ])
+                .env("RHYVEN_BT_DUPLICATE_EXPORT_FIXTURE", "1")
+                .env("G_DEBUG", "fatal-criticals")
+                .output()
+                .expect("duplicate export fixture runs");
+        assert!(
+            output.status.success(),
+            "duplicate export fixture failed ({})\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn duplicate_export_fixture() {
+        if std::env::var_os("RHYVEN_BT_DUPLICATE_EXPORT_FIXTURE").is_none() {
+            return;
+        }
+        let Some(bus) = super::super::system_bus::SystemBus::connect_session_private()
+            .or_else(super::super::system_bus::SystemBus::connect)
+        else {
+            return;
+        };
+        let first = BluetoothAgent::export(&bus).expect("first export succeeds");
+        assert!(
+            BluetoothAgent::export(&bus).is_none(),
+            "second export on the same object path must fail cleanly"
+        );
+        drop(first);
     }
 }

@@ -5,8 +5,9 @@
 //! uses, which is the point: a bar showing a different hour than the rest of the desktop would
 //! be worse than showing none.
 
-use std::ffi::{c_char, c_int, c_long};
-use std::sync::Once;
+use std::ffi::{CStr, c_char, c_int, c_long, c_void};
+use std::ptr;
+use std::sync::{Once, OnceLock};
 
 /// Seconds in a minute, and the only period the clock ever needs to schedule against.
 const MINUTE: u64 = 60;
@@ -30,18 +31,23 @@ struct Tm {
     zone: *const c_char,
 }
 
-/// `LC_TIME` on glibc, the one locale category the date formatter reads.
-const LC_TIME: c_int = 2;
-/// Room for the longest weekday and month a locale ships, several times over. `strftime`
+/// `LC_TIME_MASK` (`1 << __LC_TIME`) on glibc, the one locale category the date formatter reads.
+const LC_TIME_MASK: c_int = 1 << 2;
+/// Room for the longest weekday and month a locale ships, several times over. `strftime_l`
 /// answers zero when the result would not fit, so this is a cap and not a guess.
 const LONG_DATE_LIMIT: usize = 256;
 
 unsafe extern "C" {
     fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
     fn tzset();
-    fn setlocale(category: c_int, locale: *const c_char) -> *mut c_char;
-    fn strftime(buffer: *mut c_char, limit: usize, format: *const c_char, time: *const Tm)
-    -> usize;
+    fn newlocale(category_mask: c_int, locale: *const c_char, base: *mut c_void) -> *mut c_void;
+    fn strftime_l(
+        buffer: *mut c_char,
+        limit: usize,
+        format: *const c_char,
+        time: *const Tm,
+        locale: *mut c_void,
+    ) -> usize;
 }
 
 /// The local wall-clock fields a bar actually displays.
@@ -100,32 +106,17 @@ pub(crate) fn calendar_labels(year: i32, month: u8) -> Option<(String, [String; 
     if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
         return None;
     }
-    init_time_locale();
-    fn format(fields: &Tm, format: &std::ffi::CStr) -> Option<String> {
-        let mut buffer = [0_u8; LONG_DATE_LIMIT];
-        // SAFETY: the buffer, format, and fields remain valid throughout the call.
-        let written = unsafe {
-            strftime(
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                format.as_ptr(),
-                fields,
-            )
-        };
-        (written > 0 && written < buffer.len())
-            .then(|| String::from_utf8_lossy(&buffer[..written]).into_owned())
-    }
     let mut fields = Tm {
         year: year - 1900,
         mon: i32::from(month) - 1,
         mday: 1,
         ..Tm::default()
     };
-    let title = format(&fields, c"%B %Y")?;
+    let title = format_localized(&fields, c"%B %Y")?;
     let mut weekdays: [String; 7] = Default::default();
     for (index, weekday) in weekdays.iter_mut().enumerate() {
         fields.wday = ((index + 1) % 7) as i32;
-        *weekday = format(&fields, c"%a")?;
+        *weekday = format_localized(&fields, c"%a")?;
     }
     Some((title, weekdays))
 }
@@ -151,21 +142,54 @@ pub(crate) fn local_time(unix_seconds: u64) -> Option<LocalTime> {
 /// instant or the locale produces nothing.
 ///
 /// The bar keeps its numeric date because a module's width must not move with the month; a
-/// lock screen has the whole output and can afford the words. Only `LC_TIME` is switched to
-/// the environment's locale, and once: `LC_ALL` would drag `LC_NUMERIC` along and change how
-/// every float in the process parses.
+/// lock screen has the whole output and can afford the words. Formatting uses a dedicated
+/// `LC_TIME` `locale_t` via `newlocale`/`strftime_l` instead of mutating the process-global
+/// locale with `setlocale`, keeping concurrent worker threads and other categories (`LC_NUMERIC`)
+/// untouched.
 pub(crate) fn long_date(unix_seconds: u64) -> Option<String> {
-    init_time_locale();
     let fields = local_fields(unix_seconds)?;
+    format_localized(&fields, c"%A, %-d %B %Y")
+}
+
+/// Immutable POSIX `locale_t` handle scoped to `LC_TIME`.
+struct TimeLocale(*mut c_void);
+
+// SAFETY: A `locale_t` created once by `newlocale`, never freed for the lifetime of the process,
+// and only passed read-only to `strftime_l` is safe to share across threads.
+unsafe impl Send for TimeLocale {}
+unsafe impl Sync for TimeLocale {}
+
+fn time_locale() -> Option<*mut c_void> {
+    static LOCALE: OnceLock<Option<TimeLocale>> = OnceLock::new();
+    LOCALE
+        .get_or_init(|| {
+            // SAFETY: `""` resolves the environment's `LC_TIME` into a fresh `locale_t` without
+            // mutating process-global state; null base defaults all other categories to `"C"`.
+            let handle = unsafe { newlocale(LC_TIME_MASK, c"".as_ptr(), ptr::null_mut()) };
+            let handle = if handle.is_null() {
+                // SAFETY: `"C"` is always a valid POSIX locale fallback.
+                unsafe { newlocale(LC_TIME_MASK, c"C".as_ptr(), ptr::null_mut()) }
+            } else {
+                handle
+            };
+            (!handle.is_null()).then_some(TimeLocale(handle))
+        })
+        .as_ref()
+        .map(|locale| locale.0)
+}
+
+fn format_localized(fields: &Tm, format: &CStr) -> Option<String> {
+    let locale = time_locale()?;
     let mut buffer = [0_u8; LONG_DATE_LIMIT];
-    // SAFETY: `buffer` is writable for its declared length, the format is a NUL-terminated
-    // literal, and `fields` is a live `struct tm` filled by localtime_r.
+    // SAFETY: `buffer` is writable for its declared length, `format` is NUL-terminated, `fields`
+    // is a live `struct tm`, and `locale` is a live `'static` `locale_t` handle.
     let written = unsafe {
-        strftime(
+        strftime_l(
             buffer.as_mut_ptr().cast(),
             buffer.len(),
-            c"%A, %-d %B %Y".as_ptr(),
-            &fields,
+            format.as_ptr(),
+            fields,
+            locale,
         )
     };
     if written == 0 || written >= buffer.len() {
@@ -173,15 +197,6 @@ pub(crate) fn long_date(unix_seconds: u64) -> Option<String> {
     }
     let text = String::from_utf8_lossy(&buffer[..written]).into_owned();
     (!text.trim().is_empty()).then_some(text)
-}
-
-fn init_time_locale() {
-    static LOCALE: Once = Once::new();
-    // SAFETY: setlocale takes a category and a NUL-terminated literal; an empty string asks
-    // for the environment's own locale. Run once before any formatting, on the calling thread.
-    LOCALE.call_once(|| unsafe {
-        setlocale(LC_TIME, c"".as_ptr());
-    });
 }
 
 /// How long ago something happened, in the compact form a notification header shows.
@@ -356,5 +371,76 @@ mod tests {
         let converted = local_time(0).expect("the epoch converts");
         assert!((1..=12).contains(&converted.month));
         assert!((1..=31).contains(&converted.day));
+    }
+
+    #[test]
+    fn concurrent_localized_formatting_is_consistent() {
+        let expected_date = long_date(1_700_000_000).expect("long date formats");
+        let expected_calendar = calendar_labels(2026, 1).expect("calendar labels format");
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let expected_date = expected_date.clone();
+                let expected_calendar = expected_calendar.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..32 {
+                        assert_eq!(long_date(1_700_000_000).as_ref(), Some(&expected_date));
+                        assert_eq!(calendar_labels(2026, 1).as_ref(), Some(&expected_calendar));
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("formatting thread succeeds");
+        }
+    }
+
+    #[test]
+    fn formatting_uses_c_fallback_without_mutating_the_global_locale() {
+        for lc_time in ["C", "rhyven_nonexistent_locale.UTF-8"] {
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("test binary path"))
+                    .args([
+                        "--exact",
+                        "platform::local_time::tests::locale_isolation_fixture",
+                    ])
+                    .env("RHYVEN_LOCAL_TIME_FIXTURE", "1")
+                    .env("LC_ALL", "")
+                    .env("LC_TIME", lc_time)
+                    .output()
+                    .expect("locale isolation fixture runs");
+            assert!(
+                output.status.success(),
+                "locale isolation fixture failed for LC_TIME={lc_time}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn locale_isolation_fixture() {
+        if std::env::var_os("RHYVEN_LOCAL_TIME_FIXTURE").is_none() {
+            return;
+        }
+        unsafe extern "C" {
+            fn setlocale(category: c_int, locale: *const c_char) -> *mut c_char;
+        }
+        const LC_TIME: c_int = 2;
+
+        let (title, weekdays) = calendar_labels(2026, 1).expect("calendar formats");
+        assert_eq!(title, "January 2026");
+        assert_eq!(weekdays, ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]);
+        assert!(long_date(1_700_000_000).is_some());
+
+        // SAFETY: querying with NULL reads the process-global locale without mutating it.
+        let global = unsafe { setlocale(LC_TIME, ptr::null()) };
+        assert!(!global.is_null());
+        // SAFETY: glibc returns a NUL-terminated locale name string.
+        let global = unsafe { CStr::from_ptr(global) };
+        assert_eq!(
+            global.to_bytes(),
+            b"C",
+            "formatting must not mutate the process-global LC_TIME"
+        );
     }
 }

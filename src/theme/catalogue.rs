@@ -21,6 +21,24 @@ const VISIBLE_ACCENT: f32 = 3.0;
 /// More than any chooser can show and far more than anyone authors by hand. A bound rather than
 /// a limit anyone will meet: the file is read into memory before it is checked.
 const MAX_THEMES: usize = 64;
+/// Upper bound on a stored theme identifier (`~/.config/rhyven/theme` and `rhyven.lua`).
+const MAX_KEY_BYTES: usize = 64;
+/// Upper bound on a theme's chooser label.
+const MAX_LABEL_BYTES: usize = 128;
+
+fn valid_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_KEY_BYTES
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn valid_label(label: &str) -> bool {
+    !label.trim().is_empty()
+        && label.len() <= MAX_LABEL_BYTES
+        && !label.chars().any(char::is_control)
+}
 
 /// One selectable theme: what it is stored as, what a chooser shows, and what it paints with.
 #[derive(Debug, Clone, PartialEq)]
@@ -69,11 +87,17 @@ impl CatalogueTheme {
 
     /// Why this theme cannot be offered, or nothing.
     fn defect(&self) -> Option<String> {
-        if self.key.trim().is_empty() {
-            return Some("a theme has no name to be stored under".to_owned());
+        if !valid_key(&self.key) {
+            return Some(format!(
+                "theme key {:?} must be 1..={MAX_KEY_BYTES} ASCII letters, digits, `.`, `_`, or `-`",
+                self.key
+            ));
         }
-        if self.label.trim().is_empty() {
-            return Some(format!("{} has nothing to show in a chooser", self.key));
+        if !valid_label(&self.label) {
+            return Some(format!(
+                "{} has an empty, oversized, or control-character label",
+                self.key
+            ));
         }
         for (role, colour) in [
             ("text", self.palette.text),
@@ -138,10 +162,10 @@ impl Catalogue {
         for (index, theme) in themes.iter().enumerate() {
             for other in &themes[index + 1..] {
                 if other.key == theme.key {
-                    return Err(format!("two themes are stored as {}", theme.key));
+                    return Err(format!("two themes are stored as {:?}", theme.key));
                 }
                 if other.label == theme.label {
-                    return Err(format!("two themes are both shown as {}", theme.label));
+                    return Err(format!("two themes are both shown as {:?}", theme.label));
                 }
             }
         }
@@ -308,5 +332,65 @@ mod tests {
             catalogue.resolve(Some(" rose-pine ")).key(),
             ThemeId::RosePine.key()
         );
+    }
+
+    #[test]
+    fn unsafe_theme_keys_and_control_labels_are_rejected() {
+        for bad_key in [
+            "",
+            " ",
+            "dark\nos.execute('id')",
+            "dark\r\nreturn {}",
+            "has space",
+            "quote\"key",
+            "slash/key",
+            &"a".repeat(MAX_KEY_BYTES + 1),
+        ] {
+            assert!(
+                Catalogue::validated(vec![sample(bad_key, "Bad")]).is_err(),
+                "expected key {bad_key:?} to be rejected"
+            );
+        }
+
+        // Valid identifier shapes and Unicode prose labels still pass.
+        let (kept, dropped) = Catalogue::validated(vec![
+            sample("dark\nos.execute('id')", "Injected"),
+            sample("my_theme.v2-dark", "Café Oscuro"),
+        ])
+        .expect("valid sibling survives a dropped unsafe key");
+        assert_eq!(kept.themes().len(), 1);
+        assert_eq!(kept.first().key(), "my_theme.v2-dark");
+        assert_eq!(dropped.len(), 1);
+
+        // Control characters in JSON-escaped keys are refused end-to-end through `parse`.
+        let injected_json = r##"{
+            "dark\nos.execute('id')": {
+                "displayName": "Injected",
+                "primary": "#c4a7e7",
+                "on_primary": "#191724",
+                "secondary": "#f6c177",
+                "on_secondary": "#191724",
+                "tertiary": "#9ccfd8",
+                "on_tertiary": "#191724",
+                "error": "#eb6f92",
+                "on_error": "#191724",
+                "surface": "#1f1d2e",
+                "on_surface": "#e0def4",
+                "surface_variant": "#26233a",
+                "on_surface_variant": "#908caa",
+                "outline": "#403d52",
+                "shadow": "#191724",
+                "hover": "#ebbcba",
+                "on_hover": "#191724"
+            }
+        }"##;
+        assert!(Catalogue::parse(injected_json).is_err());
+
+        for bad_label in ["", "  ", "Line\nBreak", "Carriage\rReturn", "Null\0Byte"] {
+            assert!(
+                Catalogue::validated(vec![sample("valid-key", bad_label)]).is_err(),
+                "expected label {bad_label:?} to be rejected"
+            );
+        }
     }
 }

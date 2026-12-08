@@ -48,7 +48,10 @@ fn lua_module(theme: &CatalogueTheme) -> String {
     let mut out = String::new();
     out.push_str("-- Written by rhyven. Edits are lost on the next theme change.\n");
     out.push_str("-- require(\"rhyven\") from hyprland.lua.\n");
-    out.push_str(&format!("-- theme = {}\n\nreturn {{\n", theme.key()));
+    out.push_str(&format!(
+        "-- theme = {}\n\nreturn {{\n",
+        comment_safe(theme.key())
+    ));
 
     for (name, color) in [
         ("primary", palette.primary),
@@ -62,6 +65,13 @@ fn lua_module(theme: &CatalogueTheme) -> String {
 
     out.push_str("}\n");
     out
+}
+
+fn comment_safe(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect()
 }
 
 fn hex(color: Color) -> String {
@@ -243,5 +253,31 @@ mod tests {
         let latte = lua_module(&entry(ThemeId::CatppuccinLatte));
 
         assert_ne!(mocha, latte);
+    }
+
+    #[test]
+    fn an_unvalidated_theme_key_cannot_break_out_of_the_lua_comment() {
+        let hostile = CatalogueTheme::new(
+            "dark\nos.execute('id')\r--".to_owned(),
+            "Hostile".to_owned(),
+            ThemeId::CatppuccinMocha.palette(),
+        );
+        let rendered = lua_module(&hostile);
+
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(
+            lines[0],
+            "-- Written by rhyven. Edits are lost on the next theme change."
+        );
+        assert_eq!(lines[1], "-- require(\"rhyven\") from hyprland.lua.");
+        assert!(lines[2].starts_with("-- theme = "));
+        assert_eq!(lines[3], "");
+        assert_eq!(lines[4], "return {");
+        assert!(
+            !rendered
+                .lines()
+                .skip(3)
+                .any(|line| line.contains("os.execute"))
+        );
     }
 }

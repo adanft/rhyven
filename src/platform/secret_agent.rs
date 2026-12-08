@@ -120,6 +120,7 @@ unsafe extern "C" {
     // Declared exactly as the notification adapter declares it, so the two `extern` blocks
     // describe the same C function the same way.
     fn g_variant_new_tuple(children: *mut *mut c_void, n_children: usize) -> *mut c_void;
+    fn g_clear_error(error: *mut *mut c_void);
     fn g_object_ref(object: *mut c_void) -> *mut c_void;
     fn g_object_unref(object: *mut c_void);
 }
@@ -265,6 +266,8 @@ impl SecretAgent {
         // SAFETY: the XML is static and NUL-terminated; GLib returns an owned node on success.
         let node = unsafe { g_dbus_node_info_new_for_xml(AGENT_XML.as_ptr(), &mut error) };
         if node.is_null() {
+            // SAFETY: `error` was initialized to null and may now hold a GLib-allocated GError.
+            unsafe { g_clear_error(&mut error) };
             return None;
         }
         // SAFETY: the node is live and the interface name is the one it declares.
@@ -277,8 +280,9 @@ impl SecretAgent {
         }
         let mailbox: Mailbox = Rc::new(RefCell::new(VecDeque::with_capacity(MAX_PENDING)));
         let user_data = Rc::into_raw(mailbox.clone()).cast_mut().cast();
-        // SAFETY: the mailbox is handed over with the free function that releases it, and the
-        // vtable is static.
+        // SAFETY: the mailbox is handed over with the free function that releases it when
+        // unregistered or when registration itself fails (GIO invokes `user_data_free_func`
+        // before returning 0), and the vtable is static.
         let registration = unsafe {
             g_dbus_connection_register_object(
                 connection,
@@ -291,9 +295,10 @@ impl SecretAgent {
             )
         };
         if registration == 0 {
-            // SAFETY: registration failed, so ownership of the mailbox was not taken.
+            // SAFETY: GIO already invoked `drop_mailbox(user_data)` before returning 0; calling it
+            // again here would drop `mailbox` while the local `Rc` is still live on the stack.
             unsafe {
-                drop_mailbox(user_data);
+                g_clear_error(&mut error);
                 g_dbus_node_info_unref(node);
             }
             return None;
@@ -692,5 +697,44 @@ mod tests {
     #[test]
     fn the_pending_budget_is_what_one_person_can_answer() {
         assert_eq!(MAX_PENDING, 4);
+    }
+
+    #[test]
+    fn a_duplicate_export_fails_cleanly_without_double_freeing_the_mailbox() {
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("the test binary's path"))
+                .args([
+                    "--exact",
+                    "platform::secret_agent::tests::duplicate_export_fixture",
+                ])
+                .env("RHYVEN_SECRET_DUPLICATE_EXPORT_FIXTURE", "1")
+                .env("G_DEBUG", "fatal-criticals")
+                .output()
+                .expect("duplicate export fixture runs");
+        assert!(
+            output.status.success(),
+            "duplicate export fixture failed ({})\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn duplicate_export_fixture() {
+        if std::env::var_os("RHYVEN_SECRET_DUPLICATE_EXPORT_FIXTURE").is_none() {
+            return;
+        }
+        let Some(bus) = super::super::system_bus::SystemBus::connect_session_private()
+            .or_else(super::super::system_bus::SystemBus::connect)
+        else {
+            return;
+        };
+        let first = SecretAgent::export(&bus).expect("first export succeeds");
+        assert!(
+            SecretAgent::export(&bus).is_none(),
+            "second export on the same object path must fail cleanly"
+        );
+        drop(first);
     }
 }
