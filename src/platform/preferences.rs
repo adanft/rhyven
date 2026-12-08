@@ -225,10 +225,10 @@ pub(crate) fn set_theme(theme: &CatalogueTheme) -> Option<()> {
 
 /// Remembers a theme choice and publishes it to the compositor.
 ///
-/// Both, because a theme that changed Rhyven's panels and left the window borders behind would
-/// look like a bug rather than a choice. Publishing is best-effort and does not decide the
-/// answer: the preference is what persists, and a machine without Hyprland still gets its shell
-/// recoloured.
+/// Both steps always run — persisting the shell preference does not stop because compositor
+/// publication fails, nor vice versa — and an error is returned if either write fails so the
+/// caller can surface it. Reloading a running Hyprland instance inside [`super::theme_sync`]
+/// remains best-effort and does not affect the result.
 pub(crate) fn apply_theme(theme: &CatalogueTheme) -> Result<(), String> {
     let stored = set_theme(theme).is_some();
     let published = super::theme_sync::publish(theme);

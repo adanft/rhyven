@@ -2,7 +2,8 @@
 
 use std::collections::HashSet;
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAX_DESKTOP_FILES: usize = 4096;
@@ -57,18 +58,30 @@ pub(crate) fn icon_for_desktop_entry(desktop_entry: &str) -> Option<String> {
     icon_for_desktop_entry_in_roots(desktop_entry, &application_roots())
 }
 
+fn read_desktop_file(path: &Path) -> Option<String> {
+    // `File::open` follows a desktop-file symlink, as package managers commonly use them for
+    // alternatives. Directory symlinks remain non-recursive in `scan_root`.
+    let file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_DESKTOP_FILE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(MAX_DESKTOP_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_DESKTOP_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 fn icon_for_desktop_entry_in_roots(desktop_entry: &str, roots: &[PathBuf]) -> Option<String> {
     let desktop_entry = normalized_desktop_entry(desktop_entry)?;
     let file_name = format!("{desktop_entry}.desktop");
     for root in roots {
         let path = root.join(&file_name);
-        let Ok(metadata) = fs::metadata(&path) else {
-            continue;
-        };
-        if !metadata.is_file() || metadata.len() > MAX_DESKTOP_FILE_BYTES {
-            continue;
-        }
-        let Ok(contents) = fs::read_to_string(path) else {
+        let Some(contents) = read_desktop_file(&path) else {
             continue;
         };
         if let Some(icon) = desktop_entry_icon(&contents) {
@@ -183,15 +196,7 @@ fn scan_root(root: &Path, seen: &mut HashSet<String>, apps: &mut Vec<AppEntry>) 
             if !seen.insert(id.clone()) {
                 continue;
             }
-            // `metadata` follows a desktop-file symlink, as package managers commonly use
-            // them for alternatives. Directory symlinks remain non-recursive above.
-            let Ok(metadata) = fs::metadata(&path) else {
-                continue;
-            };
-            if !metadata.is_file() || metadata.len() > MAX_DESKTOP_FILE_BYTES {
-                continue;
-            }
-            let Ok(contents) = fs::read_to_string(&path) else {
+            let Some(contents) = read_desktop_file(&path) else {
                 continue;
             };
             if let Some(app) = parse_desktop_entry(&id, &path, &contents) {
@@ -213,7 +218,9 @@ fn parse_desktop_entry(id: &str, path: &Path, contents: &str) -> Option<AppEntry
         if !in_entry || line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (key, value) = line.split_once('=')?;
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
         values.entry(key.trim()).or_insert_with(|| {
             if key.trim() == "Exec" {
                 value.trim().to_owned()
@@ -359,9 +366,10 @@ fn parse_exec(
 #[cfg(test)]
 mod tests {
     use super::{
-        application_roots_from, icon_for_desktop_entry_in_roots, normalized_desktop_entry,
-        parse_desktop_entry, parse_exec, scan_root,
+        MAX_DESKTOP_FILE_BYTES, application_roots_from, icon_for_desktop_entry_in_roots,
+        normalized_desktop_entry, parse_desktop_entry, parse_exec, read_desktop_file, scan_root,
     };
+    use std::fs;
     use std::path::{Path, PathBuf};
     #[test]
     fn parser_rejects_hidden_entries_and_keeps_terminal_entries() {
@@ -436,6 +444,30 @@ mod tests {
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].name, "Linked App");
     }
+    #[test]
+    fn parser_ignores_malformed_lines_instead_of_dropping_the_entry() {
+        let app = parse_desktop_entry(
+            "org.test.Malformed.desktop",
+            Path::new("a"),
+            "[Desktop Entry]\nType=Application\nnot-a-key-value-line\nName=Resilient\nExec=resilient\n",
+        )
+        .expect("a single stray line must not discard a valid desktop entry");
+        assert_eq!(app.name, "Resilient");
+    }
+
+    #[test]
+    fn read_desktop_file_rejects_oversized_entries() {
+        let path = std::env::temp_dir().join(format!(
+            "rhyven-apps-oversize-{}-{:?}.desktop",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::write(&path, vec![b'a'; (MAX_DESKTOP_FILE_BYTES + 1) as usize]).unwrap();
+
+        assert_eq!(read_desktop_file(&path), None);
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn parser_keeps_visible_application_metadata() {
         let app = parse_desktop_entry("org.test.App.desktop", Path::new("a"), "[Desktop Entry]\nType=Application\nName=App\nGenericName=Test\nExec=app --flag\nKeywords=test;demo;\nIcon=app-icon\n").unwrap();

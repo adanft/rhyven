@@ -393,9 +393,9 @@ struct State {
 pub(crate) fn run() -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     if std::env::var_os("POLKIT_DEBUG").is_some() || std::env::var_os("G_DBUS_DEBUG").is_some() {
-        let executable =
-            std::env::current_exe().map_err(|_| "cannot locate rhyven polkit executable")?;
-        let mut child = clean_command(&executable);
+        // Reached through `/proc/self/exe` rather than `current_exe()`, which resolves the symlink
+        // as a path and fails with `(deleted)` after an in-place upgrade.
+        let mut child = clean_command(std::path::Path::new("/proc/self/exe"));
         let _error = child.exec();
         return Err("cannot restart rhyven polkit with a safe diagnostics environment".into());
     }

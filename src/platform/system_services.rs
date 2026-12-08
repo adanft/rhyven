@@ -9,7 +9,7 @@
 //! have no Bluetooth adapter, and a laptop on ethernet has no wireless link — none of which is an
 //! error, and all of which simply mean the corresponding module does not appear.
 
-use super::system_bus::{Call, Property, SystemBus};
+use super::system_bus::{Property, SystemBus};
 use std::path::PathBuf;
 
 /// The service names watched for change signals. Reading happens only when one of them says
@@ -122,11 +122,12 @@ pub(crate) struct SystemServices {
 /// Reads everything the shell shows or controls. Runs in response to a change signal,
 /// never on a timer.
 pub(crate) fn read(bus: &SystemBus) -> SystemServices {
+    let (bluetooth, bluetooth_connected) = read_bluetooth_summary(bus);
     SystemServices {
         power_profile: read_power_profile(bus),
         link: read_link(bus),
-        bluetooth: read_bluetooth(bus),
-        bluetooth_connected: read_bluetooth_connected(bus),
+        bluetooth,
+        bluetooth_connected,
         wireless_enabled: read_wireless_enabled(bus),
         wireless: read_wireless_connection(bus),
         avatar: read_user_avatar(bus),
@@ -316,14 +317,6 @@ const WIRELESS_ENABLED: Property<'static> = Property {
     name: "WirelessEnabled",
 };
 
-/// The property that switches the first Bluetooth adapter.
-const BLUETOOTH_POWERED: Property<'static> = Property {
-    service: "org.bluez",
-    path: "/org/bluez/hci0",
-    interface: "org.bluez.Adapter1",
-    name: "Powered",
-};
-
 /// The property that selects the power profile.
 const ACTIVE_PROFILE: Property<'static> = Property {
     service: "net.hadess.PowerProfiles",
@@ -339,7 +332,18 @@ pub(crate) fn set_wireless_enabled(bus: &SystemBus, enabled: bool) -> bool {
 
 /// Switches the Bluetooth adapter. Reports whether BlueZ accepted it.
 pub(crate) fn set_bluetooth_powered(bus: &SystemBus, powered: bool) -> bool {
-    bus.set_bool(BLUETOOTH_POWERED, powered)
+    let Some(path) = super::bluetooth::adapter_path(bus) else {
+        return false;
+    };
+    bus.set_bool(
+        Property {
+            service: "org.bluez",
+            path: &path,
+            interface: "org.bluez.Adapter1",
+            name: "Powered",
+        },
+        powered,
+    )
 }
 
 /// Resolve toggles where the serialized action executes, rather than against an old UI snapshot.
@@ -348,8 +352,17 @@ pub(super) fn toggle_wireless(bus: &SystemBus) -> bool {
 }
 
 pub(super) fn toggle_bluetooth(bus: &SystemBus) -> bool {
-    bus.bool(BLUETOOTH_POWERED)
-        .is_some_and(|powered| set_bluetooth_powered(bus, !powered))
+    let Some(path) = super::bluetooth::adapter_path(bus) else {
+        return false;
+    };
+    let property = Property {
+        service: "org.bluez",
+        path: &path,
+        interface: "org.bluez.Adapter1",
+        name: "Powered",
+    };
+    bus.bool(property)
+        .is_some_and(|powered| bus.set_bool(property, !powered))
 }
 
 /// Selects a power profile. Reports whether the daemon accepted it.
@@ -409,39 +422,21 @@ pub(crate) fn read_user_name(bus: &SystemBus) -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-/// The first Bluetooth adapter's power state, or `None` when the machine has no adapter.
-///
-/// Only `hci0` is consulted. A second adapter is rare enough that enumerating the object tree to
-/// find one would cost more than it could ever report, and a bar states whether Bluetooth is on,
-/// not which radio is providing it.
-fn read_bluetooth(bus: &SystemBus) -> Option<BluetoothState> {
-    let powered = bus.bool(BLUETOOTH_POWERED)?;
-    Some(if powered {
-        BluetoothState::Powered
-    } else {
-        BluetoothState::Off
-    })
-}
-
-/// How many devices BlueZ reports as connected, across its whole object tree.
-///
-/// One `GetManagedObjects` call rather than a walk: the reply already carries every device's
-/// `Connected` flag, and no daemon, no adapter, or no devices all read as zero — which is the
-/// truthful count in each of those states.
-fn read_bluetooth_connected(bus: &SystemBus) -> u32 {
-    let Some(reply) = bus.call_reply(
-        Call {
-            service: "org.bluez",
-            path: "/",
-            interface: "org.freedesktop.DBus.ObjectManager",
-            method: "GetManagedObjects",
-        },
-        std::ptr::null_mut(),
-    ) else {
-        return 0;
+/// The first Bluetooth adapter's power state and connected-device count in one `GetManagedObjects`
+/// round-trip, independent of whether the host exposes `hci0`, `hci1`, or another adapter path.
+fn read_bluetooth_summary(bus: &SystemBus) -> (Option<BluetoothState>, u32) {
+    let Some(reply) = super::bluetooth::managed_objects(bus) else {
+        return (None, 0);
     };
+    let state = super::bluetooth::decode_adapter(&reply).map(|adapter| {
+        if adapter.powered {
+            BluetoothState::Powered
+        } else {
+            BluetoothState::Off
+        }
+    });
     let Some(objects) = reply.child(0) else {
-        return 0;
+        return (state, 0);
     };
     let mut connected = 0;
     for index in 0..objects.count() {
@@ -455,7 +450,7 @@ fn read_bluetooth_connected(bus: &SystemBus) -> u32 {
             connected += 1;
         }
     }
-    connected
+    (state, connected)
 }
 
 #[cfg(test)]

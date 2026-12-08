@@ -1,11 +1,11 @@
 //! Narrow, shell-free adapters for screenshot helpers.
 
-use super::descriptor::{self, CLOEXEC, CREAT, DIRECTORY, EXCL, NOFOLLOW, WRONLY};
+use super::descriptor::{self, CLOEXEC, CREAT, DIRECTORY, EXCL, NOFOLLOW, RDONLY, WRONLY};
+use super::timer::{POLLERR, POLLHUP, POLLNVAL, POLLOUT, PollFd, poll};
 use std::env;
-use std::ffi::{CString, OsStr, OsString, c_char, c_int, c_long, c_void};
+use std::ffi::{CString, OsStr, OsString, c_int, c_void};
 use std::fs::{self, File};
 use std::io::Read;
-use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -55,33 +55,8 @@ const MAX_HELPER_OUTPUT: usize = 16 * 1024;
 const MAX_PNG_BYTES: u64 = 64 * 1024 * 1024;
 const WRITE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const WRITE_POLL_INTERVAL_MILLIS: i32 = 10;
-const POLL_OUT: i16 = 0x0004;
-const POLL_ERROR: i16 = 0x0008;
-const POLL_HANGUP: i16 = 0x0010;
-const POLL_INVALID: i16 = 0x0020;
 const SIGKILL: i32 = 9;
 const OUTPUT_PATH_ATTEMPTS: u8 = 32;
-#[repr(C)]
-struct PollFd {
-    fd: i32,
-    events: i16,
-    revents: i16,
-}
-
-#[repr(C)]
-struct Tm {
-    tm_sec: c_int,
-    tm_min: c_int,
-    tm_hour: c_int,
-    tm_mday: c_int,
-    tm_mon: c_int,
-    tm_year: c_int,
-    tm_wday: c_int,
-    tm_yday: c_int,
-    tm_isdst: c_int,
-    tm_gmtoff: c_long,
-    tm_zone: *const c_char,
-}
 
 #[derive(Debug, Clone, Copy)]
 struct LocalTimestamp {
@@ -96,11 +71,9 @@ struct LocalTimestamp {
 
 unsafe extern "C" {
     fn kill(process_id: i32, signal: i32) -> i32;
-    fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
     fn mkdirat(directory_fd: i32, path: *const i8, mode: u32) -> i32;
     fn open(path: *const i8, flags: i32, ...) -> i32;
     fn openat(directory_fd: i32, path: *const i8, flags: i32, ...) -> i32;
-    fn poll(fds: *mut PollFd, count: usize, timeout: i32) -> i32;
     fn write(fd: i32, buffer: *const c_void, count: usize) -> isize;
 }
 
@@ -136,9 +109,9 @@ enum CaptureStep {
 /// its own group outlives the session, the seat's stray events, and whatever else ends the
 /// panel, which is everything a selection someone is still dragging needs.
 pub(crate) fn spawn_detached(request: &Request) -> Result<(), String> {
-    let exe = env::current_exe()
-        .map_err(|error| format!("unable to locate the rhyven binary: {error}"))?;
-    let mut command = Command::new(exe);
+    // Reached through `/proc/self/exe` rather than `current_exe()`, which resolves the symlink
+    // as a path and fails with `(deleted)` after an in-place upgrade.
+    let mut command = Command::new("/proc/self/exe");
     command
         .arg("screenshot-capture")
         .arg(request.target.key())
@@ -357,8 +330,21 @@ fn grim_arguments(output: &Path, cursor: bool, scope: GrimScope<'_>) -> Vec<Stri
     arguments
 }
 
-fn copy_png(path: &Path, cancelled: &AtomicBool) -> Result<(), HelperError> {
-    let metadata = fs::metadata(path).map_err(|error| {
+fn read_bounded_png(path: &Path) -> Result<Vec<u8>, HelperError> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| HelperError::Failed("screenshot output path contains NUL".into()))?;
+    // SAFETY: `c_path` is NUL-terminated. `NOFOLLOW` refuses symlinks at the final component so
+    // `fstat` and reading operate on the exact regular file opened here.
+    let fd = unsafe { open(c_path.as_ptr(), RDONLY | NOFOLLOW | CLOEXEC) };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(HelperError::Failed(format!(
+            "unable to open screenshot PNG: {error}"
+        )));
+    }
+    // SAFETY: `open` returned a newly owned descriptor.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata().map_err(|error| {
         HelperError::Failed(format!("screenshot output is unavailable: {error}"))
     })?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_PNG_BYTES {
@@ -368,9 +354,7 @@ fn copy_png(path: &Path, cancelled: &AtomicBool) -> Result<(), HelperError> {
     }
     let mut bytes =
         Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(MAX_PNG_BYTES as usize));
-    File::open(path)
-        .map_err(|error| HelperError::Failed(format!("unable to open screenshot PNG: {error}")))?
-        .take(MAX_PNG_BYTES + 1)
+    file.take(MAX_PNG_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| HelperError::Failed(format!("unable to read screenshot PNG: {error}")))?;
     if bytes.len() > MAX_PNG_BYTES as usize || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -378,6 +362,11 @@ fn copy_png(path: &Path, cancelled: &AtomicBool) -> Result<(), HelperError> {
             "screenshot output is not a valid bounded PNG".into(),
         ));
     }
+    Ok(bytes)
+}
+
+fn copy_png(path: &Path, cancelled: &AtomicBool) -> Result<(), HelperError> {
+    let bytes = read_bounded_png(path)?;
     let mut child = helper_command("wl-copy")
         .args(["--type", "image/png"])
         .stdin(Stdio::piped())
@@ -448,7 +437,7 @@ fn wait_for_writable_stdin(
         check_copy_deadline(cancelled, deadline)?;
         let mut poll_fd = PollFd {
             fd,
-            events: POLL_OUT,
+            events: POLLOUT,
             revents: 0,
         };
         // SAFETY: `poll_fd` is initialized and remains valid for this synchronous call.
@@ -460,10 +449,10 @@ fn wait_for_writable_stdin(
             )
         };
         if ready > 0 {
-            if poll_fd.revents & (POLL_ERROR | POLL_HANGUP | POLL_INVALID) != 0 {
+            if poll_fd.revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
                 return Err(HelperError::Failed("wl-copy closed standard input".into()));
             }
-            if poll_fd.revents & POLL_OUT != 0 {
+            if poll_fd.revents & POLLOUT != 0 {
                 return Ok(());
             }
             continue;
@@ -880,27 +869,15 @@ fn local_timestamp(time: SystemTime) -> Result<LocalTimestamp, String> {
     let duration = time
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "system clock precedes the Unix epoch")?;
-    let seconds =
-        i64::try_from(duration.as_secs()).map_err(|_| "system clock exceeds local time range")?;
-    let mut local_tm = MaybeUninit::<Tm>::uninit();
-    // SAFETY: `seconds` and `local_tm` remain valid for this call. On Linux, `time_t` is a signed
-    // 64-bit integer and `localtime_r` initializes the supplied `Tm` on a non-null return.
-    let result = unsafe { localtime_r(&seconds, local_tm.as_mut_ptr()) };
-    if result.is_null() {
-        return Err(format!(
-            "unable to convert screenshot timestamp to local time: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    // SAFETY: A non-null `localtime_r` return guarantees the `Tm` at `local` was initialized.
-    let local = unsafe { local_tm.assume_init() };
+    let local = super::local_time::local_time(duration.as_secs())
+        .ok_or("unable to convert screenshot timestamp to local time")?;
     Ok(LocalTimestamp {
-        month: local.tm_mon + 1,
-        day: local.tm_mday,
-        year: local.tm_year + 1900,
-        hour: local.tm_hour,
-        minute: local.tm_min,
-        second: local.tm_sec,
+        month: c_int::from(local.month),
+        day: c_int::from(local.day),
+        year: local.year,
+        hour: c_int::from(local.hour),
+        minute: c_int::from(local.minute),
+        second: c_int::from(local.second),
         millisecond: duration.subsec_millis(),
     })
 }
@@ -969,7 +946,7 @@ mod tests {
         area_geometry, capture_plan, check_copy_deadline, copy_completion, finish_capture,
         grim_arguments, helper_command, helper_process_group, helper_with_reader,
         hyprland_toplevel, instance_with_live_socket, output_file_name, output_path_under,
-        poll_timeout_millis, reserve_output_path, slurp_error_is_cancellation,
+        poll_timeout_millis, read_bounded_png, reserve_output_path, slurp_error_is_cancellation,
     };
     use std::ffi::{c_int, c_long};
     use std::fs;
@@ -1497,5 +1474,22 @@ mod tests {
     fn helper_cleanup_rejects_invalid_process_group_ids() {
         assert_eq!(helper_process_group(0), None);
         assert_eq!(helper_process_group(u32::MAX), None);
+    }
+
+    #[test]
+    fn read_bounded_png_accepts_regular_png_and_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temporary_directory("png-read");
+        let real = dir.join("capture.png");
+        let link = dir.join("link.png");
+        let png = b"\x89PNG\r\n\x1a\npayload";
+        fs::write(&real, png).unwrap();
+        symlink(&real, &link).unwrap();
+
+        assert_eq!(read_bounded_png(&real).unwrap(), png);
+        assert!(read_bounded_png(&link).is_err());
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

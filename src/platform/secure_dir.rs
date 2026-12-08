@@ -198,16 +198,17 @@ pub(crate) fn atomic_replace_private(
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         };
-        let cleanup = TemporaryFile {
+        let mut cleanup = TemporaryFile {
             dirfd,
             name: &temporary,
+            armed: true,
         };
         let mut writer = File::from(file);
         writer.write_all(contents)?;
         writer.sync_all()?;
         rename_child(dirfd, &temporary, name)?;
+        cleanup.defuse();
         sync_directory(dirfd)?;
-        drop(cleanup);
         return Ok(());
     }
     Err(io::Error::new(
@@ -219,11 +220,20 @@ pub(crate) fn atomic_replace_private(
 struct TemporaryFile<'a> {
     dirfd: RawFd,
     name: &'a str,
+    armed: bool,
+}
+
+impl TemporaryFile<'_> {
+    fn defuse(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for TemporaryFile<'_> {
     fn drop(&mut self) {
-        let _ = unlink_child(self.dirfd, self.name);
+        if self.armed {
+            let _ = unlink_child(self.dirfd, self.name);
+        }
     }
 }
 
@@ -347,11 +357,9 @@ pub(crate) fn openat2(
 
 /// Inspects an already-open descriptor, so the validated object is the one callers keep using.
 fn metadata_for(fd: &OwnedFd) -> Result<Metadata, io::Error> {
-    // SAFETY: the temporary File is leaked with ManuallyDrop, so `fd` keeps owning the descriptor.
-    let file = unsafe { File::from_raw_fd(fd.as_raw_fd()) };
-    let metadata = file.metadata();
-    let _ = std::mem::ManuallyDrop::new(file);
-    metadata
+    // SAFETY: wrapping immediately in ManuallyDrop keeps `fd` as the sole owner even on unwind.
+    let file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd.as_raw_fd()) });
+    file.metadata()
 }
 
 pub(crate) fn validate_directory_fd(

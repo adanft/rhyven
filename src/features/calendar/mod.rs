@@ -37,9 +37,31 @@ struct Calendar {
     anchor: Option<(i32, i32)>,
     size: (i32, i32),
     hovered: Option<Arrow>,
+    labels: Option<(String, [String; 7])>,
 }
 
 impl Calendar {
+    fn new(month: Month, today: (Month, u8), theme: Theme, anchor: Option<(i32, i32)>) -> Self {
+        let labels = local_time::calendar_labels(month.year, month.month);
+        Self {
+            month,
+            today,
+            theme,
+            anchor,
+            size: (0, 0),
+            hovered: None,
+            labels,
+        }
+    }
+
+    fn set_month(&mut self, month: Month) -> bool {
+        if self.month == month {
+            return false;
+        }
+        self.month = month;
+        self.labels = local_time::calendar_labels(month.year, month.month);
+        true
+    }
     fn arrow_bounds(&self, arrow: Arrow) -> Rect {
         let panel = self.panel(self.size.0, self.size.1);
         let x = match arrow {
@@ -77,8 +99,12 @@ impl Calendar {
     }
 
     fn shift(&mut self, offset: i32) -> OverlayEffect {
-        self.month = self.month.shifted(offset);
-        OverlayEffect::Redraw
+        let next = self.month.shifted(offset);
+        if self.set_month(next) {
+            OverlayEffect::Redraw
+        } else {
+            OverlayEffect::None
+        }
     }
 }
 
@@ -138,8 +164,11 @@ impl OverlayFeature for Calendar {
                 input: KeyInput::Action(KeyAction::Activate),
                 ..
             } => {
-                self.month = self.today.0;
-                OverlayEffect::Redraw
+                if self.set_month(self.today.0) {
+                    OverlayEffect::Redraw
+                } else {
+                    OverlayEffect::None
+                }
             }
             SessionInputEvent::PointerPressed { x, y, .. }
                 if !self
@@ -176,8 +205,7 @@ impl OverlayFeature for Calendar {
             color: palette.border,
         });
         scene.shapes.push(background);
-        let labels = local_time::calendar_labels(self.month.year, self.month.month);
-        let Some((title, weekdays)) = labels else {
+        let Some((title, weekdays)) = &self.labels else {
             return scene;
         };
         let text = |content: String, x: f32, y: f32, width: f32, color, size| OverlayText {
@@ -219,7 +247,7 @@ impl OverlayFeature for Calendar {
         let year = self.month.year.to_string();
         let year_start = title.rfind(&year);
         let mut heading = text(
-            title,
+            title.clone(),
             panel.x + 48.0,
             panel.y + 29.0,
             (panel.width - 96.0).max(0.0),
@@ -235,9 +263,9 @@ impl OverlayFeature for Calendar {
         }
         scene.text.push(heading);
         let cell = (panel.width - 24.0).max(0.0) / 7.0;
-        for (column, weekday) in weekdays.into_iter().enumerate() {
+        for (column, weekday) in weekdays.iter().enumerate() {
             scene.text.push(text(
-                weekday,
+                weekday.clone(),
                 panel.x + 12.0 + column as f32 * cell,
                 panel.y + 65.0,
                 cell,
@@ -297,14 +325,12 @@ pub(crate) fn run(
         month: local.month,
     };
     OverlaySession::with_control(
-        Calendar {
+        Calendar::new(
             month,
-            today: (month, local.day),
-            theme: preferences::current_theme(),
+            (month, local.day),
+            preferences::current_theme(),
             anchor,
-            size: (0, 0),
-            hovered: None,
-        },
+        ),
         control,
     )
     .run()
@@ -319,14 +345,9 @@ mod tests {
             year: 2024,
             month: 2,
         };
-        Calendar {
-            month,
-            today: (month, 29),
-            theme: Theme::DEFAULT,
-            anchor: Some((1900, 54)),
-            size: (1920, 1080),
-            hovered: None,
-        }
+        let mut calendar = Calendar::new(month, (month, 29), Theme::DEFAULT, Some((1900, 54)));
+        calendar.size = (1920, 1080);
+        calendar
     }
 
     fn press(x: i32, y: i32) -> SessionInputEvent {
@@ -386,8 +407,35 @@ mod tests {
         assert!(scene.icon_glyphs.iter().any(|text| text.content == "29"));
         assert_eq!(scene.shapes.len(), 2);
         let mut other = calendar;
-        other.month = other.month.shifted(1);
+        other.set_month(other.month.shifted(1));
         assert_eq!(other.scene(1920, 1080, false).shapes.len(), 1);
+    }
+
+    #[test]
+    fn cached_labels_refresh_when_navigating_months_and_returning_today() {
+        let mut calendar = calendar();
+        let feb = calendar.labels.clone();
+        assert!(matches!(calendar.shift(1), OverlayEffect::Redraw));
+        let mar = calendar.labels.clone();
+        assert_ne!(feb, mar);
+        assert_eq!(mar, local_time::calendar_labels(2024, 3));
+        assert!(matches!(
+            calendar.handle_input(SessionInputEvent::Key {
+                serial: 1,
+                input: KeyInput::Action(KeyAction::Activate),
+                reset_caret: false,
+            }),
+            OverlayEffect::Redraw
+        ));
+        assert_eq!(calendar.labels, feb);
+        assert!(matches!(
+            calendar.handle_input(SessionInputEvent::Key {
+                serial: 2,
+                input: KeyInput::Action(KeyAction::Activate),
+                reset_caret: false,
+            }),
+            OverlayEffect::None
+        ));
     }
 
     #[test]
@@ -395,7 +443,7 @@ mod tests {
         let mut calendar = calendar();
         for year in [2023, 2024] {
             for month in 1..=12 {
-                calendar.month = Month { year, month };
+                calendar.set_month(Month { year, month });
                 for day in 1..=calendar.month.days() {
                     calendar.today = (calendar.month, day);
                     let scene = calendar.scene(1920, 1080, false);
@@ -416,10 +464,10 @@ mod tests {
     #[test]
     fn today_uses_active_colors_including_sundays() {
         let mut calendar = calendar();
-        calendar.month = Month {
+        calendar.set_month(Month {
             year: 2024,
             month: 9,
-        };
+        });
         for day in [1, 2] {
             calendar.today = (calendar.month, day);
             let scene = calendar.scene(1920, 1080, false);
@@ -477,10 +525,10 @@ mod tests {
     #[test]
     fn sundays_and_year_use_accent_even_when_sunday_is_today() {
         let mut calendar = calendar();
-        calendar.month = Month {
+        calendar.set_month(Month {
             year: 2024,
             month: 9,
-        };
+        });
         calendar.today = (calendar.month, 1);
         let scene = calendar.scene(1920, 1080, false);
         let accent = calendar.theme.palette.primary;

@@ -17,7 +17,6 @@
 use super::system_bus::{Call, Property, SystemBus, Variant};
 
 const BLUEZ: &str = "org.bluez";
-const ADAPTER_PATH: &str = "/org/bluez/hci0";
 const DEVICE: &str = "org.bluez.Device1";
 const ADAPTER: &str = "org.bluez.Adapter1";
 /// BlueZ publishes a device's battery on its own interface, on the same object path, and only
@@ -40,43 +39,108 @@ pub(crate) struct AdapterInfo {
     pub discovering: bool,
 }
 
+/// Fetches BlueZ's whole managed object tree in one D-Bus round-trip.
+pub(crate) fn managed_objects(bus: &SystemBus) -> Option<Variant> {
+    bus.call_reply(
+        Call {
+            service: BLUEZ,
+            path: "/",
+            interface: OBJECT_MANAGER,
+            method: "GetManagedObjects",
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// The object path of the first available BlueZ adapter (lexicographically, so `hci0` wins when
+/// present while `hci1` still works when `hci0` is absent), or `None` when the machine has none.
+pub(crate) fn adapter_path(bus: &SystemBus) -> Option<String> {
+    let reply = managed_objects(bus)?;
+    decode_adapter_path(&reply)
+}
+
+fn decode_adapter_path(reply: &Variant) -> Option<String> {
+    let objects = reply.child(0)?;
+    (0..objects.count())
+        .filter_map(|index| {
+            let entry = objects.child(index)?;
+            let path = entry.child(0)?.as_string()?;
+            entry.child(1)?.lookup(ADAPTER)?;
+            Some(path)
+        })
+        .min()
+}
+
+/// Picks the adapter owning `device_path` by path prefix when present, otherwise the first adapter.
+fn decode_adapter_for_device(reply: &Variant, device_path: &str) -> Option<String> {
+    let objects = reply.child(0)?;
+    let mut fallback: Option<String> = None;
+    for index in 0..objects.count() {
+        let Some(entry) = objects.child(index) else {
+            continue;
+        };
+        let Some(path) = entry.child(0).and_then(|value| value.as_string()) else {
+            continue;
+        };
+        if entry
+            .child(1)
+            .and_then(|interfaces| interfaces.lookup(ADAPTER))
+            .is_none()
+        {
+            continue;
+        }
+        if device_path
+            .strip_prefix(path.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return Some(path);
+        }
+        if fallback.as_ref().is_none_or(|current| path < *current) {
+            fallback = Some(path);
+        }
+    }
+    fallback
+}
+
+/// Decodes the first BlueZ adapter from a `GetManagedObjects` reply.
+pub(crate) fn decode_adapter(reply: &Variant) -> Option<AdapterInfo> {
+    let objects = reply.child(0)?;
+    let (_, info) = (0..objects.count())
+        .filter_map(|index| {
+            let entry = objects.child(index)?;
+            let path = entry.child(0)?.as_string()?;
+            let adapter = entry.child(1)?.lookup(ADAPTER)?;
+            // The alias rather than the name: the name is what the hardware reports and the alias
+            // is what the user set, and BlueZ answers the alias with the name when nobody has set
+            // one. Fall back to Name if Alias is absent.
+            let name = adapter
+                .lookup("Alias")
+                .and_then(|value| value.as_string())
+                .or_else(|| adapter.lookup("Name").and_then(|value| value.as_string()))?;
+            let flag = |key: &str| {
+                adapter
+                    .lookup(key)
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false)
+            };
+            Some((
+                path,
+                AdapterInfo {
+                    name,
+                    powered: flag("Powered"),
+                    discoverable: flag("Discoverable"),
+                    discovering: flag("Discovering"),
+                },
+            ))
+        })
+        .min_by(|(left, _), (right, _)| left.cmp(right))?;
+    Some(info)
+}
+
 /// The adapter, or `None` on a machine that has none.
 pub(crate) fn adapter(bus: &SystemBus) -> Option<AdapterInfo> {
-    // The alias rather than the name: the name is what the hardware reports and the alias is what
-    // the user set, and BlueZ answers the alias with the name when nobody has set one.
-    let name = bus.string(Property {
-        service: BLUEZ,
-        path: ADAPTER_PATH,
-        interface: ADAPTER,
-        name: "Alias",
-    })?;
-    Some(AdapterInfo {
-        powered: bus
-            .bool(Property {
-                service: BLUEZ,
-                path: ADAPTER_PATH,
-                interface: ADAPTER,
-                name: "Powered",
-            })
-            .unwrap_or(false),
-        discoverable: bus
-            .bool(Property {
-                service: BLUEZ,
-                path: ADAPTER_PATH,
-                interface: ADAPTER,
-                name: "Discoverable",
-            })
-            .unwrap_or(false),
-        discovering: bus
-            .bool(Property {
-                service: BLUEZ,
-                path: ADAPTER_PATH,
-                interface: ADAPTER,
-                name: "Discovering",
-            })
-            .unwrap_or(false),
-        name,
-    })
+    let reply = managed_objects(bus)?;
+    decode_adapter(&reply)
 }
 
 /// Starts or stops scanning for devices in range.
@@ -100,10 +164,15 @@ pub(crate) fn set_discovering(bus: &SystemBus, discovering: bool) -> bool {
 /// The only way back onto it is to pair again, which is the point — a device that keeps
 /// reconnecting after the user said to remove it has not been removed.
 pub(crate) fn forget(bus: &SystemBus, path: &str) -> bool {
+    let Some(adapter) =
+        managed_objects(bus).and_then(|reply| decode_adapter_for_device(&reply, path))
+    else {
+        return false;
+    };
     bus.call(
         Call {
             service: BLUEZ,
-            path: ADAPTER_PATH,
+            path: &adapter,
             interface: ADAPTER,
             method: "RemoveDevice",
         },
@@ -112,10 +181,13 @@ pub(crate) fn forget(bus: &SystemBus, path: &str) -> bool {
 }
 
 fn adapter_call(bus: &SystemBus, method: &'static str) -> bool {
+    let Some(adapter) = adapter_path(bus) else {
+        return false;
+    };
     bus.call(
         Call {
             service: BLUEZ,
-            path: ADAPTER_PATH,
+            path: &adapter,
             interface: ADAPTER,
             method,
         },
@@ -194,15 +266,7 @@ pub(crate) fn devices(bus: Option<&SystemBus>) -> Vec<Device> {
     let Some(bus) = bus else {
         return Vec::new();
     };
-    let reply = bus.call_reply(
-        Call {
-            service: BLUEZ,
-            path: "/",
-            interface: OBJECT_MANAGER,
-            method: "GetManagedObjects",
-        },
-        std::ptr::null_mut(),
-    );
+    let reply = managed_objects(bus);
     let mut devices = reply.as_ref().map(decode_devices).unwrap_or_default();
     devices.sort_by(|left, right| {
         // Connected first, then remembered, then everything else alphabetically. A list a user
@@ -308,10 +372,13 @@ pub(crate) fn disconnect(bus: &SystemBus, path: &str) -> bool {
 /// The one adapter state meant to last a minute rather than a session, which is why the panel
 /// offers it as a press on the state itself rather than as a switch among switches.
 pub(crate) fn set_discoverable(bus: &SystemBus, on: bool) -> bool {
+    let Some(adapter) = adapter_path(bus) else {
+        return false;
+    };
     bus.set_bool(
         Property {
             service: BLUEZ,
-            path: ADAPTER_PATH,
+            path: &adapter,
             interface: ADAPTER,
             name: "Discoverable",
         },
@@ -504,6 +571,58 @@ mod tests {
 
         let order: Vec<_> = devices.iter().map(|device| device.name.as_str()).collect();
         assert_eq!(order, vec!["Bravo", "Alpha", "Zulu"]);
+    }
+
+    #[test]
+    fn adapter_discovery_supports_non_hci0_and_prefers_lowest_path_deterministically() {
+        let hci1_only = Variant::parsed(
+            r#"(@a{oa{sa{sv}}} {
+                '/org/bluez/hci1': {
+                    'org.bluez.Adapter1': {
+                        'Alias': <'USB Dongle'>,
+                        'Powered': <true>,
+                        'Discoverable': <false>,
+                        'Discovering': <true>
+                    }
+                }
+            },)"#,
+        )
+        .expect("hci1 reply parses");
+
+        assert_eq!(
+            decode_adapter_path(&hci1_only).as_deref(),
+            Some("/org/bluez/hci1")
+        );
+        assert_eq!(
+            decode_adapter(&hci1_only),
+            Some(AdapterInfo {
+                name: "USB Dongle".to_owned(),
+                powered: true,
+                discoverable: false,
+                discovering: true,
+            })
+        );
+
+        let dual = Variant::parsed(
+            r#"(@a{oa{sa{sv}}} {
+                '/org/bluez/hci1': {
+                    'org.bluez.Adapter1': {'Alias': <'Dongle'>, 'Powered': <true>}
+                },
+                '/org/bluez/hci0': {
+                    'org.bluez.Adapter1': {'Alias': <'Built-in'>, 'Powered': <false>}
+                }
+            },)"#,
+        )
+        .expect("dual adapter reply parses");
+
+        assert_eq!(
+            decode_adapter_path(&dual).as_deref(),
+            Some("/org/bluez/hci0")
+        );
+        assert_eq!(
+            decode_adapter_for_device(&dual, "/org/bluez/hci1/dev_AA_BB_CC").as_deref(),
+            Some("/org/bluez/hci1")
+        );
     }
 }
 

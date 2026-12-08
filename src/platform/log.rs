@@ -30,9 +30,9 @@ use crate::platform::state_dir::{APPLICATION_DIRECTORY, open_state_home, resolve
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::{AsRawFd, RawFd};
-use std::sync::OnceLock;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The file lines are appended to, and the name it is rotated to once it is full.
@@ -151,13 +151,59 @@ fn debug_requested(value: Option<&OsStr>) -> bool {
     false
 }
 
-/// The opened file, or `None` when it could not be opened. Resolved once and never reopened.
-///
-/// Written through a shared reference from whatever thread has a line, which is safe because the
-/// descriptor is `APPEND` and every line is handed to one `write_all`: the kernel places an
-/// appending write at the end of the file as one act, so two threads cannot interleave halves of
-/// two lines. Nothing here waits on a lock, which is what makes it callable from the event loop.
-static FILE: OnceLock<Option<File>> = OnceLock::new();
+/// Live file sink retaining the owning state directory so long-running processes can rotate once
+/// `rhyven.log` reaches [`SIZE_LIMIT`], not only on startup.
+struct LogSink {
+    directory: OwnedFd,
+    file: File,
+    written: u64,
+}
+
+impl LogSink {
+    fn open_in(directory: OwnedFd) -> Result<Self, String> {
+        let file = open_log_file_in(directory.as_raw_fd())?;
+        let written = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        Ok(Self {
+            directory,
+            file,
+            written,
+        })
+    }
+
+    fn write_line(&mut self, bytes: &[u8]) {
+        if self.written > 0 && self.written.saturating_add(bytes.len() as u64) > SIZE_LIMIT {
+            self.rotate();
+        }
+        // Built whole and written once; a write that fails is dropped because there is nowhere
+        // left to report the failure of the thing that reports failures.
+        if self.file.write_all(bytes).is_ok() {
+            self.written = self.written.saturating_add(bytes.len() as u64);
+        }
+    }
+
+    fn rotate(&mut self) {
+        let dirfd = self.directory.as_raw_fd();
+        // A failed rotation is not a failed write: keep logging to the current file and wait
+        // another `SIZE_LIMIT` bytes before retrying rather than hammering the filesystem on
+        // every line.
+        if rename_child(dirfd, LOG_NAME, ROTATED_NAME).is_err() {
+            self.written = 0;
+            return;
+        }
+        match open_child(dirfd, LOG_NAME, WRONLY | CREAT | APPEND, 0o600).map(File::from) {
+            Ok(fresh) => {
+                self.file = fresh;
+                self.written = 0;
+            }
+            Err(_) => {
+                self.written = 0;
+            }
+        }
+    }
+}
+
+/// The opened log sink, or `None` when it could not be opened.
+static FILE: OnceLock<Option<Mutex<LogSink>>> = OnceLock::new();
 
 /// Opens the log file, rotating the previous one out of the way when it has grown past its
 /// limit. Called once during startup.
@@ -166,8 +212,8 @@ static FILE: OnceLock<Option<File>> = OnceLock::new();
 /// diagnostic, not a reason to refuse to run a shell — and the process that would have to be
 /// told about it is the one that just lost the way it tells anybody anything.
 pub(crate) fn open_file() {
-    FILE.get_or_init(|| match open_log_file() {
-        Ok(file) => Some(file),
+    FILE.get_or_init(|| match open_log_sink() {
+        Ok(sink) => Some(Mutex::new(sink)),
         Err(error) => {
             eprintln!("rhyven {} error log.file: {error}", stamp());
             None
@@ -175,14 +221,14 @@ pub(crate) fn open_file() {
     });
 }
 
-fn open_log_file() -> Result<File, String> {
+fn open_log_sink() -> Result<LogSink, String> {
     let state = open_state_home(resolve_state_root()?)?;
     let directory = open_or_create_directory(
         state.as_raw_fd(),
         APPLICATION_DIRECTORY,
         DirectoryAccess::Private,
     )?;
-    open_log_file_in(directory.as_raw_fd())
+    LogSink::open_in(directory)
 }
 
 /// Opens the file inside an already-chosen directory, so callers and tests never have to mutate
@@ -283,11 +329,9 @@ pub(crate) fn line(level: Level, key: &'static str, message: &str) {
     }
     let line = format!("rhyven {} {} {key}: {message}\n", stamp(), level.label());
     eprint!("{line}");
-    // Built whole and written once, so an appending write from another thread lands beside this
-    // line rather than inside it. A write that fails is dropped: there is nowhere left to report
-    // the failure of the thing that reports failures.
-    if let Some(Some(file)) = FILE.get() {
-        let _ = (&*file).write_all(line.as_bytes());
+    if let Some(Some(sink)) = FILE.get() {
+        let mut sink = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        sink.write_line(line.as_bytes());
     }
 }
 
@@ -448,6 +492,36 @@ mod tests {
                 .len(),
             SIZE_LIMIT - 1
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_long_running_sink_rotates_once_a_write_exceeds_the_limit() {
+        let root = temporary_directory("live-rotate");
+        fs::write(root.join(LOG_NAME), vec![b'x'; (SIZE_LIMIT - 4) as usize])
+            .expect("the near-full file is written");
+
+        let directory = open_root_path(
+            "TMPDIR",
+            root.to_str().expect("utf-8 test path"),
+            DirectoryAccess::Owned,
+        )
+        .expect("the test directory opens");
+        let mut sink = LogSink::open_in(directory).expect("the sink opens");
+        // Fits within the remaining 4 bytes without rotating yet.
+        sink.write_line(b"1234");
+        assert!(!root.join(ROTATED_NAME).exists());
+        // The next write would cross SIZE_LIMIT, so the sink rotates first and writes to a fresh file.
+        sink.write_line(b"fresh\n");
+        drop(sink);
+
+        assert_eq!(
+            fs::metadata(root.join(ROTATED_NAME))
+                .expect("the rotated file exists")
+                .len(),
+            SIZE_LIMIT
+        );
+        assert_eq!(contents(&root.join(LOG_NAME)), "fresh\n");
         let _ = fs::remove_dir_all(&root);
     }
 
