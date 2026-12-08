@@ -10,7 +10,6 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::thread;
 use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
@@ -135,32 +134,9 @@ pub(crate) struct RunningProcess {
 }
 
 impl RunningProcess {
-    pub(crate) fn program(&self) -> &OsStr {
-        &self.program
-    }
-
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
         self.child.try_wait()
     }
-
-    /// Requests termination and gives ownership to a detached waiter without blocking the caller.
-    /// If the waiter thread cannot be created, dropping the transferred child is still nonblocking;
-    /// the process owner can exit and let the kernel adopt/reap it rather than retaining UI state.
-    pub(crate) fn terminate_and_handoff(mut self) {
-        let _ = self.child.kill();
-        handoff_to_reaper(self, |mut process| {
-            thread::Builder::new()
-                .name("rhyven-process-reaper".into())
-                .spawn(move || {
-                    let _ = process.child.wait();
-                })
-                .map(|_| ())
-        });
-    }
-}
-
-fn handoff_to_reaper<T>(resource: T, start: impl FnOnce(T) -> io::Result<()>) {
-    let _ = start(resource);
 }
 
 /// The children launched and not waited for.
@@ -568,34 +544,14 @@ mod tests {
     }
 
     use super::{
-        Helpers, SIGKILL, command_from_argv, handoff_to_reaper, kill, launched, output_until, reap,
+        Helpers, SIGKILL, command_from_argv, kill, launched, output_until, reap,
         resolve_terminal_with, spawn, status_until, terminal_arguments,
     };
     use std::ffi::{OsStr, OsString};
     use std::io::Read;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-
-    struct DropProbe(Arc<AtomicBool>);
-
-    impl Drop for DropProbe {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-
-    #[test]
-    fn failed_reaper_start_releases_ownership_without_waiting() {
-        let dropped = Arc::new(AtomicBool::new(false));
-
-        handoff_to_reaper(DropProbe(Arc::clone(&dropped)), |_| {
-            Err(std::io::Error::other("reaper unavailable"))
-        });
-
-        assert!(dropped.load(Ordering::Acquire));
-    }
 
     /// A launched child is waited for eventually, even though nobody waits for it at the time.
     ///

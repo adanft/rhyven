@@ -56,6 +56,53 @@ const INHIBIT_WHO: &str = "rhyven";
 const INHIBIT_WHY: &str = "Locking the screen before sleep";
 const INHIBIT_MODE: &str = "delay";
 
+/// Power transitions delegated directly to `org.freedesktop.login1.Manager`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PowerAction {
+    Suspend,
+    Reboot,
+    PowerOff,
+}
+
+impl PowerAction {
+    pub(crate) const fn method(self) -> &'static str {
+        match self {
+            Self::Suspend => "Suspend",
+            Self::Reboot => "Reboot",
+            Self::PowerOff => "PowerOff",
+        }
+    }
+}
+
+/// Asks logind to lock this process's own session (`Session.Lock`).
+#[cfg(not(test))]
+pub(crate) fn lock_session(bus: &SystemBus) -> Result<(), String> {
+    let session = session_path(bus).ok_or_else(|| "unable to resolve logind session".to_owned())?;
+    bus.call_for_action(
+        Call {
+            service: SERVICE,
+            path: &session,
+            interface: SESSION_INTERFACE,
+            method: "Lock",
+        },
+        std::ptr::null_mut(),
+    )
+}
+
+/// Requests a non-interactive system power transition via `org.freedesktop.login1.Manager`.
+#[cfg(not(test))]
+pub(crate) fn trigger_power(bus: &SystemBus, action: PowerAction) -> Result<(), String> {
+    bus.call_for_action(
+        Call {
+            service: SERVICE,
+            path: MANAGER_PATH,
+            interface: MANAGER_INTERFACE,
+            method: action.method(),
+        },
+        SystemBus::bool_argument(false),
+    )
+}
+
 /// What logind said, reduced to what a shell can act on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct LogindEvents {
@@ -380,6 +427,13 @@ mod tests {
         assert!(!is_session_id("../../etc"));
         assert!(!is_session_id("a b"));
         assert!(!is_session_id(&"x".repeat(33)));
+    }
+
+    #[test]
+    fn power_actions_name_the_exact_logind_manager_methods() {
+        assert_eq!(PowerAction::Suspend.method(), "Suspend");
+        assert_eq!(PowerAction::Reboot.method(), "Reboot");
+        assert_eq!(PowerAction::PowerOff.method(), "PowerOff");
     }
 }
 

@@ -27,17 +27,14 @@ impl SessionAction {
         Self::PowerOff,
     ];
 
-    /// The literal argument vector this action runs. No shell, and nothing interpolated.
-    ///
-    /// Logging out goes through Hyprland's Lua dispatcher rather than the plain-text `exit` form,
-    /// matching how workspace switching already has to address this machine's compositor.
-    pub(crate) const fn command(self) -> &'static [&'static str] {
+    /// Short diagnostic name for error notifications if the session request fails.
+    pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Lock => &["loginctl", "lock-session"],
-            Self::Suspend => &["systemctl", "suspend"],
-            Self::LogOut => &["hyprctl", "dispatch", "hl.dsp.exit()"],
-            Self::Reboot => &["systemctl", "reboot"],
-            Self::PowerOff => &["systemctl", "poweroff"],
+            Self::Lock => "lock session",
+            Self::Suspend => "suspend",
+            Self::LogOut => "log out",
+            Self::Reboot => "reboot",
+            Self::PowerOff => "power off",
         }
     }
 
@@ -184,18 +181,9 @@ mod tests {
     }
 
     #[test]
-    fn every_command_is_a_literal_argument_vector() {
+    fn every_action_has_a_non_empty_diagnostic_label() {
         for action in SessionAction::ALL {
-            let command = action.command();
-            assert!(!command.is_empty());
-            // No shell metacharacters anywhere: these are executed directly, and nothing here is
-            // built from input, so there is nothing to quote and nothing that should need it.
-            for argument in command {
-                assert!(!argument.contains(';'));
-                assert!(!argument.contains('|'));
-                assert!(!argument.contains('&'));
-                assert!(!argument.contains('$'));
-            }
+            assert!(!action.label().is_empty());
         }
     }
 

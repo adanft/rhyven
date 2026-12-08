@@ -924,6 +924,67 @@ impl SystemBus {
         unsafe { Variant::own(g_variant_ref_sink(raw)) }
     }
 
+    /// Calls a method with [`ACTION_TIMEOUT_MS`], returning the D-Bus error text on failure.
+    #[cfg(not(test))]
+    pub(crate) fn call_for_action(
+        &self,
+        target: Call<'_>,
+        parameters: *mut c_void,
+    ) -> Result<(), String> {
+        let Some((service, path, interface, method)) = (|| {
+            Some((
+                CString::new(target.service).ok()?,
+                CString::new(target.path).ok()?,
+                CString::new(target.interface).ok()?,
+                CString::new(target.method).ok()?,
+            ))
+        })() else {
+            // SAFETY: `parameters` is floating (or null) and was not handed to GDBus.
+            unsafe { discard_floating(parameters) };
+            return Err("invalid D-Bus target".into());
+        };
+
+        let mut error: *mut GError = ptr::null_mut();
+        // SAFETY: `parameters` is floating and consumed by the call, or null for a no-argument
+        // method. The reply or error is owned and released below.
+        let reply = unsafe {
+            g_dbus_connection_call_sync(
+                self.connection,
+                service.as_ptr(),
+                path.as_ptr(),
+                interface.as_ptr(),
+                method.as_ptr(),
+                parameters,
+                ptr::null(),
+                CALL_FLAGS_NONE,
+                ACTION_TIMEOUT_MS,
+                ptr::null_mut(),
+                &mut error,
+            )
+        };
+        if !error.is_null() {
+            // SAFETY: GLib set `error` and transferred ownership; `message` is NUL-terminated when
+            // non-null and remains valid until `g_error_free`.
+            let message = unsafe {
+                let raw = (*error).message;
+                if raw.is_null() {
+                    "D-Bus call failed".to_owned()
+                } else {
+                    CStr::from_ptr(raw)
+                        .to_str()
+                        .unwrap_or("D-Bus call failed")
+                        .to_owned()
+                }
+            };
+            // SAFETY: GLib transferred ownership of `error`.
+            unsafe { g_error_free(error) };
+            return Err(message);
+        }
+        // SAFETY: the call succeeded, so `reply` is the owned variant GLib transferred.
+        drop(unsafe { Variant::own(reply) });
+        Ok(())
+    }
+
     /// Calls a method whose arguments are already built, discarding whatever it answers.
     ///
     /// Reports only whether the call succeeded. Every method this client invokes is a request the
