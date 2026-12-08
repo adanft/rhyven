@@ -1,121 +1,51 @@
-//! Best-effort desktop error notifications independent of the resident service.
+//! Best-effort desktop error notifications over the freedesktop D-Bus interface.
 
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+#[cfg(not(test))]
+use super::system_bus::SystemBus;
+use super::system_bus::{DesktopNotification, NotificationHint};
 
-const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DETAIL_CHARS: usize = 1024;
+const CRITICAL_URGENCY: u8 = 2;
+
+const ERROR_HINTS: [(&str, NotificationHint<'static>); 2] = [
+    ("urgency", NotificationHint::Byte(CRITICAL_URGENCY)),
+    ("transient", NotificationHint::Bool(true)),
+];
 
 pub(crate) fn notify(summary: &str, detail: &str) {
-    let Ok(child) = command(summary, detail).spawn() else {
-        return;
-    };
-    handoff_to_waiter(
-        child,
-        |child| {
-            thread::Builder::new()
-                .name("rhyven-error-notification".into())
-                .spawn(move || {
-                    if let Some(child) = take_resource(&child) {
-                        wait(child);
-                    }
-                })
-                .map(|_| ())
-        },
-        |mut child| {
-            let _ = terminate_and_wait(&mut child);
-        },
-    );
+    #[cfg(not(test))]
+    {
+        let body = bounded(detail);
+        let notification = build_notification(summary, &body);
+        if let Some(bus) = SystemBus::connect_session_private() {
+            let _ = bus.send_notification(&notification);
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = (summary, detail);
+    }
 }
 
-fn command(summary: &str, detail: &str) -> Command {
-    let mut command = Command::new("notify-send");
-    command
-        .arg("--app-name")
-        .arg("Rhyven")
-        .arg("--icon")
-        .arg("dialog-error")
-        .arg("--urgency")
-        .arg("critical")
-        .arg("--transient")
-        .arg(summary)
-        .arg(bounded(detail))
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command
+fn build_notification<'a>(summary: &'a str, body: &'a str) -> DesktopNotification<'a> {
+    DesktopNotification {
+        app_name: "Rhyven",
+        app_icon: "dialog-error",
+        summary,
+        body,
+        hints: &ERROR_HINTS,
+        expire_timeout: -1,
+    }
 }
 
 fn bounded(detail: &str) -> String {
     detail.chars().take(MAX_DETAIL_CHARS).collect()
 }
 
-fn handoff_to_waiter<T: Send + 'static>(
-    resource: T,
-    spawn: impl FnOnce(Arc<Mutex<Option<T>>>) -> std::io::Result<()>,
-    cleanup: impl FnOnce(T),
-) {
-    let resource = Arc::new(Mutex::new(Some(resource)));
-    if spawn(Arc::clone(&resource)).is_err()
-        && let Some(resource) = take_resource(&resource)
-    {
-        cleanup(resource);
-    }
-}
-
-fn take_resource<T>(resource: &Mutex<Option<T>>) -> Option<T> {
-    resource
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WaitDecision {
-    Complete,
-    Retry,
-    Terminate,
-}
-
-fn wait_decision(
-    result: &std::io::Result<Option<std::process::ExitStatus>>,
-    timed_out: bool,
-) -> WaitDecision {
-    match result {
-        Ok(Some(_)) => WaitDecision::Complete,
-        Ok(None) if timed_out => WaitDecision::Terminate,
-        Ok(None) => WaitDecision::Retry,
-        Err(_) => WaitDecision::Terminate,
-    }
-}
-
-fn wait(mut child: Child) {
-    let deadline = Instant::now() + NOTIFICATION_TIMEOUT;
-    loop {
-        let result = child.try_wait();
-        match wait_decision(&result, Instant::now() >= deadline) {
-            WaitDecision::Complete => return,
-            WaitDecision::Retry => thread::sleep(Duration::from_millis(10)),
-            WaitDecision::Terminate => {
-                let _ = terminate_and_wait(&mut child);
-                return;
-            }
-        }
-    }
-}
-
-fn terminate_and_wait(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
-    let _ = child.kill();
-    child.wait()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::system_bus::SystemBus;
 
     #[test]
     fn notification_text_is_bounded_without_splitting_unicode() {
@@ -127,45 +57,51 @@ mod tests {
     }
 
     #[test]
-    fn notification_uses_literal_arguments_and_null_streams() {
-        let command = command("Launcher", "could not run `a; b`");
-        let arguments: Vec<_> = command
-            .get_args()
-            .map(|argument| argument.to_string_lossy().into_owned())
-            .collect();
+    fn error_notification_encodes_critical_transient_dbus_payload() {
+        let body = bounded("could not run `a; b`");
+        let encoded = SystemBus::encode_notification(&build_notification("Launcher", &body))
+            .expect("error notification encodes as GVariant");
 
-        assert_eq!(command.get_program(), "notify-send");
+        assert!(encoded.is("(susssasa{sv}i)"));
         assert_eq!(
-            arguments.last().map(String::as_str),
+            encoded
+                .child(0)
+                .and_then(|value| value.as_string())
+                .as_deref(),
+            Some("Rhyven")
+        );
+        assert_eq!(encoded.child(1).and_then(|value| value.as_u32()), Some(0));
+        assert_eq!(
+            encoded
+                .child(2)
+                .and_then(|value| value.as_string())
+                .as_deref(),
+            Some("dialog-error")
+        );
+        assert_eq!(
+            encoded
+                .child(3)
+                .and_then(|value| value.as_string())
+                .as_deref(),
+            Some("Launcher")
+        );
+        assert_eq!(
+            encoded
+                .child(4)
+                .and_then(|value| value.as_string())
+                .as_deref(),
             Some("could not run `a; b`")
         );
-        assert!(
-            !arguments
-                .iter()
-                .any(|argument| argument == "sh" || argument == "-c")
+        assert_eq!(encoded.child(5).map(|actions| actions.count()), Some(0));
+        let hints = encoded.child(6).expect("hints dictionary");
+        assert_eq!(
+            hints.lookup("urgency").and_then(|value| value.as_u8()),
+            Some(CRITICAL_URGENCY)
         );
-    }
-
-    #[test]
-    fn failed_waiter_creation_terminates_and_reaps_the_started_child() {
-        let child = Command::new("true")
-            .spawn()
-            .expect("the controlled child starts");
-        let mut reaped = false;
-
-        handoff_to_waiter(
-            child,
-            |_| Err(std::io::Error::other("thread unavailable")),
-            |mut child| reaped = terminate_and_wait(&mut child).is_ok(),
+        assert_eq!(
+            hints.lookup("transient").and_then(|value| value.as_bool()),
+            Some(true)
         );
-
-        assert!(reaped);
-    }
-
-    #[test]
-    fn a_try_wait_error_requires_termination_and_reaping() {
-        let result = Err(std::io::Error::other("wait failed"));
-
-        assert_eq!(wait_decision(&result, false), WaitDecision::Terminate);
+        assert_eq!(encoded.child(7).and_then(|value| value.as_i32()), Some(-1));
     }
 }

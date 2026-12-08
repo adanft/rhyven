@@ -139,8 +139,15 @@ unsafe extern "C" {
     fn g_dbus_connection_is_closed(connection: *mut c_void) -> c_int;
     fn g_variant_new(format: *const c_char, ...) -> *mut c_void;
     fn g_variant_new_boolean(value: c_int) -> *mut c_void;
+    fn g_variant_new_byte(value: u8) -> *mut c_void;
     fn g_variant_new_string(value: *const c_char) -> *mut c_void;
     fn g_variant_new_variant(value: *mut c_void) -> *mut c_void;
+    fn g_variant_new_dict_entry(key: *mut c_void, value: *mut c_void) -> *mut c_void;
+    fn g_variant_new_array(
+        element_type: *const c_void,
+        children: *const *mut c_void,
+        n_children: usize,
+    ) -> *mut c_void;
     fn g_variant_new_strv(value: *const *const c_char, length: isize) -> *mut c_void;
     fn g_variant_new_parsed(format: *const c_char, ...) -> *mut c_void;
     fn g_variant_new_fixed_array(
@@ -315,6 +322,122 @@ mod array_admission_tests {
         assert_eq!(decode_string_array(&array, 2, 4), ["abcd"]);
         assert!(decode_string_array(&array, 0, 4).is_empty());
         assert!(decode_string_array(&Variant::parsed("42").unwrap(), 64, 1024).is_empty());
+    }
+}
+
+/// One typed hint entry in a freedesktop `org.freedesktop.Notifications.Notify` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotificationHint<'a> {
+    Byte(u8),
+    Bool(bool),
+    String(&'a str),
+}
+
+/// Payload for an `org.freedesktop.Notifications.Notify` D-Bus method call.
+pub(crate) struct DesktopNotification<'a> {
+    pub(crate) app_name: &'a str,
+    pub(crate) app_icon: &'a str,
+    pub(crate) summary: &'a str,
+    pub(crate) body: &'a str,
+    pub(crate) hints: &'a [(&'a str, NotificationHint<'a>)],
+    pub(crate) expire_timeout: i32,
+}
+
+fn c_string_lossless(value: &str) -> CString {
+    CString::new(value).unwrap_or_else(|_| {
+        let stripped: Vec<u8> = value.bytes().filter(|&byte| byte != 0).collect();
+        CString::new(stripped).expect("filtered bytes contain no NUL")
+    })
+}
+
+fn build_notification_parameters(notification: &DesktopNotification<'_>) -> *mut c_void {
+    let app_name = c_string_lossless(notification.app_name);
+    let app_icon = c_string_lossless(notification.app_icon);
+    let summary = c_string_lossless(notification.summary);
+    let body = c_string_lossless(notification.body);
+
+    let mut entries: Vec<*mut c_void> = Vec::with_capacity(notification.hints.len());
+    for &(key, value) in notification.hints {
+        let key = c_string_lossless(key);
+        // SAFETY: strings outlive the constructor calls; floating variants are consumed by
+        // `g_variant_new_variant` / `g_variant_new_dict_entry` or discarded on null.
+        let entry = unsafe {
+            let raw_value = match value {
+                NotificationHint::Byte(byte) => g_variant_new_byte(byte),
+                NotificationHint::Bool(flag) => g_variant_new_boolean(c_int::from(flag)),
+                NotificationHint::String(text) => {
+                    let text = c_string_lossless(text);
+                    g_variant_new_string(text.as_ptr())
+                }
+            };
+            if raw_value.is_null() {
+                ptr::null_mut()
+            } else {
+                let key_variant = g_variant_new_string(key.as_ptr());
+                let boxed = g_variant_new_variant(raw_value);
+                if key_variant.is_null() || boxed.is_null() {
+                    discard_floating(key_variant);
+                    discard_floating(boxed);
+                    ptr::null_mut()
+                } else {
+                    g_variant_new_dict_entry(key_variant, boxed)
+                }
+            }
+        };
+        if entry.is_null() {
+            for pending in entries {
+                // SAFETY: each entry is still floating because `g_variant_new_array` was not called.
+                unsafe { discard_floating(pending) };
+            }
+            return ptr::null_mut();
+        }
+        entries.push(entry);
+    }
+
+    // SAFETY: `{sv}` is a valid GVariantType; `entries` holds floating `{sv}` variants consumed by
+    // `g_variant_new_array`; `actions` and `hints` are floating and consumed by `g_variant_new`.
+    unsafe {
+        let entry_type = g_variant_type_checked_(c"{sv}".as_ptr());
+        if entry_type.is_null() {
+            for pending in entries {
+                discard_floating(pending);
+            }
+            return ptr::null_mut();
+        }
+        let array_ptr = if entries.is_empty() {
+            ptr::null()
+        } else {
+            entries.as_ptr()
+        };
+        let hints = g_variant_new_array(entry_type, array_ptr, entries.len());
+        if hints.is_null() {
+            for pending in entries {
+                discard_floating(pending);
+            }
+            return ptr::null_mut();
+        }
+        let empty_actions: [*const c_char; 0] = [];
+        let actions = g_variant_new_strv(empty_actions.as_ptr(), 0);
+        if actions.is_null() {
+            discard_floating(hints);
+            return ptr::null_mut();
+        }
+        let tuple = g_variant_new(
+            c"(susss@as@a{sv}i)".as_ptr(),
+            app_name.as_ptr(),
+            0_u32,
+            app_icon.as_ptr(),
+            summary.as_ptr(),
+            body.as_ptr(),
+            actions,
+            hints,
+            notification.expire_timeout,
+        );
+        if tuple.is_null() {
+            discard_floating(actions);
+            discard_floating(hints);
+        }
+        tuple
     }
 }
 
@@ -770,6 +893,35 @@ impl SystemBus {
         // variant GLib transferred for a successful call.
         drop(unsafe { Variant::own(reply) });
         true
+    }
+
+    /// Sends a desktop notification directly over `org.freedesktop.Notifications.Notify` on this
+    /// bus connection (typically a private session bus).
+    #[cfg(not(test))]
+    pub(crate) fn send_notification(&self, notification: &DesktopNotification<'_>) -> bool {
+        let parameters = build_notification_parameters(notification);
+        if parameters.is_null() {
+            return false;
+        }
+        self.call(
+            Call {
+                service: "org.freedesktop.Notifications",
+                path: "/org/freedesktop/Notifications",
+                interface: "org.freedesktop.Notifications",
+                method: "Notify",
+            },
+            parameters,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encode_notification(notification: &DesktopNotification<'_>) -> Option<Variant> {
+        let raw = build_notification_parameters(notification);
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: `raw` is a newly created floating tuple; sinking turns it into one owned ref.
+        unsafe { Variant::own(g_variant_ref_sink(raw)) }
     }
 
     /// Calls a method whose arguments are already built, discarding whatever it answers.

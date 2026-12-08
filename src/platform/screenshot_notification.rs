@@ -1,9 +1,8 @@
+#[cfg(not(test))]
+use super::system_bus::SystemBus;
+use super::system_bus::{DesktopNotification, NotificationHint};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
 
-const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(35);
 /// The hint that names the capture, which is what makes the buttons outlive this process.
 ///
 /// The buttons used to belong to `notify-send`: it stayed alive holding them, and thirty-five
@@ -17,11 +16,14 @@ const FILE_HINT: &str = "x-rhyven-file";
 /// The overlay calls this only from its owned failure-reporter worker. The detached capture process
 /// also waits here deliberately so its final notification cannot die with the process.
 pub(super) fn notify_blocking(summary: &str, body: &str, image: Option<&Path>) {
-    let delivered = show_notification(Notification {
-        summary: summary.into(),
-        body: body.into(),
-        image: image.map(Path::to_path_buf),
-    });
+    let delivered = deliver(
+        &Notification {
+            summary: summary.into(),
+            body: body.into(),
+            image: image.map(Path::to_path_buf),
+        },
+        send_over_session_bus,
+    );
     if !delivered {
         eprintln!("rhyven: screenshot notification could not be delivered");
     }
@@ -34,91 +36,71 @@ struct Notification {
     image: Option<PathBuf>,
 }
 
-fn show_notification(notification: Notification) -> bool {
-    // Nothing waits for an answer any more. What the user presses is answered by the shell that
-    // stored the capture's path, so this process has only to announce it and stop.
-    let result = run_notification(&notification);
-    if matches!(result, NotificationResult::Failed) && notification.image.is_some() {
-        // Older notify-send implementations and servers can reject hints. A plain notification
-        // still reports capture success without retrying a timed-out request; it loses the
-        // buttons, because the server was never told which file they would be about.
-        return matches!(
-            run_notification(&Notification {
-                summary: notification.summary,
-                body: notification.body,
-                image: None,
-            }),
-            NotificationResult::Completed
-        );
+fn deliver(
+    notification: &Notification,
+    mut send: impl FnMut(&DesktopNotification<'_>) -> bool,
+) -> bool {
+    if with_payload(notification, &mut send) {
+        return true;
     }
-    matches!(result, NotificationResult::Completed)
+    if notification.image.is_some() {
+        // Minimal servers can reject custom hints. A plain notification still reports capture
+        // success without retrying a timed-out request; it loses the buttons, because the server
+        // was never told which file they would be about.
+        let plain = Notification {
+            summary: notification.summary.clone(),
+            body: notification.body.clone(),
+            image: None,
+        };
+        return with_payload(&plain, &mut send);
+    }
+    false
 }
 
-/// Whether the notification was delivered.
-///
-/// It used to carry which action the user pressed, back when this process stayed alive holding
-/// them. Nothing here waits for an answer any more, so there is nothing to carry.
-enum NotificationResult {
-    Completed,
-    Failed,
-}
-
-fn run_notification(notification: &Notification) -> NotificationResult {
-    let Ok(mut child) = notification_command(notification).spawn() else {
-        return NotificationResult::Failed;
-    };
-    wait_notification(&mut child)
-}
-
-fn notification_command(notification: &Notification) -> Command {
-    let mut command = Command::new("notify-send");
-    command
-        .arg("-a")
-        .arg("Rhyven")
-        .stdin(Stdio::null())
-        // Nothing reads it any more: the answer this used to wait for is now the shell's, and a
-        // pipe nobody drains is a child that can block writing to it.
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+fn with_payload<T>(
+    notification: &Notification,
+    f: impl FnOnce(&DesktopNotification<'_>) -> T,
+) -> T {
     if let Some(path) = notification.image.as_deref().and_then(Path::to_str) {
-        // A literal argument, never a shell line: a capture's name comes from a timestamp this
-        // shell writes, but the directory it lands in is the user's and nothing here parses it.
-        command
-            .arg("--icon=image")
-            .arg(format!("--hint=string:{FILE_HINT}:{path}"));
-    }
-    command.arg(&notification.summary).arg(&notification.body);
-    command
-}
-
-fn wait_notification(child: &mut Child) -> NotificationResult {
-    let deadline = Instant::now() + NOTIFICATION_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return NotificationResult::Completed,
-            Ok(Some(_)) | Err(_) => return NotificationResult::Failed,
-            Ok(None) if Instant::now() >= deadline => {
-                terminate_and_wait(child);
-                return NotificationResult::Completed;
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-        }
+        let hints = [(FILE_HINT, NotificationHint::String(path))];
+        f(&DesktopNotification {
+            app_name: "Rhyven",
+            app_icon: "image",
+            summary: &notification.summary,
+            body: &notification.body,
+            hints: &hints,
+            expire_timeout: -1,
+        })
+    } else {
+        f(&DesktopNotification {
+            app_name: "Rhyven",
+            app_icon: "",
+            summary: &notification.summary,
+            body: &notification.body,
+            hints: &[],
+            expire_timeout: -1,
+        })
     }
 }
 
-fn terminate_and_wait(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+#[cfg(not(test))]
+fn send_over_session_bus(notification: &DesktopNotification<'_>) -> bool {
+    SystemBus::connect_session_private().is_some_and(|bus| bus.send_notification(notification))
+}
+
+#[cfg(test)]
+fn send_over_session_bus(_notification: &DesktopNotification<'_>) -> bool {
+    false
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Notification, notification_command};
-    use std::ffi::OsString;
+    use super::*;
+    use crate::platform::system_bus::SystemBus;
     use std::path::Path;
 
     #[test]
-    fn a_saved_capture_names_its_file_as_one_literal_argument() {
+    fn a_saved_capture_carries_its_file_verbatim_in_the_dbus_hint() {
         let path = Path::new("/tmp/capture;$(ignored).png");
         let notification = Notification {
             summary: "Saved".into(),
@@ -126,50 +108,84 @@ mod tests {
             image: Some(path.into()),
         };
 
-        let arguments: Vec<_> = notification_command(&notification)
-            .get_args()
-            .map(OsString::from)
-            .collect();
+        let encoded = with_payload(&notification, SystemBus::encode_notification)
+            .expect("screenshot notification encodes as GVariant");
 
+        assert!(encoded.is("(susssasa{sv}i)"));
         assert_eq!(
-            arguments,
-            [
-                OsString::from("-a"),
-                OsString::from("Rhyven"),
-                OsString::from("--icon=image"),
-                // The path travels as a hint rather than as two actions this process would have
-                // to stay alive to answer. Semicolons and substitutions inside it are characters
-                // in an argument, because nothing here builds a shell line.
-                OsString::from("--hint=string:x-rhyven-file:/tmp/capture;$(ignored).png"),
-                OsString::from("Saved"),
-                OsString::from("Saved capture"),
-            ]
+            encoded
+                .child(0)
+                .and_then(|value| value.as_string())
+                .as_deref(),
+            Some("Rhyven")
+        );
+        assert_eq!(
+            encoded
+                .child(2)
+                .and_then(|value| value.as_string())
+                .as_deref(),
+            Some("image")
+        );
+        assert_eq!(
+            encoded
+                .child(3)
+                .and_then(|value| value.as_string())
+                .as_deref(),
+            Some("Saved")
+        );
+        assert_eq!(
+            encoded
+                .child(4)
+                .and_then(|value| value.as_string())
+                .as_deref(),
+            Some("Saved capture")
+        );
+        let hints = encoded.child(6).expect("hints dictionary");
+        assert_eq!(
+            hints
+                .lookup(FILE_HINT)
+                .and_then(|value| value.as_string())
+                .as_deref(),
+            Some("/tmp/capture;$(ignored).png")
         );
     }
 
     #[test]
-    fn a_capture_with_no_file_offers_nothing_to_open() {
-        // Without a path there is nothing for the shell to reconstruct a button from, so none of
-        // the hint arguments are sent at all.
+    fn a_capture_with_no_file_sends_no_icon_or_file_hint() {
         let notification = Notification {
             summary: "Copied".into(),
             body: "Copied to the clipboard".into(),
             image: None,
         };
 
-        let arguments: Vec<_> = notification_command(&notification)
-            .get_args()
-            .map(OsString::from)
-            .collect();
+        let encoded = with_payload(&notification, SystemBus::encode_notification)
+            .expect("plain screenshot notification encodes as GVariant");
 
         assert_eq!(
-            arguments,
-            [
-                OsString::from("-a"),
-                OsString::from("Rhyven"),
-                OsString::from("Copied"),
-                OsString::from("Copied to the clipboard"),
-            ]
+            encoded
+                .child(2)
+                .and_then(|value| value.as_string())
+                .as_deref(),
+            Some("")
         );
+        let hints = encoded.child(6).expect("hints dictionary");
+        assert_eq!(hints.count(), 0);
+    }
+
+    #[test]
+    fn a_hint_rejection_falls_back_once_to_a_plain_notification() {
+        let notification = Notification {
+            summary: "Saved".into(),
+            body: "Saved capture".into(),
+            image: Some(Path::new("/tmp/capture.png").into()),
+        };
+        let mut seen = Vec::new();
+        let delivered = deliver(&notification, |payload| {
+            seen.push((payload.app_icon.to_owned(), payload.hints.len()));
+            payload.hints.is_empty()
+        });
+
+        assert!(delivered);
+        assert_eq!(seen, vec![("image".to_owned(), 1), (String::new(), 0)]);
     }
 }
