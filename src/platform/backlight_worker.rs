@@ -1,5 +1,5 @@
 use super::backlight::{self, Brightness};
-use super::process::Helpers;
+use super::system_bus::SystemBus;
 use super::wake::WakeChannel;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +22,8 @@ pub(crate) struct BacklightSnapshotResult {
     pub(crate) demand: BacklightSnapshotDemand,
     pub(crate) brightness: Option<Brightness>,
 }
-type Executor = Box<dyn Fn(BacklightSnapshotDemand, &Helpers) -> Option<Brightness> + Send>;
+type Executor =
+    Box<dyn Fn(BacklightSnapshotDemand, &mut Option<SystemBus>) -> Option<Brightness> + Send>;
 pub(crate) struct BacklightSnapshotWorker {
     demand: Arc<Mutex<Option<BacklightSnapshotDemand>>>,
     result: Arc<Mutex<Option<BacklightSnapshotResult>>>,
@@ -52,9 +53,13 @@ pub(crate) enum Admission {
 
 impl BacklightSnapshotWorker {
     pub(crate) fn new() -> Result<Self, String> {
-        Self::with_executor(Box::new(|demand, helpers| {
+        Self::with_executor(Box::new(|demand, bus| {
             if let BacklightRequest::Target(target) = demand.request {
-                backlight::set(helpers, target);
+                #[cfg(not(test))]
+                if bus.as_ref().is_none_or(SystemBus::is_closed) {
+                    *bus = SystemBus::connect();
+                }
+                backlight::set(bus.as_ref(), target);
             }
             backlight::read()
         }))
@@ -154,7 +159,7 @@ fn run(
     stopped: Arc<AtomicBool>,
     executor: Executor,
 ) {
-    let helpers = Helpers::new(Arc::clone(&stopped));
+    let mut bus: Option<SystemBus> = None;
     loop {
         let next = demand.lock().ok().and_then(|mut latest| latest.take());
         let Some(next) = next else {
@@ -167,7 +172,7 @@ fn run(
         if stopped.load(Ordering::Acquire) {
             return;
         }
-        let brightness = executor(next, &helpers);
+        let brightness = executor(next, &mut bus);
         if stopped.load(Ordering::Acquire) {
             return;
         }

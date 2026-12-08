@@ -1,27 +1,22 @@
-//! Display brightness, read from the kernel's backlight class.
+//! Display brightness, read from the kernel's backlight class and written via logind or sysfs.
 //!
 //! Not every machine has a backlight. A desktop with an external monitor exposes none at all, and
 //! that is an ordinary configuration rather than a fault — so an absent device resolves to
 //! [`None`] and the module simply does not appear. A bar that drew a brightness control for
 //! hardware that cannot dim is worse than one that draws nothing.
 //!
-//! Reading is plain sysfs and needs no privileges. Writing does, and that permission belongs to a
-//! tool that already holds it — `brightnessctl`, which ships a udev rule for exactly this. So the
-//! level is read here and set there, the same split that keeps audio on `pactl` and the wallpaper
-//! on its own tool: reimplementing the permission handling badly is the only alternative.
+//! Reading is plain sysfs and needs no privileges. Writing goes through
+//! `org.freedesktop.login1.Session.SetBrightness` first (which systemd-logind exposes to the
+//! active seat without udev rules or setuid binaries), falling back to a direct sysfs write on
+//! systems where the user has group/udev write access to `/sys/class/backlight/*/brightness`.
 
-use std::fs::{read_dir, read_to_string};
+use super::system_bus::SystemBus;
+use std::fs::{read_dir, read_to_string, write};
 use std::path::{Path, PathBuf};
-#[cfg(not(test))]
-use std::process::Command;
-#[cfg(not(test))]
-use std::time::{Duration, Instant};
-
-use super::process::Helpers;
 
 const BACKLIGHT_ROOT: &str = "/sys/class/backlight";
 #[cfg(not(test))]
-const SET_DEADLINE: Duration = Duration::from_secs(2);
+const BACKLIGHT_SUBSYSTEM: &str = "backlight";
 
 /// One backlight device's current level as a whole percentage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,46 +52,74 @@ pub(crate) fn read_from(root: &Path) -> Option<Brightness> {
     resolve(current, maximum)
 }
 
-/// Sets the backlight to a whole percentage.
+/// Converts a target percentage (`0..=100`) to a raw kernel brightness level in `0..=maximum`.
 ///
-/// Addressed to the same device the level was read from. Without naming it, the tool picks its
-/// own — and a laptop that exposes both `acpi_video0` and `intel_backlight` would then have this
-/// shell reading one screen's level and moving the other's, which reads as a control that does
-/// nothing.
-///
-/// Reports only that the request was accepted, not that the screen changed: the level is read
-/// back from sysfs like every other reading, so a machine where the tool is absent or refuses
-/// simply shows the level it still has.
-///
-/// Every value is passed as its own argument to a process, never interpolated into a shell.
-#[cfg(not(test))]
-pub(crate) fn set(helpers: &Helpers, percentage: u8) -> bool {
-    let Some(device) = device_name(Path::new(BACKLIGHT_ROOT)) else {
-        return false;
+/// Matches [`resolve`] with round-to-nearest integer scaling, and guarantees that any non-zero
+/// percentage maps to at least `1` so coarse panels (e.g. `max_brightness = 15`) are never blanked
+/// at `1%`.
+pub(crate) fn raw_level(percentage: u8, maximum: u64) -> Option<u32> {
+    if maximum == 0 {
+        return None;
+    }
+    let percentage = u64::from(percentage.min(100));
+    let scaled = percentage.saturating_mul(maximum).saturating_add(50) / 100;
+    let clamped = if percentage > 0 {
+        scaled.max(1).min(maximum)
+    } else {
+        0
     };
-    let mut command = Command::new("brightnessctl");
-    command.args([
-        "--device",
-        &device,
-        "set",
-        &format!("{}%", percentage.min(100)),
-    ]);
-    helpers
-        .status_until(command, Instant::now() + SET_DEADLINE)
-        .is_ok_and(|status| status.is_some_and(|status| status.success()))
+    u32::try_from(clamped).ok()
 }
 
-/// What the test build runs instead: the command is recorded, and the screen is never touched.
+/// Writes a raw level directly to `<device>/brightness` as a fallback when logind is absent or
+/// declines, for sessions with direct `video`/udev write permissions.
+fn write_sysfs_level(device: &Path, level: u32) -> bool {
+    write(device.join("brightness"), format!("{level}\n")).is_ok()
+}
+
+/// Sets the backlight to a whole percentage.
+///
+/// Addressed to the same device the level was read from. Without naming it, a laptop that exposes
+/// both `acpi_video0` and `intel_backlight` could end up reading one screen's level and moving
+/// the other's.
+///
+/// Tries `org.freedesktop.login1.Session.SetBrightness` first, then falls back to writing sysfs
+/// directly if the user already holds write permission on the device node.
+#[cfg(not(test))]
+pub(crate) fn set(bus: Option<&SystemBus>, percentage: u8) -> bool {
+    let Some(device) = first_device(Path::new(BACKLIGHT_ROOT)) else {
+        return false;
+    };
+    let Some(name) = device.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(maximum) = read_number(&device.join("max_brightness")) else {
+        return false;
+    };
+    let Some(level) = raw_level(percentage.min(100), maximum) else {
+        return false;
+    };
+    let via_logind = match bus {
+        Some(bus) => super::logind::set_brightness(bus, BACKLIGHT_SUBSYSTEM, name, level),
+        None => SystemBus::connect().is_some_and(|bus| {
+            super::logind::set_brightness(&bus, BACKLIGHT_SUBSYSTEM, name, level)
+        }),
+    };
+    via_logind || write_sysfs_level(&device, level)
+}
+
+/// What the test build runs instead: the request is recorded, and the screen is never touched.
 ///
 /// Recorded without resolving a device, because whether the machine running the tests has a
 /// backlight at all is a fact about that machine, not about the code under test.
 #[cfg(test)]
-pub(crate) fn set(_helpers: &Helpers, percentage: u8) -> bool {
-    crate::platform::machine_writes::record(format!("brightnessctl set {}%", percentage.min(100)));
+pub(crate) fn set(_bus: Option<&SystemBus>, percentage: u8) -> bool {
+    crate::platform::machine_writes::record(format!("backlight set {}%", percentage.min(100)));
     true
 }
 
 /// The name of the device this shell reads and writes.
+#[cfg(test)]
 fn device_name(root: &Path) -> Option<String> {
     first_device(root)?.file_name()?.to_str().map(str::to_owned)
 }
@@ -328,6 +351,32 @@ mod tests {
         // `set` is not exercised here: it resolves the real root, and on a machine that has a
         // backlight this test would change the screen of whoever ran it.
         assert!(device_name(&root).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn raw_level_scales_accurately_and_never_blanks_coarse_panels_at_one_percent() {
+        assert_eq!(raw_level(50, 0), None);
+        assert_eq!(raw_level(0, 255), Some(0));
+        assert_eq!(raw_level(100, 255), Some(255));
+        assert_eq!(raw_level(120, 255), Some(255));
+        assert_eq!(raw_level(50, 255), Some(128));
+        assert_eq!(raw_level(50, 96_000), Some(48_000));
+        // Coarse panel (`max_brightness = 15`): 1% must stay at raw 1, never 0.
+        assert_eq!(raw_level(1, 15), Some(1));
+        assert_eq!(
+            resolve(raw_level(30, 1000).unwrap().into(), 1000),
+            Some(Brightness { percentage: 30 })
+        );
+    }
+
+    #[test]
+    fn direct_sysfs_fallback_writes_the_raw_level() {
+        let root = sysfs(&[("intel_backlight", 10, 255)]);
+        let device = root.join("intel_backlight");
+
+        assert!(write_sysfs_level(&device, 128));
+        assert_eq!(read_from(&root), Some(Brightness { percentage: 50 }));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

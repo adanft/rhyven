@@ -1471,6 +1471,20 @@ impl SystemBus {
         unsafe { g_variant_new(format.as_ptr(), value) }
     }
 
+    /// Builds a `(ssu)` tuple, used by `org.freedesktop.login1.Session.SetBrightness`.
+    #[cfg(not(test))]
+    pub(crate) fn two_strings_and_u32_argument(
+        first: &str,
+        second: &str,
+        value: u32,
+    ) -> *mut c_void {
+        let (Ok(first), Ok(second)) = (CString::new(first), CString::new(second)) else {
+            return ptr::null_mut();
+        };
+        // SAFETY: the format `(ssu)` matches the two NUL-terminated strings and u32 that follow.
+        unsafe { g_variant_new(c"(ssu)".as_ptr(), first.as_ptr(), second.as_ptr(), value) }
+    }
+
     /// Builds a two-integer argument tuple, which is how the tray reports where a press landed.
     pub(crate) fn int_pair_argument(first: i32, second: i32) -> *mut c_void {
         let Ok(format) = CString::new("(ii)") else {

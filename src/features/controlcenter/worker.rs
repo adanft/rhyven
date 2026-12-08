@@ -552,7 +552,7 @@ fn apply_intent(
             audio::set_stream_volume(helpers, *id, *percent);
         }
         ControlIntent::SetBrightness { percent } => {
-            backlight::set(helpers, (*percent).max(1));
+            backlight::set(bus, (*percent).max(1));
         }
         ControlIntent::ToggleMute { direction } => {
             audio::toggle_mute(helpers, *direction);
@@ -1015,7 +1015,7 @@ mod tests {
         assert!(reported.is_none());
         assert_eq!(
             crate::platform::machine_writes::taken(),
-            vec!["brightnessctl set 10%"]
+            vec!["backlight set 10%"]
         );
     }
 

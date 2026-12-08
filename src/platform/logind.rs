@@ -103,6 +103,24 @@ pub(crate) fn trigger_power(bus: &SystemBus, action: PowerAction) -> Result<(), 
     )
 }
 
+/// Sets a kernel backlight/led brightness through `org.freedesktop.login1.Session.SetBrightness`,
+/// avoiding any setuid helper, udev rule, or external `brightnessctl` binary on logind sessions.
+#[cfg(not(test))]
+pub(crate) fn set_brightness(bus: &SystemBus, subsystem: &str, name: &str, value: u32) -> bool {
+    let Some(session) = session_path(bus) else {
+        return false;
+    };
+    bus.call(
+        Call {
+            service: SERVICE,
+            path: &session,
+            interface: SESSION_INTERFACE,
+            method: "SetBrightness",
+        },
+        SystemBus::two_strings_and_u32_argument(subsystem, name, value),
+    )
+}
+
 /// What logind said, reduced to what a shell can act on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct LogindEvents {
