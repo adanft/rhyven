@@ -191,13 +191,7 @@ fn capture(request: Request, cancelled: &AtomicBool) -> Completion {
                 }
                 Err(HelperError::Failed(error)) => Err(HelperError::Failed(error)),
             },
-            CaptureStep::SelectWindow => match helper_output(
-                hyprctl_command(),
-                "hyprctl",
-                &["activewindow", "-j"],
-                cancelled,
-                Some(Instant::now() + HELPER_TIMEOUT),
-            ) {
+            CaptureStep::SelectWindow => match active_window_json(cancelled) {
                 Ok(value) => match hyprland_toplevel(&value) {
                     Some(value) => {
                         selection = Some(value);
@@ -646,55 +640,18 @@ fn helper_command(program: &str) -> Command {
     command
 }
 
-/// A hyprctl aimed at the instance that is actually alive.
-///
-/// The inherited signature names the instance this process's ancestors were started under.
-/// After a compositor restart the desktop carries on — the display socket is recreated under
-/// the same name — but the dead instance's directory is not, so every inherited hyprctl points
-/// at a socket nothing answers while the rest of the session works. The live instance is the
-/// one whose directory still holds a socket.
-fn hyprctl_command() -> Command {
-    let mut command = helper_command("hyprctl");
-    if let Some(signature) = live_hyprland_instance() {
-        command.env("HYPRLAND_INSTANCE_SIGNATURE", signature);
+fn active_window_json(cancelled: &AtomicBool) -> Result<String, HelperError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(HelperError::Cancelled);
     }
-    command
+    let paths = super::hyprland_ipc::socket_paths()
+        .ok_or_else(|| HelperError::Failed("Hyprland IPC socket is unavailable".into()))?;
+    active_window_from(&paths)
 }
 
-fn live_hyprland_instance() -> Option<String> {
-    let root = PathBuf::from(env::var_os("XDG_RUNTIME_DIR")?).join("hypr");
-    let inherited = env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
-    instance_with_live_socket(&root, inherited.as_deref())
-}
-
-/// The inherited instance while its socket still exists, else the newest instance that has one.
-fn instance_with_live_socket(root: &Path, inherited: Option<&str>) -> Option<String> {
-    let lives = |signature: &str| root.join(signature).join(".socket.sock").exists();
-    if let Some(signature) = inherited
-        && lives(signature)
-    {
-        return Some(signature.to_owned());
-    }
-    let mut newest: Option<(SystemTime, String)> = None;
-    for entry in fs::read_dir(root).ok()?.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if !lives(&name) {
-            continue;
-        }
-        let modified = entry
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .unwrap_or(UNIX_EPOCH);
-        if newest
-            .as_ref()
-            .is_none_or(|(newest_at, _)| modified > *newest_at)
-        {
-            newest = Some((modified, name));
-        }
-    }
-    newest.map(|(_, name)| name)
+fn active_window_from(paths: &super::hyprland_ipc::SocketPaths) -> Result<String, HelperError> {
+    super::hyprland_ipc::request(paths, "j/activewindow")
+        .ok_or_else(|| HelperError::Failed("Hyprland activewindow request failed".into()))
 }
 
 fn terminate_and_wait(child: &mut Child) {
@@ -943,10 +900,10 @@ mod tests {
     use super::Target;
     use super::{
         CaptureStep, Completion, GrimScope, HelperError, LocalTimestamp, absolute_path_components,
-        area_geometry, capture_plan, check_copy_deadline, copy_completion, finish_capture,
-        grim_arguments, helper_command, helper_process_group, helper_with_reader,
-        hyprland_toplevel, instance_with_live_socket, output_file_name, output_path_under,
-        poll_timeout_millis, read_bounded_png, reserve_output_path, slurp_error_is_cancellation,
+        active_window_from, area_geometry, capture_plan, check_copy_deadline, copy_completion,
+        finish_capture, grim_arguments, helper_command, helper_process_group, helper_with_reader,
+        hyprland_toplevel, output_file_name, output_path_under, poll_timeout_millis,
+        read_bounded_png, reserve_output_path, slurp_error_is_cancellation,
     };
     use std::ffi::{c_int, c_long};
     use std::fs;
@@ -1025,26 +982,30 @@ mod tests {
         );
     }
     #[test]
-    fn a_dead_inherited_instance_falls_back_to_the_one_with_a_socket() {
-        // After a compositor restart the environment still names the dead instance; hyprctl
-        // must be aimed at whichever instance actually has a socket, or window capture fails
-        // in every process started before the restart.
-        let root = std::env::temp_dir().join(format!("rhyven-hypr-{}", std::process::id()));
-        fs::create_dir_all(root.join("dead")).unwrap();
-        fs::create_dir_all(root.join("live")).unwrap();
-        fs::write(root.join("live").join(".socket.sock"), b"").unwrap();
+    fn active_window_queries_hyprland_request_socket_directly() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
 
-        assert_eq!(
-            instance_with_live_socket(&root, Some("dead")),
-            Some("live".into())
-        );
-        // An inherited signature that still lives is kept: it is the instance that started us.
-        assert_eq!(
-            instance_with_live_socket(&root, Some("live")),
-            Some("live".into())
-        );
-        fs::remove_dir_all(&root).unwrap();
-        assert_eq!(instance_with_live_socket(&root, None), None);
+        let dir = temporary_directory("hypr-ipc");
+        let request = dir.join(".socket.sock");
+        let listener = UnixListener::bind(&request).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 64];
+            let read = stream.read(&mut buf).unwrap();
+            assert_eq!(&buf[..read], b"j/activewindow");
+            stream
+                .write_all(br#"{"stableId":"18000003","class":"foot"}"#)
+                .unwrap();
+        });
+        let paths = super::super::hyprland_ipc::SocketPaths {
+            request,
+            event: dir.join(".socket2.sock"),
+        };
+        let reply = active_window_from(&paths).unwrap();
+        server.join().unwrap();
+        assert_eq!(hyprland_toplevel(&reply).as_deref(), Some("18000003"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

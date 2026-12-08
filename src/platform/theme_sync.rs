@@ -19,6 +19,7 @@
 //! a compositor that is not listening — none of those are reasons to refuse to change the theme
 //! Rhyven itself draws with.
 
+use super::hyprland_ipc::{self, SocketPaths};
 use super::secure_dir::{
     DirectoryAccess, atomic_replace_private, open_or_create_directory, open_root_path,
 };
@@ -26,7 +27,6 @@ use crate::shared::ui::Color;
 use crate::theme::CatalogueTheme;
 use std::env;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::process::{Command, Stdio};
 
 const CONFIG_HOME_FALLBACK: &str = ".config";
 const HYPR_DIRECTORY: &str = "hypr";
@@ -104,17 +104,18 @@ fn write_file(directory: &OwnedFd, contents: &str) -> Option<()> {
     atomic_replace_private(directory.as_raw_fd(), THEME_FILE, contents.as_bytes()).ok()
 }
 
-/// Asks Hyprland to re-read its configuration.
+/// Asks Hyprland to re-read its configuration directly over its request socket.
 ///
-/// Detached and unwaited. The reload is a courtesy — the file is already correct — and blocking
-/// the caller on a compositor that may not be running would make choosing a theme feel stuck.
+/// Best-effort: the file is already correct, and a compositor that is not running (or a test build
+/// where `socket_paths()` resolves nothing) simply leaves the file ready for the next start.
 fn request_reload() {
-    let _ = Command::new("hyprctl")
-        .arg("reload")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    if let Some(paths) = hyprland_ipc::socket_paths() {
+        let _ = reload_at(&paths);
+    }
+}
+
+fn reload_at(paths: &SocketPaths) -> bool {
+    hyprland_ipc::request(paths, "reload").is_some()
 }
 
 /// Opens the compositor's config directory, creating it when it is not there.
@@ -279,5 +280,36 @@ mod tests {
                 .skip(3)
                 .any(|line| line.contains("os.execute"))
         );
+    }
+
+    #[test]
+    fn reload_sends_reload_directly_to_hyprland_request_socket() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rhyven-theme-reload-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let request = dir.join(".socket.sock");
+        let listener = UnixListener::bind(&request).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 32];
+            let read = stream.read(&mut buf).unwrap();
+            assert_eq!(&buf[..read], b"reload");
+            stream.write_all(b"ok").unwrap();
+        });
+        let paths = SocketPaths {
+            request,
+            event: dir.join(".socket2.sock"),
+        };
+
+        assert!(reload_at(&paths));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
