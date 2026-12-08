@@ -7,11 +7,6 @@ mod shared;
 mod theme;
 
 fn main() {
-    // Here rather than inside the resident runtime, because every overlay this shell opens is
-    // another process entering through this same function, and each of them had its own reasons
-    // to be unable to say anything. Their standard error is the resident shell's, which is the
-    // compositor's — the descriptor this file exists because nobody reads.
-    platform::log::open_file();
     let command = match cli::parse(std::env::args().skip(1)) {
         Ok(command) => command,
         Err(error) => {
@@ -19,8 +14,25 @@ fn main() {
             std::process::exit(2);
         }
     };
+    match command {
+        cli::Command::Help => {
+            println!("{}", cli::USAGE);
+            return;
+        }
+        cli::Command::Version => {
+            println!("rhyven {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        _ => {}
+    }
+    // Here rather than inside the resident runtime, because every overlay this shell opens is
+    // another process entering through this same function, and each of them had its own reasons
+    // to be unable to say anything. Their standard error is the resident shell's, which is the
+    // compositor's — the descriptor this file exists because nobody reads.
+    platform::log::open_file();
 
     match command {
+        cli::Command::Help | cli::Command::Version => unreachable!(),
         cli::Command::AuthAgent => {
             if let Err(error) = runtime::auth_agent::run() {
                 platform::log::line(platform::log::Level::Error, "polkit.exit", &error);

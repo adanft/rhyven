@@ -115,8 +115,11 @@ bare `rhyven`.
 | Command | Purpose |
 | --- | --- |
 | `rhyven` | Resident bar, notifications, wallpaper, tray, pairing and lock supervision |
+| `rhyven --help`, `-h` | Print usage information and exit |
+| `rhyven --version`, `-V` | Print version information and exit |
 | `rhyven launcher` | Application launcher |
 | `rhyven controlcenter [X] [CARD]` | Quick controls, optionally centered at screen x-coordinate `X` |
+| `rhyven calendar [X Y]` | Calendar panel, optionally anchored at screen coordinates `X Y` |
 | `rhyven notifications` | Open or focus the resident notification center |
 | `rhyven wallpaper` | Wallpaper gallery |
 | `rhyven screenshot` | Screenshot options |
@@ -131,7 +134,7 @@ bare `rhyven`.
 `CARD` is `sound`, `microphone`, `wifi`, `ethernet`, `bluetooth` or `brightness`.
 You can omit the coordinate: `rhyven controlcenter wifi` opens just the Wi-Fi card.
 
-Launcher, control center, wallpaper, screenshot options, power menu and theme
+Launcher, control center, calendar, wallpaper, screenshot options, power menu and theme
 chooser are toggles: repeat the same command to dismiss its open overlay. Escape
 or an outside click also closes these panels. A tray menu toggles for the same
 item and switches when another item is requested. Notification-center requests

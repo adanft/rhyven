@@ -1,10 +1,12 @@
 use crate::features::controlcenter::model::Quick;
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage: rhyven [command]\n\nWithout a command, run the resident notification service.\n\nCommands:\n  polkit                Run the optional native authentication agent\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  lock                  Cover the session until the password opens it\n  controlcenter [X] [CARD]  Show quick controls, centered on screen x X. CARD opens\n                        compact on one of sound, microphone, wifi, ethernet,\n                        bluetooth, brightness\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
+pub(crate) const USAGE: &str = "Usage: rhyven [command]\n\nWithout a command, run the resident desktop shell service.\n\nOptions:\n  -h, --help            Print this usage message and exit\n  -V, --version         Print version information and exit\n\nCommands:\n  polkit                Run the optional native authentication agent\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  calendar [X Y]        Show the calendar panel, optionally anchored at X Y\n  lock                  Cover the session until the password opens it\n  controlcenter [X] [CARD]  Show quick controls, centered on screen x X. CARD opens\n                        compact on one of sound, microphone, wifi, ethernet,\n                        bluetooth, brightness\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
+    Help,
+    Version,
     Service,
     AuthAgent,
     Notifications,
@@ -76,7 +78,7 @@ impl std::fmt::Display for ParseError {
             Self::UnknownCommand(command) => {
                 write!(
                     formatter,
-                    "unknown command `{command}`; run `rhyven` for usage"
+                    "unknown command `{command}`; run `rhyven --help` for usage"
                 )
             }
             Self::UnexpectedArguments(command) => {
@@ -126,6 +128,8 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
 
     match arguments.as_slice() {
         [] => Ok(Command::Service),
+        [flag] if matches!(flag.as_str(), "-h" | "--help" | "help") => Ok(Command::Help),
+        [flag] if matches!(flag.as_str(), "-V" | "--version") => Ok(Command::Version),
         [command] if command == "notifications" => Ok(Command::Notifications),
         [command] if command == "launcher" => Ok(Command::Launcher),
         [command] if command == "screenshot" => Ok(Command::Screenshot),
@@ -225,7 +229,18 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         [command, ..]
             if matches!(
                 command.as_str(),
-                "notifications" | "launcher" | "screenshot" | "wallpaper" | "lock"
+                "notifications"
+                    | "launcher"
+                    | "screenshot"
+                    | "wallpaper"
+                    | "powermenu"
+                    | "calendar"
+                    | "lock"
+                    | "-h"
+                    | "--help"
+                    | "help"
+                    | "-V"
+                    | "--version"
             ) =>
         {
             Err(ParseError::UnexpectedArguments(command.clone()))
@@ -448,9 +463,55 @@ mod tests {
 
     #[test]
     fn unknown_command_is_rejected_actionably() {
+        let error = parse(["unknown".into()]).unwrap_err();
+        assert_eq!(error, ParseError::UnknownCommand("unknown".into()));
+        assert!(
+            error.to_string().contains("rhyven --help"),
+            "error should direct users to --help, not bare rhyven: {error}"
+        );
+    }
+
+    #[test]
+    fn help_and_version_flags_are_recognized_and_reject_extra_arguments() {
+        for flag in ["-h", "--help", "help"] {
+            assert_eq!(parse([flag.into()]), Ok(Command::Help));
+            assert_eq!(
+                parse([flag.into(), "extra".into()]),
+                Err(ParseError::UnexpectedArguments(flag.into()))
+            );
+        }
+        for flag in ["-V", "--version"] {
+            assert_eq!(parse([flag.into()]), Ok(Command::Version));
+            assert_eq!(
+                parse([flag.into(), "extra".into()]),
+                Err(ParseError::UnexpectedArguments(flag.into()))
+            );
+        }
+        assert!(super::USAGE.contains("--help"));
+        assert!(super::USAGE.contains("--version"));
+        assert!(super::USAGE.contains("calendar"));
+    }
+
+    #[test]
+    fn calendar_and_powermenu_validate_their_arguments() {
+        assert_eq!(parse(["powermenu".into()]), Ok(Command::PowerMenu));
         assert_eq!(
-            parse(["unknown".into()]),
-            Err(ParseError::UnknownCommand("unknown".into()))
+            parse(["powermenu".into(), "extra".into()]),
+            Err(ParseError::UnexpectedArguments("powermenu".into()))
+        );
+        assert_eq!(
+            parse(["calendar".into()]),
+            Ok(Command::Calendar { anchor: None })
+        );
+        assert_eq!(
+            parse(["calendar".into(), "100".into(), "40".into()]),
+            Ok(Command::Calendar {
+                anchor: Some((100, 40))
+            })
+        );
+        assert_eq!(
+            parse(["calendar".into(), "100".into()]),
+            Err(ParseError::UnexpectedArguments("calendar".into()))
         );
     }
 
