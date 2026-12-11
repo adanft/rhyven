@@ -50,6 +50,22 @@ pub(crate) enum CatalogueRead {
     Invalid,
 }
 
+/// What a bounded `bar.toml` read found.
+pub(crate) enum BarConfigRead {
+    Missing,
+    Loaded(BarConfig),
+    /// A file exists but cannot safely become authoritative.
+    Invalid,
+}
+
+/// What a bounded `rhyven.toml` read found.
+pub(crate) enum SessionConfigRead {
+    Missing,
+    Loaded(SessionConfig),
+    /// A file exists but cannot safely become authoritative.
+    Invalid,
+}
+
 /// The themes this shell can be set to.
 ///
 /// Read here rather than in the theme module because a catalogue is something the machine has,
@@ -151,11 +167,31 @@ pub(crate) fn read_theme() -> (CatalogueRead, Option<String>) {
 /// something this shell could not use — every one of those complaints is written out, because the
 /// person is looking at a bar that is not what they asked for and has nothing else to go on.
 pub(crate) fn bar_config() -> BarConfig {
+    match read_bar_config() {
+        BarConfigRead::Loaded(config) => config,
+        BarConfigRead::Missing | BarConfigRead::Invalid => BarConfig::standard(),
+    }
+}
+
+/// Reopens and validates `bar.toml` without hiding failure behind defaults.
+/// Resident callers retain their last known-good arrangement on [`BarConfigRead::Invalid`].
+pub(crate) fn read_bar_config() -> BarConfigRead {
     let Some(directory) = open_existing_directory() else {
-        return BarConfig::standard();
+        return BarConfigRead::Missing;
     };
-    let Ok(file) = open_owned_file(directory.as_raw(), BAR_FILE) else {
-        return BarConfig::standard();
+    read_bar_config_in(&directory)
+}
+
+fn read_bar_config_in(directory: &Directory) -> BarConfigRead {
+    let file = match open_owned_file(directory.as_raw(), BAR_FILE) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return BarConfigRead::Missing;
+        }
+        Err(_) => {
+            log::line(Level::State, BAR_FILE, "it could not be read");
+            return BarConfigRead::Invalid;
+        }
     };
     let mut text = String::new();
     let mut reader = std::fs::File::from(file);
@@ -164,14 +200,41 @@ pub(crate) fn bar_config() -> BarConfig {
         .read_to_string(&mut text)
         .is_err()
     {
-        log::line(Level::State, "bar.toml", "it could not be read");
-        return BarConfig::standard();
+        log::line(Level::State, BAR_FILE, "it could not be read");
+        return BarConfigRead::Invalid;
+    }
+    if text.len() > bar_config::MAX_BYTES {
+        log::line(
+            Level::State,
+            BAR_FILE,
+            &format!("bar.toml is larger than {} bytes", bar_config::MAX_BYTES),
+        );
+        return BarConfigRead::Invalid;
     }
     let (lanes, complaints) = bar_config::parse(&text);
     for complaint in &complaints {
-        log::line(Level::State, "bar.toml", complaint);
+        log::line(Level::State, BAR_FILE, complaint);
     }
-    lanes
+    BarConfigRead::Loaded(lanes)
+}
+
+/// Atomically saves the bar arrangement to `$XDG_CONFIG_HOME/rhyven/bar.toml`.
+pub(crate) fn set_bar_config(config: &BarConfig) -> Result<(), String> {
+    let directory = open_writable_directory()
+        .ok_or_else(|| "unable to open configuration directory".to_owned())?;
+    set_bar_config_in(&directory, config)
+}
+
+fn set_bar_config_in(directory: &Directory, config: &BarConfig) -> Result<(), String> {
+    let text = bar_config::format(config);
+    if text.len() > bar_config::MAX_BYTES {
+        return Err(format!(
+            "bar.toml exceeds the {} byte limit",
+            bar_config::MAX_BYTES
+        ));
+    }
+    atomic_replace_private(directory.as_raw(), BAR_FILE, text.as_bytes())
+        .map_err(|error| format!("unable to write {BAR_FILE}: {error}"))
 }
 
 /// How the session behaves around the lock screen, as the person running this shell wrote it.
@@ -181,11 +244,31 @@ pub(crate) fn bar_config() -> BarConfig {
 /// worth every line it costs, because the person is looking at a session that does not lock when
 /// they asked it to and has nothing else to go on.
 pub(crate) fn session_config() -> SessionConfig {
+    match read_session_config() {
+        SessionConfigRead::Loaded(config) => config,
+        SessionConfigRead::Missing | SessionConfigRead::Invalid => SessionConfig::standard(),
+    }
+}
+
+/// Reopens and validates `rhyven.toml` without hiding failure behind defaults.
+/// Resident callers retain their last known-good policy on [`SessionConfigRead::Invalid`].
+pub(crate) fn read_session_config() -> SessionConfigRead {
     let Some(directory) = open_existing_directory() else {
-        return SessionConfig::standard();
+        return SessionConfigRead::Missing;
     };
-    let Ok(file) = open_owned_file(directory.as_raw(), SESSION_FILE) else {
-        return SessionConfig::standard();
+    read_session_config_in(&directory)
+}
+
+fn read_session_config_in(directory: &Directory) -> SessionConfigRead {
+    let file = match open_owned_file(directory.as_raw(), SESSION_FILE) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return SessionConfigRead::Missing;
+        }
+        Err(_) => {
+            log::line(Level::State, SESSION_FILE, "it could not be read");
+            return SessionConfigRead::Invalid;
+        }
     };
     let mut text = String::new();
     let mut reader = std::fs::File::from(file);
@@ -195,13 +278,43 @@ pub(crate) fn session_config() -> SessionConfig {
         .is_err()
     {
         log::line(Level::State, SESSION_FILE, "it could not be read");
-        return SessionConfig::standard();
+        return SessionConfigRead::Invalid;
+    }
+    if text.len() > session_config_file::MAX_BYTES {
+        log::line(
+            Level::State,
+            SESSION_FILE,
+            &format!(
+                "{SESSION_FILE} is larger than {} bytes",
+                session_config_file::MAX_BYTES
+            ),
+        );
+        return SessionConfigRead::Invalid;
     }
     let (config, complaints) = session_config_file::parse(&text);
     for complaint in &complaints {
         log::line(Level::State, SESSION_FILE, complaint);
     }
-    config
+    SessionConfigRead::Loaded(config)
+}
+
+/// Atomically saves session lock policy to `$XDG_CONFIG_HOME/rhyven/rhyven.toml`.
+pub(crate) fn set_session_config(config: &SessionConfig) -> Result<(), String> {
+    let directory = open_writable_directory()
+        .ok_or_else(|| "unable to open configuration directory".to_owned())?;
+    set_session_config_in(&directory, config)
+}
+
+fn set_session_config_in(directory: &Directory, config: &SessionConfig) -> Result<(), String> {
+    let text = session_config_file::format(*config);
+    if text.len() > session_config_file::MAX_BYTES {
+        return Err(format!(
+            "{SESSION_FILE} exceeds the {} byte limit",
+            session_config_file::MAX_BYTES
+        ));
+    }
+    atomic_replace_private(directory.as_raw(), SESSION_FILE, text.as_bytes())
+        .map_err(|error| format!("unable to write {SESSION_FILE}: {error}"))
 }
 
 /// The theme in force: what is stored, resolved against the catalogue.
@@ -680,6 +793,49 @@ mod tests {
 
         assert_eq!(theme_in(&directory), None);
         assert_eq!(wallpaper_in(&directory), None);
+        assert!(matches!(
+            read_bar_config_in(&directory),
+            BarConfigRead::Missing
+        ));
+        assert!(matches!(
+            read_session_config_in(&directory),
+            SessionConfigRead::Missing
+        ));
+    }
+
+    #[test]
+    fn bar_and_session_configs_round_trip_atomically_and_flag_oversized_files() {
+        let (_scratch, directory) = scratch_directory("toml-round-trip");
+        let mut bar = BarConfig::standard();
+        bar.shape.ground = true;
+        bar.shape.margin.top = 12.0;
+        bar.bare = Some(vec![crate::features::bar::config::Slot::Tray]);
+        set_bar_config_in(&directory, &bar).expect("bar.toml write succeeds");
+        match read_bar_config_in(&directory) {
+            BarConfigRead::Loaded(loaded) => assert_eq!(loaded, bar),
+            _ => panic!("expected loaded bar config"),
+        }
+
+        let session = SessionConfig::new(25, false);
+        set_session_config_in(&directory, &session).expect("rhyven.toml write succeeds");
+        match read_session_config_in(&directory) {
+            SessionConfigRead::Loaded(loaded) => assert_eq!(loaded, session),
+            _ => panic!("expected loaded session config"),
+        }
+
+        // Oversized files must be rejected as Invalid so live reload preserves last good config.
+        let huge = vec![b' '; bar_config::MAX_BYTES + 1];
+        atomic_replace_private(directory.as_raw(), BAR_FILE, &huge).unwrap();
+        assert!(matches!(
+            read_bar_config_in(&directory),
+            BarConfigRead::Invalid
+        ));
+        let huge_session = vec![b' '; session_config_file::MAX_BYTES + 1];
+        atomic_replace_private(directory.as_raw(), SESSION_FILE, &huge_session).unwrap();
+        assert!(matches!(
+            read_session_config_in(&directory),
+            SessionConfigRead::Invalid
+        ));
     }
 }
 

@@ -116,6 +116,11 @@ impl Rounding {
         Self(radius)
     }
 
+    /// The stored logical radius before clamping to a particular plate's height.
+    pub(crate) const fn radius(self) -> f32 {
+        self.0
+    }
+
     /// The radius a shape of this height actually gets.
     fn of(self, height: f32) -> f32 {
         self.0.clamp(0.0, height * 0.5)

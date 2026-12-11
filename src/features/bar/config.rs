@@ -37,6 +37,28 @@ pub(crate) enum Slot {
 }
 
 impl Slot {
+    /// Every slot this bar recognizes, in display order for configuration UIs.
+    pub(crate) const ALL: [Self; 18] = [
+        Self::Fixed(ModuleId::Workspaces),
+        Self::Fixed(ModuleId::WindowTitle),
+        Self::Fixed(ModuleId::Processor),
+        Self::Fixed(ModuleId::Ram),
+        Self::Fixed(ModuleId::Temperature),
+        Self::Tray,
+        Self::Fixed(ModuleId::ControlCenter),
+        Self::Fixed(ModuleId::Clock),
+        Self::Fixed(ModuleId::PowerProfile),
+        Self::Fixed(ModuleId::NetworkThroughput),
+        Self::Fixed(ModuleId::Wifi),
+        Self::Fixed(ModuleId::Bluetooth),
+        Self::Fixed(ModuleId::Sound),
+        Self::Fixed(ModuleId::Microphone),
+        Self::Fixed(ModuleId::Backlight),
+        Self::Fixed(ModuleId::Battery),
+        Self::Fixed(ModuleId::Notifications),
+        Self::Fixed(ModuleId::Date),
+    ];
+
     /// The name a person writes for this slot, and the only spelling this shell answers to.
     const NAMES: [(&'static str, Self); 18] = [
         ("processor", Self::Fixed(ModuleId::Processor)),
@@ -60,6 +82,38 @@ impl Slot {
         ("control-center", Self::Fixed(ModuleId::ControlCenter)),
         ("power-profile", Self::Fixed(ModuleId::PowerProfile)),
     ];
+
+    /// The canonical TOML spelling for this slot.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Fixed(ModuleId::Processor) => "processor",
+            Self::Fixed(ModuleId::Ram) => "ram",
+            Self::Fixed(ModuleId::Temperature) => "temperature",
+            Self::Tray | Self::Fixed(ModuleId::Tray(_)) => "tray",
+            Self::Fixed(ModuleId::NetworkThroughput) => "throughput",
+            Self::Fixed(ModuleId::Wifi) => "wifi",
+            Self::Fixed(ModuleId::Bluetooth) => "bluetooth",
+            Self::Fixed(ModuleId::Sound) => "sound",
+            Self::Fixed(ModuleId::Microphone) => "microphone",
+            Self::Fixed(ModuleId::Backlight) => "backlight",
+            Self::Fixed(ModuleId::Battery) => "battery",
+            Self::Fixed(ModuleId::Date) => "date",
+            Self::Fixed(ModuleId::Notifications) => "notifications",
+            Self::Fixed(ModuleId::Clock) => "clock",
+            Self::Fixed(ModuleId::Workspaces) => "workspaces",
+            Self::Fixed(ModuleId::WindowTitle) => "window-title",
+            Self::Fixed(ModuleId::ControlCenter) => "control-center",
+            Self::Fixed(ModuleId::PowerProfile) => "power-profile",
+        }
+    }
+
+    /// Whether this slot floats without a plate when `bare` is not explicitly configured.
+    pub(crate) const fn floats_free_by_default(self) -> bool {
+        match self {
+            Self::Fixed(id) => floats_free(id),
+            Self::Tray => floats_free(ModuleId::Tray(0)),
+        }
+    }
 
     fn named(name: &str) -> Option<Self> {
         Self::NAMES
@@ -109,7 +163,7 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    fn alone(slot: Slot) -> Self {
+    pub(crate) fn alone(slot: Slot) -> Self {
         Self {
             slots: vec![slot],
             declared: false,
@@ -443,7 +497,101 @@ fn balanced(value: &str) -> bool {
 /// window can enter, and neither the wallpaper a bar floats on nor the air inside it is a way to
 /// hand the bar the screen. A number past the cap is refused with its own line rather than
 /// clamped silently, so a mistyped digit is something a person is told about.
-const MAX_EDGE: f32 = 64.0;
+pub(crate) const MAX_EDGE: f32 = 64.0;
+
+/// Serializes a [`BarConfig`] into the bounded TOML subset [`parse`] accepts.
+///
+/// Produces canonical, deterministic output that always round-trips through [`parse`] without
+/// complaints and stays well within [`MAX_BYTES`].
+pub(crate) fn format(config: &BarConfig) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::with_capacity(512);
+    out.push_str("[bar]\n");
+    let _ = writeln!(out, "left = {}", format_lane(&config.left));
+    let _ = writeln!(out, "center = {}", format_lane(&config.center));
+    let _ = writeln!(out, "right = {}", format_lane(&config.right));
+    if let Some(bare) = &config.bare {
+        let _ = writeln!(out, "bare = {}", format_slots(bare));
+    }
+    let _ = writeln!(out, "background = {}", config.shape.ground);
+    let rounded = sanitize_nonnegative(config.shape.rounding.radius());
+    let _ = writeln!(out, "rounded = {}", format_number(rounded));
+
+    let margin = config.shape.margin;
+    out.push_str("\n[bar.margin]\n");
+    let _ = writeln!(out, "top = {}", format_edge(margin.top));
+    let _ = writeln!(out, "bottom = {}", format_edge(margin.bottom));
+    let _ = writeln!(out, "left = {}", format_edge(margin.left));
+    let _ = writeln!(out, "right = {}", format_edge(margin.right));
+
+    let padding = config.shape.padding;
+    out.push_str("\n[bar.padding]\n");
+    let _ = writeln!(out, "top = {}", format_edge(padding.top));
+    let _ = writeln!(out, "bottom = {}", format_edge(padding.bottom));
+    let _ = writeln!(out, "left = {}", format_edge(padding.left));
+    let _ = writeln!(out, "right = {}", format_edge(padding.right));
+
+    let spacing = config.shape.spacing;
+    out.push_str("\n[bar.spacing]\n");
+    let _ = writeln!(out, "plate = {}", format_edge(spacing.plate));
+    let _ = writeln!(out, "module = {}", format_edge(spacing.module));
+    let _ = writeln!(out, "reading = {}", format_edge(spacing.reading));
+    let _ = writeln!(out, "padding = {}", format_edge(spacing.padding));
+    let _ = writeln!(out, "pills = {}", format_edge(spacing.pills));
+
+    out
+}
+
+fn format_lane(groups: &[Group]) -> String {
+    let mut parts = Vec::with_capacity(groups.len());
+    for group in groups {
+        if group.slots.is_empty() {
+            continue;
+        }
+        if group.declared || group.slots.len() > 1 {
+            parts.push(format_slots(&group.slots));
+        } else {
+            parts.push(format!("\"{}\"", group.slots[0].name()));
+        }
+    }
+    format!("[{}]", parts.join(", "))
+}
+
+fn format_slots(slots: &[Slot]) -> String {
+    let items: Vec<String> = slots
+        .iter()
+        .map(|slot| format!("\"{}\"", slot.name()))
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
+fn sanitize_nonnegative(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn format_edge(value: f32) -> String {
+    let clamped = if value.is_finite() {
+        value.clamp(0.0, MAX_EDGE)
+    } else {
+        0.0
+    };
+    format_number(clamped)
+}
+
+fn format_number(value: f32) -> String {
+    let rounded = value.round();
+    if (value - rounded).abs() < 0.001 {
+        format!("{}", rounded as u32)
+    } else {
+        let raw = format!("{value:.2}");
+        raw.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
 
 /// One measure of `[bar.spacing]`, in logical pixels.
 ///
@@ -1602,5 +1750,93 @@ mod tests {
             let (left, right) = (arranged.left, arranged.right);
             assert!(left.len() + right.len() <= pool().len());
         }
+    }
+
+    #[test]
+    fn every_slot_name_round_trips_through_slot_lookup() {
+        assert_eq!(Slot::ALL.len(), Slot::NAMES.len());
+        for slot in Slot::ALL {
+            assert_eq!(Slot::named(slot.name()), Some(slot));
+        }
+    }
+
+    #[test]
+    fn format_round_trips_standard_and_custom_bar_configurations() {
+        let standard = BarConfig::standard();
+        let text = format(&standard);
+        assert!(text.len() <= MAX_BYTES, "formatted bar.toml too large");
+        let (parsed, complaints) = parse(&text);
+        assert!(complaints.is_empty(), "{complaints:?}\n{text}");
+        assert_eq!(parsed, standard);
+
+        let custom = BarConfig {
+            shape: BarShape {
+                ground: true,
+                rounding: Rounding::new(8.0),
+                margin: Edges {
+                    top: 4.0,
+                    bottom: 8.0,
+                    left: 12.0,
+                    right: 12.0,
+                },
+                padding: Edges {
+                    top: 2.0,
+                    bottom: 2.0,
+                    left: 6.0,
+                    right: 6.0,
+                },
+                spacing: Spacing {
+                    plate: 10.0,
+                    module: 14.0,
+                    reading: 5.0,
+                    padding: 20.0,
+                    pills: 6.0,
+                },
+            },
+            bare: Some(vec![Slot::Tray, Slot::Fixed(ModuleId::Clock)]),
+            left: vec![
+                Group::alone(Slot::Fixed(ModuleId::Workspaces)),
+                Group {
+                    slots: vec![
+                        Slot::Fixed(ModuleId::Processor),
+                        Slot::Fixed(ModuleId::Ram),
+                        Slot::Fixed(ModuleId::Temperature),
+                    ],
+                    declared: true,
+                },
+            ],
+            center: vec![Group {
+                slots: vec![Slot::Fixed(ModuleId::WindowTitle)],
+                declared: true,
+            }],
+            right: vec![
+                Group {
+                    slots: vec![
+                        Slot::Fixed(ModuleId::Wifi),
+                        Slot::Fixed(ModuleId::Bluetooth),
+                    ],
+                    declared: true,
+                },
+                Group::alone(Slot::Fixed(ModuleId::Date)),
+            ],
+        };
+        let text = format(&custom);
+        assert!(
+            text.len() <= MAX_BYTES,
+            "formatted custom bar.toml too large"
+        );
+        let (parsed, complaints) = parse(&text);
+        assert!(complaints.is_empty(), "{complaints:?}\n{text}");
+        assert_eq!(parsed, custom);
+
+        // Explicit empty bare list and empty lanes must also round-trip accurately.
+        let bare_empty = BarConfig {
+            bare: Some(Vec::new()),
+            center: Vec::new(),
+            ..BarConfig::standard()
+        };
+        let (parsed, complaints) = parse(&format(&bare_empty));
+        assert!(complaints.is_empty(), "{complaints:?}");
+        assert_eq!(parsed, bare_empty);
     }
 }

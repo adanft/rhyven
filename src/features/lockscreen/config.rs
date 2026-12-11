@@ -21,7 +21,7 @@ pub(crate) const MAX_BYTES: usize = 4096;
 /// Bounded rather than clamped silently, because a number past this is a typo — somebody meant
 /// minutes and wrote seconds, or added a digit — and a lock screen that never appears is exactly
 /// what they will not notice until it matters.
-const MAX_IDLE_MINUTES: u32 = 24 * 60;
+pub(crate) const MAX_IDLE_MINUTES: u32 = 24 * 60;
 
 /// This shell's own answer: ten minutes.
 const STANDARD_IDLE_MINUTES: u32 = 10;
@@ -44,6 +44,24 @@ impl SessionConfig {
         }
     }
 
+    /// Constructs a bounded session lock policy.
+    pub(crate) const fn new(idle_lock_minutes: u32, lock_before_suspend: bool) -> Self {
+        let clamped = if idle_lock_minutes > MAX_IDLE_MINUTES {
+            MAX_IDLE_MINUTES
+        } else {
+            idle_lock_minutes
+        };
+        Self {
+            idle_lock_minutes: clamped,
+            lock_before_suspend,
+        }
+    }
+
+    /// Minutes of inactivity before the screen covers itself (`0` disables idle locking).
+    pub(crate) const fn idle_lock_minutes(self) -> u32 {
+        self.idle_lock_minutes
+    }
+
     /// The timeout to ask the compositor for, in milliseconds, or `None` when idle locking is off.
     ///
     /// `None` rather than a zero timeout: the protocol reads zero as *notify as soon as the seat
@@ -58,6 +76,15 @@ impl SessionConfig {
     pub(crate) const fn lock_before_suspend(self) -> bool {
         self.lock_before_suspend
     }
+}
+
+/// Serializes a [`SessionConfig`] into the bounded TOML subset [`parse`] accepts.
+pub(crate) fn format(config: SessionConfig) -> String {
+    format!(
+        "[session]\nidle_lock_minutes = {}\nlock_before_suspend = {}\n",
+        config.idle_lock_minutes(),
+        config.lock_before_suspend(),
+    )
 }
 
 /// Reads a `[session]` table, and says what it could not use.
@@ -255,5 +282,22 @@ mod tests {
         assert_eq!(config, SessionConfig::standard());
         assert_eq!(complaints.len(), 1);
         assert!(complaints[0].contains("larger than"), "{complaints:?}");
+    }
+
+    #[test]
+    fn format_round_trips_every_session_policy_boundary() {
+        for config in [
+            SessionConfig::standard(),
+            SessionConfig::new(0, false),
+            SessionConfig::new(1, true),
+            SessionConfig::new(MAX_IDLE_MINUTES, false),
+            SessionConfig::new(MAX_IDLE_MINUTES + 99, true),
+        ] {
+            let text = format(config);
+            assert!(text.len() <= MAX_BYTES);
+            let (parsed, complaints) = parse(&text);
+            assert!(complaints.is_empty(), "{complaints:?}\n{text}");
+            assert_eq!(parsed, config);
+        }
     }
 }
