@@ -118,6 +118,7 @@ bare `rhyven`.
 | `rhyven --version`, `-V` | Print version information and exit |
 | `rhyven launcher` | Application launcher |
 | `rhyven controlcenter [X] [CARD]` | Quick controls, optionally centered at screen x-coordinate `X` |
+| `rhyven settings` | Live configuration panel for `bar.toml` and `rhyven.toml` |
 | `rhyven calendar [X Y]` | Calendar panel, optionally anchored at screen coordinates `X Y` |
 | `rhyven notifications` | Open or focus the resident notification center |
 | `rhyven wallpaper` | Wallpaper gallery |
@@ -133,7 +134,7 @@ bare `rhyven`.
 `CARD` is `sound`, `microphone`, `wifi`, `ethernet`, `bluetooth` or `brightness`.
 You can omit the coordinate: `rhyven controlcenter wifi` opens just the Wi-Fi card.
 
-Launcher, control center, calendar, wallpaper, screenshot options, power menu and theme
+Launcher, control center, settings, calendar, wallpaper, screenshot options, power menu and theme
 chooser are toggles: repeat the same command to dismiss its open overlay. Escape
 or an outside click also closes these panels. A tray menu toggles for the same
 item and switches when another item is requested. Notification-center requests
@@ -179,8 +180,8 @@ User configuration lives in `$XDG_CONFIG_HOME/rhyven/`, default
 
 | File | Purpose | When applied |
 | --- | --- | --- |
-| `bar.toml` | Bar modules, groups and geometry | Resident startup; restart to apply |
-| `rhyven.toml` | Idle and suspend locking policy | Resident startup; restart to apply |
+| `bar.toml` | Bar modules, groups and geometry | Live reload via resident watcher (and `rhyven settings`) |
+| `rhyven.toml` | Idle and suspend locking policy | Live reload via resident watcher (and `rhyven settings`) |
 | `themes.json` | Custom theme catalogue | New processes; resident watches valid theme changes |
 
 The two TOML parsers support the specific tables and values below, not all of
@@ -606,9 +607,10 @@ lock_before_suspend = true
 | `idle_lock_minutes` | `10` | Integer `0..1440`; `0` disables idle locking |
 | `lock_before_suspend` | `true` | `true` or `false` |
 
-Restart the resident after changes. With suspend locking enabled it holds a
-logind delay inhibitor until the compositor confirms the lock, or **four seconds**
-elapse. This is bounded coordination, not a guarantee that every hardware
+Changes apply live when the resident service is running, whether edited in `rhyven.toml` or via
+`rhyven settings` (also reachable from the gear button in the Control Center profile card). With
+suspend locking enabled it holds a logind delay inhibitor until the compositor confirms the lock,
+or **four seconds** elapse. This is bounded coordination, not a guarantee that every hardware
 suspend/resume sequence has been validated. Check locking on your own system
 before relying on it. Changing this file does not alter PAM authentication.
 
