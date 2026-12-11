@@ -11,6 +11,7 @@ pub(crate) mod role;
 mod rounded_rect;
 mod scroll;
 pub(crate) mod seam;
+pub(crate) mod slider;
 pub(crate) mod stance;
 mod text;
 mod toggle;
@@ -26,6 +27,7 @@ pub(crate) use motion::Motion;
 pub(crate) use pill::Pill;
 pub(crate) use rounded_rect::{Border, Clip, Color, CornerRadii, Rect, RoundedRect};
 pub(crate) use scroll::RowGeometry;
+pub(crate) use slider::Slider;
 pub(crate) use text::{
     ConstrainedTextGeometry, CursorStop, EditAction, FontStack, FontWeight, IconGlyph,
     LineCursorStop, LineMetrics, Text, TextAlignment, TextConstraint, TextCursorMap, TextInput,
