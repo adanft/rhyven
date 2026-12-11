@@ -187,6 +187,12 @@ const ACTION_HEIGHT: f32 = ACTION_PILL.height;
 /// A glyph control that answers a press, drawn as a circle behind its mark. The shell's one
 /// measurement for that affordance, so the panel offers the same target a toast and a modal do.
 const CONTROL_SIZE: f32 = control::SIZE;
+/// Profile-header settings button: slightly larger than compact row controls and recessed in the
+/// control center's own panel background tone inside the user card.
+const SETTINGS_BUTTON_SIZE: f32 = 30.0;
+const SETTINGS_GLYPH_SIZE: f32 = Theme::DEFAULT.metrics.typography.glyph.sm;
+/// Nerd Font cog icon for the Settings button inside the profile header card.
+pub(crate) const GLYPH_SETTINGS: &str = "\u{f0493}";
 
 /// How large the control at an application level's trailing edge stands.
 ///
@@ -299,6 +305,8 @@ impl Colors {
 /// moving the volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlTarget {
+    /// The gear button in the top-right corner of the user profile card.
+    Settings,
     Glyph(usize),
     /// The control that opens or closes a row's list.
     Chevron(usize),
@@ -600,6 +608,27 @@ impl Layout {
         self.device_word(controls, index, option)
     }
 
+    /// The user profile card across the top of the panel.
+    pub(crate) fn header_card(self) -> Rect {
+        Rect::new(
+            self.panel.x + PANEL_PADDING,
+            self.panel.y + PANEL_PADDING,
+            self.panel.width - PANEL_PADDING * 2.0,
+            HEADER_HEIGHT,
+        )
+    }
+
+    /// The settings button inside the profile card's top-right corner.
+    pub(crate) fn settings_button(self) -> Rect {
+        let card = self.header_card();
+        Rect::new(
+            card.x + card.width - PANEL_PADDING - SETTINGS_BUTTON_SIZE,
+            card.y + PANEL_PADDING,
+            SETTINGS_BUTTON_SIZE,
+            SETTINGS_BUTTON_SIZE,
+        )
+    }
+
     /// How much of the panel stands above the body: the card at the top, and the air under it.
     ///
     /// One expression rather than eleven copies of it. Every measurement of the body — where it
@@ -858,6 +887,9 @@ impl Layout {
     }
 
     pub(crate) fn reveal_target(self, controls: &[Control], target: ControlTarget) -> usize {
+        if target == ControlTarget::Settings {
+            return self.scroll;
+        }
         let target_line = Self::target_line(controls, target);
         let lines = self.line_heights(controls);
         let Some(open) = self.open else {
@@ -1263,7 +1295,7 @@ impl Layout {
     /// Scrolled-past rows are included. A walk that stopped at the fold could not reach the
     /// controls below it, and the caller scrolls the one it lands on back into view.
     pub(crate) fn targets(self, controls: &[Control]) -> Vec<ControlTarget> {
-        let mut targets = Vec::new();
+        let mut targets = vec![ControlTarget::Settings];
         for (index, control) in controls.iter().enumerate().take(self.rows) {
             if pressable_scan(control) {
                 targets.push(ControlTarget::Glyph(index));
@@ -1345,6 +1377,7 @@ impl Layout {
     /// Which row a target belongs to, for scrolling it back into view.
     pub(crate) const fn target_row(target: ControlTarget) -> usize {
         match target {
+            ControlTarget::Settings => 0,
             ControlTarget::Glyph(index)
             | ControlTarget::Chevron(index)
             | ControlTarget::Mute(index)
@@ -1395,6 +1428,9 @@ impl Layout {
     }
 
     pub(crate) fn target_at(self, x: f32, y: f32, controls: &[Control]) -> Option<ControlTarget> {
+        if self.settings_button().contains(x, y) {
+            return Some(ControlTarget::Settings);
+        }
         for (index, control) in controls.iter().enumerate().take(self.rows) {
             // A row off the panel answers nothing. One that did would act on something the
             // person pressing could not see.
@@ -1624,17 +1660,39 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
     scene.shapes.push(panel);
     // The card the panel opens with, on the rung a card sits on rather than the panel's own
     // floor — it is a thing on the panel, not part of it.
-    let card = Rect::new(
-        layout.panel.x + PANEL_PADDING,
-        layout.panel.y + PANEL_PADDING,
-        layout.panel.width - PANEL_PADDING * 2.0,
-        HEADER_HEIGHT,
-    );
+    let card = layout.header_card();
     scene.shapes.push(RoundedRect::new(
         card,
         CornerRadii::all(ROW_RADIUS),
         colors.row,
     ));
+
+    let settings_bounds = layout.settings_button();
+    let settings_hovered = pointer_hover == Some(ControlTarget::Settings);
+    let settings_focused = keyboard_focus == Some(ControlTarget::Settings);
+    let settings_lit = settings_hovered || settings_focused;
+    let settings_fill = if settings_lit {
+        colors.control.hover
+    } else {
+        colors.panel
+    };
+    let mut settings_shape = control::circle(settings_bounds, settings_fill);
+    if settings_focused {
+        settings_shape.border = Some(Border {
+            width: 2.0,
+            color: colors.accent,
+        });
+    }
+    scene.shapes.push(settings_shape);
+    scene.icon_glyphs.push(OverlayIconGlyph {
+        content: GLYPH_SETTINGS.to_owned(),
+        visual_bounds: settings_bounds,
+        style: TextStyle::new(
+            FontStack::SYMBOLS,
+            SETTINGS_GLYPH_SIZE,
+            colors.control.mark(settings_lit),
+        ),
+    });
 
     // The picture keeps a fixed place whether or not it is there, so the name beside it starts
     // at the same offset on a machine that has set one and a machine that has not.
@@ -1677,7 +1735,7 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
     }
 
     let text_x = avatar_bounds.x + AVATAR_SIZE + PANEL_PADDING;
-    let text_width = (card.x + card.width - PANEL_PADDING - text_x).max(0.0);
+    let text_width = (settings_bounds.x - ROW_GAP - text_x).max(0.0);
     // A machine that cannot say how long it has been up leaves this card with one line, and that
     // line centers beside the picture rather than staying where the first of two sat.
     let (name_baseline, uptime_baseline) =
@@ -3034,6 +3092,7 @@ mod tests {
     /// The center of one target's own rectangle, which is where a press aimed at it would land.
     fn center_of(layout: Layout, controls: &[Control], target: ControlTarget) -> Option<Rect> {
         Some(match target {
+            ControlTarget::Settings => layout.settings_button(),
             ControlTarget::Chevron(index) => layout.chevron(controls, index)?,
             ControlTarget::Track(index) => layout.track(controls, index),
             ControlTarget::Glyph(index) => match controls[index].kind {
@@ -4193,9 +4252,12 @@ mod tests {
         let present = vec![level(false)];
         let layout = |controls: &[Control]| Layout::anchored(1920, 1080, 960.0, controls, 0);
 
-        // Nothing the keyboard can walk onto, and nothing the pointer resolves anywhere along the
-        // row — which is also what keeps it from lighting, since the highlight is the target.
-        assert!(layout(&absent).targets(&absent).is_empty());
+        // Nothing on the absent backlight row can be walked onto (only the header settings button
+        // remains), and nothing the pointer resolves anywhere along the row.
+        assert_eq!(
+            layout(&absent).targets(&absent),
+            vec![ControlTarget::Settings]
+        );
         let row = layout(&absent).row_for(&absent, 0);
         for across in [0.1_f32, 0.5, 0.9] {
             assert_eq!(
@@ -4978,6 +5040,58 @@ mod tests {
     }
 
     #[test]
+    fn the_profile_header_places_a_settings_button_in_its_top_right_corner() {
+        let controls = [info()];
+        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let card = layout.header_card();
+        let button = layout.settings_button();
+
+        assert_eq!(button.x + button.width, card.x + card.width - PANEL_PADDING);
+        assert_eq!(button.y, card.y + PANEL_PADDING);
+        assert_eq!(button.width, SETTINGS_BUTTON_SIZE);
+        assert_eq!(button.height, SETTINGS_BUTTON_SIZE);
+        assert_eq!(
+            layout.target_at(
+                button.x + button.width * 0.5,
+                button.y + button.height * 0.5,
+                &controls,
+            ),
+            Some(ControlTarget::Settings)
+        );
+        assert!(layout.targets(&controls).contains(&ControlTarget::Settings));
+
+        let scene = compose(View {
+            name: Some("dioby"),
+            uptime: Some("up 3 hours"),
+            ..view(&controls)
+        });
+        let button_shape = scene
+            .shapes
+            .iter()
+            .find(|shape| shape.bounds == button)
+            .expect("settings button circle rendered");
+        assert_eq!(
+            button_shape.fill,
+            Colors::resolve(&Theme::DEFAULT.palette).panel
+        );
+        assert!(scene.icon_glyphs.iter().any(|glyph| {
+            glyph.content == GLYPH_SETTINGS
+                && glyph.visual_bounds == button
+                && glyph.style.size == SETTINGS_GLYPH_SIZE
+        }));
+        let name = scene
+            .text
+            .iter()
+            .find(|text| text.content == "dioby")
+            .expect("user name rendered");
+        let name_width = name.constraint.as_ref().expect("constrained").maximum_width;
+        assert!(
+            name.baseline.0 + name_width <= button.x,
+            "user name box must stop before the settings button"
+        );
+    }
+
+    #[test]
     fn the_picture_is_drawn_as_a_circle() {
         let scene = compose(View {
             open: None,
@@ -5620,11 +5734,11 @@ mod tests {
             ),
             None
         );
-        // And the keyboard reaches each of them, in the same order.
+        // And the keyboard reaches each of them, in the same order, after the profile settings button.
         assert_eq!(
             layout.targets(&controls),
-            (0..4)
-                .map(|option| ControlTarget::Quick { row: 0, option })
+            std::iter::once(ControlTarget::Settings)
+                .chain((0..4).map(|option| ControlTarget::Quick { row: 0, option }))
                 .collect::<Vec<_>>()
         );
     }
@@ -7514,7 +7628,11 @@ mod tests {
         // And it is what the walk offers, after the track it stands at the end of.
         assert_eq!(
             layout.targets(&rows),
-            vec![ControlTarget::Track(0), ControlTarget::Mute(0)]
+            vec![
+                ControlTarget::Settings,
+                ControlTarget::Track(0),
+                ControlTarget::Mute(0)
+            ]
         );
         // The leading slot is the program's picture now and answers nothing at all.
         let icon = layout.glyph_for(&rows, 0);

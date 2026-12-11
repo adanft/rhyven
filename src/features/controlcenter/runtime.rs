@@ -497,6 +497,8 @@ pub(crate) struct ControlCenterFeature {
     /// number of its own, which was a copy of something in another process — and it became wrong
     /// the first time a file changed the bar's margins.
     bar_bottom: f32,
+    #[cfg(test)]
+    settings_requested: bool,
 }
 
 fn reveals_networks(before: Option<Section>, after: Option<Section>) -> bool {
@@ -597,6 +599,8 @@ impl Default for ControlCenterFeature {
             height: 0,
             anchor_x: 0.0,
             bar_bottom: super::scene::BAR_BOTTOM_FALLBACK,
+            #[cfg(test)]
+            settings_requested: false,
         };
         // Registered after the first read, so a question that arrives immediately finds a panel
         // whose rows already exist to be drawn beside. Only the secret agent: pairing is answered
@@ -1499,6 +1503,33 @@ impl ControlCenterFeature {
         }
     }
 
+    /// Launches the standalone settings overlay and dismisses this panel.
+    ///
+    /// Uses `/proc/self/exe` directly (never `PATH`), matching how the bar and lock supervisor
+    /// launch sibling commands from the running binary even after an in-place upgrade.
+    fn open_settings(&mut self) -> OverlayEffect {
+        #[cfg(test)]
+        {
+            self.settings_requested = true;
+            OverlayEffect::Dismiss
+        }
+        #[cfg(not(test))]
+        {
+            let command = crate::platform::process::DirectCommand::direct(
+                std::path::PathBuf::from("/proc/self/exe"),
+                vec![std::ffi::OsString::from("settings")],
+            );
+            if let Err(error) = crate::platform::process::spawn(command) {
+                crate::platform::log::line(
+                    crate::platform::log::Level::Error,
+                    "controlcenter.settings",
+                    &format!("unable to open settings: {error}"),
+                );
+            }
+            OverlayEffect::Dismiss
+        }
+    }
+
     fn press(&mut self, x: f32, y: f32) -> OverlayEffect {
         let layout = self.layout();
         // The one dismissal a menu keeps for itself: with no focus grab held, an outside press
@@ -1507,6 +1538,7 @@ impl ControlCenterFeature {
             return OverlayEffect::Dismiss;
         }
         match layout.target_at(x, y, &self.rows) {
+            Some(ControlTarget::Settings) => self.open_settings(),
             Some(ControlTarget::Entry { .. }) => OverlayEffect::None,
             Some(ControlTarget::Quick { row, option }) => self.press_quick(row, option),
             Some(ControlTarget::Track(index)) => {
@@ -1547,6 +1579,7 @@ impl ControlCenterFeature {
     /// leaves it alone and the arrows move it instead.
     fn activate_highlight(&mut self) -> OverlayEffect {
         match self.keyboard_focus {
+            Some(ControlTarget::Settings) => self.open_settings(),
             Some(ControlTarget::Entry { .. } | ControlTarget::Track(_)) | None => {
                 OverlayEffect::None
             }
@@ -2233,7 +2266,8 @@ impl OverlayFeature for ControlCenterFeature {
         }
         match self.pointer_hover {
             Some(
-                ControlTarget::Glyph(_)
+                ControlTarget::Settings
+                | ControlTarget::Glyph(_)
                 | ControlTarget::Chevron(_)
                 | ControlTarget::Mute(_)
                 | ControlTarget::Remove { .. }
@@ -2555,6 +2589,42 @@ mod tests {
     }
 
     #[test]
+    fn pressing_the_profile_settings_button_launches_settings_and_dismisses() {
+        let mut feature = fixture();
+        feature.resized(1920, 1080);
+        let button = feature.layout().settings_button();
+        let x = (button.x + button.width * 0.5) as i32;
+        let y = (button.y + button.height * 0.5) as i32;
+
+        assert_eq!(
+            feature.handle_input(SessionInputEvent::PointerMoved { x, y }),
+            OverlayEffect::Redraw
+        );
+        assert_eq!(feature.hovered_cursor(), Some(PointerCursor::Pointer));
+        assert_eq!(
+            feature.handle_input(SessionInputEvent::PointerPressed {
+                button: PointerButton::Left,
+                x,
+                y,
+                serial: 1,
+                time_millis: 1,
+            }),
+            OverlayEffect::Dismiss
+        );
+        assert!(feature.settings_requested);
+
+        // Keyboard activation on the focused settings button triggers the same path.
+        let mut by_key = fixture();
+        by_key.resized(1920, 1080);
+        by_key.keyboard_focus = Some(ControlTarget::Settings);
+        assert_eq!(
+            press_key(&mut by_key, KeyAction::Activate),
+            OverlayEffect::Dismiss
+        );
+        assert!(by_key.settings_requested);
+    }
+
+    #[test]
     fn the_arrows_move_the_highlighted_slider_and_nothing_else() {
         let mut feature = fixture();
         feature.resized(1920, 1080);
@@ -2708,6 +2778,7 @@ mod tests {
     pub(super) fn fixture() -> ControlCenterFeature {
         let mut feature = ControlCenterFeature {
             bar_bottom: super::scene::BAR_BOTTOM_FALLBACK,
+            settings_requested: false,
             field_cursor_map: None,
             field_metrics: None,
             pointer_edit: editor::EditorPointer::default(),
