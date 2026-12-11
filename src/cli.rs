@@ -1,7 +1,7 @@
 use crate::features::controlcenter::model::Quick;
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage: rhyven [command]\n\nWithout a command, run the resident desktop shell service.\n\nOptions:\n  -h, --help            Print this usage message and exit\n  -V, --version         Print version information and exit\n\nCommands:\n  polkit                Run the optional native authentication agent\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  calendar [X Y]        Show the calendar panel, optionally anchored at X Y\n  lock                  Cover the session until the password opens it\n  controlcenter [X] [CARD]  Show quick controls, centered on screen x X. CARD opens\n                        compact on one of sound, microphone, wifi, ethernet,\n                        bluetooth, brightness\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
+pub(crate) const USAGE: &str = "Usage: rhyven [command]\n\nWithout a command, run the resident desktop shell service.\n\nOptions:\n  -h, --help            Print this usage message and exit\n  -V, --version         Print version information and exit\n\nCommands:\n  polkit                Run the optional native authentication agent\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  calendar [X Y]        Show the calendar panel, optionally anchored at X Y\n  lock                  Cover the session until the password opens it\n  controlcenter [X] [CARD]  Show quick controls, centered on screen x X. CARD opens\n                        compact on one of sound, microphone, wifi, ethernet,\n                        bluetooth, brightness\n  settings              Show live bar and session settings\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -14,6 +14,7 @@ pub(crate) enum Command {
     Screenshot,
     Wallpaper,
     PowerMenu,
+    Settings,
     Calendar {
         anchor: Option<(i32, i32)>,
     },
@@ -135,6 +136,7 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         [command] if command == "screenshot" => Ok(Command::Screenshot),
         [command] if command == "wallpaper" => Ok(Command::Wallpaper),
         [command] if command == "powermenu" => Ok(Command::PowerMenu),
+        [command] if command == "settings" => Ok(Command::Settings),
         [command] if command == "calendar" => Ok(Command::Calendar { anchor: None }),
         [command, x, y] if command == "calendar" => Ok(Command::Calendar {
             anchor: x.parse().ok().zip(y.parse().ok()),
@@ -234,6 +236,7 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
                     | "screenshot"
                     | "wallpaper"
                     | "powermenu"
+                    | "settings"
                     | "calendar"
                     | "lock"
                     | "-h"
@@ -439,6 +442,16 @@ mod tests {
     #[test]
     fn wallpaper_command_is_recognized() {
         assert_eq!(parse(["wallpaper".into()]), Ok(Command::Wallpaper));
+    }
+
+    #[test]
+    fn settings_command_is_recognized_and_rejects_extra_arguments() {
+        assert_eq!(parse(["settings".into()]), Ok(Command::Settings));
+        assert_eq!(
+            parse(["settings".into(), "extra".into()]),
+            Err(ParseError::UnexpectedArguments("settings".into()))
+        );
+        assert!(super::USAGE.contains("\n  settings "));
     }
 
     #[test]

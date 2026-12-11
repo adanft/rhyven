@@ -22,6 +22,7 @@ pub(crate) mod launcher;
 pub(crate) mod lockscreen;
 pub(crate) mod powermenu;
 pub(crate) mod screenshot;
+pub(crate) mod settings;
 pub(crate) mod themeselector;
 pub(crate) mod traymenu;
 pub(crate) mod wallpaper;

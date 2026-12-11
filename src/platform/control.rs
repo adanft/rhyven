@@ -47,6 +47,7 @@ pub(crate) enum Command {
     Screenshot,
     Wallpaper,
     PowerMenu,
+    Settings,
     ThemeSelector,
     ControlCenter,
     Calendar,
@@ -80,6 +81,7 @@ impl Command {
             Self::Screenshot => b'S',
             Self::Wallpaper => b'W',
             Self::PowerMenu => b'P',
+            Self::Settings => b'G',
             Self::ThemeSelector => b'T',
             Self::ControlCenter => b'C',
             Self::Calendar => b'A',
@@ -93,6 +95,7 @@ impl Command {
             b'S' => Some(Self::Screenshot),
             b'W' => Some(Self::Wallpaper),
             b'P' => Some(Self::PowerMenu),
+            b'G' => Some(Self::Settings),
             b'T' => Some(Self::ThemeSelector),
             b'C' => Some(Self::ControlCenter),
             b'A' => Some(Self::Calendar),
@@ -659,7 +662,7 @@ mod tests {
 
     #[test]
     fn command_protocol_round_trips_only_known_commands() {
-        for command in [Command::Launcher, Command::Screenshot] {
+        for command in [Command::Launcher, Command::Screenshot, Command::Settings] {
             assert_eq!(Command::from_byte(command.byte()), Some(command));
         }
         assert_eq!(Command::from_byte(b'?'), None);

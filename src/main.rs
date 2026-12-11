@@ -88,6 +88,15 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        cli::Command::Settings => {
+            if let Err(error) = run_overlay(
+                platform::control::Command::Settings,
+                features::settings::run,
+            ) {
+                eprintln!("rhyven: {error}");
+                std::process::exit(1);
+            }
+        }
         cli::Command::Calendar { anchor } => {
             if let Err(error) = run_overlay(platform::control::Command::Calendar, move |control| {
                 features::calendar::run(anchor, control)
