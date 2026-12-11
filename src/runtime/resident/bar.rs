@@ -2284,6 +2284,76 @@ impl ResidentRuntime {
         BarColors::resolve(&self.theme.palette, self.bar_config.shape.ground)
     }
 
+    /// Applies a reloaded `bar.toml` configuration live without restarting the resident service.
+    ///
+    /// Reconfigures live layer-surface height and exclusive zone whenever margins or padding
+    /// change the bar's reserved strip, refreshes newly enabled samplers, drops stale hover,
+    /// and repaints only when the configuration actually changed.
+    pub(super) fn adopt_bar_config(
+        &mut self,
+        next: crate::features::bar::config::BarConfig,
+    ) -> bool {
+        if next == self.bar_config {
+            return false;
+        }
+        let previous_height = self.bar_reserved_height();
+        let showed_battery = self.bar_config.shows(ModuleId::Battery);
+        let showed_backlight = self.bar_config.shows(ModuleId::Backlight);
+        self.bar_config = next;
+
+        if self.bar_config.shows(ModuleId::Battery) {
+            if !showed_battery {
+                self.battery = battery::read();
+            }
+        } else {
+            self.battery = None;
+        }
+        if self.bar_config.shows(ModuleId::Backlight) {
+            if !showed_backlight {
+                self.backlight_next_sample_at = None;
+                self.request_backlight_snapshot();
+            }
+        } else {
+            self.backlight = None;
+        }
+        if !self.bar_config.shows(ModuleId::WindowTitle) {
+            self.window_title = None;
+            self.focused_client = None;
+        }
+
+        let height_changed = self.bar_reserved_height() != previous_height;
+        if height_changed {
+            self.reconfigure_bar_surfaces();
+        }
+        self.bars.set_hover(None);
+        self.bars.mark_all_dirty();
+        if !height_changed || self.uses_synthetic_proxies() {
+            self.try_render();
+        }
+        self.log
+            .state("bar.toml", "bars adopted updated configuration");
+        true
+    }
+
+    fn reconfigure_bar_surfaces(&mut self) {
+        if self.uses_synthetic_proxies() {
+            return;
+        }
+        let size = self.bar_surface_size();
+        let reserved = self.bar_reserved_height();
+        for bar in self.bars.bars() {
+            if bar.surface.layer.is_null() || bar.surface.surface.is_null() {
+                continue;
+            }
+            // SAFETY: each live bar owns its layer and wl_surface proxies for the lifetime of the bar.
+            unsafe {
+                layer_set_size(bar.surface.layer, size.0, size.1);
+                layer_set_exclusive_zone(bar.surface.layer, reserved);
+                surface_commit(bar.surface.surface);
+            }
+        }
+    }
+
     fn render_bar(&mut self, index: usize) {
         let now = self.now();
         let Some(bar) = self.bars.bars().get(index) else {

@@ -1032,6 +1032,9 @@ struct ResidentRuntime {
     /// A debounce of its own, because a theme changing is not a reason to repaint three
     /// full-screen backgrounds and a wallpaper changing is not a reason to re-read a palette.
     wallpaper_settle: RefreshDebounce,
+    /// The same directory also holds `bar.toml` and `rhyven.toml`. Reusing the single existing
+    /// watch keeps idle resource cost at zero (no extra inotify descriptor or polling timer).
+    config_settle: RefreshDebounce,
     /// What the backgrounds were last drawn for, so an unrelated write to the directory does
     /// not repaint them.
     wallpaper_chosen: Option<std::path::PathBuf>,
@@ -1240,6 +1243,7 @@ impl ResidentRuntime {
         };
         let theme = theme_catalogue.resolve(theme_key.as_deref()).theme();
         let mut theme_settle = RefreshDebounce::default();
+        let mut config_settle = RefreshDebounce::default();
         if let Some(watch) = theme_watch.as_mut()
             && watch.drain().rescan
         {
@@ -1247,6 +1251,7 @@ impl ResidentRuntime {
             // above. Recover now and make the first loop turn reopen it through the same boundary.
             watch.recover();
             theme_settle.hint(Duration::ZERO, Duration::ZERO);
+            config_settle.hint(Duration::ZERO, Duration::ZERO);
         }
         Ok(Self {
             state: NotificationState::default(),
@@ -1431,6 +1436,7 @@ impl ResidentRuntime {
             theme_watch,
             theme_settle,
             wallpaper_settle: RefreshDebounce::default(),
+            config_settle,
             wallpaper_chosen: preferences::wallpaper(),
             expanded: HashSet::new(),
             center_focus: None,
@@ -1934,6 +1940,7 @@ impl ResidentRuntime {
             );
             self.settle_theme();
             self.settle_wallpaper();
+            self.settle_config();
             self.drain_pairing();
             // Before anything reads the column: a toast that stopped being visible this turn has
             // to already be a leaving one by the time it is drawn, or it blinks out for the frame
@@ -2211,6 +2218,7 @@ impl ResidentRuntime {
             // so leaving this out slept exactly as long by accident — and would have stopped
             // doing so the moment either interval changed.
             .chain(self.wallpaper_settle.timeout(self.now()))
+            .chain(self.config_settle.timeout(self.now()))
             // A crossfade is a movement: without this it finishes on whatever unrelated event
             // happens next, which is a jump with a wait in front of it rather than a fade.
             .chain(
@@ -2449,7 +2457,67 @@ impl ResidentRuntime {
         if watch.drain().rescan {
             self.theme_settle.hint(now, THEME_SETTLE);
             self.wallpaper_settle.hint(now, THEME_SETTLE);
+            self.config_settle.hint(now, THEME_SETTLE);
         }
+    }
+
+    /// Re-reads `bar.toml` and `rhyven.toml` once preference-directory hints have settled.
+    fn settle_config(&mut self) {
+        let now = self.now();
+        self.settle_config_with(
+            now,
+            preferences::read_bar_config,
+            preferences::read_session_config,
+        );
+    }
+
+    fn settle_config_with(
+        &mut self,
+        now: Duration,
+        read_bar: impl FnOnce() -> preferences::BarConfigRead,
+        read_session: impl FnOnce() -> preferences::SessionConfigRead,
+    ) -> bool {
+        if !self.config_settle.take_due(now) {
+            return false;
+        }
+        let bar_changed = match read_bar() {
+            preferences::BarConfigRead::Loaded(next) => self.adopt_bar_config(next),
+            preferences::BarConfigRead::Missing => {
+                self.adopt_bar_config(crate::features::bar::config::BarConfig::standard())
+            }
+            preferences::BarConfigRead::Invalid => false,
+        };
+        let session_changed = match read_session() {
+            preferences::SessionConfigRead::Loaded(next) => self.adopt_session_config(next),
+            preferences::SessionConfigRead::Missing => {
+                self.adopt_session_config(SessionConfig::standard())
+            }
+            preferences::SessionConfigRead::Invalid => false,
+        };
+        bar_changed || session_changed
+    }
+
+    /// Applies an updated lock policy without restarting the resident service.
+    fn adopt_session_config(&mut self, next: SessionConfig) -> bool {
+        if next == self.session_config {
+            return false;
+        }
+        let previous = self.session_config;
+        self.session_config = next;
+        if previous.idle_timeout_ms() != next.idle_timeout_ms() {
+            self.release_idle_notification();
+            self.sync_idle_notification();
+        }
+        if previous.lock_before_suspend() != next.lock_before_suspend() {
+            if next.lock_before_suspend() {
+                self.hold_sleep();
+            } else {
+                self.release_sleep();
+            }
+        }
+        self.log
+            .state("rhyven.toml", "session adopted updated lock policy");
+        true
     }
 
     /// Re-reads the chosen wallpaper once the hints have stopped, and repaints only if it
@@ -10670,6 +10738,80 @@ mod tests {
         }));
 
         assert_eq!(reloads, 1);
+    }
+
+    #[test]
+    fn bar_and_session_config_reloads_apply_live_and_preserve_last_good_on_invalid() {
+        let mut runtime = runtime_with_notification();
+        runtime.synthetic_proxies = true;
+        runtime.bars.push(Bar {
+            output_global: 1,
+            surface: LayerSurface {
+                width: 1920,
+                height: runtime.bar_reserved_height(),
+                configured: true,
+                ..LayerSurface::default()
+            },
+        });
+        assert!(!runtime.bars.bars()[0].surface.pacing.is_dirty());
+
+        let mut custom_bar = crate::features::bar::config::BarConfig::standard();
+        custom_bar.shape.ground = true;
+        custom_bar.shape.margin.top = 14.0;
+        let custom_session = SessionConfig::new(20, false);
+
+        let now = Duration::from_secs(40);
+        runtime.config_settle.hint(now, THEME_SETTLE);
+        let due = now + THEME_SETTLE;
+        assert!(!runtime.settle_config_with(
+            due - Duration::from_millis(1),
+            || preferences::BarConfigRead::Loaded(custom_bar.clone()),
+            || preferences::SessionConfigRead::Loaded(custom_session),
+        ));
+        assert!(runtime.settle_config_with(
+            due,
+            || preferences::BarConfigRead::Loaded(custom_bar.clone()),
+            || preferences::SessionConfigRead::Loaded(custom_session),
+        ));
+        assert_eq!(runtime.bar_config, custom_bar);
+        assert_eq!(runtime.session_config, custom_session);
+        assert!(runtime.bars.bars()[0].surface.pacing.is_dirty());
+
+        // Re-reading an identical configuration must not mark bars dirty again.
+        runtime.bars.bars_mut()[0]
+            .surface
+            .pacing
+            .mark_render_succeeded();
+        runtime.config_settle.hint(due, Duration::ZERO);
+        assert!(!runtime.settle_config_with(
+            due,
+            || preferences::BarConfigRead::Loaded(custom_bar.clone()),
+            || preferences::SessionConfigRead::Loaded(custom_session),
+        ));
+        assert!(!runtime.bars.bars()[0].surface.pacing.is_dirty());
+
+        // Invalid reads preserve the last known-good configuration.
+        runtime.config_settle.hint(due, Duration::ZERO);
+        assert!(!runtime.settle_config_with(
+            due,
+            || preferences::BarConfigRead::Invalid,
+            || preferences::SessionConfigRead::Invalid,
+        ));
+        assert_eq!(runtime.bar_config, custom_bar);
+        assert_eq!(runtime.session_config, custom_session);
+
+        // Missing files cleanly revert to shell defaults.
+        runtime.config_settle.hint(due, Duration::ZERO);
+        assert!(runtime.settle_config_with(
+            due,
+            || preferences::BarConfigRead::Missing,
+            || preferences::SessionConfigRead::Missing,
+        ));
+        assert_eq!(
+            runtime.bar_config,
+            crate::features::bar::config::BarConfig::standard()
+        );
+        assert_eq!(runtime.session_config, SessionConfig::standard());
     }
 
     use crate::features::notifications::model::HistoryRecord;
