@@ -91,7 +91,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
     // empty panel under a live search field reads as broken rather than as narrow.
     if apps.is_empty() {
         text.push(OverlayText {
-            content: "No Applications".into(),
+            content: crate::shared::i18n::tr(view.language, "No Applications").into(),
             baseline: (
                 grid.bounds.x,
                 grid.bounds.y + grid.bounds.height * 0.5 + EMPTY_LABEL_SIZE * 0.35,
@@ -160,7 +160,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
                 query: view.query,
                 cursor_map: view.cursor_map,
                 caret_visible,
-                placeholder: "Search...",
+                placeholder: crate::shared::i18n::tr(view.language, "Search..."),
                 size: field::TEXT_SIZE,
                 colors: editor::EditorColors {
                     text: colors.input_text,

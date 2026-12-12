@@ -123,13 +123,16 @@ impl Colors {
 }
 
 pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), String> {
-    OverlaySession::with_control(WallpaperFeature::new(wallpaper_directory()?)?, control).run()
+    let mut feature = WallpaperFeature::new(wallpaper_directory()?)?;
+    feature.language = preferences::session_config().language();
+    OverlaySession::with_control(feature, control).run()
 }
 
 struct WallpaperFeature {
     /// Resolved once, when the overlay starts. An overlay is a short-lived process, so there is
     /// nothing to re-read: it opens, is looked at, and exits.
     theme: Theme,
+    language: crate::shared::i18n::Language,
     wallpaper_directory: WallpaperDirectory,
     entries: Option<Result<Vec<Entry>, String>>,
     /// What the filter admits, which is what every index in this feature refers to.
@@ -207,6 +210,7 @@ impl WallpaperFeature {
         let gallery_worker = GalleryWorker::start(wallpaper_directory.clone())?;
         Ok(Self {
             theme,
+            language: crate::shared::i18n::Language::En,
             wallpaper_directory,
             entries: None,
             visible: Vec::new(),
@@ -375,7 +379,7 @@ impl WallpaperFeature {
                 query: &self.query,
                 cursor_map: self.search_cursor_map.as_ref(),
                 caret_visible,
-                placeholder: "Search...",
+                placeholder: crate::shared::i18n::tr(self.language, "Search..."),
                 size: field::TEXT_SIZE,
                 colors: editor::EditorColors {
                     text: colors.text,
@@ -494,8 +498,12 @@ impl WallpaperFeature {
     }
 
     fn select(&mut self, index: usize) -> OverlayEffect {
+        let language = self.language;
         self.select_with(index, spawn_detached, |error| {
-            crate::platform::error_notification::notify("Wallpaper", error);
+            crate::platform::error_notification::notify(
+                crate::shared::i18n::tr(language, "Wallpaper"),
+                error,
+            );
         })
     }
 
@@ -911,15 +919,17 @@ impl OverlayFeature for WallpaperFeature {
                         colors,
                     );
                 }
-                scene
-                    .text
-                    .push(message("Loading wallpapers...", layout.panel, colors));
+                scene.text.push(message(
+                    crate::shared::i18n::tr(self.language, "Loading wallpapers..."),
+                    layout.panel,
+                    colors,
+                ));
             }
             Some(Err(error)) => scene.text.push(message(error, layout.panel, colors)),
             Some(Ok(entries)) if entries.is_empty() => scene.text.push(message(
-                &format!(
-                    "No supported wallpapers in {}",
-                    self.wallpaper_directory.as_path().display()
+                &crate::shared::i18n::format_no_wallpapers_in(
+                    self.language,
+                    &self.wallpaper_directory.as_path().display().to_string(),
                 ),
                 layout.panel,
                 colors,
@@ -927,9 +937,11 @@ impl OverlayFeature for WallpaperFeature {
             // Discovery found wallpapers but the filter admits none. Said out loud, because a
             // silent empty grid under a search field reads as a broken gallery, not a narrow one.
             Some(Ok(_)) if self.visible.is_empty() => {
-                scene
-                    .text
-                    .push(message("No Wallpapers", layout.panel, colors));
+                scene.text.push(message(
+                    crate::shared::i18n::tr(self.language, "No Wallpapers"),
+                    layout.panel,
+                    colors,
+                ));
             }
             // The FILTERED view, never the discovery result: hover, the selection, the page, and
             // the requested thumbnails all index into `visible`, and a grid drawn from anything
@@ -949,7 +961,11 @@ impl OverlayFeature for WallpaperFeature {
                     // Said on the card rather than left blank: no picture will ever arrive for
                     // it, and a blank card reads as one still loading.
                     if entry.too_large() {
-                        scene.text.push(message(TOO_LARGE, bounds, colors));
+                        scene.text.push(message(
+                            crate::shared::i18n::tr(self.language, TOO_LARGE),
+                            bounds,
+                            colors,
+                        ));
                     } else if entry.format.supports_preview()
                         && let Some(pixels) = self.thumbnails.get(&entry.path)
                     {

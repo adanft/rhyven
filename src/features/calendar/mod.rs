@@ -10,6 +10,7 @@ use crate::runtime::overlay::{
     OverlayEffect, OverlayFeature, OverlayIconGlyph, OverlayScene, OverlaySession, OverlayText,
     PointerButton, PointerCursor, SessionInputEvent,
 };
+use crate::shared::i18n::Language;
 use crate::shared::ui::{
     Border, CornerRadii, Rect, RoundedRect, TextAlignment, TextConstraint, TextOverflow, TextStyle,
     Tint, role,
@@ -34,6 +35,7 @@ struct Calendar {
     month: Month,
     today: (Month, u8),
     theme: Theme,
+    language: Language,
     anchor: Option<(i32, i32)>,
     size: (i32, i32),
     hovered: Option<Arrow>,
@@ -41,12 +43,24 @@ struct Calendar {
 }
 
 impl Calendar {
+    #[cfg(test)]
     fn new(month: Month, today: (Month, u8), theme: Theme, anchor: Option<(i32, i32)>) -> Self {
-        let labels = local_time::calendar_labels(month.year, month.month);
+        Self::with_language(month, today, theme, Language::En, anchor)
+    }
+
+    fn with_language(
+        month: Month,
+        today: (Month, u8),
+        theme: Theme,
+        language: Language,
+        anchor: Option<(i32, i32)>,
+    ) -> Self {
+        let labels = local_time::calendar_labels_in(language, month.year, month.month);
         Self {
             month,
             today,
             theme,
+            language,
             anchor,
             size: (0, 0),
             hovered: None,
@@ -59,7 +73,7 @@ impl Calendar {
             return false;
         }
         self.month = month;
-        self.labels = local_time::calendar_labels(month.year, month.month);
+        self.labels = local_time::calendar_labels_in(self.language, month.year, month.month);
         true
     }
     fn arrow_bounds(&self, arrow: Arrow) -> Rect {
@@ -325,10 +339,11 @@ pub(crate) fn run(
         month: local.month,
     };
     OverlaySession::with_control(
-        Calendar::new(
+        Calendar::with_language(
             month,
             (month, local.day),
             preferences::current_theme(),
+            preferences::session_config().language(),
             anchor,
         ),
         control,

@@ -239,6 +239,7 @@ pub(crate) struct View<'a> {
     pub cursor_map: Option<&'a TextCursorMap>,
     pub caret_visible: bool,
     pub current: &'a Theme,
+    pub language: crate::shared::i18n::Language,
     pub field_focused: bool,
     pub width: i32,
     pub height: i32,
@@ -301,7 +302,7 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
 
     if themes.is_empty() {
         scene.text.push(centered(
-            "No Themes",
+            crate::shared::i18n::tr(view.language, "No Themes"),
             layout.panel,
             // The baseline sits below the visual middle by the same optical share every other
             // centered line in the shell uses, so the text reads centered rather than high.
@@ -437,7 +438,7 @@ fn append_search_field(scene: &mut OverlayScene, layout: Layout, view: &View<'_>
             query: view.query,
             cursor_map: view.cursor_map,
             caret_visible: view.caret_visible,
-            placeholder: "Search...",
+            placeholder: crate::shared::i18n::tr(view.language, "Search..."),
             size: field::TEXT_SIZE,
             colors: editor::EditorColors {
                 text: palette.text,
@@ -510,6 +511,7 @@ mod tests {
             cursor_map: None,
             caret_visible: false,
             current,
+            language: crate::shared::i18n::Language::En,
             field_focused: true,
             width: 1920,
             height: 1080,

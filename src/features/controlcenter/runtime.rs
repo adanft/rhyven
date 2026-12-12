@@ -29,6 +29,7 @@ use crate::runtime::overlay::{
     OverlayFeature, OverlayScene, OverlaySession, PointerButton, PointerCursor, SessionInputEvent,
     TextCursorMapFeedback, TextLineMetricsFeedback,
 };
+use crate::shared::i18n::Language;
 use crate::shared::ui::Rect;
 #[cfg(test)]
 use crate::shared::ui::motion;
@@ -486,6 +487,7 @@ pub(crate) struct ControlCenterFeature {
     /// Clipboard work the session has not collected yet.
     pending_clipboard: Option<OverlayClipboardIntent>,
     theme: Theme,
+    language: Language,
     width: i32,
     height: i32,
     /// The screen x the panel centers itself on: the middle of the bar module that opened it.
@@ -595,6 +597,7 @@ impl Default for ControlCenterFeature {
             dragging: None,
             draft: None,
             theme: preferences::current_theme(),
+            language: Language::En,
             width: 0,
             height: 0,
             anchor_x: 0.0,
@@ -661,6 +664,7 @@ impl ControlCenterFeature {
             self.scroll,
             self.open_section,
         )
+        .with_language(self.language)
     }
 
     /// What a press on one of the compact row's buttons means: what its card's badge meant.
@@ -1953,11 +1957,12 @@ impl ControlCenterFeature {
 
     /// The modal the open question is asked in, or nothing when none is.
     fn prompt_layout(&self) -> Option<PromptLayout> {
-        PromptLayout::new(
+        PromptLayout::in_language(
             self.width,
             self.height,
             self.prompt.as_ref()?,
             self.prompt_error.as_deref(),
+            self.language,
         )
     }
 
@@ -2474,29 +2479,32 @@ impl OverlayFeature for ControlCenterFeature {
     }
 
     fn scene(&self, width: i32, height: i32, caret_visible: bool) -> OverlayScene {
-        scene::compose(scene::View {
-            controls: &self.rows,
-            open: self.open_section,
-            pointer_hover: self.pointer_hover,
-            keyboard_focus: self.keyboard_focus,
-            spin: self.spin.turns(),
-            avatar: self.services.avatar.as_deref(),
-            name: self.services.name.as_deref(),
-            uptime: self.uptime.as_deref(),
-            theme: &self.theme,
-            scroll: self.scroll,
-            prompt: self.prompt.as_ref().map(|control| PromptView {
-                control,
-                error: self.prompt_error.as_deref(),
-                hover: self.prompt_hover,
-                editing: self.editing_field(caret_visible),
-                palette: &self.theme.palette,
-            }),
-            width,
-            height,
-            anchor_x: self.anchor_x,
-            bar_bottom: self.bar_bottom,
-        })
+        scene::compose_in(
+            scene::View {
+                controls: &self.rows,
+                open: self.open_section,
+                pointer_hover: self.pointer_hover,
+                keyboard_focus: self.keyboard_focus,
+                spin: self.spin.turns(),
+                avatar: self.services.avatar.as_deref(),
+                name: self.services.name.as_deref(),
+                uptime: self.uptime.as_deref(),
+                theme: &self.theme,
+                scroll: self.scroll,
+                prompt: self.prompt.as_ref().map(|control| PromptView {
+                    control,
+                    error: self.prompt_error.as_deref(),
+                    hover: self.prompt_hover,
+                    editing: self.editing_field(caret_visible),
+                    palette: &self.theme.palette,
+                }),
+                width,
+                height,
+                anchor_x: self.anchor_x,
+                bar_bottom: self.bar_bottom,
+            },
+            self.language,
+        )
     }
 }
 
@@ -2510,6 +2518,7 @@ pub(crate) fn run(
     if feature.worker.is_none() {
         return Err("control center refresh worker is unavailable".into());
     }
+    feature.language = preferences::session_config().language();
     feature.opened_from_a_bar(anchor_x, bar_bottom);
     feature.open_compact(quick);
     OverlaySession::with_control(feature, control).run()
@@ -2778,6 +2787,7 @@ mod tests {
     pub(super) fn fixture() -> ControlCenterFeature {
         let mut feature = ControlCenterFeature {
             bar_bottom: super::scene::BAR_BOTTOM_FALLBACK,
+            language: Language::En,
             settings_requested: false,
             field_cursor_map: None,
             field_metrics: None,

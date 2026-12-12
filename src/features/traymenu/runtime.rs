@@ -78,6 +78,7 @@ pub(crate) struct TrayMenuFeature {
     /// Resolved once, when the overlay starts. An overlay is opened, looked at, and closed; a
     /// theme that changed halfway through would move things under the pointer.
     theme: Theme,
+    language: crate::shared::i18n::Language,
     width: i32,
     height: i32,
     worker: Option<NavigationWorker>,
@@ -110,6 +111,7 @@ impl TrayMenuFeature {
         let mut feature = Self {
             anchor: target.anchor,
             theme: preferences::current_theme(),
+            language: preferences::session_config().language(),
             menu: menu.clone(),
             entries,
             trail: Vec::new(),
@@ -643,7 +645,7 @@ impl OverlayFeature for TrayMenuFeature {
     }
 
     fn scene(&self, width: i32, height: i32, _caret_visible: bool) -> OverlayScene {
-        scene::compose(
+        scene::compose_in(
             &self.entries,
             self.anchor,
             self.hovered,
@@ -651,6 +653,7 @@ impl OverlayFeature for TrayMenuFeature {
             width,
             height,
             self.scroll,
+            self.language,
         )
     }
 }
@@ -678,6 +681,7 @@ mod tests {
             anchor: None,
             entries,
             trail: Vec::new(),
+            language: crate::shared::i18n::Language::En,
             hovered: None,
             scroll: 0,
             theme: Theme::DEFAULT,

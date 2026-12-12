@@ -6,6 +6,7 @@ use crate::runtime::overlay::{
     BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayImage,
     OverlayRotatedIconGlyph, OverlayScene, OverlayText,
 };
+use crate::shared::i18n::{Language, tr, translate_control_text};
 use crate::shared::ui::role;
 use crate::shared::ui::stance;
 use crate::shared::ui::{
@@ -355,6 +356,7 @@ pub(crate) struct Layout {
     /// needs no clipping to be correct.
     scroll: usize,
     open: Option<Section>,
+    language: Language,
 }
 
 impl Layout {
@@ -414,6 +416,7 @@ impl Layout {
             rows,
             scroll,
             open,
+            language: Language::En,
         };
         let measured = if controls.is_empty() {
             ROW_HEIGHT
@@ -461,6 +464,7 @@ impl Layout {
             rows,
             scroll: 0,
             open,
+            language: Language::En,
         };
         let max_scroll = unscrolled.detail_max_scroll(controls, open);
         Self {
@@ -468,7 +472,13 @@ impl Layout {
             rows,
             scroll: scroll.min(max_scroll),
             open,
+            language: Language::En,
         }
+    }
+
+    pub(crate) const fn with_language(mut self, language: Language) -> Self {
+        self.language = language;
+        self
     }
 
     /// How tall a row is, which a device list grows with its entries.
@@ -528,7 +538,7 @@ impl Layout {
             return None;
         }
         let entry = self.device(controls, index, option);
-        let width = ACTION_PILL.budgeted(REMOVE_LABEL);
+        let width = ACTION_PILL.budgeted(tr(self.language, REMOVE_LABEL));
         Some(Rect::new(
             entry.x + entry.width - TRACK_INSET - width,
             entry.y + (entry.height - ACTION_HEIGHT) * 0.5,
@@ -577,7 +587,7 @@ impl Layout {
             .map_or(entry.x + entry.width - TRACK_INSET, |remove| {
                 remove.x - pill::GAP
             });
-        let width = ACTION_PILL.budgeted(action_word(device));
+        let width = ACTION_PILL.budgeted(tr(self.language, action_word(device)));
         Some(Rect::new(
             right - width,
             entry.y + (entry.height - ACTION_HEIGHT) * 0.5,
@@ -799,6 +809,7 @@ impl Layout {
             rows: controls.len(),
             scroll: 0,
             open: None,
+            language: Language::En,
         };
         let room = PANEL_MAX_HEIGHT - probe.above_body() - PANEL_PADDING * 2.0;
         let lines = probe.line_heights(controls);
@@ -851,6 +862,7 @@ impl Layout {
             rows: controls.len(),
             scroll: 0,
             open: None,
+            language: Language::En,
         };
         let lines = probe.line_heights(controls);
         let room = PANEL_MAX_HEIGHT - probe.above_body() - PANEL_PADDING * 2.0;
@@ -1622,7 +1634,12 @@ pub(crate) struct View<'a> {
     pub bar_bottom: f32,
 }
 
+#[cfg(test)]
 pub(crate) fn compose(view: View<'_>) -> OverlayScene {
+    compose_in(view, Language::En)
+}
+
+pub(crate) fn compose_in(view: View<'_>, language: Language) -> OverlayScene {
     let View {
         controls,
         open,
@@ -1646,7 +1663,8 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
         controls,
         view.scroll,
         open,
-    );
+    )
+    .with_language(language);
     let colors = Colors::resolve(&theme.palette);
     let mut scene = OverlayScene::default();
 
@@ -1741,6 +1759,7 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
     let (name_baseline, uptime_baseline) =
         stacked_baselines(card, USER_NAME_SIZE, uptime.map(|_| USER_UPTIME_SIZE));
     let text_column = Rect::new(text_x, card.y, text_width, card.height);
+    let has_user_name = name.is_some();
     scene.text.push(text(
         name.unwrap_or("Logged in"),
         text_column,
@@ -1769,7 +1788,8 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
             colors.text_muted,
             TextAlignment::Center,
         ));
-        draw_prompt(&mut scene, width, height, prompt);
+        translate_scene_runs(&mut scene, language, has_user_name);
+        draw_prompt(&mut scene, width, height, prompt, language);
         return scene;
     }
 
@@ -1827,17 +1847,42 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
             }
         }
     }
-    draw_prompt(&mut scene, width, height, prompt);
+    translate_scene_runs(&mut scene, language, has_user_name);
+    draw_prompt(&mut scene, width, height, prompt, language);
     scene
+}
+
+fn translate_scene_runs(scene: &mut OverlayScene, language: Language, skip_first_text: bool) {
+    if matches!(language, Language::En) {
+        return;
+    }
+    for (idx, run) in scene.text.iter_mut().enumerate() {
+        if (skip_first_text && idx == 0) || run.style.font_stack != FontStack::UI {
+            continue;
+        }
+        run.content = translate_control_text(language, &run.content);
+    }
+    for (_, run) in &mut scene.confined_text {
+        if run.style.font_stack != FontStack::UI {
+            continue;
+        }
+        run.content = translate_control_text(language, &run.content);
+    }
 }
 
 /// Puts the open question in front of everything the panel just drew.
 ///
 /// Last, and unconditionally: the scrim is what makes the panel unreachable, and a scrim drawn
 /// under a row would leave that row lit and pressable through it.
-fn draw_prompt(scene: &mut OverlayScene, width: i32, height: i32, prompt: Option<PromptView<'_>>) {
+fn draw_prompt(
+    scene: &mut OverlayScene,
+    width: i32,
+    height: i32,
+    prompt: Option<PromptView<'_>>,
+    language: Language,
+) {
     if let Some(prompt) = prompt {
-        prompt::compose(scene, width, height, prompt);
+        prompt::compose_in(scene, width, height, prompt, language);
     }
 }
 
@@ -7750,5 +7795,40 @@ mod tests {
                 .iter()
                 .any(|shape| shape.bounds == layout.row_for(&rows, 0) && shape.fill == colors.row)
         );
+    }
+
+    #[test]
+    fn spanish_scene_translates_control_labels_and_keeps_username_verbatim() {
+        let mut connected_wifi = wifi_option("CafeWifi");
+        connected_wifi.is_default = true;
+        connected_wifi.removable = true;
+        connected_wifi.meta = Some("85% · Connected".into());
+        let rows = [
+            Control {
+                id: ControlId::Heading("Output volume"),
+                section: None,
+                label: "Output volume".to_owned(),
+                glyph: "",
+                kind: ControlKind::Heading,
+            },
+            wifi_control(vec![connected_wifi]),
+        ];
+        let mut v = view(&rows);
+        v.name = Some("Active");
+        v.uptime = Some("up 0 days, 3 hours, 12 minutes");
+        let scene = compose_in(v, Language::Es);
+        let texts: Vec<&str> = scene
+            .text
+            .iter()
+            .chain(scene.confined_text.iter().map(|(_, run)| run))
+            .map(|run| run.content.as_str())
+            .collect();
+        assert!(texts.contains(&"Active"), "real username stays verbatim");
+        assert!(texts.contains(&"activo 0 días, 3 horas, 12 minutos"));
+        assert!(texts.contains(&"Volumen de salida"));
+        assert!(texts.contains(&"CafeWifi"));
+        assert!(texts.contains(&"85% · Conectado"));
+        assert!(texts.contains(&"Desconectar"));
+        assert!(texts.contains(&"Olvidar"));
     }
 }

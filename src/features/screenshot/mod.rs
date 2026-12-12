@@ -31,6 +31,7 @@ pub(crate) fn run_capture(
         delay_seconds,
         output_name,
     });
-    let (summary, body) = runtime::completion_notification(&completion);
+    let language = crate::platform::preferences::session_config().language();
+    let (summary, body) = runtime::completion_notification_in(language, &completion);
     screenshot::notify_blocking(summary, &body, runtime::completion_path(&completion));
 }

@@ -75,6 +75,7 @@ pub(crate) struct PowerMenuFeature {
     /// stored choice per frame would let the appearance change halfway through a confirmation,
     /// which is the one moment nothing on screen should move.
     theme: Theme,
+    language: crate::shared::i18n::Language,
     width: i32,
     height: i32,
     pending_action: Option<SessionAction>,
@@ -87,6 +88,7 @@ impl Default for PowerMenuFeature {
         Self {
             model: PowerMenuModel::default(),
             theme: preferences::current_theme(),
+            language: crate::shared::i18n::Language::En,
             width: 0,
             height: 0,
             pending_action: None,
@@ -329,8 +331,12 @@ impl OverlayFeature for PowerMenuFeature {
     }
 
     fn overlay_unmapped(&mut self) -> OverlayEffect {
+        let language = self.language;
         self.launch_pending_at_with(Instant::now(), spawn_action, |error| {
-            crate::platform::error_notification::notify("Power menu", error);
+            crate::platform::error_notification::notify(
+                crate::shared::i18n::tr(language, "Power menu"),
+                error,
+            );
         })
     }
 
@@ -339,8 +345,12 @@ impl OverlayFeature for PowerMenuFeature {
     }
 
     fn poll_background(&mut self) -> OverlayEffect {
+        let language = self.language;
         self.poll_action_at_with(Instant::now(), |error| {
-            crate::platform::error_notification::notify("Power menu", error);
+            crate::platform::error_notification::notify(
+                crate::shared::i18n::tr(language, "Power menu"),
+                error,
+            );
         })
     }
 
@@ -415,7 +425,9 @@ fn logout_at(paths: &SocketPaths) -> Result<(), String> {
 }
 
 pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), String> {
-    OverlaySession::with_control(PowerMenuFeature::default(), control).run()
+    let mut feature = PowerMenuFeature::default();
+    feature.language = preferences::session_config().language();
+    OverlaySession::with_control(feature, control).run()
 }
 
 const fn redraw_if(changed: bool) -> OverlayEffect {

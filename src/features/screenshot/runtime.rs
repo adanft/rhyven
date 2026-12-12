@@ -85,6 +85,7 @@ pub(crate) struct ScreenshotFeature {
     model: ScreenshotModel,
     /// Resolved once, when the overlay starts. An overlay opens, is looked at, and exits.
     theme: Theme,
+    language: crate::shared::i18n::Language,
     width: i32,
     height: i32,
     pending_request: Option<Request>,
@@ -105,6 +106,7 @@ impl Default for ScreenshotFeature {
         Self {
             model: ScreenshotModel::default(),
             theme: preferences::current_theme(),
+            language: crate::shared::i18n::Language::En,
             width: 0,
             height: 0,
             pending_request: None,
@@ -160,10 +162,11 @@ impl OverlayFeature for ScreenshotFeature {
     }
 
     fn scene(&self, width: i32, height: i32, _caret_visible: bool) -> OverlayScene {
-        scene::scene(
+        scene::scene_in(
             &self.model,
             self.cursor_thrown(),
             &self.theme,
+            self.language,
             width,
             height,
         )
@@ -194,7 +197,11 @@ impl OverlayFeature for ScreenshotFeature {
         // Admission is nonblocking; the reporter outlives dismissal and is joined only when
         // the completed overlay session is torn down.
         if let Err(error) = screenshot::spawn_detached(&request) {
-            self.failure_reporter.submit("Unavailable", &error, None);
+            self.failure_reporter.submit(
+                crate::shared::i18n::tr(self.language, "Unavailable"),
+                &error,
+                None,
+            );
         }
         self.model.dismissed = true;
         OverlayEffect::Dismiss
@@ -212,18 +219,36 @@ impl ScreenshotFeature {
     }
 }
 
+#[cfg(test)]
 pub(super) fn completion_notification(completion: &Completion) -> (&'static str, String) {
+    completion_notification_in(crate::shared::i18n::Language::En, completion)
+}
+
+pub(super) fn completion_notification_in(
+    language: crate::shared::i18n::Language,
+    completion: &Completion,
+) -> (&'static str, String) {
+    use crate::shared::i18n::{Language, tr};
     match completion {
-        Completion::Saved(path) => ("Screenshot captured", file_name(path)),
+        Completion::Saved(path) => (tr(language, "Screenshot captured"), file_name(path)),
         Completion::SavedButNotCopied { path, error } => (
-            "Screenshot captured",
-            format!(
-                "{}\nSaved, but could not copy to clipboard: {error}",
-                file_name(path)
-            ),
+            tr(language, "Screenshot captured"),
+            match language {
+                Language::En => format!(
+                    "{}\nSaved, but could not copy to clipboard: {error}",
+                    file_name(path)
+                ),
+                Language::Es => format!(
+                    "{}\nGuardada, pero no se pudo copiar al portapapeles: {error}",
+                    file_name(path)
+                ),
+            },
         ),
-        Completion::Cancelled => ("Cancelled", "No screenshot was captured".into()),
-        Completion::Failed(error) => ("Failed", error.clone()),
+        Completion::Cancelled => (
+            tr(language, "Cancelled"),
+            tr(language, "No screenshot was captured").into(),
+        ),
+        Completion::Failed(error) => (tr(language, "Failed"), error.clone()),
     }
 }
 
@@ -242,7 +267,11 @@ fn file_name(path: &std::path::Path) -> String {
 }
 
 pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), String> {
-    OverlaySession::with_control(ScreenshotFeature::default(), control).run()
+    let feature = ScreenshotFeature {
+        language: preferences::session_config().language(),
+        ..Default::default()
+    };
+    OverlaySession::with_control(feature, control).run()
 }
 
 impl ScreenshotFeature {

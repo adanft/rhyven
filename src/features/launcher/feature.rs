@@ -104,6 +104,7 @@ pub(super) struct LauncherView<'a> {
     pub(super) width: i32,
     pub(super) height: i32,
     pub(super) field_focused: bool,
+    pub(super) language: crate::shared::i18n::Language,
     search_line_metrics: Option<LineMetrics>,
 }
 
@@ -138,6 +139,7 @@ impl LauncherView<'_> {
 pub(super) struct LauncherFeature {
     /// Resolved once, when the overlay starts. An overlay opens, is looked at, and exits.
     theme: Theme,
+    language: crate::shared::i18n::Language,
     apps: Vec<AppEntry>,
     query: TextInput,
     cursor_map: Option<TextCursorMap>,
@@ -158,6 +160,7 @@ impl LauncherFeature {
     pub(super) fn new(apps: Vec<AppEntry>) -> Self {
         Self {
             theme: preferences::current_theme(),
+            language: crate::shared::i18n::Language::En,
             apps,
             query: TextInput::default(),
             cursor_map: None,
@@ -175,6 +178,11 @@ impl LauncherFeature {
         }
     }
 
+    pub(super) const fn with_language(mut self, language: crate::shared::i18n::Language) -> Self {
+        self.language = language;
+        self
+    }
+
     pub(super) fn view(&self) -> LauncherView<'_> {
         LauncherView {
             theme: &self.theme,
@@ -187,6 +195,7 @@ impl LauncherFeature {
             width: self.width,
             height: self.height,
             field_focused: self.focus == FocusArea::Field,
+            language: self.language,
             search_line_metrics: self.search_line_metrics,
         }
     }
@@ -551,10 +560,16 @@ impl LauncherFeature {
                     self.pending_clipboard = Some(OverlayClipboardIntent::Read)
                 }
                 LauncherIntent::LaunchDesktopEntry(entry) => {
+                    let language = self.language;
                     let launch_effect = self.launch_with(
                         entry,
                         crate::features::launcher::desktop_activation::launch,
-                        |error| crate::platform::error_notification::notify("Launcher", error),
+                        |error| {
+                            crate::platform::error_notification::notify(
+                                crate::shared::i18n::tr(language, "Launcher"),
+                                error,
+                            )
+                        },
                     );
                     return if launch_effect == OverlayEffect::None {
                         effect

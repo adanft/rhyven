@@ -14,6 +14,7 @@ use super::model::{Control, ControlKind};
 use super::scene;
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{OverlayScene, OverlayText};
+use crate::shared::i18n::{Language, tr, tr_str, translate_control_text};
 use crate::shared::ui::role;
 use crate::shared::ui::{
     Color, ControlColors, Field, FieldLead, FontStack, FontWeight, InputLayout, LineMetrics, Modal,
@@ -107,15 +108,27 @@ pub(crate) struct PromptLayout {
     busy: bool,
     /// What accepting is called here.
     accept: &'static str,
+    language: Language,
 }
 
 impl PromptLayout {
     /// The modal for this question, or nothing when the control is not one.
+    #[cfg(test)]
     pub(crate) fn new(
         width: i32,
         height: i32,
         control: &Control,
         error: Option<&str>,
+    ) -> Option<Self> {
+        Self::in_language(width, height, control, error, Language::En)
+    }
+
+    pub(crate) fn in_language(
+        width: i32,
+        height: i32,
+        control: &Control,
+        error: Option<&str>,
+        language: Language,
     ) -> Option<Self> {
         let ControlKind::Prompt {
             detail,
@@ -137,6 +150,7 @@ impl PromptLayout {
             ready: *ready,
             busy: *busy,
             accept,
+            language,
         };
         // Measured once the blocks are known, because the dialog's height is the sum of them.
         layout.modal = Modal::centered(width, height, MAX_WIDTH, &layout.blocks());
@@ -232,12 +246,15 @@ impl PromptLayout {
     /// claim to be answering it.
     fn labels(self) -> [&'static str; 2] {
         [
-            CANCEL,
-            if self.busy {
-                pill::WAITING
-            } else {
-                self.accept
-            },
+            tr(self.language, CANCEL),
+            tr(
+                self.language,
+                if self.busy {
+                    pill::WAITING
+                } else {
+                    self.accept
+                },
+            ),
         ]
     }
 
@@ -312,7 +329,18 @@ pub(crate) struct PromptView<'a> {
 }
 
 /// Draws the scrim, the sheet, and everything on it.
+#[cfg(test)]
 pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: PromptView<'_>) {
+    compose_in(scene, width, height, view, Language::En);
+}
+
+pub(crate) fn compose_in(
+    scene: &mut OverlayScene,
+    width: i32,
+    height: i32,
+    view: PromptView<'_>,
+    language: Language,
+) {
     let PromptView {
         control,
         error,
@@ -320,7 +348,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
         editing,
         palette,
     } = view;
-    let Some(layout) = PromptLayout::new(width, height, control, error) else {
+    let Some(layout) = PromptLayout::in_language(width, height, control, error, language) else {
         return;
     };
     // The shell's control tones, resolved once. Everything else this sheet draws is a palette role
@@ -341,7 +369,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
         scene,
         sheet,
         text(
-            TITLE,
+            tr(language, TITLE),
             title,
             title.text_baseline(modal::TITLE_SIZE),
             modal::TITLE_SIZE,
@@ -351,8 +379,9 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
     );
     let subtitle = layout.heading().subtitle();
     // The row's own label, which already names the network this is about.
+    let translated_label = translate_control_text(language, &control.label);
     let mut note = text(
-        &control.label,
+        &translated_label,
         subtitle,
         subtitle.text_baseline(modal::SUBTITLE_SIZE),
         modal::SUBTITLE_SIZE,
@@ -415,7 +444,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
                     query: editing.query,
                     cursor_map: editing.cursor_map,
                     caret_visible: editing.caret_visible,
-                    placeholder: if secret { "Password" } else { "Username" },
+                    placeholder: tr(language, if secret { "Password" } else { "Username" }),
                     size: FIELD_TEXT_SIZE,
                     colors: editor::EditorColors {
                         text: palette.text,
@@ -481,11 +510,12 @@ pub(crate) fn compose(scene: &mut OverlayScene, width: i32, height: i32, view: P
     // theme and the only one on this sheet that is neither the accent the answer button wears
     // nor the ink the question is set in, so a line in it cannot be read as either.
     if let (Some(band), Some(reported)) = (layout.error_line(), error) {
+        let translated_error = tr_str(language, reported).unwrap_or(reported);
         confine(
             scene,
             sheet,
             text(
-                reported,
+                translated_error,
                 band,
                 band.text_baseline(ERROR_SIZE),
                 ERROR_SIZE,

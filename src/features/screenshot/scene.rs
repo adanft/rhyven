@@ -33,10 +33,29 @@ const fn target_content(target: Target) -> (&'static str, &'static str) {
 /// `cursor_thrown` is how far the cursor switch's knob is across, from fully off to fully on.
 /// Passed in rather than derived from the model: what the switch is set to is a fact about the
 /// capture, and where its knob is right now is a fact about this frame.
+#[cfg(test)]
 pub(crate) fn scene(
     model: &ScreenshotModel,
     cursor_thrown: f32,
     current: &Theme,
+    width: i32,
+    height: i32,
+) -> OverlayScene {
+    scene_in(
+        model,
+        cursor_thrown,
+        current,
+        crate::shared::i18n::Language::En,
+        width,
+        height,
+    )
+}
+
+pub(crate) fn scene_in(
+    model: &ScreenshotModel,
+    cursor_thrown: f32,
+    current: &Theme,
+    language: crate::shared::i18n::Language,
     width: i32,
     height: i32,
 ) -> OverlayScene {
@@ -88,7 +107,7 @@ pub(crate) fn scene(
             },
         ));
         text.push(centered(
-            name,
+            crate::shared::i18n::tr(language, name),
             card.label_bounds,
             card.label_bounds.y + layout.target_label_size,
             layout.target_label_size,
@@ -97,7 +116,13 @@ pub(crate) fn scene(
         ));
     }
 
-    append_row(&mut text, layout.delay_row, TIMER_GLYPH, "Timer", colors);
+    append_row(
+        &mut text,
+        layout.delay_row,
+        TIMER_GLYPH,
+        crate::shared::i18n::tr(language, "Timer"),
+        colors,
+    );
     for (index, option) in layout.delays.iter().copied().enumerate() {
         let chosen = model.delay == index;
         let hovered = model.hovered_delay == Some(index);
@@ -123,7 +148,13 @@ pub(crate) fn scene(
         ));
     }
 
-    append_row(&mut text, layout.cursor_row, CURSOR_GLYPH, "Cursor", colors);
+    append_row(
+        &mut text,
+        layout.cursor_row,
+        CURSOR_GLYPH,
+        crate::shared::i18n::tr(language, "Cursor"),
+        colors,
+    );
     let mut cursor_track = RoundedRect::new(
         layout.cursor_switch,
         CornerRadii::all(layout::SWITCH_RADIUS),

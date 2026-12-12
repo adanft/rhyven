@@ -48,6 +48,7 @@ pub(crate) struct ThemeSelectorFeature {
     pointer: (f32, f32),
     pending_clipboard: Option<OverlayClipboardIntent>,
     focus: FocusArea,
+    language: crate::shared::i18n::Language,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +100,7 @@ impl ThemeSelectorFeature {
             pointer: (-1.0, -1.0),
             pending_clipboard: None,
             focus: FocusArea::Field,
+            language: crate::shared::i18n::Language::En,
         }
     }
 
@@ -215,9 +217,13 @@ impl ThemeSelectorFeature {
 
     /// Adopts a choice, remembers it, and finishes.
     fn choose(&mut self, index: usize) -> OverlayEffect {
+        let language = self.language;
         self.choose_with(index, |theme| {
             report_apply_result(preferences::apply_theme(theme), |error| {
-                crate::platform::error_notification::notify("Theme selector", error);
+                crate::platform::error_notification::notify(
+                    crate::shared::i18n::tr(language, "Theme selector"),
+                    error,
+                );
             });
         })
     }
@@ -489,6 +495,7 @@ impl OverlayFeature for ThemeSelectorFeature {
             cursor_map: self.search_cursor_map.as_ref(),
             caret_visible,
             current: &self.current,
+            language: self.language,
             field_focused: self.focus == FocusArea::Field,
             width,
             height,
@@ -497,7 +504,11 @@ impl OverlayFeature for ThemeSelectorFeature {
 }
 
 pub(crate) fn run(control: crate::platform::control::Server) -> Result<(), String> {
-    OverlaySession::with_control(ThemeSelectorFeature::default(), control).run()
+    let feature = ThemeSelectorFeature {
+        language: preferences::session_config().language(),
+        ..Default::default()
+    };
+    OverlaySession::with_control(feature, control).run()
 }
 
 #[cfg(test)]

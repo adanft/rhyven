@@ -240,6 +240,7 @@ fn row_height(entry: &MenuEntry) -> f32 {
 }
 
 /// Draws the menu.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compose(
     entries: &[MenuEntry],
@@ -249,6 +250,29 @@ pub(crate) fn compose(
     width: i32,
     height: i32,
     scroll: usize,
+) -> OverlayScene {
+    compose_in(
+        entries,
+        anchor,
+        hovered,
+        theme,
+        width,
+        height,
+        scroll,
+        crate::shared::i18n::Language::En,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compose_in(
+    entries: &[MenuEntry],
+    anchor: Option<(i32, i32)>,
+    hovered: Option<usize>,
+    theme: &Theme,
+    width: i32,
+    height: i32,
+    scroll: usize,
+    language: crate::shared::i18n::Language,
 ) -> OverlayScene {
     let layout = Layout::placed(width, height, entries, anchor, scroll);
     let colors = Colors::resolve(&theme.palette);
@@ -265,7 +289,7 @@ pub(crate) fn compose(
 
     if entries.is_empty() {
         scene.text.push(text(
-            "This item has no menu",
+            crate::shared::i18n::tr(language, "This item has no menu"),
             layout.panel,
             layout.panel.y + layout.panel.height * 0.5,
             LABEL_SIZE,
@@ -420,8 +444,13 @@ pub(crate) fn compose(
         } else {
             bounds.x + LABEL_INSET + gutter
         };
+        let display_label = if entry.kind == EntryKind::Back {
+            crate::shared::i18n::tr_str(language, &entry.label).unwrap_or(&entry.label)
+        } else {
+            &entry.label
+        };
         scene.text.push(text(
-            &entry.label,
+            display_label,
             Rect::new(
                 label_x,
                 bounds.y,
