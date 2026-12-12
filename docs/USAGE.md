@@ -63,9 +63,12 @@ Optional Wayland support:
 ### Fonts and icons
 
 Install **Symbols Nerd Font** for icon glyphs and **Noto Color Emoji** for emoji.
-Text prefers SF Pro Display, then Symbols Nerd Font, Noto Color Emoji and the
-system `sans-serif` fallback. SF Pro Display is not required. There is no Rhyven
-font-family, font-size or icon-theme setting.
+By default, UI text uses the system `sans-serif` fallback with Symbols Nerd Font for
+icon glyphs, and Pango resolves emoji runs through the system `emoji` family. You can
+override the UI font family under `[appearance]` in `rhyven.toml` or from the **General**
+tab in `rhyven settings`; Symbols Nerd Font, `sans-serif`, and Pango's automatic emoji
+fallback always remain active so icons, digits, and emoji keep rendering properly. There
+is no Rhyven font-size or icon-theme setting.
 
 Application icons follow the GNOME `org.gnome.desktop.interface` / `icon-theme`
 setting, then `gtk-icon-theme-name` in the `[Settings]` section of
@@ -181,7 +184,7 @@ User configuration lives in `$XDG_CONFIG_HOME/rhyven/`, default
 | File | Purpose | When applied |
 | --- | --- | --- |
 | `bar.toml` | Bar modules, groups and geometry | Live reload via resident watcher (and `rhyven settings`) |
-| `rhyven.toml` | Idle and suspend locking policy | Live reload via resident watcher (and `rhyven settings`) |
+| `rhyven.toml` | Interface language, UI font family, and idle/suspend locking policy | Live reload via resident watcher (and `rhyven settings`) |
 | `themes.json` | Custom theme catalogue | New processes; resident watches valid theme changes |
 
 The two TOML parsers support the specific tables and values below, not all of
@@ -597,22 +600,31 @@ the idle protocol, idle locking is unavailable. Idle inhibitors are respected.
 ### `rhyven.toml`
 
 ```toml
+[appearance]
+language = "en"
+font_family = "Inter"
+
 [session]
 idle_lock_minutes = 10
 lock_before_suspend = true
 ```
 
-| Key | Default | Accepted value |
+| Table / key | Default | Accepted value |
 | --- | --- | --- |
-| `idle_lock_minutes` | `10` | Integer `0..1440`; `0` disables idle locking |
-| `lock_before_suspend` | `true` | `true` or `false` |
+| `[appearance] language` | `"en"` | `"en"` (English) or `"es"` (Español) |
+| `[appearance] font_family` | Omitted (system default stack) | Installed font family name (up to 128 characters, no commas, quotes, backslashes or control characters) |
+| `[session] idle_lock_minutes` | `10` | Integer `0..1440`; `0` disables idle locking |
+| `[session] lock_before_suspend` | `true` | `true` or `false` |
 
-Changes apply live when the resident service is running, whether edited in `rhyven.toml` or via
-`rhyven settings` (also reachable from the gear button in the Control Center profile card). With
-suspend locking enabled it holds a logind delay inhibitor until the compositor confirms the lock,
-or **four seconds** elapse. This is bounded coordination, not a guarantee that every hardware
-suspend/resume sequence has been validated. Check locking on your own system
-before relying on it. Changing this file does not alter PAM authentication.
+Changes apply live when the resident service is running (repainting the bar, notifications,
+pairing prompts and active settings panel), whether edited in `rhyven.toml` or via
+`rhyven settings` (also reachable from the gear button in the Control Center profile card).
+Short-lived overlays, `rhyven lock` and `rhyven polkit` read the saved appearance settings
+when they start. With suspend locking enabled it holds a logind delay inhibitor until the
+compositor confirms the lock, or **four seconds** elapse. This is bounded coordination,
+not a guarantee that every hardware suspend/resume sequence has been validated. Check
+locking on your own system before relying on it. Changing this file does not alter PAM
+authentication.
 
 ## Authentication agent
 
