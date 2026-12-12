@@ -306,7 +306,7 @@ pub(crate) fn set_session_config(config: &SessionConfig) -> Result<(), String> {
 }
 
 fn set_session_config_in(directory: &Directory, config: &SessionConfig) -> Result<(), String> {
-    let text = session_config_file::format(*config);
+    let text = session_config_file::format(config);
     if text.len() > session_config_file::MAX_BYTES {
         return Err(format!(
             "{SESSION_FILE} exceeds the {} byte limit",

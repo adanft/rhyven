@@ -12,9 +12,14 @@
 //! asymmetry is the same one the bar's own parser makes — a refused file loses every choice the
 //! person made and looks exactly like being ignored.
 
+use crate::shared::i18n::Language;
+
 /// Far past any session policy anybody writes. Read before parsing, so a replaced file is
 /// refused whole rather than half-read.
 pub(crate) const MAX_BYTES: usize = 4096;
+
+/// Longest font family name accepted in `[appearance].font_family`.
+pub(crate) const MAX_FONT_FAMILY_CHARS: usize = 128;
 
 /// The longest quiet stretch this shell will wait through, in minutes: a full day.
 ///
@@ -26,13 +31,17 @@ pub(crate) const MAX_IDLE_MINUTES: u32 = 24 * 60;
 /// This shell's own answer: ten minutes.
 const STANDARD_IDLE_MINUTES: u32 = 10;
 
-/// How the session behaves around the lock screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Shell configuration persisted in `rhyven.toml` (`[appearance]` and `[session]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionConfig {
     /// Minutes of no activity before the screen covers itself. Zero means never.
     idle_lock_minutes: u32,
     /// Whether sleep waits for the screen to be covered.
     lock_before_suspend: bool,
+    /// User-selected interface language.
+    language: Language,
+    /// Optional preferred UI font family prepended ahead of Rhyven's symbol/emoji fallbacks.
+    font_family: Option<String>,
 }
 
 impl SessionConfig {
@@ -41,10 +50,13 @@ impl SessionConfig {
         Self {
             idle_lock_minutes: STANDARD_IDLE_MINUTES,
             lock_before_suspend: true,
+            language: Language::En,
+            font_family: None,
         }
     }
 
-    /// Constructs a bounded session lock policy.
+    /// Constructs a bounded session lock policy with default appearance settings.
+    #[cfg(test)]
     pub(crate) const fn new(idle_lock_minutes: u32, lock_before_suspend: bool) -> Self {
         let clamped = if idle_lock_minutes > MAX_IDLE_MINUTES {
             MAX_IDLE_MINUTES
@@ -54,11 +66,35 @@ impl SessionConfig {
         Self {
             idle_lock_minutes: clamped,
             lock_before_suspend,
+            language: Language::En,
+            font_family: None,
         }
     }
 
+    /// Returns a copy with updated lock-policy values while preserving appearance settings.
+    pub(crate) fn with_session_policy(
+        mut self,
+        idle_lock_minutes: u32,
+        lock_before_suspend: bool,
+    ) -> Self {
+        self.idle_lock_minutes = idle_lock_minutes.min(MAX_IDLE_MINUTES);
+        self.lock_before_suspend = lock_before_suspend;
+        self
+    }
+
+    /// Returns a copy with updated appearance settings (`language` and sanitized `font_family`).
+    pub(crate) fn with_appearance(
+        mut self,
+        language: Language,
+        font_family: Option<String>,
+    ) -> Self {
+        self.language = language;
+        self.font_family = font_family.and_then(|raw| sanitize_font_family(&raw).ok().flatten());
+        self
+    }
+
     /// Minutes of inactivity before the screen covers itself (`0` disables idle locking).
-    pub(crate) const fn idle_lock_minutes(self) -> u32 {
+    pub(crate) const fn idle_lock_minutes(&self) -> u32 {
         self.idle_lock_minutes
     }
 
@@ -67,24 +103,67 @@ impl SessionConfig {
     /// `None` rather than a zero timeout: the protocol reads zero as *notify as soon as the seat
     /// is inactive*, which is the opposite of not wanting to be notified, so the disabled case
     /// has to be the absence of a notification rather than one with a small number in it.
-    pub(crate) fn idle_timeout_ms(self) -> Option<u32> {
+    pub(crate) fn idle_timeout_ms(&self) -> Option<u32> {
         // Bounded above at a day, so the multiplication is nowhere near overflowing.
         (self.idle_lock_minutes > 0).then(|| self.idle_lock_minutes * 60 * 1000)
     }
 
     /// Whether sleep should wait for the screen to be covered.
-    pub(crate) const fn lock_before_suspend(self) -> bool {
+    pub(crate) const fn lock_before_suspend(&self) -> bool {
         self.lock_before_suspend
+    }
+
+    /// Active interface language.
+    pub(crate) const fn language(&self) -> Language {
+        self.language
+    }
+
+    /// Custom UI font family, or `None` when using Rhyven's default stack.
+    pub(crate) fn font_family(&self) -> Option<&str> {
+        self.font_family.as_deref()
     }
 }
 
+/// Validates a single Pango UI font family name for `rhyven.toml` and `FontDescription`.
+///
+/// Rejects control characters, quotes, backslashes, and commas (which Pango treats as family-list
+/// separators) so one configured family cannot alter fallback order or break TOML round-tripping.
+pub(crate) fn sanitize_font_family(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_FONT_FAMILY_CHARS {
+        return Err(format!(
+            "`font_family` exceeds {MAX_FONT_FAMILY_CHARS} characters"
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, ',' | '"' | '\\'))
+    {
+        return Err("`font_family` contains unsupported characters".into());
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 /// Serializes a [`SessionConfig`] into the bounded TOML subset [`parse`] accepts.
-pub(crate) fn format(config: SessionConfig) -> String {
-    format!(
+pub(crate) fn format(config: &SessionConfig) -> String {
+    let mut out = String::new();
+    if config.language != Language::En || config.font_family.is_some() {
+        out.push_str("[appearance]\n");
+        out.push_str(&format!("language = \"{}\"\n", config.language.code()));
+        if let Some(family) = config.font_family() {
+            out.push_str(&format!("font_family = \"{family}\"\n"));
+        }
+        out.push('\n');
+    }
+    out.push_str(&format!(
         "[session]\nidle_lock_minutes = {}\nlock_before_suspend = {}\n",
         config.idle_lock_minutes(),
         config.lock_before_suspend(),
-    )
+    ));
+    out
 }
 
 /// Reads a `[session]` table, and says what it could not use.
@@ -121,19 +200,19 @@ pub(crate) fn parse(text: &str) -> (SessionConfig, Vec<String>) {
             continue;
         };
         let (key, value) = (key.trim(), value.trim());
-        if table.as_deref() != Some("session") {
-            complaints.push(format!(
+        match table.as_deref() {
+            Some("session") => apply_session(key, value, line, &mut config, &mut complaints),
+            Some("appearance") => apply_appearance(key, value, line, &mut config, &mut complaints),
+            _ => complaints.push(format!(
                 "line {line}: `{key}` is outside [session] and was ignored"
-            ));
-            continue;
+            )),
         }
-        apply(key, value, line, &mut config, &mut complaints);
     }
 
     (config, complaints)
 }
 
-fn apply(
+fn apply_session(
     key: &str,
     value: &str,
     line: usize,
@@ -159,6 +238,44 @@ fn apply(
         },
         _ => complaints.push(format!("line {line}: `{key}` is not a [session] setting")),
     }
+}
+
+fn apply_appearance(
+    key: &str,
+    value: &str,
+    line: usize,
+    config: &mut SessionConfig,
+    complaints: &mut Vec<String>,
+) {
+    match key {
+        "language" => match parse_quoted_string(value) {
+            Some(raw) => match Language::parse(raw) {
+                Some(language) => config.language = language,
+                None => complaints.push(format!(
+                    "line {line}: `language` wants \"en\" or \"es\", not `{value}`"
+                )),
+            },
+            None => complaints.push(format!(
+                "line {line}: `language` wants a quoted string, not `{value}`"
+            )),
+        },
+        "font_family" => match parse_quoted_string(value) {
+            Some(raw) => match sanitize_font_family(raw) {
+                Ok(family) => config.font_family = family,
+                Err(reason) => complaints.push(format!("line {line}: {reason}")),
+            },
+            None => complaints.push(format!(
+                "line {line}: `font_family` wants a quoted string, not `{value}`"
+            )),
+        },
+        _ => complaints.push(format!(
+            "line {line}: `{key}` is not an [appearance] setting"
+        )),
+    }
+}
+
+fn parse_quoted_string(value: &str) -> Option<&str> {
+    value.strip_prefix('"')?.strip_suffix('"')
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -292,12 +409,33 @@ mod tests {
             SessionConfig::new(1, true),
             SessionConfig::new(MAX_IDLE_MINUTES, false),
             SessionConfig::new(MAX_IDLE_MINUTES + 99, true),
+            SessionConfig::standard().with_appearance(Language::Es, Some("Inter".into())),
+            SessionConfig::new(15, false)
+                .with_appearance(Language::En, Some("JetBrains Mono".into())),
+            SessionConfig::new(0, true).with_appearance(Language::Es, None),
         ] {
-            let text = format(config);
+            let text = format(&config);
             assert!(text.len() <= MAX_BYTES);
             let (parsed, complaints) = parse(&text);
             assert!(complaints.is_empty(), "{complaints:?}\n{text}");
             assert_eq!(parsed, config);
         }
+    }
+
+    #[test]
+    fn appearance_settings_validate_language_and_font_family_without_losing_session() {
+        let (config, complaints) = parse(
+            "[appearance]\nlanguage = \"es\"\nfont_family = \"Inter, Serif\"\n\n[session]\nidle_lock_minutes = 5\n",
+        );
+        assert_eq!(config.language(), Language::Es);
+        assert_eq!(config.font_family(), None);
+        assert_eq!(config.idle_lock_minutes(), 5);
+        assert_eq!(complaints.len(), 1);
+
+        let (bad_lang, complaints) =
+            parse("[appearance]\nlanguage = \"de\"\nfont_family = \"Noto Sans\"\n");
+        assert_eq!(bad_lang.language(), Language::En);
+        assert_eq!(bad_lang.font_family(), Some("Noto Sans"));
+        assert_eq!(complaints.len(), 1);
     }
 }
