@@ -1,8 +1,9 @@
 //! Pure layout, hit-testing, and scene composition for the live settings overlay.
 //!
-//! Draws a crisp floating panel without darkening the top bar so live configuration updates remain
-//! directly visible in real time. Reuses Rhyven's shared `ToggleSwitch`, `Slider`, `Pill`,
-//! `control::circle`, `RowGeometry`, and Nerd Font symbols.
+//! Draws a centered floating panel over Rhyven's shared `Modal::backdrop` scrim so live
+//! configuration updates remain visible behind the wash while the panel stands clearly apart from
+//! underlying windows. Reuses Rhyven's shared `ToggleSwitch`, `Slider`, `Pill`, `control::circle`,
+//! `RowGeometry`, and Nerd Font symbols.
 
 use super::model::{
     BarMetric, LaneEntry, LaneView, MIN_IDLE_MINUTES, SettingsModel, Tab, format_idle_minutes,
@@ -17,7 +18,7 @@ use crate::runtime::overlay::{
 use crate::shared::ui::role;
 use crate::shared::ui::slider::TRACK_HEIGHT;
 use crate::shared::ui::{
-    Border, Clip, Color, ControlColors, CornerRadii, FontStack, FontWeight, Pill, Rect,
+    Border, Clip, Color, ControlColors, CornerRadii, FontStack, FontWeight, Modal, Pill, Rect,
     RoundedRect, RowGeometry, Slider, TextAlignment, TextConstraint, TextOverflow, TextStyle,
     ToggleSwitch, control, pill,
 };
@@ -269,7 +270,6 @@ fn bar_slider(model: &SettingsModel, metric: BarMetric) -> SliderItem {
 #[derive(Debug, Clone, Copy)]
 struct Colors {
     panel: Color,
-    border: Color,
     card: Color,
     card_raised: Color,
     hover: Color,
@@ -287,7 +287,6 @@ impl Colors {
     const fn resolve(palette: &Palette) -> Self {
         Self {
             panel: role::panel_plate(palette),
-            border: palette.border,
             card: palette.surface,
             card_raised: palette.surface_raised,
             hover: role::under_pointer(palette),
@@ -306,6 +305,7 @@ impl Colors {
 /// Pure geometry for one frame of the settings panel.
 #[derive(Debug, Clone)]
 pub(crate) struct Layout {
+    pub surface: Rect,
     pub panel: Rect,
     pub viewport: Rect,
     pub scroll: usize,
@@ -381,6 +381,7 @@ impl Layout {
         let has_default_bare_action = model.tab == Tab::Modules && model.bar.bare.is_some();
 
         Self {
+            surface: Rect::new(0.0, 0.0, output_width, output_height),
             panel,
             viewport,
             scroll,
@@ -1008,13 +1009,16 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
     let colors = Colors::resolve(&view.theme.palette);
     let mut scene = OverlayScene::default();
 
-    // Floating panel with hairline border and no screen scrim so the bar remains vivid above it.
-    let mut panel = RoundedRect::new(layout.panel, CornerRadii::all(PANEL_RADIUS), colors.panel);
-    panel.border = Some(Border {
-        width: 1.0,
-        color: colors.border,
-    });
-    scene.shapes.push(panel);
+    // Under the panel and before anything else: the shared scrim parts the centered panel from the
+    // desktop behind it while letting live bar changes show through, so the panel needs no border.
+    scene
+        .shapes
+        .push(Modal::backdrop(layout.surface, &view.theme.palette));
+    scene.shapes.push(RoundedRect::new(
+        layout.panel,
+        CornerRadii::all(PANEL_RADIUS),
+        colors.panel,
+    ));
 
     draw_header(&mut scene, view, colors);
     draw_tabs(&mut scene, view, colors);
@@ -2009,7 +2013,7 @@ mod tests {
     use crate::features::lockscreen::config::SessionConfig;
 
     #[test]
-    fn settings_panel_leaves_the_top_bar_uncovered_and_has_no_scrim() {
+    fn settings_panel_stands_on_the_shared_backdrop_without_an_outline() {
         let model = SettingsModel::new(BarConfig::standard(), SessionConfig::standard());
         let layout = Layout::compute(1920, 1080, &model, 0);
         assert!(
@@ -2024,13 +2028,12 @@ mod tests {
             focus: None,
             error: None,
         });
-        assert!(
-            !scene
-                .shapes
-                .iter()
-                .any(|shape| shape.bounds == Rect::new(0.0, 0.0, 1920.0, 1080.0)),
-            "settings panel must not dim the bar with a full-screen scrim"
+        assert_eq!(
+            scene.shapes[0],
+            Modal::backdrop(Rect::new(0.0, 0.0, 1920.0, 1080.0), &Theme::DEFAULT.palette)
         );
+        assert_eq!(scene.shapes[1].bounds, layout.panel);
+        assert_eq!(scene.shapes[1].border, None);
         assert!(slider_handle_size() > 0.0);
     }
 
