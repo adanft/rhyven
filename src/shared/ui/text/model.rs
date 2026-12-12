@@ -5,21 +5,17 @@ use crate::shared::ui::{Color, Rect};
 pub struct FontStack(&'static [&'static str]);
 
 impl FontStack {
-    /// The launcher text stack: regular text first, then symbols and emoji.
-    pub const UI: Self = Self(&[
-        "SF Pro Display",
-        "Symbols Nerd Font",
-        "Noto Color Emoji",
-        "sans-serif",
-    ]);
+    /// The UI text stack: system sans-serif first, then Nerd Font symbols.
+    ///
+    /// Color emoji fonts (such as `Noto Color Emoji`) are deliberately omitted from the explicit
+    /// text stack: in Fontconfig/Pango an explicitly named emoji family receives strong binding
+    /// ahead of `sans-serif`'s weak expansion and hijacks ASCII digits (`0-9`) whenever the
+    /// primary family lacks them. Pango's built-in Unicode emoji segmentation still routes real
+    /// emoji runs (`😀`, `❤️`, `0️⃣`) to the system `emoji` family automatically.
+    pub const UI: Self = Self(&["sans-serif", "Symbols Nerd Font"]);
 
-    /// The standalone icon adapter prefers symbol glyphs but preserves fallback.
-    pub const SYMBOLS: Self = Self(&[
-        "Symbols Nerd Font",
-        "SF Pro Display",
-        "Noto Color Emoji",
-        "sans-serif",
-    ]);
+    /// The standalone icon adapter prefers symbol glyphs while keeping system text fallback.
+    pub const SYMBOLS: Self = Self(&["Symbols Nerd Font", "sans-serif"]);
 
     pub const fn families(self) -> &'static [&'static str] {
         self.0
@@ -217,12 +213,11 @@ mod tests {
     fn ui_stack_keeps_the_declared_fallback_order() {
         assert_eq!(
             FontStack::UI.families(),
-            [
-                "SF Pro Display",
-                "Symbols Nerd Font",
-                "Noto Color Emoji",
-                "sans-serif"
-            ]
+            ["sans-serif", "Symbols Nerd Font"]
+        );
+        assert_eq!(
+            FontStack::SYMBOLS.families(),
+            ["Symbols Nerd Font", "sans-serif"]
         );
         assert_ne!(FontStack::UI, FontStack::SYMBOLS);
     }

@@ -124,6 +124,7 @@ impl Lifecycle for Native {
 pub(crate) struct EglSession {
     api: Rc<dyn Lifecycle>,
     display: Option<Rc<Display>>,
+    ui_font_family: Option<String>,
 }
 
 impl Default for EglSession {
@@ -131,6 +132,7 @@ impl Default for EglSession {
         Self {
             api: Rc::new(Native),
             display: None,
+            ui_font_family: None,
         }
     }
 }
@@ -157,13 +159,15 @@ impl EglSession {
                     return Err(error);
                 }
             };
+            let mut shared = SharedResources::default();
+            shared.set_ui_font_family(self.ui_font_family.clone());
             self.display = Some(Rc::new(Display {
                 raw,
                 native,
                 api: Rc::clone(&self.api),
                 config: Cell::new(None),
                 context: Cell::new(ptr::null_mut()),
-                shared: RefCell::new(SharedResources::default()),
+                shared: RefCell::new(shared),
                 closed: Cell::new(false),
             }));
         }
@@ -201,6 +205,18 @@ impl EglSession {
             display.context.set(context);
         }
         Ok(Rc::clone(display))
+    }
+
+    /// Updates the session's preferred UI font family (`None` restores Rhyven's default stack) and
+    /// retires cached text textures so the next frame renders in the new font.
+    pub(crate) fn set_ui_font_family(&mut self, family: Option<String>) {
+        if self.ui_font_family == family {
+            return;
+        }
+        self.ui_font_family = family.clone();
+        if let Some(display) = &self.display {
+            display.shared().borrow_mut().set_ui_font_family(family);
+        }
     }
 
     /// Marks the session's shared icon texture cache for clearing on the next current bind,
@@ -469,6 +485,7 @@ mod tests {
             EglSession {
                 api: api.clone(),
                 display: None,
+                ui_font_family: None,
             },
             api,
         )
@@ -782,6 +799,25 @@ mod tests {
         let remapped = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
         assert!(remapped.owner.shared().borrow().icon_cache_invalidated);
         drop(remapped);
+        session.close().unwrap();
+    }
+
+    #[test]
+    fn ui_font_family_propagates_before_and_after_acquire_and_retires_text_cache() {
+        let (mut session, _) = fixture();
+        session.set_ui_font_family(Some("Inter".into()));
+        // SAFETY: fake lifecycle and handles.
+        let renderer = unsafe { Renderer::new(&mut session, handle()) }.unwrap();
+        assert_eq!(
+            renderer.owner.shared().borrow().ui_font_family.as_deref(),
+            Some("Inter")
+        );
+        session.set_ui_font_family(Some("Noto Sans".into()));
+        assert_eq!(
+            renderer.owner.shared().borrow().ui_font_family.as_deref(),
+            Some("Noto Sans")
+        );
+        drop(renderer);
         session.close().unwrap();
     }
 

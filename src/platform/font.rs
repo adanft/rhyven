@@ -67,6 +67,16 @@ struct PangoFontDescription {
 }
 
 #[repr(C)]
+struct PangoFontMap {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct PangoFontFamily {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
 struct PangoLayoutLine {
     _private: [u8; 0],
 }
@@ -215,6 +225,13 @@ unsafe extern "C" {
         description: *mut PangoFontDescription,
         size: c_double,
     );
+    fn pango_cairo_font_map_get_default() -> *mut PangoFontMap;
+    fn pango_font_map_list_families(
+        fontmap: *mut PangoFontMap,
+        families: *mut *mut *mut PangoFontFamily,
+        n_families: *mut c_int,
+    );
+    fn pango_font_family_get_name(family: *mut PangoFontFamily) -> *const c_char;
 
     fn cairo_set_operator(context: *mut CairoContext, operator: c_int);
     fn cairo_paint(context: *mut CairoContext);
@@ -388,13 +405,126 @@ pub fn is_color_promoted(content: &str) -> bool {
     })
 }
 
+/// Upper bound on font families returned to UI selectors.
+const MAX_INSTALLED_FAMILIES: usize = 2048;
+
+/// Enumerates installed Pango font families suitable as a UI text family, sorted alphabetically.
+pub(crate) fn installed_families() -> Vec<String> {
+    // SAFETY: `pango_cairo_font_map_get_default` returns a borrowed singleton owned by Pango.
+    let font_map = unsafe { pango_cairo_font_map_get_default() };
+    if font_map.is_null() {
+        return Vec::new();
+    }
+    let mut raw_families: *mut *mut PangoFontFamily = std::ptr::null_mut();
+    let mut count: c_int = 0;
+    // SAFETY: `font_map` is live and both output pointers reference initialized stack locals.
+    // Pango allocates the pointer array (container transfer); caller frees only the array via
+    // `g_free`, never the individual `PangoFontFamily` elements.
+    unsafe {
+        pango_font_map_list_families(font_map, &mut raw_families, &mut count);
+    }
+    if raw_families.is_null() || count <= 0 {
+        if !raw_families.is_null() {
+            // SAFETY: Pango allocated `raw_families` with GLib's allocator.
+            unsafe { g_free(raw_families.cast()) };
+        }
+        return Vec::new();
+    }
+
+    let len = usize::try_from(count)
+        .unwrap_or(0)
+        .min(MAX_INSTALLED_FAMILIES);
+    let mut seen = std::collections::HashSet::with_capacity(len);
+    let mut out = Vec::with_capacity(len);
+    for index in 0..len {
+        // SAFETY: `index < len <= count` within the array Pango returned.
+        let family = unsafe { *raw_families.add(index) };
+        if family.is_null() {
+            continue;
+        }
+        // SAFETY: `family` is a valid borrowed `PangoFontFamily` returning a NUL-terminated name.
+        let name_ptr = unsafe { pango_font_family_get_name(family) };
+        if name_ptr.is_null() {
+            continue;
+        }
+        // SAFETY: `name_ptr` is non-null and NUL-terminated for the lifetime of `family`.
+        let Ok(raw_name) = unsafe { std::ffi::CStr::from_ptr(name_ptr) }.to_str() else {
+            continue;
+        };
+        let Ok(Some(clean)) = crate::features::lockscreen::config::sanitize_font_family(raw_name)
+        else {
+            continue;
+        };
+        if is_symbol_only_family(&clean) {
+            continue;
+        }
+        let key = clean.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(clean);
+        }
+    }
+    // SAFETY: frees only the container array allocated by `pango_font_map_list_families`.
+    unsafe { g_free(raw_families.cast()) };
+
+    out.sort_by(|left, right| {
+        left.to_ascii_lowercase()
+            .cmp(&right.to_ascii_lowercase())
+            .then_with(|| left.cmp(right))
+    });
+    out
+}
+
+fn is_symbol_only_family(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("symbols nerd font") || lower == "noto color emoji"
+}
+
 /// Renderer-thread Pango text state.
-pub struct FontRasterizer;
+pub struct FontRasterizer {
+    ui_desc: std::ffi::CString,
+    symbols_desc: std::ffi::CString,
+}
 
 impl FontRasterizer {
-    /// Creates the renderer-local Pango adapter.
+    /// Creates the renderer-local Pango adapter using Rhyven's default font stack.
+    #[cfg(test)]
     pub fn new() -> Result<Self, String> {
-        Ok(Self)
+        Self::with_ui_font_family(None)
+    }
+
+    /// Creates the renderer-local Pango adapter with an optional custom UI font family.
+    pub(crate) fn with_ui_font_family(ui_font_family: Option<String>) -> Result<Self, String> {
+        let ui_desc = build_font_description_cstr(FontStack::UI, ui_font_family.as_deref())?;
+        let symbols_desc =
+            build_font_description_cstr(FontStack::SYMBOLS, ui_font_family.as_deref())?;
+        Ok(Self {
+            ui_desc,
+            symbols_desc,
+        })
+    }
+
+    /// Replaces the custom UI font family (`None` restores Rhyven's default stack).
+    pub(crate) fn set_ui_font_family(&mut self, ui_font_family: Option<String>) {
+        if let (Ok(ui_desc), Ok(symbols_desc)) = (
+            build_font_description_cstr(FontStack::UI, ui_font_family.as_deref()),
+            build_font_description_cstr(FontStack::SYMBOLS, ui_font_family.as_deref()),
+        ) {
+            self.ui_desc = ui_desc;
+            self.symbols_desc = symbols_desc;
+        }
+    }
+
+    fn description_cstr(
+        &self,
+        font_stack: FontStack,
+    ) -> Result<std::borrow::Cow<'_, std::ffi::CStr>, String> {
+        if font_stack == FontStack::UI {
+            Ok(std::borrow::Cow::Borrowed(self.ui_desc.as_c_str()))
+        } else if font_stack == FontStack::SYMBOLS {
+            Ok(std::borrow::Cow::Borrowed(self.symbols_desc.as_c_str()))
+        } else {
+            build_font_description_cstr(font_stack, None).map(std::borrow::Cow::Owned)
+        }
     }
 
     /// Shapes and rasterizes a complete UTF-8 run into a bounded bitmap. A run without a
@@ -618,8 +748,9 @@ impl FontRasterizer {
             return Err("Pango could not create a text layout".into());
         }
         let layout = LayoutOwner { raw };
+        let families = self.description_cstr(request.font_stack)?;
         let description =
-            FontDescription::new(request.font_stack, request.pixel_size, request.weight)?;
+            FontDescription::from_cstr(&families, request.pixel_size, request.weight)?;
         // SAFETY: All pointers remain valid for these calls; Pango copies text and font description values.
         unsafe {
             pango_layout_set_text(layout.raw, text.as_ptr(), -1);
@@ -1091,11 +1222,47 @@ struct FontDescription {
     raw: *mut PangoFontDescription,
 }
 
+fn build_font_description_string(font_stack: FontStack, ui_font_family: Option<&str>) -> String {
+    let Some(custom) = ui_font_family
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return font_stack.families().join(", ");
+    };
+    if font_stack == FontStack::UI {
+        format!("{custom}, Symbols Nerd Font, sans-serif")
+    } else if font_stack == FontStack::SYMBOLS {
+        format!("Symbols Nerd Font, {custom}, sans-serif")
+    } else {
+        font_stack.families().join(", ")
+    }
+}
+
+fn build_font_description_cstr(
+    font_stack: FontStack,
+    ui_font_family: Option<&str>,
+) -> Result<std::ffi::CString, String> {
+    let description = build_font_description_string(font_stack, ui_font_family);
+    std::ffi::CString::new(description).map_err(|_| "font stack contains a NUL byte".into())
+}
+
 impl FontDescription {
-    fn new(font_stack: FontStack, pixel_size: u32, weight: FontWeight) -> Result<Self, String> {
-        let description = font_stack.families().join(", ");
-        let description =
-            std::ffi::CString::new(description).map_err(|_| "font stack contains a NUL byte")?;
+    #[cfg(test)]
+    fn new(
+        font_stack: FontStack,
+        ui_font_family: Option<&str>,
+        pixel_size: u32,
+        weight: FontWeight,
+    ) -> Result<Self, String> {
+        let description = build_font_description_cstr(font_stack, ui_font_family)?;
+        Self::from_cstr(&description, pixel_size, weight)
+    }
+
+    fn from_cstr(
+        description: &std::ffi::CStr,
+        pixel_size: u32,
+        weight: FontWeight,
+    ) -> Result<Self, String> {
         // Everything fallible is settled before Pango allocates, so no early return can leave the
         // description without the owner that frees it.
         let size = pango_absolute_size(pixel_size)?;
@@ -1271,8 +1438,62 @@ mod tests {
     #[test]
     fn an_oversized_font_description_is_refused() {
         use super::FontDescription;
-        assert!(FontDescription::new(FontStack::UI, 2_097_152, FontWeight::default()).is_err());
-        assert!(FontDescription::new(FontStack::UI, 16, FontWeight::default()).is_ok());
+        assert!(
+            FontDescription::new(FontStack::UI, None, 2_097_152, FontWeight::default()).is_err()
+        );
+        assert!(FontDescription::new(FontStack::UI, None, 16, FontWeight::default()).is_ok());
+    }
+
+    #[test]
+    fn custom_ui_font_preserves_symbols_and_avoids_emoji_digit_hijack() {
+        use super::{build_font_description_string, installed_families};
+        assert_eq!(
+            build_font_description_string(FontStack::UI, None),
+            "sans-serif, Symbols Nerd Font"
+        );
+        assert_eq!(
+            build_font_description_string(FontStack::UI, Some("Inter")),
+            "Inter, Symbols Nerd Font, sans-serif"
+        );
+        assert_eq!(
+            build_font_description_string(FontStack::SYMBOLS, Some("Inter")),
+            "Symbols Nerd Font, Inter, sans-serif"
+        );
+
+        let mut default_rasterizer = FontRasterizer::with_ui_font_family(None).unwrap();
+        let mut missing_rasterizer =
+            FontRasterizer::with_ui_font_family(Some("RhyvenNonexistentFontFamilyXYZ".to_owned()))
+                .unwrap();
+        let request = || TextRunRequest {
+            content: "08:24",
+            font_stack: FontStack::UI,
+            pixel_size: 16,
+            weight: FontWeight::Semibold,
+            maximum_width: None,
+            maximum_lines: 1,
+            alignment: TextAlignment::Start,
+            overflow: TextOverflow::Clip,
+            color: Color::srgb8(255, 255, 255),
+            tints: &[],
+        };
+        let default_width = default_rasterizer.rasterize(request()).unwrap().width;
+        let fallback_width = missing_rasterizer.rasterize(request()).unwrap().width;
+        assert!(
+            (default_width - fallback_width).abs() <= 1,
+            "missing custom font must fall back to sans-serif digits, not wide emoji digits: default={default_width}, fallback={fallback_width}"
+        );
+
+        let families = installed_families();
+        assert!(
+            !families
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("Symbols Nerd Font"))
+        );
+        assert!(
+            families
+                .windows(2)
+                .all(|pair| { pair[0].to_ascii_lowercase() <= pair[1].to_ascii_lowercase() })
+        );
     }
 
     #[test]

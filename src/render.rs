@@ -711,6 +711,7 @@ struct SharedResources {
     /// Whether the sentence above has been said. One per session, not one per icon per frame.
     reported_image_failure: bool,
     fonts: Option<FontRasterizer>,
+    ui_font_family: Option<String>,
     text_runs: TextRunCache,
     icons: HashMap<IconTextureKey, Option<IconTexture>>,
     images: SharedImageCache,
@@ -726,11 +727,26 @@ struct SharedResources {
 impl SharedResources {
     fn fonts_mut(&mut self) -> Result<&mut FontRasterizer, String> {
         if self.fonts.is_none() {
-            self.fonts = Some(FontRasterizer::new()?);
+            self.fonts = Some(FontRasterizer::with_ui_font_family(
+                self.ui_font_family.clone(),
+            )?);
         }
         self.fonts
             .as_mut()
             .ok_or_else(|| "font rasterizer could not be initialized".into())
+    }
+
+    /// Updates the session's preferred UI font family and retires cached text textures so the next
+    /// frame re-shapes every run in the new family.
+    pub(super) fn set_ui_font_family(&mut self, family: Option<String>) {
+        if self.ui_font_family == family {
+            return;
+        }
+        self.ui_font_family = family.clone();
+        if let Some(fonts) = self.fonts.as_mut() {
+            fonts.set_ui_font_family(family);
+        }
+        self.retire_text_runs_deferred();
     }
 
     /// What `render` learned from this context once it was current; the ES 2 floor before then,
