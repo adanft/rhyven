@@ -11,8 +11,11 @@ use std::sync::{Once, OnceLock};
 
 /// Seconds in a minute, and the only period the clock ever needs to schedule against.
 const MINUTE: u64 = 60;
+#[cfg(test)]
 const HOUR: u64 = MINUTE * 60;
+#[cfg(test)]
 const DAY: u64 = HOUR * 24;
+#[cfg(test)]
 const WEEK: u64 = DAY * 7;
 
 #[repr(C)]
@@ -121,6 +124,23 @@ pub(crate) fn calendar_labels(year: i32, month: u8) -> Option<(String, [String; 
     Some((title, weekdays))
 }
 
+/// Calendar month title and Monday-first weekday headers honoring Rhyven's configured language.
+pub(crate) fn calendar_labels_in(
+    language: crate::shared::i18n::Language,
+    year: i32,
+    month: u8,
+) -> Option<(String, [String; 7])> {
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    match language {
+        crate::shared::i18n::Language::Es => {
+            crate::shared::i18n::spanish_calendar_labels(year, month)
+        }
+        crate::shared::i18n::Language::En => calendar_labels(year, month),
+    }
+}
+
 /// Converts epoch seconds to local fields, or `None` when the system cannot.
 pub(crate) fn local_time(unix_seconds: u64) -> Option<LocalTime> {
     let fields = local_fields(unix_seconds)?;
@@ -149,6 +169,23 @@ pub(crate) fn local_time(unix_seconds: u64) -> Option<LocalTime> {
 pub(crate) fn long_date(unix_seconds: u64) -> Option<String> {
     let fields = local_fields(unix_seconds)?;
     format_localized(&fields, c"%A, %-d %B %Y")
+}
+
+/// Long lock-screen date honoring Rhyven's configured interface language.
+pub(crate) fn long_date_in(
+    language: crate::shared::i18n::Language,
+    unix_seconds: u64,
+) -> Option<String> {
+    match language {
+        crate::shared::i18n::Language::Es => {
+            let fields = local_fields(unix_seconds)?;
+            let year = fields.year.checked_add(1900)?;
+            let month = u8::try_from(fields.mon).ok()?.saturating_add(1);
+            let day = u8::try_from(fields.mday).ok()?;
+            crate::shared::i18n::spanish_long_date(year, month, day, fields.wday)
+        }
+        crate::shared::i18n::Language::En => long_date(unix_seconds),
+    }
 }
 
 /// Immutable POSIX `locale_t` handle scoped to `LC_TIME`.
@@ -205,6 +242,7 @@ fn format_localized(fields: &Tm, format: &CStr) -> Option<String> {
 /// grew from `now` to `about 3 minutes ago` would reflow every minute. A receipt stamped in the
 /// future — a clock correction, a record restored from disk — reads as `now` rather than a
 /// negative age, because the alternative is showing the user a lie with a minus sign.
+#[cfg(test)]
 pub(crate) fn relative_age(now_unix: u64, received_unix: u64) -> String {
     let elapsed = now_unix.saturating_sub(received_unix);
     match elapsed {

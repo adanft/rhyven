@@ -385,6 +385,7 @@ struct State {
     // Native request IDs increase for this agent lifetime, independently of retained cards.
     last_terminal: u64,
     theme: Theme,
+    language: crate::shared::i18n::Language,
     timing: RequestTiming,
     uid: u32,
 }
@@ -430,6 +431,7 @@ fn run_once() -> Result<(), Failure> {
         preferences::current_theme(),
         crate::platform::polkit::current_uid(),
     ));
+    state.language = preferences::session_config().language();
     let result = state.run_session(startup_deadline);
     let shutdown_deadline = ExitDeadline::start(Duration::from_secs(2));
     if result.is_err() {
@@ -459,9 +461,15 @@ fn clean_command(executable: &std::path::Path) -> std::process::Command {
 
 impl State {
     fn new(theme: Theme, uid: u32) -> Self {
+        let mut egl = crate::render::EglSession::default();
+        egl.set_ui_font_family(
+            crate::platform::preferences::session_config()
+                .font_family()
+                .map(str::to_owned),
+        );
         Self {
             display: ptr::null_mut(),
-            egl: crate::render::EglSession::default(),
+            egl,
             registry: ptr::null_mut(),
             compositor: ptr::null_mut(),
             compositor_name: None,
@@ -497,6 +505,7 @@ impl State {
             dialog: None,
             last_terminal: 0,
             theme,
+            language: crate::shared::i18n::Language::En,
             timing: RequestTiming::Idle,
             uid,
         }
@@ -1416,10 +1425,12 @@ impl State {
             error: errors,
             message_end,
             prompt_start,
-        } = presentation::public_lines(&dialog.model, caps_lock, wrapped)?;
+        } = presentation::public_lines_in(&dialog.model, caps_lock, self.language, wrapped)?;
         let line_height = (ascender + descender).ceil().max(18.0);
         let button_style = presentation::style(scale, palette.text);
-        let buttons = ["Cancel", "Authenticate"].map(|label| {
+        let cancel_label = crate::shared::i18n::tr(self.language, "Cancel");
+        let authenticate_label = crate::shared::i18n::tr(self.language, "Authenticate");
+        let buttons = [cancel_label, authenticate_label].map(|label| {
             renderer
                 .text_width(label, button_style)
                 .map(|width| modal::ANSWER_PILL.around(width / scale))
@@ -1496,7 +1507,7 @@ impl State {
         };
         let mut text = vec![
             make_text(
-                "Authentication",
+                crate::shared::i18n::tr(self.language, "Authentication"),
                 layout.heading.x + 28.0,
                 layout.heading.y + ascender,
                 layout.heading.width - 28.0,
@@ -1514,13 +1525,13 @@ impl State {
                 response_viewport.clip_bounds.width,
             ),
             make_text(
-                "Cancel",
+                cancel_label,
                 modal::ANSWER_PILL.label_box(layout.cancel).x,
                 layout.cancel.y + (layout.cancel.height - line_height) * 0.5 + ascender,
                 modal::ANSWER_PILL.label_box(layout.cancel).width,
             ),
             make_text(
-                "Authenticate",
+                authenticate_label,
                 modal::ANSWER_PILL.label_box(layout.proceed).x,
                 layout.proceed.y + (layout.proceed.height - line_height) * 0.5 + ascender,
                 modal::ANSWER_PILL.label_box(layout.proceed).width,

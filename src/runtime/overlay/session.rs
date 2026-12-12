@@ -146,6 +146,12 @@ pub(crate) trait OverlayFeature: 'static {
         None
     }
 
+    /// Optional live UI font family change to apply immediately on this overlay's EGL session
+    /// (`Some(None)` restores the system default, `Some(Some(name))` switches to `name`).
+    fn take_ui_font_change(&mut self) -> Option<Option<String>> {
+        None
+    }
+
     fn clipboard_completed(&mut self, _: OverlayClipboardCompletion) -> OverlayEffect {
         OverlayEffect::None
     }
@@ -375,10 +381,16 @@ impl<F: OverlayFeature> OverlaySession<F> {
     }
 
     fn with_optional_control(feature: F, control: Option<ControlServer>) -> Self {
+        let mut egl = crate::render::EglSession::default();
+        egl.set_ui_font_family(
+            crate::platform::preferences::session_config()
+                .font_family()
+                .map(str::to_owned),
+        );
         Self {
             feature,
             display: ptr::null_mut(),
-            egl: crate::render::EglSession::default(),
+            egl,
             registry: ptr::null_mut(),
             compositor: Bound::absent(),
             compositor_version: 0,
@@ -954,6 +966,9 @@ impl<F: OverlayFeature> OverlaySession<F> {
             || !self.pacing.can_render(self.width, self.height)
         {
             return;
+        }
+        if let Some(next_font) = self.feature.take_ui_font_change() {
+            self.egl.set_ui_font_family(next_font);
         }
         if self.renderer.is_none() {
             // SAFETY: the display and surface are live until the session teardown drops the renderer.

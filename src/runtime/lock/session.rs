@@ -17,7 +17,9 @@ use super::keys;
 use super::surfaces::LockOutput;
 use crate::features::lockscreen::layout::Layout;
 use crate::features::lockscreen::model::{Effect, Event, Lockscreen};
+#[cfg(test)]
 use crate::features::lockscreen::scene::scene;
+use crate::features::lockscreen::scene::scene_in;
 use crate::platform::icon::IconPixels;
 use crate::platform::log::{self, Log};
 use crate::platform::pam::Authenticator;
@@ -235,6 +237,7 @@ pub(super) struct LockSession {
     model: Lockscreen,
     authenticator: Authenticator,
     theme: Theme,
+    language: crate::shared::i18n::Language,
     display: *mut wl_display,
     egl: crate::render::EglSession,
     registry: *mut wl_registry,
@@ -312,12 +315,19 @@ impl LockSession {
         ready: Option<super::Ready>,
         expected_another: bool,
     ) -> Self {
+        let mut egl = crate::render::EglSession::default();
+        egl.set_ui_font_family(
+            crate::platform::preferences::session_config()
+                .font_family()
+                .map(str::to_owned),
+        );
         Self {
             model,
             authenticator,
             theme,
+            language: crate::shared::i18n::Language::En,
             display: ptr::null_mut(),
-            egl: crate::render::EglSession::default(),
+            egl,
             registry: ptr::null_mut(),
             compositor: Bound::absent(),
             seat: Bound::absent(),
@@ -384,6 +394,11 @@ impl LockSession {
                 preferred_scale: fractional_preferred_scale,
             },
         }
+    }
+
+    pub(super) const fn with_language(mut self, language: crate::shared::i18n::Language) -> Self {
+        self.language = language;
+        self
     }
 
     /// Connects, locks, and runs until the session is unlocked or the lock is taken away.
@@ -665,7 +680,7 @@ impl LockSession {
     /// Sets the clock to now and schedules the next change for the turn of the minute.
     fn tick_clock(&mut self) {
         let now = clock::now();
-        if let Some((time, date)) = clock::reading(now) {
+        if let Some((time, date)) = clock::reading_in(self.language, now) {
             self.apply(Event::Clock { clock: time, date });
         }
         self.next_minute = clock::next_minute_after(now);
@@ -873,7 +888,7 @@ impl LockSession {
         self.outputs[index].frame_submitted(callback, now);
 
         let layout = Layout::for_surface(width, height);
-        let mut composed = scene(&self.model, &layout, &self.theme);
+        let mut composed = scene_in(&self.model, &layout, &self.theme, self.language);
         self.resolve_images(
             &mut composed,
             scale.factor(),

@@ -110,7 +110,8 @@ pub(crate) fn run(ready_fd: Option<i32>) -> Result<(), String> {
         identity,
         ready,
         claim == Claim::HeldByAnother,
-    );
+    )
+    .with_language(preferences::session_config().language());
     match session.run()? {
         Ending::Unlocked => Ok(()),
         // The guard said another process held it and the compositor agreed. Nothing was covered

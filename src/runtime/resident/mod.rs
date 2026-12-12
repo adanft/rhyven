@@ -51,7 +51,6 @@ use crate::platform::hyprland_snapshot_worker::{
     DispatchDemand, HyprlandSnapshotWorker, SnapshotDemand, SnapshotKind,
 };
 use crate::platform::icon_worker::{Admission, IconBitmapKey, IconRequest, IconWorker};
-use crate::platform::local_time::relative_age;
 use crate::platform::log::{self, Level, Log};
 use crate::platform::logind::Logind;
 use crate::platform::network::NetworkTraffic;
@@ -1253,6 +1252,9 @@ impl ResidentRuntime {
             theme_settle.hint(Duration::ZERO, Duration::ZERO);
             config_settle.hint(Duration::ZERO, Duration::ZERO);
         }
+        let session_config = preferences::session_config();
+        let mut egl = crate::render::EglSession::default();
+        egl.set_ui_font_family(session_config.font_family().map(str::to_owned));
         Ok(Self {
             state: NotificationState::default(),
             dbus,
@@ -1317,7 +1319,7 @@ impl ResidentRuntime {
             system_bus: None,
             logind: None,
             lock: None,
-            session_config: preferences::session_config(),
+            session_config,
             idle_notifier: ptr::null_mut(),
             idle_notifier_global: None,
             idle_notification: ptr::null_mut(),
@@ -1385,7 +1387,7 @@ impl ResidentRuntime {
             expiry_timer_retry: ServiceRetry::default(),
             started: Instant::now(),
             display: ptr::null_mut(),
-            egl: crate::render::EglSession::default(),
+            egl,
             registry: ptr::null_mut(),
             compositor: ptr::null_mut(),
             compositor_version: 0,
@@ -2497,26 +2499,41 @@ impl ResidentRuntime {
         bar_changed || session_changed
     }
 
-    /// Applies an updated lock policy without restarting the resident service.
+    /// Applies updated lock policy and appearance preferences without restarting the resident.
     fn adopt_session_config(&mut self, next: SessionConfig) -> bool {
         if next == self.session_config {
             return false;
         }
-        let previous = self.session_config;
-        self.session_config = next;
-        if previous.idle_timeout_ms() != next.idle_timeout_ms() {
+        let previous = std::mem::replace(&mut self.session_config, next);
+        if previous.idle_timeout_ms() != self.session_config.idle_timeout_ms() {
             self.release_idle_notification();
             self.sync_idle_notification();
         }
-        if previous.lock_before_suspend() != next.lock_before_suspend() {
-            if next.lock_before_suspend() {
+        if previous.lock_before_suspend() != self.session_config.lock_before_suspend() {
+            if self.session_config.lock_before_suspend() {
                 self.hold_sleep();
             } else {
                 self.release_sleep();
             }
         }
+        let font_changed = previous.font_family() != self.session_config.font_family();
+        let language_changed = previous.language() != self.session_config.language();
+        if font_changed {
+            self.egl
+                .set_ui_font_family(self.session_config.font_family().map(str::to_owned));
+            self.bar_value_widths.clear();
+            self.bar_text_anchor = None;
+            self.measured.clear();
+            self.bars.mark_all_dirty();
+        }
+        if font_changed || language_changed {
+            self.toasts.mark_all_dirty();
+            self.center.pacing.mark_dirty();
+            self.prompt.pacing.mark_dirty();
+            self.try_render();
+        }
         self.log
-            .state("rhyven.toml", "session adopted updated lock policy");
+            .state("rhyven.toml", "session adopted updated configuration");
         true
     }
 
@@ -5392,10 +5409,11 @@ impl ResidentRuntime {
         let Some(request) = self.pairing.pending() else {
             return;
         };
-        let scratch = PromptStrings::new(
+        let scratch = PromptStrings::in_language(
             request,
             self.pairing_typed.text(),
             self.pairing_typed.cursor(),
+            self.session_config.language(),
         );
         // The layout a press is tested against, not one measured from this frame's buffer: the
         // pair the renderer is handed is in device pixels and the scene is scaled on the way out,
@@ -5464,13 +5482,14 @@ impl ResidentRuntime {
     }
 
     fn render_toasts(&mut self) {
-        let ages = toast_ages(&self.state, wall_clock_seconds());
+        let language = self.session_config.language();
+        let ages = toast_ages_in(&self.state, wall_clock_seconds(), language);
         let names = toast_names(&self.state);
         // A toast is a live record by definition, so its sender's actions stand — and a record
         // that named a file offers to open it beside them.
         let actions: Vec<_> = toast_files(&self.state)
             .into_iter()
-            .map(|(sender, file)| card_actions(sender, file, true))
+            .map(|(sender, file)| card_actions_in(sender, file, true, language))
             .collect();
         let labels = action_labels_of(&actions);
         let widths = self
@@ -5680,10 +5699,11 @@ impl ResidentRuntime {
             }
             FramePrep::Ready { width, height } => (width, height),
         };
-        let ages = card_ages(&self.state, wall_clock_seconds());
+        let language = self.session_config.language();
+        let ages = card_ages_in(&self.state, wall_clock_seconds(), language);
         let names = card_names(&self.state);
         let bodies = card_bodies(&self.state);
-        let actions = card_action_lists(&self.state);
+        let actions = card_action_lists_in(&self.state, language);
         let labels = action_labels_of(&actions);
         let widths = self
             .measured
@@ -5755,13 +5775,14 @@ impl ResidentRuntime {
         // pill labels.
         let mut title_scratch = String::new();
         let mut tint_scratch = Vec::new();
-        let composed = CenterLayout::new().scene(
+        let composed = CenterLayout::new().scene_in(
             &records,
             self.state.dnd_enabled(),
             self.center_scroll_offset,
             self.center_hover,
             self.center.scale.factor(),
             CenterPalette::resolve(&self.theme.palette),
+            language,
             &mut title_scratch,
             &mut tint_scratch,
         );
@@ -6140,10 +6161,11 @@ impl ResidentRuntime {
     /// can be answered without knowing that.
     fn prompt_layout(&self) -> Option<PromptLayout> {
         let request = self.pairing.pending()?;
-        let scratch = PromptStrings::new(
+        let scratch = PromptStrings::in_language(
             request,
             self.pairing_typed.text(),
             self.pairing_typed.cursor(),
+            self.session_config.language(),
         );
         Some(PromptLayout::new(
             self.prompt.width,
@@ -6790,6 +6812,11 @@ impl MeasuredText {
         self.bodies.retain(|text, _| bodies.contains(text.as_str()));
         self.names.retain(|text, _| names.contains(text.as_str()));
     }
+
+    fn clear(&mut self) {
+        self.bodies.clear();
+        self.names.clear();
+    }
 }
 
 /// The body as the card would lay it out with its largest budget. Measuring at anything else
@@ -6839,10 +6866,20 @@ fn app_name_text(app_name: &str) -> Text<'_> {
 /// invoke one without emitting `ActionInvoked` after `NotificationClosed`, so a card that is no
 /// longer actionable offers none of them. A file does not die with the sender — it is still on
 /// disk — so a record that named one offers to open it whether or not anything is left to answer.
+#[cfg(test)]
 fn card_actions(
     sender: &[NotificationAction],
     file: Option<&str>,
     actionable: bool,
+) -> Vec<NotificationAction> {
+    card_actions_in(sender, file, actionable, crate::shared::i18n::Language::En)
+}
+
+fn card_actions_in(
+    sender: &[NotificationAction],
+    file: Option<&str>,
+    actionable: bool,
+    language: crate::shared::i18n::Language,
 ) -> Vec<NotificationAction> {
     let mut actions = if actionable {
         sender.to_vec()
@@ -6855,7 +6892,7 @@ fn card_actions(
                 .into_iter()
                 .map(|action| NotificationAction {
                     key: action.key().to_owned(),
-                    label: action.label().to_owned(),
+                    label: crate::shared::i18n::tr(language, action.label()).to_owned(),
                 }),
         );
     }
@@ -6879,16 +6916,25 @@ fn toast_files(state: &NotificationState) -> Vec<(&[NotificationAction], Option<
 }
 
 /// Each card in history and what it offers, index-parallel to [`card_records`].
+#[cfg(test)]
 fn card_action_lists(state: &NotificationState) -> Vec<Vec<NotificationAction>> {
+    card_action_lists_in(state, crate::shared::i18n::Language::En)
+}
+
+fn card_action_lists_in(
+    state: &NotificationState,
+    language: crate::shared::i18n::Language,
+) -> Vec<Vec<NotificationAction>> {
     let actionable = actionable_ids(state);
     state
         .history()
         .iter()
         .map(|entry| {
-            card_actions(
+            card_actions_in(
                 &entry.actions,
                 entry.file.as_deref(),
                 actionable.contains(&entry.id),
+                language,
             )
         })
         .collect()
@@ -6990,6 +7036,14 @@ fn action_widths_at(widths: &[Vec<f32>], index: usize) -> &[f32] {
 /// Formatting happens here rather than inside the card because a card borrows every string it
 /// draws, and an age is the one field that has to be computed rather than read.
 fn toast_ages(state: &NotificationState, now_unix: u64) -> Vec<String> {
+    toast_ages_in(state, now_unix, crate::shared::i18n::Language::En)
+}
+
+fn toast_ages_in(
+    state: &NotificationState,
+    now_unix: u64,
+    language: crate::shared::i18n::Language,
+) -> Vec<String> {
     state
         .visible_toasts()
         .iter()
@@ -6999,16 +7053,28 @@ fn toast_ages(state: &NotificationState, now_unix: u64) -> Vec<String> {
                 .iter()
                 .find(|record| record.lifecycle == *token)
         })
-        .map(|record| relative_age(now_unix, record.received_unix))
+        .map(|record| {
+            crate::shared::i18n::format_relative_age(language, now_unix, record.received_unix)
+        })
         .collect()
 }
 
 /// The ages of the history entries, index-parallel to [`card_records`].
 fn card_ages(state: &NotificationState, now_unix: u64) -> Vec<String> {
+    card_ages_in(state, now_unix, crate::shared::i18n::Language::En)
+}
+
+fn card_ages_in(
+    state: &NotificationState,
+    now_unix: u64,
+    language: crate::shared::i18n::Language,
+) -> Vec<String> {
     state
         .history()
         .iter()
-        .map(|entry| relative_age(now_unix, entry.received_unix))
+        .map(|entry| {
+            crate::shared::i18n::format_relative_age(language, now_unix, entry.received_unix)
+        })
         .collect()
 }
 
@@ -10758,7 +10824,8 @@ mod tests {
         let mut custom_bar = crate::features::bar::config::BarConfig::standard();
         custom_bar.shape.ground = true;
         custom_bar.shape.margin.top = 14.0;
-        let custom_session = SessionConfig::new(20, false);
+        let custom_session = SessionConfig::new(20, false)
+            .with_appearance(crate::shared::i18n::Language::Es, Some("Inter".into()));
 
         let now = Duration::from_secs(40);
         runtime.config_settle.hint(now, THEME_SETTLE);
@@ -10766,12 +10833,12 @@ mod tests {
         assert!(!runtime.settle_config_with(
             due - Duration::from_millis(1),
             || preferences::BarConfigRead::Loaded(custom_bar.clone()),
-            || preferences::SessionConfigRead::Loaded(custom_session),
+            || preferences::SessionConfigRead::Loaded(custom_session.clone()),
         ));
         assert!(runtime.settle_config_with(
             due,
             || preferences::BarConfigRead::Loaded(custom_bar.clone()),
-            || preferences::SessionConfigRead::Loaded(custom_session),
+            || preferences::SessionConfigRead::Loaded(custom_session.clone()),
         ));
         assert_eq!(runtime.bar_config, custom_bar);
         assert_eq!(runtime.session_config, custom_session);
@@ -10786,7 +10853,7 @@ mod tests {
         assert!(!runtime.settle_config_with(
             due,
             || preferences::BarConfigRead::Loaded(custom_bar.clone()),
-            || preferences::SessionConfigRead::Loaded(custom_session),
+            || preferences::SessionConfigRead::Loaded(custom_session.clone()),
         ));
         assert!(!runtime.bars.bars()[0].surface.pacing.is_dirty());
 

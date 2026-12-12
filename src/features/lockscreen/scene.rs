@@ -82,7 +82,18 @@ impl Colors {
 }
 
 /// Draws the lock screen for one output.
+#[cfg(test)]
 pub(crate) fn scene(model: &Lockscreen, layout: &Layout, theme: &Theme) -> OverlayScene {
+    scene_in(model, layout, theme, crate::shared::i18n::Language::En)
+}
+
+/// Draws the lock screen for one output in `language`.
+pub(crate) fn scene_in(
+    model: &Lockscreen,
+    layout: &Layout,
+    theme: &Theme,
+    language: crate::shared::i18n::Language,
+) -> OverlayScene {
     let colors = Colors::resolve(&theme.palette);
     let mut scene = OverlayScene::default();
 
@@ -101,17 +112,23 @@ pub(crate) fn scene(model: &Lockscreen, layout: &Layout, theme: &Theme) -> Overl
         });
     }
 
-    draw_readings(&mut scene, model, layout, colors);
+    draw_readings(&mut scene, model, layout, colors, language);
     draw_portrait(&mut scene, model, layout, colors);
-    draw_field(&mut scene, model, layout, colors);
-    draw_message(&mut scene, model, layout, colors);
+    draw_field(&mut scene, model, layout, colors, language);
+    draw_message(&mut scene, model, layout, colors, language);
     scene
 }
 
-fn draw_readings(scene: &mut OverlayScene, model: &Lockscreen, layout: &Layout, colors: Colors) {
+fn draw_readings(
+    scene: &mut OverlayScene,
+    model: &Lockscreen,
+    layout: &Layout,
+    colors: Colors,
+    language: crate::shared::i18n::Language,
+) {
     if let Some(name) = model.layout() {
         scene.clipped_text.push(anchored(
-            &format!("Layout: {name}"),
+            &crate::shared::i18n::format_layout_label(language, name),
             layout.layout_label,
             colors.text,
         ));
@@ -180,7 +197,13 @@ fn draw_portrait(scene: &mut OverlayScene, model: &Lockscreen, layout: &Layout, 
     scene.overlays.push(ring);
 }
 
-fn draw_field(scene: &mut OverlayScene, model: &Lockscreen, layout: &Layout, colors: Colors) {
+fn draw_field(
+    scene: &mut OverlayScene,
+    model: &Lockscreen,
+    layout: &Layout,
+    colors: Colors,
+    language: crate::shared::i18n::Language,
+) {
     let bounds = layout.field;
     // The shell's field is a fill and nothing else, because it is a well sunk into a panel. This
     // one stands on a wallpaper with no panel under it, and a well needs an edge to be read as
@@ -197,7 +220,7 @@ fn draw_field(scene: &mut OverlayScene, model: &Lockscreen, layout: &Layout, col
     let baseline = bounds.text_baseline(field::TEXT_SIZE);
     match model.phase() {
         Phase::Checking(_) => scene.clipped_text.push(field_text(
-            CHECKING.to_owned(),
+            crate::shared::i18n::tr(language, CHECKING).to_owned(),
             bounds,
             baseline,
             colors.muted,
@@ -220,7 +243,7 @@ fn draw_field(scene: &mut OverlayScene, model: &Lockscreen, layout: &Layout, col
         // line nothing it would not have paid in one.
         _ => scene
             .clipped_text
-            .push(greeting(model.user(), bounds, baseline, colors)),
+            .push(greeting(model.user(), bounds, baseline, colors, language)),
     }
 }
 
@@ -258,8 +281,18 @@ fn visible_dots(typed: usize, usable_width: f32, size: f32) -> usize {
 /// overflow cuts from the end. That is the right half to lose: `Logged in as` is the same on
 /// every machine and the name is the part its owner already knows — and the tint on what
 /// survives holds, so a truncated name is still their colour.
-fn greeting(user: &str, bounds: Rect, baseline: f32, colors: Colors) -> OverlayText {
-    let head = format!("{LOCK_GLYPH}{LOCK_GLYPH_GAP}Logged in as ");
+fn greeting(
+    user: &str,
+    bounds: Rect,
+    baseline: f32,
+    colors: Colors,
+    language: crate::shared::i18n::Language,
+) -> OverlayText {
+    let prefix = match language {
+        crate::shared::i18n::Language::En => "Logged in as ",
+        crate::shared::i18n::Language::Es => "Sesión de ",
+    };
+    let head = format!("{LOCK_GLYPH}{LOCK_GLYPH_GAP}{prefix}");
     let content = format!("{head}{user}");
     let mut text = field_text(content, bounds, baseline, colors.muted);
     text.tints = vec![
@@ -296,10 +329,22 @@ fn field_text(content: String, bounds: Rect, baseline: f32, color: Color) -> Ove
     }
 }
 
-fn draw_message(scene: &mut OverlayScene, model: &Lockscreen, layout: &Layout, colors: Colors) {
+fn draw_message(
+    scene: &mut OverlayScene,
+    model: &Lockscreen,
+    layout: &Layout,
+    colors: Colors,
+    language: crate::shared::i18n::Language,
+) {
     let (content, color) = match model.failure() {
-        Some(failure) => (failure, colors.danger),
-        None if model.caps_lock() => (CAPS_LOCK_ON, colors.warning),
+        Some(failure) => (
+            crate::shared::i18n::tr_str(language, failure).unwrap_or(failure),
+            colors.danger,
+        ),
+        None if model.caps_lock() => (
+            crate::shared::i18n::tr(language, CAPS_LOCK_ON),
+            colors.warning,
+        ),
         None => return,
     };
     scene

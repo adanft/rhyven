@@ -6,7 +6,8 @@
 //! drifts a whole minute behind by the end of the first one. So the wait is to the boundary
 //! itself, recomputed each time, which is both exact and as rare as it can be.
 
-use crate::platform::local_time::{local_time, long_date};
+use crate::platform::local_time::{local_time, long_date_in};
+use crate::shared::i18n::Language;
 use std::time::Duration;
 
 /// Seconds in the minute the clock counts in.
@@ -14,9 +15,14 @@ const MINUTE: u64 = 60;
 
 /// What the clock and the date read at `unix_seconds`, or `None` when the system cannot say what
 /// time it is locally — in which case the lock screen shows no clock rather than a wrong one.
+#[cfg(test)]
 pub(super) fn reading(unix_seconds: u64) -> Option<(String, String)> {
+    reading_in(Language::En, unix_seconds)
+}
+
+pub(super) fn reading_in(language: Language, unix_seconds: u64) -> Option<(String, String)> {
     let clock = local_time(unix_seconds)?.to_hhmm();
-    let date = long_date(unix_seconds)?;
+    let date = long_date_in(language, unix_seconds)?;
     Some((clock, date))
 }
 

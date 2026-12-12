@@ -12,12 +12,23 @@ pub(super) struct PublicLines {
     pub prompt_start: usize,
 }
 
-/// Uses only the public conversation fields. The caller shapes every section with one style.
+#[cfg(test)]
 pub(super) fn public_lines(
     model: &Conversation,
     caps_lock: bool,
+    wrap: impl FnMut(&str) -> Result<Vec<String>, String>,
+) -> Result<PublicLines, String> {
+    public_lines_in(model, caps_lock, crate::shared::i18n::Language::En, wrap)
+}
+
+/// Uses only the public conversation fields. The caller shapes every section with one style.
+pub(super) fn public_lines_in(
+    model: &Conversation,
+    caps_lock: bool,
+    language: crate::shared::i18n::Language,
     mut wrap: impl FnMut(&str) -> Result<Vec<String>, String>,
 ) -> Result<PublicLines, String> {
+    use crate::shared::i18n::{tr, tr_str};
     let mut body = if model.request().message.as_str().is_empty() {
         Vec::new()
     } else {
@@ -25,10 +36,18 @@ pub(super) fn public_lines(
     };
     if let Some(extra) = model.enrichment() {
         if let Some(description) = &extra.policy.description {
-            body.extend(wrap(&format!("Policy: {}", description.as_str()))?);
+            body.extend(wrap(&format!(
+                "{}: {}",
+                tr(language, "Policy"),
+                description.as_str()
+            ))?);
         }
         if let Some(vendor) = &extra.policy.vendor {
-            body.extend(wrap(&format!("Policy vendor: {}", vendor.as_str()))?);
+            body.extend(wrap(&format!(
+                "{}: {}",
+                tr(language, "Policy vendor"),
+                vendor.as_str()
+            ))?);
         }
     }
     let message_end = body.len();
@@ -36,9 +55,11 @@ pub(super) fn public_lines(
     let mut above = Vec::new();
     let mut error_lines = Vec::new();
     if let Some(failure) = model.failure() {
-        error_lines.extend(wrap("Authentication failed")?);
+        let failed = tr(language, "Authentication failed");
+        error_lines.extend(wrap(failed)?);
         if !failure.as_str().is_empty() && failure.as_str() != "Authentication failed" {
-            error_lines.extend(wrap(failure.as_str())?);
+            let localized = tr_str(language, failure.as_str()).unwrap_or(failure.as_str());
+            error_lines.extend(wrap(localized)?);
         }
     }
     if let Some((error, notice)) = model.notice() {
@@ -47,16 +68,18 @@ pub(super) fn public_lines(
         {
             // Empty notices have no visual band.
         } else if error {
-            error_lines.extend(wrap(notice.as_str())?);
+            let localized = tr_str(language, notice.as_str()).unwrap_or(notice.as_str());
+            error_lines.extend(wrap(localized)?);
         } else {
-            above.extend(wrap(notice.as_str())?);
+            let localized = tr_str(language, notice.as_str()).unwrap_or(notice.as_str());
+            above.extend(wrap(localized)?);
         }
     }
     if let Some(status) = processing(model.phase()) {
-        above.extend(wrap(status)?);
+        above.extend(wrap(tr(language, status))?);
     }
     if caps_lock && matches!(model.phase(), Phase::Prompt { .. }) {
-        above.extend(wrap("Caps Lock is on")?);
+        above.extend(wrap(tr(language, "Caps Lock is on"))?);
     }
     let prompt_start = above.len();
     if let Some(prompt) = prompt_label(model.phase()).filter(|text| !text.is_empty()) {

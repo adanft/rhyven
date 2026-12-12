@@ -282,6 +282,7 @@ impl CenterLayout {
     /// existing fill, like a card's own controls; the DND toggle has no fill of its own to swap
     /// (its track already carries the on/off state), so hovering it adds one rect sized to
     /// exactly the bounds [`Self::hover`] tests, never more or less than what actually responds.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn scene<'a>(
         self,
@@ -291,6 +292,32 @@ impl CenterLayout {
         hover: Option<CenterZone>,
         factor: f32,
         palette: CenterPalette,
+        title_scratch: &'a mut String,
+        tint_scratch: &'a mut Vec<Vec<Tint>>,
+    ) -> CenterScene<'a> {
+        self.scene_in(
+            records,
+            dnd_enabled,
+            scroll_offset,
+            hover,
+            factor,
+            palette,
+            crate::shared::i18n::Language::En,
+            title_scratch,
+            tint_scratch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scene_in<'a>(
+        self,
+        records: &[CardRecord<'a>],
+        dnd_enabled: bool,
+        scroll_offset: f32,
+        hover: Option<CenterZone>,
+        factor: f32,
+        palette: CenterPalette,
+        language: crate::shared::i18n::Language,
         title_scratch: &'a mut String,
         // Where the body links' tinted ranges live while the scene borrows them, for the reason
         // the title's own scratch exists: a run holds them for as long as it is drawn, and this
@@ -343,10 +370,11 @@ impl CenterLayout {
         let mut clipped_icon_glyphs = Vec::new();
         // The count rides the title: how much the center holds, without opening anything.
         // Written into caller-owned scratch, exactly as the bar writes its pill labels.
+        let title_label = crate::shared::i18n::tr(language, TITLE_LABEL);
         *title_scratch = if records.is_empty() {
-            TITLE_LABEL.to_owned()
+            title_label.to_owned()
         } else {
-            format!("{TITLE_LABEL} ({})", records.len())
+            format!("{title_label} ({})", records.len())
         };
         let mut heading = label(
             title_scratch.as_str(),
@@ -395,7 +423,7 @@ impl CenterLayout {
             // In the middle of the space the cards would have filled, both ways — an empty
             // center says so where the eye is already looking, not tucked under the header.
             text.push(label(
-                EMPTY_LABEL,
+                crate::shared::i18n::tr(language, EMPTY_LABEL),
                 (
                     viewport.x,
                     viewport.y + viewport.height * 0.5 + EMPTY_SIZE * 0.35,

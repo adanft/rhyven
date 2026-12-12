@@ -76,7 +76,8 @@ pub(crate) struct PromptLayout {
     /// Whether this question shows a code at all. Two of the seven ask only for a yes, and a
     /// fixed shape gave them a band's worth of empty sheet to hold.
     banded: bool,
-    /// What accepting is called, which is what its pill is measured around.
+    /// What refusing and accepting are called, which is what their pills are measured around.
+    reject: &'static str,
     accept: &'static str,
 }
 
@@ -89,6 +90,7 @@ impl PromptLayout {
             modal: Modal::centered(width, height, WIDTH, &[]),
             panel: Rect::new(0.0, 0.0, 0.0, 0.0),
             banded: scratch.detail.is_some(),
+            reject: scratch.reject,
             accept: scratch.accept,
         };
         layout.modal = Modal::centered(width, height, WIDTH, &layout.blocks());
@@ -134,7 +136,7 @@ impl PromptLayout {
 
     /// The two words, in the order they are read: refusing first, then accepting.
     fn labels(self) -> [&'static str; 2] {
-        [REJECT, self.accept]
+        [self.reject, self.accept]
     }
 
     fn widths(self) -> [f32; 2] {
@@ -217,6 +219,7 @@ pub(crate) fn wording(
 ///
 /// A device BlueZ knows no name for says so rather than showing a path: a path is not a name, and
 /// nobody can check one against the thing in their hand.
+#[cfg(test)]
 pub(crate) fn subject(request: &PairingRequest) -> String {
     request
         .name
@@ -335,7 +338,7 @@ pub(crate) fn compose<'a>(
     }
 
     for (zone, label) in [
-        (PromptZone::Reject, REJECT),
+        (PromptZone::Reject, scratch.reject),
         (PromptZone::Accept, scratch.accept),
     ] {
         let bounds = layout.button(zone);
@@ -388,11 +391,22 @@ pub(crate) struct PromptStrings {
     pub title: &'static str,
     pub subject: String,
     pub detail: Option<String>,
+    pub reject: &'static str,
     pub accept: &'static str,
 }
 
 impl PromptStrings {
+    #[cfg(test)]
     pub(crate) fn new(request: &PairingRequest, typed: &str, cursor: usize) -> Self {
+        Self::in_language(request, typed, cursor, crate::shared::i18n::Language::En)
+    }
+
+    pub(crate) fn in_language(
+        request: &PairingRequest,
+        typed: &str,
+        cursor: usize,
+        language: crate::shared::i18n::Language,
+    ) -> Self {
         let (title, detail, accept) = wording(request, typed);
         // Only the prompts being typed into carry a caret. On a code this machine is displaying,
         // a caret would be a character the user tries to type on the other device.
@@ -400,12 +414,17 @@ impl PromptStrings {
             true => Some(with_caret(typed, cursor)),
             false => detail,
         };
+        let subject_text = request
+            .name
+            .clone()
+            .unwrap_or_else(|| crate::shared::i18n::tr(language, "Unknown device").to_owned());
         Self {
             typed: request.prompt.needs_input(),
-            title,
-            subject: subject(request),
+            title: crate::shared::i18n::tr(language, title),
+            subject: subject_text,
             detail,
-            accept,
+            reject: crate::shared::i18n::tr(language, REJECT),
+            accept: crate::shared::i18n::tr(language, accept),
         }
     }
 }
