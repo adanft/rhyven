@@ -61,7 +61,7 @@ impl Persistence {
                 if *fail_writes {
                     Err("disk full".to_owned())
                 } else {
-                    session_writes.push(*config);
+                    session_writes.push(config.clone());
                     Ok(())
                 }
             }
@@ -77,11 +77,14 @@ pub(crate) struct SettingsFeature {
     scroll: usize,
     hover: Option<Target>,
     focus: Option<Target>,
+    font_search_focused: bool,
     pointer: Option<(f32, f32)>,
     dragging: Option<SliderId>,
+    pending_font_change: Option<Option<String>>,
     dirty_bar_at: Option<Instant>,
     dirty_session_at: Option<Instant>,
     error: Option<String>,
+    cached_layout: Option<(i32, i32, Layout)>,
     persistence: Persistence,
 }
 
@@ -90,6 +93,7 @@ impl Default for SettingsFeature {
         Self::with_state(
             preferences::bar_config(),
             preferences::session_config(),
+            crate::platform::font::installed_families(),
             preferences::current_theme(),
             Persistence::Preferences,
         )
@@ -106,41 +110,78 @@ impl SettingsFeature {
     fn with_state(
         bar: BarConfig,
         session: SessionConfig,
+        available_fonts: Vec<String>,
         theme: Theme,
         persistence: Persistence,
     ) -> Self {
         Self {
-            model: SettingsModel::new(bar, session),
+            model: SettingsModel::with_fonts(bar, session, available_fonts),
             theme,
             width: 0,
             height: 0,
             scroll: 0,
             hover: None,
             focus: None,
+            font_search_focused: false,
             pointer: None,
             dragging: None,
+            pending_font_change: None,
             dirty_bar_at: None,
             dirty_session_at: None,
             error: None,
+            cached_layout: None,
             persistence,
         }
     }
 
-    fn layout(&self) -> Layout {
+    fn effective_size(&self) -> (i32, i32) {
         let width = if self.width > 0 { self.width } else { 1920 };
         let height = if self.height > 0 { self.height } else { 1080 };
-        Layout::compute(width, height, &self.model, self.scroll)
+        (width, height)
+    }
+
+    fn invalidate_layout(&mut self) {
+        self.cached_layout = None;
+    }
+
+    /// Returns the cached layout for the current surface size, recomputing only after model,
+    /// scroll, or surface-size changes. Avoids rebuilding the full font/row list on high-rate
+    /// pointer motion and hover redraws.
+    fn ensure_layout(&mut self) -> &Layout {
+        let (width, height) = self.effective_size();
+        let needs_rebuild = !matches!(
+            self.cached_layout,
+            Some((cached_w, cached_h, _)) if cached_w == width && cached_h == height
+        );
+        if needs_rebuild {
+            let layout = Layout::compute(width, height, &self.model, self.scroll);
+            self.cached_layout = Some((width, height, layout));
+        }
+        &self
+            .cached_layout
+            .as_ref()
+            .expect("cached layout just populated")
+            .2
     }
 
     fn reconcile_layout(&mut self) {
-        let layout = self.layout();
-        self.scroll = layout.scroll;
-        if let Some(focus) = self.focus
-            && !layout.targets().contains(&focus)
-        {
+        self.invalidate_layout();
+        let (scroll, focus_valid, next_hover) = {
+            let focus = self.focus;
+            let pointer = self.pointer;
+            let layout = self.ensure_layout();
+            let focus_valid = focus.is_some_and(|target| layout.targets().contains(&target));
+            let next_hover = pointer.and_then(|(x, y)| layout.target_at(x, y));
+            (layout.scroll, focus_valid, next_hover)
+        };
+        if self.scroll != scroll {
+            self.scroll = scroll;
+            self.invalidate_layout();
+        }
+        if !focus_valid {
             self.focus = None;
         }
-        self.hover = self.pointer.and_then(|(x, y)| layout.target_at(x, y));
+        self.hover = next_hover;
     }
 
     fn commit_change(&mut self, change: Change, immediate: bool, now: Instant) {
@@ -233,6 +274,7 @@ impl SettingsFeature {
         if !change.any() {
             return OverlayEffect::None;
         }
+        self.invalidate_layout();
         self.commit_change(change, immediate, Instant::now());
         OverlayEffect::Redraw
     }
@@ -250,20 +292,40 @@ impl SettingsFeature {
         OverlayEffect::Redraw
     }
 
+    fn apply_font_family(&mut self, next: Option<String>) -> OverlayEffect {
+        let change = self.model.set_font_family(next);
+        if !change.any() {
+            return OverlayEffect::None;
+        }
+        self.pending_font_change = Some(self.model.session.font_family().map(str::to_owned));
+        self.commit_change(change, true, Instant::now());
+        self.reconcile_layout();
+        OverlayEffect::Redraw
+    }
+
     fn activate(&mut self, target: Target) -> OverlayEffect {
+        if target != Target::FontSearch {
+            self.font_search_focused = false;
+        }
         match target {
             Target::Close => {
                 self.flush_all();
                 OverlayEffect::Dismiss
             }
             Target::Reset => {
+                let previous_font = self.model.session.font_family().map(str::to_owned);
                 let change = match self.model.tab {
+                    Tab::General => self.model.reset_general(),
                     Tab::Bar => self.model.reset_bar_shape(),
                     Tab::Modules => self.model.reset_bar_modules(),
                     Tab::Session => self.model.reset_session(),
                 };
                 if !change.any() {
                     return OverlayEffect::None;
+                }
+                let next_font = self.model.session.font_family().map(str::to_owned);
+                if next_font != previous_font {
+                    self.pending_font_change = Some(next_font);
                 }
                 self.commit_change(change, true, Instant::now());
                 self.reconcile_layout();
@@ -277,8 +339,42 @@ impl SettingsFeature {
                 self.model.tab = tab;
                 self.scroll = 0;
                 self.dragging = None;
+                self.font_search_focused = false;
                 self.reconcile_layout();
                 OverlayEffect::Redraw
+            }
+            Target::Language(language) => {
+                let change = self.model.set_language(language);
+                if !change.any() {
+                    return OverlayEffect::None;
+                }
+                self.commit_change(change, true, Instant::now());
+                self.reconcile_layout();
+                OverlayEffect::Redraw
+            }
+            Target::FontDefault => self.apply_font_family(None),
+            Target::FontSearch => {
+                if self.font_search_focused {
+                    OverlayEffect::None
+                } else {
+                    self.font_search_focused = true;
+                    OverlayEffect::Redraw
+                }
+            }
+            Target::FontSearchClear => {
+                if !self.model.clear_font_query() {
+                    return OverlayEffect::None;
+                }
+                self.scroll = 0;
+                self.font_search_focused = true;
+                self.reconcile_layout();
+                OverlayEffect::Redraw
+            }
+            Target::FontOption(index) => {
+                let Some(family) = self.ensure_layout().font_option(index) else {
+                    return OverlayEffect::None;
+                };
+                self.apply_font_family(family)
             }
             Target::LaneView(view) => {
                 if self.model.lane_view == view {
@@ -365,38 +461,50 @@ impl SettingsFeature {
     }
 
     fn move_focus(&mut self, delta: isize) -> OverlayEffect {
-        let layout = self.layout();
-        let targets = layout.targets();
-        let Some(count) = isize::try_from(targets.len()).ok().filter(|n| *n > 0) else {
-            return OverlayEffect::None;
+        let focus = self.focus;
+        let next = {
+            let layout = self.ensure_layout();
+            let targets = layout.targets();
+            let Some(count) = isize::try_from(targets.len()).ok().filter(|n| *n > 0) else {
+                return OverlayEffect::None;
+            };
+            let current = focus
+                .and_then(|focused| targets.iter().position(|candidate| *candidate == focused));
+            let next_index = match current {
+                Some(pos) => (isize::try_from(pos).unwrap_or(0) + delta).rem_euclid(count) as usize,
+                None if delta < 0 => targets.len() - 1,
+                None => 0,
+            };
+            let target = targets[next_index];
+            (target, layout.reveal_target(target))
         };
-        let current = self
-            .focus
-            .and_then(|focused| targets.iter().position(|candidate| *candidate == focused));
-        let next_index = match current {
-            Some(pos) => (isize::try_from(pos).unwrap_or(0) + delta).rem_euclid(count) as usize,
-            None if delta < 0 => targets.len() - 1,
-            None => 0,
-        };
-        let target = targets[next_index];
-        self.focus = Some(target);
-        self.scroll = layout.reveal_target(target);
+        self.focus = Some(next.0);
+        if self.scroll != next.1 {
+            self.scroll = next.1;
+            self.invalidate_layout();
+        }
         OverlayEffect::Redraw
     }
 
     fn focus_edge(&mut self, first: bool) -> OverlayEffect {
-        let layout = self.layout();
-        let targets = layout.targets();
-        let target = if first {
-            targets.first().copied()
-        } else {
-            targets.last().copied()
+        let next = {
+            let layout = self.ensure_layout();
+            let targets = layout.targets();
+            let target = if first {
+                targets.first().copied()
+            } else {
+                targets.last().copied()
+            };
+            let Some(target) = target else {
+                return OverlayEffect::None;
+            };
+            (target, layout.reveal_target(target))
         };
-        let Some(target) = target else {
-            return OverlayEffect::None;
-        };
-        self.focus = Some(target);
-        self.scroll = layout.reveal_target(target);
+        self.focus = Some(next.0);
+        if self.scroll != next.1 {
+            self.scroll = next.1;
+            self.invalidate_layout();
+        }
         OverlayEffect::Redraw
     }
 
@@ -433,11 +541,28 @@ impl OverlayFeature for SettingsFeature {
     }
 
     fn panel_bounds(&self, width: i32, height: i32) -> Rect {
+        if let Some((cached_w, cached_h, layout)) = &self.cached_layout
+            && *cached_w == width
+            && *cached_h == height
+        {
+            return layout.panel;
+        }
         Layout::compute(width, height, &self.model, self.scroll).panel
     }
 
     fn hovered_cursor(&self) -> Option<PointerCursor> {
-        (self.hover.is_some() || self.dragging.is_some()).then_some(PointerCursor::Pointer)
+        if self.dragging.is_some() {
+            return Some(PointerCursor::Pointer);
+        }
+        match self.hover {
+            Some(Target::FontSearch) => Some(PointerCursor::Text),
+            Some(_) => Some(PointerCursor::Pointer),
+            None => None,
+        }
+    }
+
+    fn take_ui_font_change(&mut self) -> Option<Option<String>> {
+        self.pending_font_change.take()
     }
 
     fn prepare_sources(&mut self) -> FeatureSources {
@@ -460,14 +585,14 @@ impl OverlayFeature for SettingsFeature {
             SessionInputEvent::PointerMoved { x, y } => {
                 let (fx, fy) = (x as f32, y as f32);
                 self.pointer = Some((fx, fy));
-                let layout = self.layout();
                 if let Some(slider) = self.dragging {
-                    return match layout.slider_value_at(slider, fx) {
+                    let value = self.ensure_layout().slider_value_at(slider, fx);
+                    return match value {
                         Some(value) => self.set_slider_value(slider, value, false),
                         None => OverlayEffect::None,
                     };
                 }
-                let next = layout.target_at(fx, fy);
+                let next = self.ensure_layout().target_at(fx, fy);
                 if next != self.hover {
                     self.hover = next;
                     OverlayEffect::Redraw
@@ -486,8 +611,11 @@ impl OverlayFeature for SettingsFeature {
             SessionInputEvent::PointerPressed { button, x, y, .. } => {
                 let (fx, fy) = (x as f32, y as f32);
                 self.pointer = Some((fx, fy));
-                let layout = self.layout();
-                if !layout.panel.contains(fx, fy) {
+                let (inside_panel, target) = {
+                    let layout = self.ensure_layout();
+                    (layout.panel.contains(fx, fy), layout.target_at(fx, fy))
+                };
+                if !inside_panel {
                     self.flush_all();
                     return OverlayEffect::Dismiss;
                 }
@@ -495,8 +623,10 @@ impl OverlayFeature for SettingsFeature {
                     return OverlayEffect::None;
                 }
                 let had_focus = self.focus.take().is_some();
-                let Some(target) = layout.target_at(fx, fy) else {
-                    return if had_focus {
+                let had_search = self.font_search_focused;
+                let Some(target) = target else {
+                    self.font_search_focused = false;
+                    return if had_focus || had_search {
                         OverlayEffect::Redraw
                     } else {
                         OverlayEffect::None
@@ -504,7 +634,8 @@ impl OverlayFeature for SettingsFeature {
                 };
                 if let Target::Slider(slider) = target {
                     self.dragging = Some(slider);
-                    let effect = match layout.slider_value_at(slider, fx) {
+                    let value = self.ensure_layout().slider_value_at(slider, fx);
+                    let effect = match value {
                         Some(value) => self.set_slider_value(slider, value, false),
                         None => OverlayEffect::Redraw,
                     };
@@ -531,8 +662,7 @@ impl OverlayFeature for SettingsFeature {
                 if rows == 0 {
                     return OverlayEffect::None;
                 }
-                let layout = self.layout();
-                let next = layout.scroll_by(rows);
+                let next = self.ensure_layout().scroll_by(rows);
                 if next != self.scroll {
                     self.scroll = next;
                     self.reconcile_layout();
@@ -543,11 +673,30 @@ impl OverlayFeature for SettingsFeature {
             }
             SessionInputEvent::Key { input, .. } => match input {
                 KeyInput::Action(KeyAction::Dismiss) => {
+                    if self.model.tab == Tab::General && self.model.clear_font_query() {
+                        self.scroll = 0;
+                        self.reconcile_layout();
+                        return OverlayEffect::Redraw;
+                    }
                     self.flush_all();
                     OverlayEffect::Dismiss
                 }
-                KeyInput::Action(KeyAction::Tab | KeyAction::Down) => self.move_focus(1),
-                KeyInput::Action(KeyAction::Backtab | KeyAction::Up) => self.move_focus(-1),
+                KeyInput::Action(KeyAction::Backspace { by_word })
+                    if self.model.tab == Tab::General && self.model.pop_font_query(by_word) =>
+                {
+                    self.scroll = 0;
+                    self.font_search_focused = true;
+                    self.reconcile_layout();
+                    OverlayEffect::Redraw
+                }
+                KeyInput::Action(KeyAction::Tab | KeyAction::Down) => {
+                    self.font_search_focused = false;
+                    self.move_focus(1)
+                }
+                KeyInput::Action(KeyAction::Backtab | KeyAction::Up) => {
+                    self.font_search_focused = false;
+                    self.move_focus(-1)
+                }
                 KeyInput::Action(KeyAction::Home { .. }) => self.focus_edge(true),
                 KeyInput::Action(KeyAction::End { .. }) => self.focus_edge(false),
                 KeyInput::Action(KeyAction::Left { .. }) => self.handle_horizontal_key(-1),
@@ -555,24 +704,57 @@ impl OverlayFeature for SettingsFeature {
                 KeyInput::Action(KeyAction::Activate) => self
                     .focus
                     .map_or(OverlayEffect::None, |target| self.activate(target)),
-                KeyInput::Text(text) if text == " " => self
-                    .focus
-                    .map_or(OverlayEffect::None, |target| self.activate(target)),
+                KeyInput::Text(text)
+                    if text == " "
+                        && !self.font_search_focused
+                        && self.focus.is_some_and(|t| t != Target::FontSearch) =>
+                {
+                    self.focus
+                        .map_or(OverlayEffect::None, |target| self.activate(target))
+                }
+                KeyInput::Text(text) if self.model.tab == Tab::General => {
+                    if !self.model.push_font_query(&text) {
+                        return OverlayEffect::None;
+                    }
+                    self.focus = None;
+                    self.font_search_focused = true;
+                    self.scroll = 0;
+                    self.reconcile_layout();
+                    OverlayEffect::Redraw
+                }
                 _ => OverlayEffect::None,
             },
-            SessionInputEvent::KeyboardFocused { .. }
-            | SessionInputEvent::KeyboardUnfocused
-            | SessionInputEvent::CaretVisibilityChanged => OverlayEffect::None,
+            SessionInputEvent::CaretVisibilityChanged => {
+                if self.model.tab == Tab::General && self.font_search_focused {
+                    OverlayEffect::Redraw
+                } else {
+                    OverlayEffect::None
+                }
+            }
+            SessionInputEvent::KeyboardFocused { .. } | SessionInputEvent::KeyboardUnfocused => {
+                OverlayEffect::None
+            }
         }
     }
 
-    fn scene(&self, width: i32, height: i32, _caret_visible: bool) -> OverlayScene {
-        let layout = Layout::compute(width, height, &self.model, self.scroll);
+    fn scene(&self, width: i32, height: i32, caret_visible: bool) -> OverlayScene {
+        let fresh;
+        let layout = match &self.cached_layout {
+            Some((cached_w, cached_h, layout)) if *cached_w == width && *cached_h == height => {
+                layout
+            }
+            _ => {
+                fresh = Layout::compute(width, height, &self.model, self.scroll);
+                &fresh
+            }
+        };
         scene::compose(View {
-            layout: &layout,
+            layout,
             theme: &self.theme,
             hover: self.hover,
             focus: self.focus,
+            font_search_focused: self.font_search_focused,
+            caret_visible,
             error: self.error.as_deref(),
         })
     }
@@ -592,6 +774,7 @@ mod tests {
         let mut feature = SettingsFeature::with_state(
             BarConfig::standard(),
             SessionConfig::standard(),
+            vec!["Inter".into(), "JetBrains Mono".into(), "Noto Sans".into()],
             Theme::DEFAULT,
             Persistence::Memory {
                 bar_writes: Vec::new(),
@@ -617,6 +800,7 @@ mod tests {
     #[test]
     fn discrete_toggle_writes_immediately_while_slider_drag_debounces_and_flushes_on_release() {
         let mut feature = test_feature();
+        feature.activate(Target::Tab(Tab::Bar));
 
         // Discrete toggle persists immediately to bar.toml only.
         assert_eq!(
@@ -695,6 +879,39 @@ mod tests {
     }
 
     #[test]
+    fn general_tab_persists_language_and_live_font_changes() {
+        let mut feature = test_feature();
+        assert_eq!(
+            feature.activate(Target::Language(crate::shared::i18n::Language::Es)),
+            OverlayEffect::Redraw
+        );
+        // Filter fonts by typing "inter", then select the first result.
+        assert_eq!(
+            feature.handle_input(SessionInputEvent::Key {
+                serial: 1,
+                input: KeyInput::Text("inter".into()),
+                reset_caret: false,
+            }),
+            OverlayEffect::Redraw
+        );
+        assert_eq!(feature.model.font_query(), "inter");
+        assert_eq!(
+            feature.activate(Target::FontOption(0)),
+            OverlayEffect::Redraw
+        );
+        assert_eq!(
+            feature.take_ui_font_change(),
+            Some(Some("Inter".to_owned()))
+        );
+        assert_eq!(writes(&feature).1.len(), 2);
+        assert_eq!(
+            writes(&feature).1[1],
+            SessionConfig::standard()
+                .with_appearance(crate::shared::i18n::Language::Es, Some("Inter".into()))
+        );
+    }
+
+    #[test]
     fn mouse_wheel_scrolls_the_panel_instead_of_hijacking_hovered_sliders() {
         let mut feature = test_feature();
         let initial_margin = feature.model.bar.shape.margin.top;
@@ -747,6 +964,7 @@ mod tests {
         let mut feature = SettingsFeature::with_state(
             BarConfig::standard(),
             SessionConfig::standard(),
+            Vec::new(),
             Theme::DEFAULT,
             Persistence::Memory {
                 bar_writes: Vec::new(),

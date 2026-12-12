@@ -15,6 +15,7 @@ use crate::features::lockscreen::config::MAX_IDLE_MINUTES;
 use crate::runtime::overlay::{
     OverlayIconGlyph, OverlayRotatedIconGlyph, OverlayScene, OverlayText,
 };
+use crate::shared::i18n::{Language, format_locks_after, tr};
 use crate::shared::ui::role;
 use crate::shared::ui::slider::TRACK_HEIGHT;
 use crate::shared::ui::{
@@ -35,6 +36,7 @@ const TOP_CLEARANCE: f32 = 76.0;
 const HEADER_HEIGHT: f32 = 30.0;
 const TAB_BAR_HEIGHT: f32 = 38.0;
 const SUBBAR_HEIGHT: f32 = 30.0;
+const FONT_SEARCH_HEIGHT: f32 = 38.0;
 const SECTION_GAP: f32 = 10.0;
 const ROW_GAP: f32 = 6.0;
 const ROW_RADIUS: f32 = 12.0;
@@ -42,6 +44,7 @@ const ROW_RADIUS: f32 = 12.0;
 const HEADING_HEIGHT: f32 = 24.0;
 const TOGGLE_ROW_HEIGHT: f32 = 58.0;
 const SLIDER_ROW_HEIGHT: f32 = 48.0;
+const FONT_ROW_HEIGHT: f32 = 42.0;
 const MODULE_ROW_HEIGHT: f32 = 54.0;
 const HIDDEN_ROW_HEIGHT: f32 = 48.0;
 const EMPTY_ROW_HEIGHT: f32 = 56.0;
@@ -54,9 +57,9 @@ const HEADER_CLOSE_SIZE: f32 = 26.0;
 const CONTROL_SIZE: f32 = control::SIZE;
 const STEP_SIZE: f32 = 22.0;
 const CONTROL_GAP: f32 = 6.0;
-const SLIDER_LABEL_WIDTH: f32 = 148.0;
+const SLIDER_LABEL_WIDTH: f32 = 158.0;
 const SLIDER_VALUE_WIDTH: f32 = 64.0;
-const PAIR_LABEL_WIDTH: f32 = 54.0;
+const PAIR_LABEL_WIDTH: f32 = 64.0;
 const PAIR_VALUE_WIDTH: f32 = 38.0;
 
 const GLYPH_SETTINGS: &str = "\u{f0493}";
@@ -68,6 +71,10 @@ const GLYPH_BACKGROUND: &str = "\u{f0328}";
 const GLYPH_SUSPEND: &str = "\u{f0904}";
 const GLYPH_IDLE_TOGGLE: &str = "\u{f13ab}";
 const GLYPH_IDLE_SLIDER: &str = "\u{f0150}";
+const GLYPH_LANGUAGE: &str = "\u{f05ca}";
+const GLYPH_FONT: &str = "\u{f06d6}";
+const GLYPH_SEARCH: &str = "\u{f0349}";
+const GLYPH_CHECK: &str = "\u{f012c}";
 
 const LANE_PILL: Pill = Pill::new(pill::DENSE_HEIGHT, 16.0);
 const ACTION_PILL: Pill = Pill::new(26.0, 14.0);
@@ -91,6 +98,11 @@ pub(crate) enum Target {
     Reset,
     Close,
     Tab(Tab),
+    Language(Language),
+    FontDefault,
+    FontSearch,
+    FontSearchClear,
+    FontOption(usize),
     LaneView(LaneView),
     AutoPlates,
     DefaultBare,
@@ -126,6 +138,10 @@ pub(crate) enum Row {
     },
     Slider(SliderItem),
     SliderPair(SliderItem, SliderItem),
+    FontOption {
+        family: Option<String>,
+        active: bool,
+    },
     ActiveModule(LaneEntry),
     HiddenModule(Slot),
     Empty(&'static str),
@@ -137,6 +153,7 @@ impl Row {
             Self::Heading(_) => HEADING_HEIGHT,
             Self::Toggle { .. } => TOGGLE_ROW_HEIGHT,
             Self::Slider(_) | Self::SliderPair(_, _) => SLIDER_ROW_HEIGHT,
+            Self::FontOption { .. } => FONT_ROW_HEIGHT,
             Self::ActiveModule(_) => MODULE_ROW_HEIGHT,
             Self::HiddenModule(_) => HIDDEN_ROW_HEIGHT,
             Self::Empty(_) => EMPTY_ROW_HEIGHT,
@@ -144,26 +161,53 @@ impl Row {
     }
 }
 
-/// Builds the ordered row list for the currently active tab.
+/// Builds the ordered scrollable row list for the currently active tab.
 pub(crate) fn rows_for(model: &SettingsModel) -> Vec<Row> {
+    let lang = model.language();
     match model.tab {
+        Tab::General => {
+            let (include_default, families) = model.filtered_fonts();
+            let active = model.session.font_family();
+            let mut rows = Vec::with_capacity(families.len() + usize::from(include_default));
+            if include_default {
+                rows.push(Row::FontOption {
+                    family: None,
+                    active: active.is_none(),
+                });
+            }
+            for family in families {
+                let is_active = active.is_some_and(|current| current.eq_ignore_ascii_case(family));
+                rows.push(Row::FontOption {
+                    family: Some(family.clone()),
+                    active: is_active,
+                });
+            }
+            if rows.is_empty() {
+                rows.push(Row::Empty(tr(lang, "No matching fonts")));
+            }
+            rows
+        }
         Tab::Bar => {
             let mut rows = Vec::with_capacity(16);
-            rows.push(Row::Heading("Appearance"));
+            rows.push(Row::Heading(tr(lang, "Appearance")));
             rows.push(Row::Toggle {
                 id: ToggleId::BarBackground,
                 glyph: GLYPH_BACKGROUND,
-                title: "Bar background",
-                subtitle: if model.bar.shape.ground {
-                    "Solid bar behind module groups".to_owned()
-                } else {
-                    "Floating islands over wallpaper".to_owned()
-                },
+                title: tr(lang, "Bar background"),
+                subtitle: tr(
+                    lang,
+                    if model.bar.shape.ground {
+                        "Solid bar behind module groups"
+                    } else {
+                        "Floating islands over wallpaper"
+                    },
+                )
+                .to_owned(),
                 on: model.bar.shape.ground,
             });
             rows.push(Row::Slider(bar_slider(model, BarMetric::Rounded)));
 
-            rows.push(Row::Heading("Outer margin"));
+            rows.push(Row::Heading(tr(lang, "Outer margin")));
             for (left, right) in BarMetric::MARGIN_PAIRS {
                 rows.push(Row::SliderPair(
                     bar_slider(model, left),
@@ -171,7 +215,7 @@ pub(crate) fn rows_for(model: &SettingsModel) -> Vec<Row> {
                 ));
             }
 
-            rows.push(Row::Heading("Inner padding"));
+            rows.push(Row::Heading(tr(lang, "Inner padding")));
             for (left, right) in BarMetric::PADDING_PAIRS {
                 rows.push(Row::SliderPair(
                     bar_slider(model, left),
@@ -179,7 +223,7 @@ pub(crate) fn rows_for(model: &SettingsModel) -> Vec<Row> {
                 ));
             }
 
-            rows.push(Row::Heading("Spacing"));
+            rows.push(Row::Heading(tr(lang, "Spacing")));
             for metric in BarMetric::SPACING {
                 rows.push(Row::Slider(bar_slider(model, metric)));
             }
@@ -189,9 +233,10 @@ pub(crate) fn rows_for(model: &SettingsModel) -> Vec<Row> {
             Some(lane) => {
                 let entries = model.lane_entries(lane);
                 if entries.is_empty() {
-                    vec![Row::Empty(
+                    vec![Row::Empty(tr(
+                        lang,
                         "No modules here. Add one from Hidden or move from another lane.",
-                    )]
+                    ))]
                 } else {
                     entries.into_iter().map(Row::ActiveModule).collect()
                 }
@@ -199,7 +244,10 @@ pub(crate) fn rows_for(model: &SettingsModel) -> Vec<Row> {
             None => {
                 let hidden = model.hidden_slots();
                 if hidden.is_empty() {
-                    vec![Row::Empty("All bar modules are currently visible.")]
+                    vec![Row::Empty(tr(
+                        lang,
+                        "All bar modules are currently visible.",
+                    ))]
                 } else {
                     hidden.into_iter().map(Row::HiddenModule).collect()
                 }
@@ -208,22 +256,22 @@ pub(crate) fn rows_for(model: &SettingsModel) -> Vec<Row> {
         Tab::Session => {
             let idle = model.session.idle_lock_minutes();
             let mut rows = vec![
-                Row::Heading("Lock screen"),
+                Row::Heading(tr(lang, "Lock screen")),
                 Row::Toggle {
                     id: ToggleId::LockBeforeSuspend,
                     glyph: GLYPH_SUSPEND,
-                    title: "Lock before suspend",
-                    subtitle: "Locks the screen before the system sleeps".to_owned(),
+                    title: tr(lang, "Lock before suspend"),
+                    subtitle: tr(lang, "Locks the screen before the system sleeps").to_owned(),
                     on: model.session.lock_before_suspend(),
                 },
                 Row::Toggle {
                     id: ToggleId::IdleEnabled,
                     glyph: GLYPH_IDLE_TOGGLE,
-                    title: "Auto-lock when idle",
+                    title: tr(lang, "Auto-lock when idle"),
                     subtitle: if idle > 0 {
-                        format!("Locks after {} of inactivity", format_idle_minutes(idle))
+                        format_locks_after(lang, idle)
                     } else {
-                        "Disabled".to_owned()
+                        tr(lang, "Disabled").to_owned()
                     },
                     on: idle > 0,
                 },
@@ -232,8 +280,8 @@ pub(crate) fn rows_for(model: &SettingsModel) -> Vec<Row> {
                 rows.push(Row::Slider(SliderItem {
                     id: SliderId::IdleMinutes,
                     glyph: GLYPH_IDLE_SLIDER,
-                    label: "Idle timeout",
-                    value_text: format_idle_minutes(idle),
+                    label: tr(lang, "Idle timeout"),
+                    value_text: format_idle_minutes(lang, idle),
                     ratio: idle_minutes_to_ratio(idle),
                     can_dec: idle > MIN_IDLE_MINUTES,
                     can_inc: idle < MAX_IDLE_MINUTES,
@@ -245,17 +293,18 @@ pub(crate) fn rows_for(model: &SettingsModel) -> Vec<Row> {
 }
 
 fn bar_slider(model: &SettingsModel, metric: BarMetric) -> SliderItem {
+    let lang = model.language();
     let value = model.metric_value(metric);
     let max = metric.max();
     let value_text = if metric == BarMetric::Rounded && value >= max {
-        "Capsule".to_owned()
+        tr(lang, "Capsule").to_owned()
     } else {
         format!("{value} px")
     };
     SliderItem {
         id: SliderId::Bar(metric),
         glyph: metric.glyph(),
-        label: metric.label(),
+        label: tr(lang, metric.label()),
         value_text,
         ratio: if max == 0 {
             0.0
@@ -313,6 +362,9 @@ pub(crate) struct Layout {
     heights: Vec<f32>,
     rows: Vec<Row>,
     tab: Tab,
+    lang: Language,
+    active_font: Option<String>,
+    font_query: String,
     lane_view: LaneView,
     lane_counts: [usize; 4],
     can_reset: bool,
@@ -344,7 +396,7 @@ impl Layout {
 
         let x = ((output_width - panel_width) * 0.5).max(EDGE_MARGIN);
         // Anchor the top edge against `max_panel_height` rather than the current content height so
-        // switching tabs, changing lanes, or toggling sections only grows or shrinks the bottom
+        // switching tabs, filtering fonts, or toggling sections only grows or shrinks the bottom
         // edge and never moves the header or tabs out from under the pointer.
         let stable_top = ((output_height - max_panel_height) * 0.5)
             .max(TOP_CLEARANCE)
@@ -389,6 +441,9 @@ impl Layout {
             heights,
             rows,
             tab: model.tab,
+            lang: model.language(),
+            active_font: model.session.font_family().map(str::to_owned),
+            font_query: model.font_query().to_owned(),
             lane_view: model.lane_view,
             lane_counts,
             can_reset,
@@ -400,6 +455,14 @@ impl Layout {
     const fn fixed_chrome_height(tab: Tab) -> f32 {
         let base = HEADER_HEIGHT + SECTION_GAP + TAB_BAR_HEIGHT + SECTION_GAP;
         match tab {
+            Tab::General => {
+                base + TOGGLE_ROW_HEIGHT
+                    + SECTION_GAP
+                    + HEADING_HEIGHT
+                    + ROW_GAP
+                    + FONT_SEARCH_HEIGHT
+                    + 8.0
+            }
             Tab::Modules => base + SUBBAR_HEIGHT + SECTION_GAP,
             Tab::Bar | Tab::Session => base,
         }
@@ -415,6 +478,14 @@ impl Layout {
         };
         RowGeometry::new(&self.heights, self.viewport.height, ROW_GAP)
             .reveal(self.scroll, row_index)
+    }
+
+    /// Resolves the font family represented by a `Target::FontOption(row_index)` target.
+    pub(crate) fn font_option(&self, index: usize) -> Option<Option<String>> {
+        match self.rows.get(index) {
+            Some(Row::FontOption { family, .. }) => Some(family.clone()),
+            _ => None,
+        }
     }
 
     fn header_rect(&self) -> Rect {
@@ -441,7 +512,7 @@ impl Layout {
             return None;
         }
         let close = self.close_button();
-        let width = ACTION_PILL.budgeted("Reset");
+        let width = ACTION_PILL.budgeted(tr(self.lang, "Reset"));
         Some(Rect::new(
             close.x - 8.0 - width,
             close.y + (close.height - ACTION_PILL.height) * 0.5,
@@ -464,12 +535,14 @@ impl Layout {
         let bar = self.tab_bar_rect();
         let inset = 4.0;
         let gap = 4.0;
-        let inner_w = (bar.width - inset * 2.0 - gap * 2.0).max(0.0);
-        let item_w = inner_w / 3.0;
+        let count = Tab::ALL.len() as f32;
+        let inner_w = (bar.width - inset * 2.0 - gap * (count - 1.0)).max(0.0);
+        let item_w = inner_w / count;
         let index = match tab {
-            Tab::Bar => 0,
-            Tab::Modules => 1,
-            Tab::Session => 2,
+            Tab::General => 0,
+            Tab::Bar => 1,
+            Tab::Modules => 2,
+            Tab::Session => 3,
         };
         Rect::new(
             bar.x + inset + index as f32 * (item_w + gap),
@@ -477,6 +550,84 @@ impl Layout {
             item_w,
             (bar.height - inset * 2.0).max(0.0),
         )
+    }
+
+    fn general_language_card(&self) -> Option<Rect> {
+        if self.tab != Tab::General {
+            return None;
+        }
+        let tab_bar = self.tab_bar_rect();
+        Some(Rect::new(
+            tab_bar.x,
+            tab_bar.y + tab_bar.height + SECTION_GAP,
+            tab_bar.width,
+            TOGGLE_ROW_HEIGHT,
+        ))
+    }
+
+    pub(crate) fn language_buttons(&self) -> Option<(Rect, [(Language, Rect); 2])> {
+        let card = self.general_language_card()?;
+        let seg_pad = 3.0;
+        let seg_gap = 4.0;
+        let cell_w = 78.0;
+        let group_w = seg_pad * 2.0 + cell_w * 2.0 + seg_gap;
+        let group_h = 30.0;
+        let group = Rect::new(
+            card.x + card.width - ROW_INSET - group_w,
+            card.y + (card.height - group_h) * 0.5,
+            group_w,
+            group_h,
+        );
+        let cell_y = group.y + seg_pad;
+        let cell_h = (group.height - seg_pad * 2.0).max(0.0);
+        let en = Rect::new(group.x + seg_pad, cell_y, cell_w, cell_h);
+        let es = Rect::new(en.x + cell_w + seg_gap, cell_y, cell_w, cell_h);
+        Some((group, [(Language::En, en), (Language::Es, es)]))
+    }
+
+    fn general_font_heading(&self) -> Option<Rect> {
+        let card = self.general_language_card()?;
+        Some(Rect::new(
+            card.x,
+            card.y + card.height + SECTION_GAP,
+            card.width,
+            HEADING_HEIGHT,
+        ))
+    }
+
+    pub(crate) fn font_default_button(&self) -> Option<Rect> {
+        self.active_font.as_ref()?;
+        let heading = self.general_font_heading()?;
+        let w = LANE_PILL.budgeted(tr(self.lang, "Default"));
+        Some(Rect::new(
+            heading.x + heading.width - w,
+            heading.y + (heading.height - LANE_PILL.height) * 0.5,
+            w,
+            LANE_PILL.height,
+        ))
+    }
+
+    pub(crate) fn font_search_rect(&self) -> Option<Rect> {
+        let heading = self.general_font_heading()?;
+        Some(Rect::new(
+            heading.x,
+            heading.y + heading.height + ROW_GAP,
+            heading.width,
+            FONT_SEARCH_HEIGHT,
+        ))
+    }
+
+    pub(crate) fn font_search_clear_rect(&self) -> Option<Rect> {
+        if self.font_query.is_empty() {
+            return None;
+        }
+        let search = self.font_search_rect()?;
+        Some(Rect::new(
+            search.x + search.width - 8.0 - CONTROL_SIZE,
+            search.y + (search.height - CONTROL_SIZE) * 0.5,
+            CONTROL_SIZE,
+            CONTROL_SIZE,
+        ))
     }
 
     fn subbar_rect(&self) -> Option<Rect> {
@@ -499,7 +650,7 @@ impl Layout {
             LaneView::Right => self.lane_counts[2],
             LaneView::Hidden => self.lane_counts[3],
         };
-        format!("{} {count}", view.label())
+        format!("{} {count}", tr(self.lang, view.label()))
     }
 
     pub(crate) fn lane_tab_rects(&self) -> Vec<(LaneView, Rect)> {
@@ -529,7 +680,7 @@ impl Layout {
         let y = subbar.y + (subbar.height - LANE_PILL.height) * 0.5;
         let mut right = subbar.x + subbar.width;
         let default_bare = if self.has_default_bare_action {
-            let w = LANE_PILL.budgeted("Default bg");
+            let w = LANE_PILL.budgeted(tr(self.lang, "Default bg"));
             if right - w >= min_x {
                 right -= w;
                 let rect = Rect::new(right, y, w, LANE_PILL.height);
@@ -542,7 +693,7 @@ impl Layout {
             None
         };
         let auto_plates = if self.has_auto_plates_action {
-            let w = LANE_PILL.budgeted("Auto groups");
+            let w = LANE_PILL.budgeted(tr(self.lang, "Auto groups"));
             if right - w >= min_x {
                 right -= w;
                 Some(Rect::new(right, y, w, LANE_PILL.height))
@@ -684,8 +835,8 @@ impl Layout {
         );
         right = up.x - 8.0;
 
-        // Fixed-column Bg / No bg toggle pill.
-        let plate_w = 54.0;
+        // Fixed-column Bg / No bg toggle pill (sized cleanly for Spanish "Sin fondo" too).
+        let plate_w = 70.0;
         let plate = Rect::new(right - plate_w, y_pill, plate_w, ACTION_PILL.height);
         right = plate.x - 6.0;
 
@@ -710,9 +861,12 @@ impl Layout {
 
     fn hidden_module_buttons(&self, row: Rect) -> [(LaneView, Rect); 3] {
         let y = row.y + (row.height - ACTION_PILL.height) * 0.5;
-        let w_right = ACTION_PILL.budgeted("+ Right");
-        let w_center = ACTION_PILL.budgeted("+ Center");
-        let w_left = ACTION_PILL.budgeted("+ Left");
+        let lbl_right = format!("+ {}", tr(self.lang, LaneView::Right.label()));
+        let lbl_center = format!("+ {}", tr(self.lang, LaneView::Center.label()));
+        let lbl_left = format!("+ {}", tr(self.lang, LaneView::Left.label()));
+        let w_right = ACTION_PILL.budgeted(&lbl_right);
+        let w_center = ACTION_PILL.budgeted(&lbl_center);
+        let w_left = ACTION_PILL.budgeted(&lbl_left);
         let r_right = Rect::new(
             row.x + row.width - ROW_INSET - w_right,
             y,
@@ -770,6 +924,9 @@ impl Layout {
     }
 
     fn row_index_of(&self, target: Target) -> Option<usize> {
+        if let Target::FontOption(index) = target {
+            return (index < self.rows.len()).then_some(index);
+        }
         self.rows.iter().position(|row| match (row, target) {
             (Row::Toggle { id, .. }, Target::Toggle(t)) => *id == t,
             (Row::Slider(item), Target::Slider(s) | Target::Step(s, _)) => item.id == s,
@@ -791,6 +948,7 @@ impl Layout {
     /// Ordered keyboard navigation targets across chrome and body rows.
     pub(crate) fn targets(&self) -> Vec<Target> {
         let mut out = vec![
+            Target::Tab(Tab::General),
             Target::Tab(Tab::Bar),
             Target::Tab(Tab::Modules),
             Target::Tab(Tab::Session),
@@ -799,6 +957,14 @@ impl Layout {
             out.push(Target::Reset);
         }
         out.push(Target::Close);
+        if self.tab == Tab::General {
+            out.push(Target::Language(Language::En));
+            out.push(Target::Language(Language::Es));
+            if self.font_default_button().is_some() {
+                out.push(Target::FontDefault);
+            }
+            out.push(Target::FontSearch);
+        }
         if self.tab == Tab::Modules {
             for view in LaneView::ALL {
                 out.push(Target::LaneView(view));
@@ -811,7 +977,7 @@ impl Layout {
                 out.push(Target::DefaultBare);
             }
         }
-        for row in &self.rows {
+        for (index, row) in self.rows.iter().enumerate() {
             match row {
                 Row::Heading(_) | Row::Empty(_) => {}
                 Row::Toggle { id, .. } => out.push(Target::Toggle(*id)),
@@ -820,6 +986,7 @@ impl Layout {
                     out.push(Target::Slider(left.id));
                     out.push(Target::Slider(right.id));
                 }
+                Row::FontOption { .. } => out.push(Target::FontOption(index)),
                 Row::ActiveModule(entry) => {
                     if entry.can_join_prev {
                         out.push(Target::ModuleGroup(entry.slot));
@@ -893,6 +1060,33 @@ impl Layout {
                 return Some(Target::Tab(tab));
             }
         }
+        if self.tab == Tab::General {
+            if let Some((_, buttons)) = self.language_buttons() {
+                for (lang, rect) in buttons {
+                    if rect.contains(x, y) {
+                        return Some(Target::Language(lang));
+                    }
+                }
+            }
+            if self
+                .font_default_button()
+                .is_some_and(|rect| rect.contains(x, y))
+            {
+                return Some(Target::FontDefault);
+            }
+            if self
+                .font_search_clear_rect()
+                .is_some_and(|rect| rect.contains(x, y))
+            {
+                return Some(Target::FontSearchClear);
+            }
+            if self
+                .font_search_rect()
+                .is_some_and(|rect| rect.contains(x, y))
+            {
+                return Some(Target::FontSearch);
+            }
+        }
         if self.tab == Tab::Modules {
             for (view, rect) in self.lane_tab_rects() {
                 if rect.contains(x, y) {
@@ -925,6 +1119,7 @@ impl Layout {
                         .slider_target_at(left, left_card, true, x, y)
                         .or_else(|| self.slider_target_at(right, right_card, true, x, y));
                 }
+                Row::FontOption { .. } => return Some(Target::FontOption(index)),
                 Row::ActiveModule(entry) => {
                     let parts = self.active_module_controls(rect);
                     if entry.can_join_prev && parts.join.contains(x, y) {
@@ -988,6 +1183,8 @@ pub(crate) struct View<'a> {
     pub theme: &'a Theme,
     pub hover: Option<Target>,
     pub focus: Option<Target>,
+    pub font_search_focused: bool,
+    pub caret_visible: bool,
     pub error: Option<&'a str>,
 }
 
@@ -1022,7 +1219,9 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
 
     draw_header(&mut scene, view, colors);
     draw_tabs(&mut scene, view, colors);
-    if layout.tab == Tab::Modules {
+    if layout.tab == Tab::General {
+        draw_general_chrome(&mut scene, view, colors);
+    } else if layout.tab == Tab::Modules {
         draw_modules_subbar(&mut scene, view, colors);
     }
     draw_body(&mut scene, view, colors);
@@ -1049,9 +1248,10 @@ fn draw_header(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
     let close = layout.close_button();
     let right_limit = layout.reset_button().map_or(close.x, |rect| rect.x);
     let title_w = (right_limit - 10.0 - title_x).max(0.0);
+    let base_title = tr(layout.lang, "Settings");
     let (title_text, title_color) = match view.error {
-        Some(error) => (format!("Settings · {error}"), colors.danger),
-        None => ("Settings".to_owned(), colors.text),
+        Some(error) => (format!("{base_title} · {error}"), colors.danger),
+        None => (base_title.to_owned(), colors.text),
     };
     scene.text.push(OverlayText {
         content: title_text,
@@ -1071,7 +1271,7 @@ fn draw_header(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
             scene,
             reset,
             ACTION_PILL,
-            "Reset",
+            tr(layout.lang, "Reset"),
             false,
             view.hover == Some(Target::Reset),
             view.focus == Some(Target::Reset),
@@ -1134,8 +1334,8 @@ fn draw_tabs(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
 
         // Draw Nerd Font icon and UI label separately so Pango never mixes fallback metrics.
         let icon_w = 16.0;
-        let gap = 7.0;
-        let label = tab.label();
+        let gap = 6.0;
+        let label = tr(layout.lang, tab.label());
         let text_w = label.chars().count() as f32 * 7.6;
         let pair_w = icon_w + gap + text_w;
         let start_x = rect.x + ((rect.width - pair_w) * 0.5).max(8.0);
@@ -1167,6 +1367,237 @@ fn draw_tabs(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
     }
 }
 
+fn draw_general_chrome(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
+    let layout = view.layout;
+    let lang = layout.lang;
+
+    // 1. Language selector card.
+    if let (Some(card), Some((group, buttons))) =
+        (layout.general_language_card(), layout.language_buttons())
+    {
+        scene.shapes.push(RoundedRect::new(
+            card,
+            CornerRadii::all(ROW_RADIUS),
+            colors.card,
+        ));
+        let badge = Rect::new(
+            card.x + ROW_INSET,
+            card.y + (card.height - 34.0) * 0.5,
+            34.0,
+            34.0,
+        );
+        scene.shapes.push(RoundedRect::new(
+            badge,
+            CornerRadii::all(10.0),
+            colors.accent,
+        ));
+        scene.icon_glyphs.push(OverlayIconGlyph {
+            content: GLYPH_LANGUAGE.to_owned(),
+            visual_bounds: badge,
+            style: TextStyle::new(FontStack::SYMBOLS, 17.0, colors.on_accent),
+        });
+
+        let text_x = badge.x + badge.width + 12.0;
+        let text_w = (group.x - 12.0 - text_x).max(0.0);
+        scene.text.push(OverlayText {
+            content: tr(lang, "Language").to_owned(),
+            baseline: (text_x, card.y + 23.0),
+            style: TextStyle::new(FontStack::UI, 14.0, colors.text)
+                .with_weight(FontWeight::Semibold),
+            constraint: Some(TextConstraint {
+                maximum_width: text_w,
+                maximum_lines: 1,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::EndEllipsis,
+            }),
+            tints: Vec::new(),
+        });
+        scene.text.push(OverlayText {
+            content: tr(lang, "Applies live across Rhyven").to_owned(),
+            baseline: (text_x, card.y + 42.0),
+            style: TextStyle::new(FontStack::UI, 12.0, colors.text_muted),
+            constraint: Some(TextConstraint {
+                maximum_width: text_w,
+                maximum_lines: 1,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::EndEllipsis,
+            }),
+            tints: Vec::new(),
+        });
+
+        scene.shapes.push(pill::capsule(group, colors.panel));
+        for (option, cell) in buttons {
+            let active = lang == option;
+            let target = Target::Language(option);
+            let hovered = !active && view.hover == Some(target);
+            let focused = view.focus == Some(target);
+            let fill = if active {
+                colors.accent
+            } else if hovered {
+                colors.card_raised
+            } else {
+                Color::TRANSPARENT
+            };
+            let ink = if active {
+                colors.on_accent
+            } else if hovered {
+                colors.text
+            } else {
+                colors.text_muted
+            };
+            if fill.alpha > 0.0 || focused {
+                let mut seg = pill::capsule(cell, fill);
+                if focused {
+                    seg.border = Some(Border {
+                        width: 1.5,
+                        color: colors.accent,
+                    });
+                }
+                scene.shapes.push(seg);
+            }
+            scene.text.push(OverlayText {
+                content: option.display_name().to_owned(),
+                baseline: (cell.x, cell.text_baseline(12.0)),
+                style: TextStyle::new(FontStack::UI, 12.0, ink).with_weight(FontWeight::Semibold),
+                constraint: Some(TextConstraint {
+                    maximum_width: cell.width,
+                    maximum_lines: 1,
+                    alignment: TextAlignment::Center,
+                    overflow: TextOverflow::EndEllipsis,
+                }),
+                tints: Vec::new(),
+            });
+        }
+    }
+
+    // 2. Font family heading + active summary + optional Default pill.
+    if let Some(heading) = layout.general_font_heading() {
+        let default_btn = layout.font_default_button();
+        let active_name = layout
+            .active_font
+            .as_deref()
+            .unwrap_or_else(|| tr(lang, "System default"));
+        let heading_text = format!("{} · {active_name}", tr(lang, "Font family"));
+        let max_w = match default_btn {
+            Some(rect) => (rect.x - 10.0 - (heading.x + 4.0)).max(0.0),
+            None => (heading.width - 8.0).max(0.0),
+        };
+        scene.text.push(OverlayText {
+            content: heading_text,
+            baseline: (heading.x + 4.0, heading.y + heading.height - 5.0),
+            style: TextStyle::new(FontStack::UI, 12.0, colors.text_muted)
+                .with_weight(FontWeight::Semibold),
+            constraint: Some(TextConstraint {
+                maximum_width: max_w,
+                maximum_lines: 1,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::EndEllipsis,
+            }),
+            tints: Vec::new(),
+        });
+        if let Some(rect) = default_btn {
+            draw_pill_button(
+                scene,
+                rect,
+                LANE_PILL,
+                tr(lang, "Default"),
+                false,
+                view.hover == Some(Target::FontDefault),
+                view.focus == Some(Target::FontDefault),
+                colors.card,
+                colors,
+                None,
+            );
+        }
+    }
+
+    // 3. Search box for filtering installed fonts.
+    if let Some(search) = layout.font_search_rect() {
+        let search_focused = view.font_search_focused || view.focus == Some(Target::FontSearch);
+        let search_hovered = view.hover == Some(Target::FontSearch);
+        let fill = if search_hovered && !search_focused {
+            colors.card_raised
+        } else {
+            colors.card
+        };
+        let mut box_shape = RoundedRect::new(search, CornerRadii::all(10.0), fill);
+        if search_focused {
+            box_shape.border = Some(Border {
+                width: 1.5,
+                color: colors.accent,
+            });
+        }
+        scene.shapes.push(box_shape);
+
+        let icon_box = Rect::new(
+            search.x + 12.0,
+            search.y + (search.height - 16.0) * 0.5,
+            16.0,
+            16.0,
+        );
+        scene.icon_glyphs.push(OverlayIconGlyph {
+            content: GLYPH_SEARCH.to_owned(),
+            visual_bounds: icon_box,
+            style: TextStyle::new(
+                FontStack::SYMBOLS,
+                15.0,
+                if search_focused {
+                    colors.accent
+                } else {
+                    colors.text_muted
+                },
+            ),
+        });
+
+        let text_x = icon_box.x + icon_box.width + 8.0;
+        let clear = layout.font_search_clear_rect();
+        let right_edge = clear.map_or(search.x + search.width - 12.0, |rect| rect.x - 8.0);
+        let text_w = (right_edge - text_x).max(0.0);
+        let empty = layout.font_query.is_empty();
+        let display = if empty {
+            tr(lang, "Search fonts...").to_owned()
+        } else if search_focused && view.caret_visible {
+            format!("{}|", layout.font_query)
+        } else {
+            layout.font_query.clone()
+        };
+        scene.text.push(OverlayText {
+            content: display,
+            baseline: (text_x, search.text_baseline(13.0)),
+            style: TextStyle::new(
+                FontStack::UI,
+                13.0,
+                if empty {
+                    colors.text_muted
+                } else {
+                    colors.text
+                },
+            ),
+            constraint: Some(TextConstraint {
+                maximum_width: text_w,
+                maximum_lines: 1,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::EndEllipsis,
+            }),
+            tints: Vec::new(),
+        });
+
+        if let Some(clear_rect) = clear {
+            draw_circle_button(
+                scene,
+                clear_rect,
+                control::DISMISS_GLYPH,
+                view.hover == Some(Target::FontSearchClear),
+                view.focus == Some(Target::FontSearchClear),
+                colors.panel,
+                colors.control.hover,
+                colors,
+                None,
+            );
+        }
+    }
+}
+
 fn draw_modules_subbar(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
     let layout = view.layout;
     for (lane_view, rect) in layout.lane_tab_rects() {
@@ -1194,7 +1625,7 @@ fn draw_modules_subbar(scene: &mut OverlayScene, view: View<'_>, colors: Colors)
             scene,
             rect,
             LANE_PILL,
-            "Auto groups",
+            tr(layout.lang, "Auto groups"),
             false,
             view.hover == Some(Target::AutoPlates),
             view.focus == Some(Target::AutoPlates),
@@ -1208,7 +1639,7 @@ fn draw_modules_subbar(scene: &mut OverlayScene, view: View<'_>, colors: Colors)
             scene,
             rect,
             LANE_PILL,
-            "Default bg",
+            tr(layout.lang, "Default bg"),
             false,
             view.hover == Some(Target::DefaultBare),
             view.focus == Some(Target::DefaultBare),
@@ -1363,6 +1794,18 @@ fn draw_body(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
                 draw_slider_card(scene, left, left_card, true, view, colors, viewport);
                 draw_slider_card(scene, right, right_card, true, view, colors, viewport);
             }
+            Row::FontOption { family, active } => {
+                draw_font_row(
+                    scene,
+                    index,
+                    family.as_deref(),
+                    *active,
+                    rect,
+                    view,
+                    colors,
+                    viewport,
+                );
+            }
             Row::ActiveModule(entry) => {
                 draw_active_module_row(scene, *entry, rect, view, colors, viewport);
             }
@@ -1413,6 +1856,123 @@ fn draw_body(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
             colors.scrollbar,
         ));
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_font_row(
+    scene: &mut OverlayScene,
+    index: usize,
+    family: Option<&str>,
+    active: bool,
+    rect: Rect,
+    view: View<'_>,
+    colors: Colors,
+    viewport: Rect,
+) {
+    let clip = viewport_clip(viewport);
+    let target = Target::FontOption(index);
+    let hovered = view.hover == Some(target);
+    let focused = view.focus == Some(target);
+    let fill = if hovered {
+        colors.card_raised
+    } else {
+        colors.card
+    };
+    let mut card = clipped(RoundedRect::new(rect, CornerRadii::all(10.0), fill), clip);
+    if focused {
+        card.border = Some(Border {
+            width: 2.0,
+            color: colors.accent,
+        });
+    } else if active {
+        card.border = Some(Border {
+            width: 1.5,
+            color: colors.accent,
+        });
+    }
+    scene.shapes.push(card);
+
+    let icon_bounds = Rect::new(
+        rect.x + ROW_INSET,
+        rect.y + (rect.height - 18.0) * 0.5,
+        18.0,
+        18.0,
+    );
+    scene.clipped_icon_glyphs.push((
+        viewport,
+        OverlayRotatedIconGlyph::new(
+            OverlayIconGlyph {
+                content: GLYPH_FONT.to_owned(),
+                visual_bounds: icon_bounds,
+                style: TextStyle::new(
+                    FontStack::SYMBOLS,
+                    15.0,
+                    if active {
+                        colors.accent
+                    } else {
+                        colors.text_muted
+                    },
+                ),
+            },
+            0.0,
+        ),
+    ));
+
+    let check_bounds = Rect::new(
+        rect.x + rect.width - ROW_INSET - 18.0,
+        rect.y + (rect.height - 18.0) * 0.5,
+        18.0,
+        18.0,
+    );
+    if active {
+        scene.clipped_icon_glyphs.push((
+            viewport,
+            OverlayRotatedIconGlyph::new(
+                OverlayIconGlyph {
+                    content: GLYPH_CHECK.to_owned(),
+                    visual_bounds: check_bounds,
+                    style: TextStyle::new(FontStack::SYMBOLS, 16.0, colors.accent),
+                },
+                0.0,
+            ),
+        ));
+    }
+
+    let text_x = icon_bounds.x + icon_bounds.width + 10.0;
+    let right_limit = if active {
+        check_bounds.x - 10.0
+    } else {
+        rect.x + rect.width - ROW_INSET
+    };
+    let label = match family {
+        Some(name) => name.to_owned(),
+        None => tr(view.layout.lang, "System default").to_owned(),
+    };
+    let text_w = (right_limit - text_x).max(0.0);
+    scene.confined_text.push((
+        viewport,
+        OverlayText {
+            content: label,
+            baseline: (text_x, rect.text_baseline(13.0)),
+            style: TextStyle::new(
+                FontStack::UI,
+                13.0,
+                if active { colors.accent } else { colors.text },
+            )
+            .with_weight(if active {
+                FontWeight::Semibold
+            } else {
+                FontWeight::Medium
+            }),
+            constraint: Some(TextConstraint {
+                maximum_width: text_w,
+                maximum_lines: 1,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::EndEllipsis,
+            }),
+            tints: Vec::new(),
+        },
+    ));
 }
 
 fn draw_slider_card(
@@ -1544,6 +2104,7 @@ fn draw_active_module_row(
     colors: Colors,
     viewport: Rect,
 ) {
+    let lang = view.layout.lang;
     let clip = viewport_clip(viewport);
     scene.shapes.push(clipped(
         RoundedRect::new(rect, CornerRadii::all(ROW_RADIUS), colors.card),
@@ -1607,20 +2168,23 @@ fn draw_active_module_row(
         parts.plate.x
     };
     let text_w = (controls_left - 10.0 - text_x).max(0.0);
-    let subtitle = if !entry.plated {
-        "No background"
-    } else if matches!(entry.slot, Slot::Fixed(ModuleId::Workspaces)) {
-        "Own island"
-    } else if entry.joined_with_prev || entry.joined_with_next {
-        "Grouped"
-    } else {
-        "Separate"
-    };
+    let subtitle = tr(
+        lang,
+        if !entry.plated {
+            "No background"
+        } else if matches!(entry.slot, Slot::Fixed(ModuleId::Workspaces)) {
+            "Own island"
+        } else if entry.joined_with_prev || entry.joined_with_next {
+            "Grouped"
+        } else {
+            "Separate"
+        },
+    );
 
     scene.confined_text.push((
         viewport,
         OverlayText {
-            content: meta.label.to_owned(),
+            content: tr(lang, meta.label).to_owned(),
             baseline: (text_x, rect.y + 22.0),
             style: TextStyle::new(FontStack::UI, 13.5, colors.text)
                 .with_weight(FontWeight::Semibold),
@@ -1651,11 +2215,14 @@ fn draw_active_module_row(
 
     // Join / Joined pill — shown only when joining onto the previous plated module is valid.
     if entry.can_join_prev {
-        let label = if entry.joined_with_prev {
-            "Joined"
-        } else {
-            "Join"
-        };
+        let label = tr(
+            lang,
+            if entry.joined_with_prev {
+                "Joined"
+            } else {
+                "Join"
+            },
+        );
         draw_pill_button(
             scene,
             parts.join,
@@ -1671,7 +2238,7 @@ fn draw_active_module_row(
     }
 
     // Bg / No bg toggle pill.
-    let plate_label = if entry.plated { "Bg" } else { "No bg" };
+    let plate_label = tr(lang, if entry.plated { "Bg" } else { "No bg" });
     draw_pill_button(
         scene,
         parts.plate,
@@ -1743,7 +2310,7 @@ fn draw_active_module_row(
         scene.confined_text.push((
             viewport,
             OverlayText {
-                content: lane.short_label().to_owned(),
+                content: lane.short_label(lang).to_owned(),
                 baseline: (cell.x, cell.text_baseline(11.0)),
                 style: TextStyle::new(FontStack::UI, 11.0, ink).with_weight(FontWeight::Semibold),
                 constraint: Some(TextConstraint {
@@ -1779,6 +2346,7 @@ fn draw_hidden_module_row(
     colors: Colors,
     viewport: Rect,
 ) {
+    let lang = view.layout.lang;
     let clip = viewport_clip(viewport);
     scene.shapes.push(clipped(
         RoundedRect::new(rect, CornerRadii::all(ROW_RADIUS), colors.card),
@@ -1810,7 +2378,7 @@ fn draw_hidden_module_row(
     scene.confined_text.push((
         viewport,
         OverlayText {
-            content: meta.label.to_owned(),
+            content: tr(lang, meta.label).to_owned(),
             baseline: (text_x, rect.text_baseline(13.5)),
             style: TextStyle::new(FontStack::UI, 13.5, colors.text)
                 .with_weight(FontWeight::Semibold),
@@ -1825,7 +2393,7 @@ fn draw_hidden_module_row(
     ));
 
     for (lane, button) in buttons {
-        let label = format!("+ {}", lane.label());
+        let label = format!("+ {}", tr(lang, lane.label()));
         let target = Target::ModuleLane(slot, lane);
         draw_pill_button(
             scene,
@@ -2012,6 +2580,18 @@ mod tests {
     use crate::features::bar::config::BarConfig;
     use crate::features::lockscreen::config::SessionConfig;
 
+    fn plain_view<'a>(layout: &'a Layout, theme: &'a Theme) -> View<'a> {
+        View {
+            layout,
+            theme,
+            hover: None,
+            focus: None,
+            font_search_focused: false,
+            caret_visible: false,
+            error: None,
+        }
+    }
+
     #[test]
     fn settings_panel_stands_on_the_shared_backdrop_without_an_outline() {
         let model = SettingsModel::new(BarConfig::standard(), SessionConfig::standard());
@@ -2021,13 +2601,7 @@ mod tests {
             "panel top {} overlapped bar strip",
             layout.panel.y
         );
-        let scene = compose(View {
-            layout: &layout,
-            theme: &Theme::DEFAULT,
-            hover: None,
-            focus: None,
-            error: None,
-        });
+        let scene = compose(plain_view(&layout, &Theme::DEFAULT));
         assert_eq!(
             scene.shapes[0],
             Modal::backdrop(Rect::new(0.0, 0.0, 1920.0, 1080.0), &Theme::DEFAULT.palette)
@@ -2039,7 +2613,11 @@ mod tests {
 
     #[test]
     fn every_tab_and_lane_composes_without_panics_and_hit_tests_cleanly() {
-        let mut model = SettingsModel::new(BarConfig::standard(), SessionConfig::standard());
+        let mut model = SettingsModel::with_fonts(
+            BarConfig::standard(),
+            SessionConfig::standard(),
+            vec!["Inter".into(), "Noto Sans".into()],
+        );
         for tab in Tab::ALL {
             model.tab = tab;
             let layout = Layout::compute(1920, 1080, &model, 0);
@@ -2048,7 +2626,6 @@ mod tests {
                 layout.target_at(close.x + close.width * 0.5, close.y + close.height * 0.5),
                 Some(Target::Close)
             );
-            // Reset stays hidden until the active tab is actually modified.
             assert!(layout.reset_button().is_none());
             for target_tab in Tab::ALL {
                 let rect = layout.tab_rect(target_tab);
@@ -2057,15 +2634,8 @@ mod tests {
                     Some(Target::Tab(target_tab))
                 );
             }
-            let scene = compose(View {
-                layout: &layout,
-                theme: &Theme::DEFAULT,
-                hover: None,
-                focus: None,
-                error: None,
-            });
+            let scene = compose(plain_view(&layout, &Theme::DEFAULT));
             assert!(!scene.shapes.is_empty());
-            // Tab icons are emitted via dedicated symbol glyphs, never mixed inside UI text.
             for tab_item in Tab::ALL {
                 assert!(
                     scene
@@ -2077,7 +2647,47 @@ mod tests {
             }
         }
 
-        // Modifying a tab surfaces the Reset pill cleanly.
+        // General tab exposes Language buttons, font search box, and font options.
+        model.tab = Tab::General;
+        let general = Layout::compute(1920, 1080, &model, 0);
+        let (_, [(_, en_rect), (_, es_rect)]) = general.language_buttons().unwrap();
+        assert_eq!(
+            general.target_at(
+                en_rect.x + en_rect.width * 0.5,
+                en_rect.y + en_rect.height * 0.5
+            ),
+            Some(Target::Language(Language::En))
+        );
+        assert_eq!(
+            general.target_at(
+                es_rect.x + es_rect.width * 0.5,
+                es_rect.y + es_rect.height * 0.5
+            ),
+            Some(Target::Language(Language::Es))
+        );
+        let search = general.font_search_rect().unwrap();
+        assert_eq!(
+            general.target_at(search.x + 20.0, search.y + search.height * 0.5),
+            Some(Target::FontSearch)
+        );
+        assert_eq!(general.font_option(0), Some(None));
+        assert_eq!(general.font_option(1), Some(Some("Inter".into())));
+
+        // Switching to Spanish translates visible header and tabs live.
+        model.set_language(Language::Es);
+        let spanish_layout = Layout::compute(1920, 1080, &model, 0);
+        let spanish_scene = compose(plain_view(&spanish_layout, &Theme::DEFAULT));
+        assert!(
+            spanish_scene
+                .text
+                .iter()
+                .any(|t| t.content == "Configuración")
+        );
+        assert!(spanish_scene.text.iter().any(|t| t.content == "Barra"));
+        assert!(spanish_scene.text.iter().any(|t| t.content == "Módulos"));
+        assert!(spanish_scene.text.iter().any(|t| t.content == "Sesión"));
+
+        // Modifying Bar tab surfaces the localized Reset pill.
         model.tab = Tab::Bar;
         model.set_metric(BarMetric::MarginTop, 20);
         let modified = Layout::compute(1920, 1080, &model, 0);
@@ -2093,13 +2703,7 @@ mod tests {
         model.tab = Tab::Modules;
         model.lane_view = LaneView::Hidden;
         let layout = Layout::compute(1920, 1080, &model, 0);
-        let scene = compose(View {
-            layout: &layout,
-            theme: &Theme::DEFAULT,
-            hover: None,
-            focus: None,
-            error: None,
-        });
+        let scene = compose(plain_view(&layout, &Theme::DEFAULT));
         assert!(!scene.confined_text.is_empty());
     }
 
@@ -2127,7 +2731,8 @@ mod tests {
 
     #[test]
     fn paired_margin_sliders_hit_test_and_map_drag_positions_independently() {
-        let model = SettingsModel::new(BarConfig::standard(), SessionConfig::standard());
+        let mut model = SettingsModel::new(BarConfig::standard(), SessionConfig::standard());
+        model.tab = Tab::Bar;
         let layout = Layout::compute(1920, 1080, &model, 0);
         let pair_index = layout
             .rows
@@ -2182,24 +2787,27 @@ mod tests {
         );
         model.toggle_slot_plate(Slot::Fixed(ModuleId::Clock));
 
-        for width in [1920, 700, 480] {
-            let layout = Layout::compute(width, 1080, &model, 0);
-            let lane_end = layout
-                .lane_tab_rects()
-                .last()
-                .map_or(0.0, |(_, rect)| rect.x + rect.width);
-            let (auto_groups, default_bg) = layout.subbar_utility_rects();
-            if let Some(rect) = auto_groups {
-                assert!(
-                    rect.x >= lane_end,
-                    "auto groups overlapped lane pills at {width}"
-                );
-            }
-            if let Some(rect) = default_bg {
-                assert!(
-                    rect.x >= lane_end,
-                    "default bg overlapped lane pills at {width}"
-                );
+        for lang in Language::ALL {
+            model.set_language(lang);
+            for width in [1920, 700, 480] {
+                let layout = Layout::compute(width, 1080, &model, 0);
+                let lane_end = layout
+                    .lane_tab_rects()
+                    .last()
+                    .map_or(0.0, |(_, rect)| rect.x + rect.width);
+                let (auto_groups, default_bg) = layout.subbar_utility_rects();
+                if let Some(rect) = auto_groups {
+                    assert!(
+                        rect.x >= lane_end,
+                        "auto groups overlapped lane pills at {width} ({lang:?})"
+                    );
+                }
+                if let Some(rect) = default_bg {
+                    assert!(
+                        rect.x >= lane_end,
+                        "default bg overlapped lane pills at {width} ({lang:?})"
+                    );
+                }
             }
         }
     }
@@ -2214,7 +2822,9 @@ mod tests {
                 layout: &layout,
                 theme: &theme,
                 hover: Some(Target::Tab(Tab::Modules)),
-                focus: Some(Target::Toggle(ToggleId::BarBackground)),
+                focus: Some(Target::Language(Language::Es)),
+                font_search_focused: true,
+                caret_visible: true,
                 error: None,
             });
             assert!(!scene.shapes.is_empty(), "{}", entry.key());

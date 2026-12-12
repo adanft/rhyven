@@ -6,7 +6,8 @@
 use crate::features::bar::config::{BarConfig, Group, MAX_EDGE, Slot};
 use crate::features::bar::layout::{Rounding, standard_margin};
 use crate::features::bar::model::{ModuleId, starts_island};
-use crate::features::lockscreen::config::{MAX_IDLE_MINUTES, SessionConfig};
+use crate::features::lockscreen::config::{MAX_IDLE_MINUTES, SessionConfig, sanitize_font_family};
+use crate::shared::i18n::{Language, format_idle_minutes as i18n_format_idle_minutes};
 use crate::shared::ui::glyph::{BALANCED, BLUETOOTH, MICROPHONE, WIFI_CONNECTED};
 use crate::shared::ui::volume;
 
@@ -20,16 +21,18 @@ const DEFAULT_RESTORED_IDLE_MINUTES: u32 = 10;
 /// Primary navigation sections of the settings panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tab {
+    General,
     Bar,
     Modules,
     Session,
 }
 
 impl Tab {
-    pub(crate) const ALL: [Self; 3] = [Self::Bar, Self::Modules, Self::Session];
+    pub(crate) const ALL: [Self; 4] = [Self::General, Self::Bar, Self::Modules, Self::Session];
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
+            Self::General => "General",
             Self::Bar => "Bar",
             Self::Modules => "Modules",
             Self::Session => "Session",
@@ -38,6 +41,7 @@ impl Tab {
 
     pub(crate) const fn glyph(self) -> &'static str {
         match self {
+            Self::General => "\u{f062e}",
             Self::Bar => "\u{f1513}",
             Self::Modules => "\u{f0570}",
             Self::Session => "\u{f033e}",
@@ -74,12 +78,14 @@ impl LaneView {
         }
     }
 
-    pub(crate) const fn short_label(self) -> &'static str {
-        match self {
-            Self::Left => "L",
-            Self::Center => "C",
-            Self::Right => "R",
-            Self::Hidden => "Hide",
+    pub(crate) const fn short_label(self, lang: Language) -> &'static str {
+        match (lang, self) {
+            (Language::En, Self::Left) => "L",
+            (Language::Es, Self::Left) => "I",
+            (_, Self::Center) => "C",
+            (Language::En, Self::Right) => "R",
+            (Language::Es, Self::Right) => "D",
+            (_, Self::Hidden) => "Hide",
         }
     }
 
@@ -291,6 +297,12 @@ impl Change {
     }
 }
 
+#[derive(Debug, Clone)]
+struct FontCatalogEntry {
+    name: String,
+    lower: String,
+}
+
 /// Authoritative in-memory state of the settings overlay.
 #[derive(Debug, Clone)]
 pub(crate) struct SettingsModel {
@@ -299,12 +311,32 @@ pub(crate) struct SettingsModel {
     last_nonzero_idle: u32,
     pub tab: Tab,
     pub lane_view: LaneView,
+    available_fonts: Vec<FontCatalogEntry>,
+    font_query: String,
+    filtered_include_default: bool,
+    filtered_fonts: Vec<String>,
 }
 
 impl SettingsModel {
+    #[cfg(test)]
     pub(crate) fn new(bar: BarConfig, session: SessionConfig) -> Self {
+        Self::with_fonts(bar, session, Vec::new())
+    }
+
+    pub(crate) fn with_fonts(
+        bar: BarConfig,
+        session: SessionConfig,
+        available_fonts: Vec<String>,
+    ) -> Self {
         let idle = session.idle_lock_minutes();
-        Self {
+        let entries = available_fonts
+            .into_iter()
+            .map(|name| {
+                let lower = name.to_ascii_lowercase();
+                FontCatalogEntry { name, lower }
+            })
+            .collect();
+        let mut model = Self {
             bar,
             session,
             last_nonzero_idle: if idle > 0 {
@@ -312,9 +344,139 @@ impl SettingsModel {
             } else {
                 DEFAULT_RESTORED_IDLE_MINUTES
             },
-            tab: Tab::Bar,
+            tab: Tab::General,
             lane_view: LaneView::Left,
+            available_fonts: entries,
+            font_query: String::new(),
+            filtered_include_default: true,
+            filtered_fonts: Vec::new(),
+        };
+        model.rebuild_font_filter();
+        model
+    }
+
+    pub(crate) fn font_query(&self) -> &str {
+        &self.font_query
+    }
+
+    pub(crate) fn push_font_query(&mut self, text: &str) -> bool {
+        let remaining = 64usize.saturating_sub(self.font_query.chars().count());
+        if remaining == 0 {
+            return false;
         }
+        let before = self.font_query.len();
+        self.font_query
+            .extend(text.chars().filter(|ch| !ch.is_control()).take(remaining));
+        if self.font_query.len() == before {
+            return false;
+        }
+        self.rebuild_font_filter();
+        true
+    }
+
+    pub(crate) fn pop_font_query(&mut self, by_word: bool) -> bool {
+        if self.font_query.is_empty() {
+            return false;
+        }
+        if by_word {
+            while self
+                .font_query
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace)
+            {
+                self.font_query.pop();
+            }
+            while self
+                .font_query
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_whitespace())
+            {
+                self.font_query.pop();
+            }
+        } else {
+            self.font_query.pop();
+        }
+        self.rebuild_font_filter();
+        true
+    }
+
+    pub(crate) fn clear_font_query(&mut self) -> bool {
+        if self.font_query.is_empty() {
+            return false;
+        }
+        self.font_query.clear();
+        self.rebuild_font_filter();
+        true
+    }
+
+    pub(crate) const fn language(&self) -> Language {
+        self.session.language()
+    }
+
+    pub(crate) fn set_language(&mut self, language: Language) -> Change {
+        if self.session.language() == language {
+            return Change::NONE;
+        }
+        let font = self.session.font_family().map(str::to_owned);
+        self.session = self.session.clone().with_appearance(language, font);
+        Change::SESSION
+    }
+
+    pub(crate) fn set_font_family(&mut self, family: Option<String>) -> Change {
+        let normalized = match family {
+            Some(raw) => match sanitize_font_family(&raw) {
+                Ok(clean) => clean,
+                Err(_) => return Change::NONE,
+            },
+            None => None,
+        };
+        if self.session.font_family() == normalized.as_deref() {
+            return Change::NONE;
+        }
+        let lang = self.session.language();
+        self.session = self.session.clone().with_appearance(lang, normalized);
+        self.rebuild_font_filter();
+        Change::SESSION
+    }
+
+    /// Returns cached `(include_system_default, matching_font_families)` ordered with prefix
+    /// matches first, then substring matches. Recomputed only when the query or active font
+    /// changes so pointer motion and hover redraws perform zero font-list allocations.
+    pub(crate) fn filtered_fonts(&self) -> (bool, &[String]) {
+        (self.filtered_include_default, &self.filtered_fonts)
+    }
+
+    fn rebuild_font_filter(&mut self) {
+        let needle = self.font_query.trim().to_ascii_lowercase();
+        self.filtered_include_default = needle.is_empty()
+            || "system default".contains(&needle)
+            || "sans-serif".contains(&needle)
+            || "predeterminada del sistema".contains(&needle);
+
+        self.filtered_fonts.clear();
+        let mut contains = Vec::new();
+        let mut active_seen = false;
+        let active_lower = self.session.font_family().map(str::to_ascii_lowercase);
+
+        for entry in &self.available_fonts {
+            if active_lower.as_deref() == Some(entry.lower.as_str()) {
+                active_seen = true;
+            }
+            if needle.is_empty() || entry.lower.starts_with(&needle) {
+                self.filtered_fonts.push(entry.name.clone());
+            } else if entry.lower.contains(&needle) {
+                contains.push(entry.name.clone());
+            }
+        }
+        if !active_seen
+            && let Some(active) = self.session.font_family()
+            && (needle.is_empty() || active.to_ascii_lowercase().contains(&needle))
+        {
+            self.filtered_fonts.insert(0, active.to_owned());
+        }
+        self.filtered_fonts.extend(contains);
     }
 
     pub(crate) fn metric_value(&self, metric: BarMetric) -> u32 {
@@ -388,6 +550,9 @@ impl SettingsModel {
 
     pub(crate) fn active_tab_is_modified(&self) -> bool {
         match self.tab {
+            Tab::General => {
+                self.session.language() != Language::En || self.session.font_family().is_some()
+            }
             Tab::Bar => self.bar.shape != BarConfig::standard().shape,
             Tab::Modules => {
                 let standard = BarConfig::standard();
@@ -396,8 +561,21 @@ impl SettingsModel {
                     || self.bar.right != standard.right
                     || self.bar.bare != standard.bare
             }
-            Tab::Session => self.session != SessionConfig::standard(),
+            Tab::Session => {
+                let standard = SessionConfig::standard();
+                self.session.idle_lock_minutes() != standard.idle_lock_minutes()
+                    || self.session.lock_before_suspend() != standard.lock_before_suspend()
+            }
         }
+    }
+
+    pub(crate) fn reset_general(&mut self) -> Change {
+        if self.session.language() == Language::En && self.session.font_family().is_none() {
+            return Change::NONE;
+        }
+        self.session = self.session.clone().with_appearance(Language::En, None);
+        self.rebuild_font_filter();
+        Change::SESSION
     }
 
     pub(crate) fn reset_bar_shape(&mut self) -> Change {
@@ -732,10 +910,9 @@ impl SettingsModel {
     }
 
     pub(crate) fn toggle_lock_before_suspend(&mut self) -> Change {
-        self.session = SessionConfig::new(
-            self.session.idle_lock_minutes(),
-            !self.session.lock_before_suspend(),
-        );
+        let idle = self.session.idle_lock_minutes();
+        let lock = !self.session.lock_before_suspend();
+        self.session = self.session.clone().with_session_policy(idle, lock);
         Change::SESSION
     }
 
@@ -746,7 +923,8 @@ impl SettingsModel {
         } else {
             self.last_nonzero_idle.clamp(1, MAX_IDLE_MINUTES)
         };
-        self.session = SessionConfig::new(next_minutes, self.session.lock_before_suspend());
+        let lock = self.session.lock_before_suspend();
+        self.session = self.session.clone().with_session_policy(next_minutes, lock);
         Change::SESSION
     }
 
@@ -758,7 +936,8 @@ impl SettingsModel {
         if clamped > 0 {
             self.last_nonzero_idle = clamped;
         }
-        self.session = SessionConfig::new(clamped, self.session.lock_before_suspend());
+        let lock = self.session.lock_before_suspend();
+        self.session = self.session.clone().with_session_policy(clamped, lock);
         Change::SESSION
     }
 
@@ -775,10 +954,15 @@ impl SettingsModel {
 
     pub(crate) fn reset_session(&mut self) -> Change {
         let standard = SessionConfig::standard();
-        if self.session == standard {
+        if self.session.idle_lock_minutes() == standard.idle_lock_minutes()
+            && self.session.lock_before_suspend() == standard.lock_before_suspend()
+        {
             return Change::NONE;
         }
-        self.session = standard;
+        self.session = self
+            .session
+            .clone()
+            .with_session_policy(standard.idle_lock_minutes(), standard.lock_before_suspend());
         self.last_nonzero_idle = standard.idle_lock_minutes();
         Change::SESSION
     }
@@ -814,21 +998,9 @@ pub(crate) fn ratio_to_idle_minutes(ratio: f32) -> u32 {
     }
 }
 
-/// Formats an idle lock duration concisely for display.
-pub(crate) fn format_idle_minutes(minutes: u32) -> String {
-    if minutes == 0 {
-        return "Off".to_owned();
-    }
-    if minutes < 60 {
-        return format!("{minutes} min");
-    }
-    let hours = minutes / 60;
-    let rem = minutes % 60;
-    if rem == 0 {
-        format!("{hours}h")
-    } else {
-        format!("{hours}h {rem}m")
-    }
+/// Formats an idle lock duration concisely for display in `lang`.
+pub(crate) fn format_idle_minutes(lang: Language, minutes: u32) -> String {
+    i18n_format_idle_minutes(lang, minutes)
 }
 
 const fn slot_starts_island(slot: Slot) -> bool {
@@ -999,10 +1171,11 @@ mod tests {
         assert_eq!(ratio_to_idle_minutes(idle_minutes_to_ratio(15)), 15);
         assert_eq!(ratio_to_idle_minutes(idle_minutes_to_ratio(60)), 60);
         assert_eq!(ratio_to_idle_minutes(1.0), MAX_IDLE_MINUTES);
-        assert_eq!(format_idle_minutes(0), "Off");
-        assert_eq!(format_idle_minutes(10), "10 min");
-        assert_eq!(format_idle_minutes(60), "1h");
-        assert_eq!(format_idle_minutes(95), "1h 35m");
+        assert_eq!(format_idle_minutes(Language::En, 0), "Off");
+        assert_eq!(format_idle_minutes(Language::Es, 0), "Apagado");
+        assert_eq!(format_idle_minutes(Language::En, 10), "10 min");
+        assert_eq!(format_idle_minutes(Language::En, 60), "1h");
+        assert_eq!(format_idle_minutes(Language::En, 95), "1h 35m");
 
         // Stepping down stops at 1 min while enabled (disable via the toggle switch instead).
         assert_eq!(model.set_idle_lock_minutes(1), Change::SESSION);
@@ -1058,6 +1231,46 @@ mod tests {
         assert_eq!(model.reset_bar_modules(), Change::BAR);
         assert!(!model.active_tab_is_modified());
         assert_eq!(model.slot_lane(wt), None);
+
+        // General and Session resets stay independent from each other.
+        assert_eq!(model.set_language(Language::Es), Change::SESSION);
+        assert_eq!(model.set_font_family(Some("Inter".into())), Change::SESSION);
+        assert_eq!(model.set_idle_lock_minutes(30), Change::SESSION);
+
+        model.tab = Tab::General;
+        assert!(model.active_tab_is_modified());
+        assert_eq!(model.reset_general(), Change::SESSION);
+        assert_eq!(model.language(), Language::En);
+        assert_eq!(model.session.font_family(), None);
+        assert_eq!(model.session.idle_lock_minutes(), 30);
+
+        model.tab = Tab::Session;
+        assert!(model.active_tab_is_modified());
+        assert_eq!(model.reset_session(), Change::SESSION);
+        assert_eq!(model.session.idle_lock_minutes(), 10);
+    }
+
+    #[test]
+    fn font_search_prioritizes_prefix_matches_and_preserves_system_default() {
+        let mut model = SettingsModel::with_fonts(
+            BarConfig::standard(),
+            SessionConfig::standard(),
+            vec![
+                "Adwaita Sans".into(),
+                "DejaVu Sans".into(),
+                "Inter".into(),
+                "JetBrains Mono".into(),
+                "Ubuntu Inter".into(),
+            ],
+        );
+        let (has_default, all) = model.filtered_fonts();
+        assert!(has_default);
+        assert_eq!(all.len(), 5);
+
+        assert!(model.push_font_query("inter"));
+        let (has_default, hits) = model.filtered_fonts();
+        assert!(!has_default);
+        assert_eq!(hits, ["Inter", "Ubuntu Inter"]);
     }
 
     #[test]
