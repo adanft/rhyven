@@ -1064,7 +1064,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 bounds.height as i32,
             );
             surface_set_input_region(self.surface, handle);
-            proxy_destroy(handle.cast());
+            region_destroy(handle);
         }
     }
 
@@ -2962,6 +2962,25 @@ mod tests {
         assert!(session.running);
         session.apply_effect(OverlayEffect::Dismiss);
         assert!(!session.running);
+    }
+
+    #[test]
+    fn modal_panel_redraws_release_each_input_region() {
+        let mut peer = crate::platform::wayland::frame_fixture::FramePeer::new();
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+        // The session owns these proxies and drops before the peer disconnects.
+        session
+            .compositor
+            .bind(std::mem::take(&mut peer.compositor), 1);
+        session.surface = std::mem::take(&mut peer.surface);
+
+        session.feature.panel = Some(Rect::new(10.0, 20.0, 100.0, 80.0));
+        session.apply_panel_input_region();
+        session.feature.panel = Some(Rect::new(12.0, 25.0, 140.0, 90.0));
+        session.apply_panel_input_region();
+        assert_eq!(peer.read_input_region(), [[10, 20, 100, 80]]);
+        assert_eq!(peer.read_input_region(), [[12, 25, 140, 90]]);
+        peer.collect();
     }
 
     #[test]

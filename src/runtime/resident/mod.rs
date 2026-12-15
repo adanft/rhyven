@@ -4478,7 +4478,7 @@ impl ResidentRuntime {
                 );
             }
             surface_set_input_region(surface, handle);
-            proxy_destroy(handle.cast());
+            region_destroy(handle);
         }
     }
 
@@ -10883,6 +10883,29 @@ mod tests {
 
     use crate::features::notifications::model::HistoryRecord;
     use crate::features::pairing::link::PairingRequest;
+
+    #[test]
+    fn toast_redraws_release_each_input_region() {
+        const REDRAWS: usize = 16;
+        let mut peer = frame_fixture::FramePeer::new();
+        let mut runtime = runtime_with_notification();
+        // Synthetic teardown leaves the two borrowed proxies with the wire peer.
+        runtime.compositor = peer.compositor;
+        runtime.toasts.toasts_mut()[0].surface.surface = peer.surface;
+
+        for _ in 0..REDRAWS {
+            runtime.apply_toast_input_region_for(0, Measured::default());
+        }
+        // An empty column needs an empty region, not a null (infinite) region.
+        runtime.state = NotificationState::default();
+        runtime.apply_toast_input_region_for(0, Measured::default());
+
+        for _ in 0..REDRAWS {
+            assert_eq!(peer.read_input_region().len(), 1);
+        }
+        assert!(peer.read_input_region().is_empty());
+        peer.collect();
+    }
 
     /// A frame callback belongs to whichever surface asked for it, and every one is asked.
     #[test]

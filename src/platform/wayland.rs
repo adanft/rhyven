@@ -1210,8 +1210,8 @@ pub unsafe fn compositor_create_surface(compositor: *mut wl_compositor) -> *mut 
 /// Creates an empty region. A region the client never adds to stays empty.
 ///
 /// # Safety
-/// `compositor` must be a live `wl_compositor`; the returned region is owned by
-/// the caller and must be destroyed once the compositor has copied it.
+/// `compositor` must be a live `wl_compositor`; the caller must release the returned
+/// region with [`region_destroy`] once the compositor has copied it.
 pub unsafe fn compositor_create_region(compositor: *mut wl_compositor) -> *mut wl_region {
     unsafe {
         marshal(
@@ -1224,6 +1224,18 @@ pub unsafe fn compositor_create_region(compositor: *mut wl_compositor) -> *mut w
         .cast()
     }
 }
+/// Releases the server's region as well as the local proxy. `set_input_region` copies
+/// the rectangles, so the region can be destroyed before the surface's next commit.
+///
+/// # Safety
+/// `region` must be null or an owned live region. This consumes the proxy.
+pub(crate) unsafe fn region_destroy(region: *mut wl_region) {
+    if !region.is_null() {
+        // SAFETY: wayland.xml, wl_region.destroy: opcode 0, since version 1, no arguments.
+        unsafe { marshal_destroy(region.cast(), 0, 1) };
+    }
+}
+
 /// Adds one rectangle to `region`, in surface-local logical coordinates.
 ///
 /// # Safety

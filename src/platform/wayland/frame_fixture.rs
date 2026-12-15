@@ -1,4 +1,4 @@
-//! Controlled wire peer, not a compositor: counts frame/commit requests and withholds done.
+//! Controlled wire peer, not a compositor: checks input regions and controls frame feedback.
 //! Uses real libwayland client proxies without a GPU, global session, or server-library ABI.
 use super::*;
 use crate::platform::timer::{POLLIN, PollFd, poll};
@@ -9,10 +9,11 @@ use std::time::Duration;
 
 pub(crate) struct FramePeer {
     pub(crate) surface: *mut wl_surface,
+    pub(crate) compositor: *mut wl_compositor,
     display: *mut wl_display,
-    compositor: *mut wl_compositor,
     registry: *mut wl_registry,
     server: UnixStream,
+    compositor_id: u32,
     surface_id: u32,
     pub(crate) commits: usize,
     pub(crate) requests: usize,
@@ -52,6 +53,7 @@ impl FramePeer {
             registry,
             compositor,
             server,
+            compositor_id: 0,
             surface_id: 0,
             commits: 0,
             requests: 0,
@@ -64,9 +66,9 @@ impl FramePeer {
         let registry_id = registry[0];
         let (object, op, bind) = peer.message();
         assert_eq!((object, op), (registry_id, 0));
-        let compositor_id = *bind.last().unwrap();
+        peer.compositor_id = *bind.last().unwrap();
         let (object, op, surface) = peer.message();
-        assert_eq!((object, op), (compositor_id, 0));
+        assert_eq!((object, op), (peer.compositor_id, 0));
         peer.surface_id = surface[0];
         peer
     }
@@ -90,6 +92,35 @@ impl FramePeer {
                 .map(|word| u32::from_ne_bytes(*word))
                 .collect(),
         )
+    }
+
+    /// Core XML: create_region, add each rectangle, set_input_region, then destroy that same ID.
+    /// A local proxy drop alone would leave the region on the server until disconnect.
+    pub(crate) fn read_input_region(&mut self) -> Vec<[i32; 4]> {
+        // SAFETY: the peer owns the live display throughout the test.
+        assert!(unsafe { wl_display_flush(self.display) } >= 0);
+        let (object, opcode, id) = self.message();
+        assert_eq!((object, opcode), (self.compositor_id, 1));
+        let [region] = id[..] else {
+            panic!("expected one new wl_region ID");
+        };
+        let mut rects = Vec::new();
+        loop {
+            let (object, opcode, args) = self.message();
+            if object == self.surface_id {
+                assert_eq!((opcode, args), (5, vec![region]));
+                break;
+            }
+            assert_eq!((object, opcode), (region, 1));
+            let rect: [u32; 4] = args.try_into().unwrap();
+            rects.push(rect.map(|value| value as i32));
+        }
+        assert_eq!(
+            self.message(),
+            (region, 0, vec![]),
+            "expected wl_region.destroy"
+        );
+        rects
     }
 
     /// A sync barrier bounds collection; no sleeps or socket-idle heuristics decide the count.
