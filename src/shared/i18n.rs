@@ -124,6 +124,9 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
         "No bg" => "Sin fondo",
         "Workspaces" => "Espacios de trabajo",
         "Window title" => "Título de ventana",
+        "Media" => "Multimedia",
+        "Compact" => "Compacto",
+        "Full" => "Completo",
         "Processor" => "Procesador",
         "Memory" => "Memoria",
         "Temperature" => "Temperatura",
@@ -147,6 +150,24 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
         "Idle timeout" => "Tiempo de inactividad",
 
         // Control Center
+        "Home" => "Inicio",
+        "Sound" => "Sonido",
+        "Ethernet unavailable" => "Ethernet no disponible",
+        "No wired network adapter was detected." => "No se detectó ningún adaptador cableado.",
+        "Wi-Fi unavailable" => "Wi-Fi no disponible",
+        "No wireless network adapter was detected." => {
+            "No se detectó ningún adaptador inalámbrico."
+        }
+        "Bluetooth unavailable" => "Bluetooth no disponible",
+        "No Bluetooth adapter was detected." => "No se detectó ningún adaptador Bluetooth.",
+        "Microphone unavailable" => "Micrófono no disponible",
+        "No audio input device was detected." => "No se detectó ningún dispositivo de entrada.",
+        "Sound unavailable" => "Sonido no disponible",
+        "No audio output device was detected." => "No se detectó ningún dispositivo de salida.",
+        "Notifications unavailable" => "Notificaciones no disponibles",
+        "The notification service is not running." => {
+            "El servicio de notificaciones no está en ejecución."
+        }
         "Logged in" => "Sesión iniciada",
         "Nothing to control here" => "Nada que controlar aquí",
         "Volume" => "Volumen",

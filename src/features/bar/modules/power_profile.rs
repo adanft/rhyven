@@ -21,19 +21,28 @@ pub(crate) fn power_profile(profile: PowerProfile) -> ModuleContent {
 mod tests {
     use super::*;
 
-    /// The bar sits a hand's width above the control center and they draw the same level.
     #[test]
-    fn the_bar_and_the_control_center_wear_the_same_stance() {
-        use crate::features::controlcenter::model::power_profile_glyph;
-        // Two features name these marks, because tying an overlay's drawing to the resident
-        // service's would be worse than keeping them in step here — which is exactly the
-        // arrangement the speaker below already has.
-        for profile in PowerProfile::ALL {
-            assert_eq!(
-                power_profile(profile).glyph,
-                power_profile_glyph(profile),
-                "the two disagree about {profile:?}"
-            );
-        }
+    fn each_power_profile_wears_its_own_glyph_and_tint() {
+        assert_eq!(
+            (
+                power_profile(PowerProfile::PowerSaver).glyph,
+                power_profile(PowerProfile::PowerSaver).tint
+            ),
+            (POWER_SAVER, ModuleTint::Calm)
+        );
+        assert_eq!(
+            (
+                power_profile(PowerProfile::Balanced).glyph,
+                power_profile(PowerProfile::Balanced).tint
+            ),
+            (BALANCED, ModuleTint::Accent)
+        );
+        assert_eq!(
+            (
+                power_profile(PowerProfile::Performance).glyph,
+                power_profile(PowerProfile::Performance).tint
+            ),
+            (PERFORMANCE, ModuleTint::Danger)
+        );
     }
 }

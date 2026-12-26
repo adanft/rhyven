@@ -2,27 +2,40 @@
 
 use super::model;
 use super::model::{
-    Control, ControlId, ControlIntent, ControlKind, Quick, Readings, Section, compacted,
-    enterprise_control, secret_control,
+    Control, ControlId, ControlIntent, ControlKind, Readings, Section, Tab, enterprise_control,
+    secret_control,
 };
 use super::prompt::{self, EditingField, PromptLayout, PromptTarget, PromptView};
 #[cfg(test)]
 use super::scan;
 use super::scan::{ScanWindow, Spinner};
-use super::scene::{self, ControlTarget, Layout};
+use super::scene::{
+    self, ControlTarget, Layout, NotificationTarget, NotificationsView, SidebarIndicators,
+};
 use super::worker::{JoinReport, RefreshAdmission, RefreshWorker, SnapshotScope, WorkerAction};
+use crate::features::media::{Button as MediaButton, NowPlaying};
+use crate::features::notifications::card::{
+    BODY_LINES, BODY_SIZE, BodyActivation, CardRecord, CardZone, DEFAULT_ACTION,
+    EXPANDED_BODY_LINES, HEADER_SIZE, body_width, resolve_body_activation,
+};
+use crate::features::notifications::center::CenterIntent;
+use crate::features::notifications::model::{FileAction, NotificationAction, NotificationId};
 use crate::platform::apps::{self, AppEntry};
 use crate::platform::audio::{self, AudioEvents, AudioState, Device, Stream};
 use crate::platform::backlight::{self, Brightness};
 use crate::platform::bluetooth::{self, AdapterInfo, Device as BluetoothDevice};
+use crate::platform::font::{FontRasterizer, TextRunRequest};
 use crate::platform::glib_context::{GlibContext, GlibPoll};
+use crate::platform::icon::IconPixels;
 use crate::platform::network_devices::{self, Adapter, NetworkDevice, Profile};
+use crate::platform::notification_panel_ipc::{self, NotificationCommand, NotificationSnapshot};
 use crate::platform::preferences;
 use crate::platform::secret_agent::{PendingSecret, SecretAgent, SecretEvent};
 use crate::platform::system_bus::SystemBus;
 use crate::platform::system_services::{self, SystemServices};
 use crate::platform::wifi::{self, JoinOutcome, Network};
 use crate::platform::xkb::{KeyAction, KeyInput};
+use crate::platform::{media_ipc, mpris};
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{
     FeatureSources, OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect,
@@ -30,13 +43,17 @@ use crate::runtime::overlay::{
     TextCursorMapFeedback, TextLineMetricsFeedback,
 };
 use crate::shared::i18n::Language;
-use crate::shared::ui::Rect;
-#[cfg(test)]
-use crate::shared::ui::motion;
-use crate::shared::ui::{EditAction, LineMetrics, TextCursorMap, TextInput};
+use crate::shared::ui::{
+    Color, ConstrainedTextGeometry, EditAction, FontStack, FontWeight, LineMetrics, Motion, Rect,
+    TextAlignment, TextCursorMap, TextInput, TextOverflow, motion,
+};
 use crate::theme::Theme;
-use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Frame pacing interval while a notification card is smoothly expanding or collapsing.
+const NOTIF_ANIMATION_STEP: Duration = Duration::from_millis(16);
 
 /// How often the panel asks again for what nothing tells it about.
 ///
@@ -298,7 +315,70 @@ pub(crate) struct ControlCenterSnapshot {
     pub(crate) uptime: Option<String>,
 }
 
+/// A player can acknowledge SetPosition before its Position property catches up.
+/// Keep the preview through stale replies, but never hide a refusal indefinitely.
+#[derive(Clone, Copy)]
+struct PendingSeek {
+    origin: Option<f64>,
+    seconds: f64,
+    started: Instant,
+    deadline: Instant,
+}
+
+impl PendingSeek {
+    fn settled(&self, next: &NowPlaying, now: Instant) -> bool {
+        let Some(position) = next.position else {
+            return false;
+        };
+        let dt = now.saturating_duration_since(self.started).as_secs_f64();
+        let rate = if next.controls.playing {
+            next.rate
+        } else {
+            0.0
+        };
+        let expected = (self.seconds + dt * rate).clamp(0.0, next.length);
+        let target_delta = (position - expected).abs();
+        if target_delta <= 0.5 {
+            return true;
+        }
+        // Streams (e.g. HLS/DASH in browsers) often snap seeks to a nearby keyframe.
+        // Accept a reply within 3s of the requested trajectory when it clearly left
+        // the pre-seek position behind, rather than freezing the clock until deadline.
+        let Some(origin) = self.origin else {
+            return false;
+        };
+        let origin_expected = (origin + dt * rate).clamp(0.0, next.length);
+        target_delta <= 3.0 && target_delta < (position - origin_expected).abs()
+    }
+}
+
+#[derive(Default)]
+struct NotificationCache {
+    ages: Vec<String>,
+    actions: Vec<Vec<NotificationAction>>,
+    app_name_widths: Vec<f32>,
+    action_widths: Vec<Vec<f32>>,
+    body_lines: Vec<u16>,
+    geometries: Vec<Option<ConstrainedTextGeometry>>,
+    images: Vec<Option<Arc<IconPixels>>>,
+}
+
 pub(crate) struct ControlCenterFeature {
+    media_client: Option<media_ipc::Client>,
+    media: Option<NowPlaying>,
+    media_tick: Option<Instant>,
+    media_drag: Option<f64>,
+    pending_seek: Option<PendingSeek>,
+    media_source_index: Option<usize>,
+    notification_client: Option<notification_panel_ipc::Client>,
+    notif_source_index: Option<usize>,
+    notifications: NotificationSnapshot,
+    notif_cache: NotificationCache,
+    notif_scroll: f32,
+    notif_expanded: HashSet<NotificationId>,
+    notif_openings: HashMap<NotificationId, Instant>,
+    notif_dismiss_successor: Option<(NotificationId, Option<NotificationId>)>,
+    notif_rasterizer: Option<FontRasterizer>,
     /// The main context the bus dispatches through, and which this overlay's poll cycle drives.
     ///
     /// A synchronous property read works without one, which is why the panel could be built
@@ -362,15 +442,8 @@ pub(crate) struct ControlCenterFeature {
     bluetooth_adapter: Option<AdapterInfo>,
     /// The saved wired profiles. Only offered when there is more than one to choose between.
     wired_profiles: Vec<Profile>,
-    /// Which list is showing. At most one: the panel exists to be read at a glance, and two long
-    /// lists open at once is the panel this was added to prevent.
-    open_section: Option<Section>,
-    /// Which card this panel was opened on, when it was opened on one.
-    ///
-    /// `None` is the whole panel, opened from the control center module, and nothing about it
-    /// changes. `Some` is the compact panel a level or a radio module opens: that one card
-    /// showing, already unfolded, with the rest of them a strip of marks above it.
-    compact: Option<Quick>,
+    /// Active tab in the unified Control Center left sidebar.
+    tab: Tab,
     brightness: Option<Brightness>,
     services: SystemServices,
     /// How many whole lines the body is scrolled past. Lines, not pixels: overlay text has no
@@ -525,6 +598,21 @@ impl Default for ControlCenterFeature {
         //
         // Opening a section asks for its list, which is what makes leaving them out safe.
         let mut feature = Self {
+            media_client: None,
+            media: None,
+            media_tick: None,
+            media_drag: None,
+            pending_seek: None,
+            media_source_index: None,
+            notification_client: None,
+            notif_source_index: None,
+            notifications: NotificationSnapshot::default(),
+            notif_cache: NotificationCache::default(),
+            notif_scroll: 0.0,
+            notif_expanded: HashSet::new(),
+            notif_openings: HashMap::new(),
+            notif_dismiss_successor: None,
+            notif_rasterizer: None,
             field_cursor_map: None,
             field_metrics: None,
             pointer_edit: editor::EditorPointer::default(),
@@ -588,8 +676,7 @@ impl Default for ControlCenterFeature {
             prompt_error: None,
             prompt_attempt: None,
             pending_clipboard: None,
-            open_section: None,
-            compact: None,
+            tab: Tab::Home,
             rows: Vec::new(),
             pointer_hover: None,
             pointer: None,
@@ -627,11 +714,7 @@ fn same_action_resource(left: &WorkerAction, right: &WorkerAction) -> bool {
         (ControlIntent::SetVolume { .. }, ControlIntent::SetVolume { .. })
         | (ControlIntent::SetBrightness { .. }, ControlIntent::SetBrightness { .. })
         | (ControlIntent::SetWireless(_), ControlIntent::SetWireless(_))
-        | (ControlIntent::SetBluetooth(_), ControlIntent::SetBluetooth(_))
-        // One machine, one stance. The button computes its target from the profile the panel
-        // last heard about, so mashing it before the daemon answers sends the same target over
-        // and over — and once the answer lands, the newest target is the only one worth sending.
-        | (ControlIntent::SetPowerProfile(_), ControlIntent::SetPowerProfile(_)) => true,
+        | (ControlIntent::SetBluetooth(_), ControlIntent::SetBluetooth(_)) => true,
         (
             ControlIntent::SetStreamVolume { id: a, .. },
             ControlIntent::SetStreamVolume { id: b, .. },
@@ -655,51 +738,781 @@ impl ControlCenterFeature {
     }
 
     fn layout(&self) -> Layout {
-        Layout::anchored_open(
-            self.width,
-            self.height,
+        self.layout_at(self.width, self.height)
+    }
+
+    fn layout_at(&self, width: i32, height: i32) -> Layout {
+        Layout::anchored_tab(
+            width,
+            height,
             self.anchor_x,
             self.bar_bottom,
+            self.tab,
             &self.rows,
             self.scroll,
-            self.open_section,
         )
+        .with_media(&self.rows, height, self.scroll, self.media.as_ref())
         .with_language(self.language)
     }
 
-    /// What a press on one of the compact row's buttons means: what its card's badge meant.
-    ///
-    /// It turns the thing on and off. It opens nothing — the list under the buttons is the one
-    /// the panel was opened with, and a button that changed it would be a second way of steering
-    /// this panel that the card it stands for never had.
-    fn press_quick(&mut self, row: usize, option: usize) -> OverlayEffect {
-        let Some(ControlKind::Quicks { marks }) = self.rows.get(row).map(|row| &row.kind) else {
+    fn open_section(&self) -> Option<Section> {
+        self.tab.section()
+    }
+
+    fn open_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.scroll = 0;
+        self.notif_scroll = 0.0;
+        if tab == Tab::Notifications {
+            let _ = self.send_notification_command(NotificationCommand::SetVisible(true));
+        } else if tab == Tab::Wifi
+            && wifi_scan_available(
+                self.services.wireless_enabled,
+                &self.adapters,
+                self.scan.is_running(),
+            )
+        {
+            self.rescan_wifi();
+        }
+        self.pending_refresh = tab.section().is_some();
+        self.rebuild();
+    }
+
+    fn switch_tab(&mut self, next: Tab) -> OverlayEffect {
+        if next == self.tab {
+            return OverlayEffect::None;
+        }
+        let before = self.tab;
+        if before == Tab::Wifi {
+            self.scan.stop();
+        }
+        if before == Tab::Notifications {
+            self.notif_openings.clear();
+            self.notif_dismiss_successor = None;
+            let _ = self.send_notification_command(NotificationCommand::SetVisible(false));
+        }
+        self.tab = next;
+        self.scroll = 0;
+        self.dragging = None;
+        self.media_drag = None;
+        if next == Tab::Notifications {
+            self.notif_scroll = 0.0;
+            self.rebuild_notification_cache();
+            let _ = self.send_notification_command(NotificationCommand::SetVisible(true));
+        }
+        if wifi_scan_eligible(
+            before.section(),
+            next.section(),
+            self.services.wireless_enabled,
+            &self.adapters,
+            self.scan.is_running(),
+        ) {
+            self.rescan_wifi();
+        }
+        if next.section().is_some() {
+            self.pending_refresh = true;
+        }
+        self.arm_media_tick(Instant::now());
+        self.rebuild();
+        self.reconcile_pointer_hover();
+        OverlayEffect::Redraw
+    }
+
+    fn send_notification_command(&mut self, command: NotificationCommand) -> OverlayEffect {
+        let Some(client) = self.notification_client.as_mut() else {
             return OverlayEffect::None;
         };
-        match marks.get(option).and_then(|mark| mark.intent.clone()) {
-            Some(intent) => self.perform(intent),
-            None => OverlayEffect::None,
+        let sent = client.send(command);
+        if !sent && client.is_closed() {
+            self.notification_client = None;
+            if self.notifications.available {
+                self.notifications = NotificationSnapshot::default();
+                self.notif_expanded.clear();
+                self.notif_openings.clear();
+                self.notif_dismiss_successor = None;
+                self.notif_scroll = 0.0;
+                self.rebuild_notification_cache();
+                self.reconcile_pointer_hover();
+                return OverlayEffect::Redraw;
+            }
+        }
+        OverlayEffect::None
+    }
+
+    fn notifications_ready(&mut self, ready: bool) -> bool {
+        if !ready {
+            return false;
+        }
+        let Some(client) = self.notification_client.as_mut() else {
+            return false;
+        };
+        let snapshot = client.poll_ready();
+        if client.is_closed() {
+            self.notification_client = None;
+            if self.notifications.available {
+                self.notifications = NotificationSnapshot::default();
+                self.notif_expanded.clear();
+                self.notif_openings.clear();
+                self.notif_dismiss_successor = None;
+                self.notif_scroll = 0.0;
+                self.rebuild_notification_cache();
+                self.reconcile_pointer_hover();
+                return true;
+            }
+            return false;
+        }
+        let Some(snapshot) = snapshot else {
+            return false;
+        };
+        self.notif_expanded
+            .retain(|id| snapshot.records.iter().any(|entry| entry.id == *id));
+        self.notif_openings
+            .retain(|id, _| snapshot.records.iter().any(|entry| entry.id == *id));
+        let mut focus_replaced = false;
+        if let Some(focused_id) = self.focused_notification_id()
+            && !snapshot.records.iter().any(|entry| entry.id == focused_id)
+        {
+            focus_replaced = true;
+            let successor = self
+                .notif_dismiss_successor
+                .take()
+                .filter(|(dismissed, _)| *dismissed == focused_id)
+                .and_then(|(_, next)| next)
+                .filter(|next| snapshot.records.iter().any(|entry| entry.id == *next))
+                .or_else(|| snapshot.records.last().map(|entry| entry.id));
+            self.keyboard_focus = successor.map(|id| {
+                ControlTarget::Notification(NotificationTarget::Card(id, CardZone::Surface))
+            });
+        } else if snapshot.records.is_empty() {
+            self.notif_dismiss_successor = None;
+        }
+        self.notifications = snapshot;
+        self.rebuild_notification_cache();
+        let records = self.notification_records();
+        self.notif_scroll = if focus_replaced {
+            scene::notifications::offset_for_focus(
+                self.layout(),
+                self.notif_scroll,
+                &records,
+                self.focused_notification_id(),
+            )
+        } else {
+            scene::notifications::clamp_scroll(self.layout(), self.notif_scroll, &records)
+        };
+        let live_targets = self.targets_for_keyboard();
+        if self
+            .keyboard_focus
+            .is_some_and(|focus| !live_targets.contains(&focus))
+        {
+            self.keyboard_focus = None;
+        }
+        self.reconcile_pointer_hover();
+        true
+    }
+
+    fn rebuild_notification_cache(&mut self) {
+        if self.notifications.records.is_empty() {
+            self.notif_cache = NotificationCache::default();
+            return;
+        }
+        if self.notif_rasterizer.is_none() {
+            self.notif_rasterizer = FontRasterizer::with_ui_font_family(
+                preferences::session_config()
+                    .font_family()
+                    .map(str::to_owned),
+            )
+            .ok();
+        }
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let count = self.notifications.records.len();
+        let mut cache = NotificationCache {
+            ages: Vec::with_capacity(count),
+            actions: Vec::with_capacity(count),
+            app_name_widths: Vec::with_capacity(count),
+            action_widths: Vec::with_capacity(count),
+            body_lines: Vec::with_capacity(count),
+            geometries: Vec::with_capacity(count),
+            images: Vec::with_capacity(count),
+        };
+        let language = self.language;
+        let mut rasterizer = self.notif_rasterizer.as_mut();
+        for entry in &self.notifications.records {
+            cache.ages.push(crate::shared::i18n::format_relative_age(
+                language,
+                now_unix,
+                entry.received_unix,
+            ));
+            let mut actions = if entry.actionable {
+                entry.actions.clone()
+            } else {
+                Vec::new()
+            };
+            if entry.file.is_some() {
+                actions.extend(
+                    FileAction::ALL
+                        .into_iter()
+                        .map(|action| NotificationAction {
+                            key: action.key().to_owned(),
+                            label: crate::shared::i18n::tr(language, action.label()).to_owned(),
+                        }),
+                );
+            }
+            let (app_name_width, action_widths, body_lines, geometry) = if let Some(rasterizer) =
+                rasterizer.as_deref_mut()
+            {
+                let app_w = if entry.app_name.is_empty() {
+                    0.0
+                } else {
+                    rasterizer
+                        .run_width(TextRunRequest {
+                            content: &entry.app_name,
+                            font_stack: FontStack::UI,
+                            pixel_size: HEADER_SIZE.round() as u32,
+                            maximum_width: None,
+                            maximum_lines: 1,
+                            alignment: TextAlignment::Start,
+                            overflow: TextOverflow::Clip,
+                            weight: FontWeight::Regular,
+                            color: Color::TRANSPARENT,
+                            tints: &[],
+                        })
+                        .unwrap_or(0.0)
+                };
+                let act_w: Vec<f32> = actions
+                    .iter()
+                    .map(|action| {
+                        if action.label.is_empty() {
+                            0.0
+                        } else {
+                            rasterizer
+                                .run_width(TextRunRequest {
+                                    content: &action.label,
+                                    font_stack: FontStack::UI,
+                                    pixel_size: HEADER_SIZE.round() as u32,
+                                    maximum_width: None,
+                                    maximum_lines: 1,
+                                    alignment: TextAlignment::Start,
+                                    overflow: TextOverflow::Clip,
+                                    weight: FontWeight::Medium,
+                                    color: Color::TRANSPARENT,
+                                    tints: &[],
+                                })
+                                .unwrap_or(0.0)
+                        }
+                    })
+                    .collect();
+                let lines = if entry.body.is_empty() {
+                    0
+                } else {
+                    rasterizer
+                        .line_count(TextRunRequest {
+                            content: &entry.body,
+                            font_stack: FontStack::UI,
+                            pixel_size: BODY_SIZE.round() as u32,
+                            maximum_width: Some(body_width().round() as i32),
+                            maximum_lines: EXPANDED_BODY_LINES,
+                            alignment: TextAlignment::Start,
+                            overflow: TextOverflow::EndEllipsis,
+                            weight: FontWeight::Regular,
+                            color: Color::TRANSPARENT,
+                            tints: &[],
+                        })
+                        .unwrap_or(1)
+                };
+                let expanded = self.notif_expanded.contains(&entry.id);
+                let moving = self.notif_openings.contains_key(&entry.id);
+                let shaped_lines = if expanded || moving {
+                    lines.min(EXPANDED_BODY_LINES)
+                } else {
+                    lines.min(BODY_LINES)
+                };
+                let geom =
+                    if entry.body_links.is_empty() || entry.body.is_empty() || shaped_lines == 0 {
+                        None
+                    } else {
+                        rasterizer
+                            .constrained_geometry(TextRunRequest {
+                                content: &entry.body,
+                                font_stack: FontStack::UI,
+                                pixel_size: BODY_SIZE.round() as u32,
+                                maximum_width: Some(body_width().round() as i32),
+                                maximum_lines: shaped_lines,
+                                alignment: TextAlignment::Start,
+                                overflow: TextOverflow::EndEllipsis,
+                                weight: FontWeight::Regular,
+                                color: Color::TRANSPARENT,
+                                tints: &[],
+                            })
+                            .ok()
+                    };
+                (app_w, act_w, lines, geom)
+            } else {
+                (
+                    0.0,
+                    vec![0.0; actions.len()],
+                    u16::from(!entry.body.is_empty()),
+                    None,
+                )
+            };
+            cache.actions.push(actions);
+            cache.app_name_widths.push(app_name_width);
+            cache.action_widths.push(action_widths);
+            cache.body_lines.push(body_lines);
+            cache.geometries.push(geometry);
+            cache.images.push(entry.image.clone());
+        }
+        self.notif_cache = cache;
+    }
+
+    fn focused_notification_id(&self) -> Option<NotificationId> {
+        match self.keyboard_focus {
+            Some(ControlTarget::Notification(NotificationTarget::Card(id, _))) => Some(id),
+            _ => None,
         }
     }
 
-    /// Opens the panel on one card, or on all of them when given nothing.
-    ///
-    /// The card's section is unfolded here rather than waiting for a press, because unfolding is
-    /// the whole point: a module that opened the panel and then asked the user to press the same
-    /// thing again would have spent a press to move a pointer.
-    fn open_compact(&mut self, quick: Option<Quick>) {
-        self.compact = quick;
-        if let Some(quick) = quick {
-            self.open_section = quick.section();
+    fn notif_opening_at(&self, id: NotificationId, now: Instant) -> f32 {
+        self.notif_openings.get(&id).map_or(1.0, |started| {
+            Motion::starting(Duration::ZERO, motion::SHORT)
+                .at(now.saturating_duration_since(*started))
+        })
+    }
+
+    fn notif_opening_remaining(&self, now: Instant) -> Option<Duration> {
+        self.notif_openings
+            .values()
+            .filter_map(|started| {
+                motion::SHORT.checked_sub(now.saturating_duration_since(*started))
+            })
+            .filter(|remaining| !remaining.is_zero())
+            .max()
+    }
+
+    fn advance_notif_openings(&mut self, now: Instant) -> bool {
+        if self.notif_openings.is_empty() {
+            return false;
         }
-        self.rebuild();
+        let before = self.notif_openings.len();
+        self.notif_openings
+            .retain(|_, started| now.saturating_duration_since(*started) < motion::SHORT);
+        let settled = self.notif_openings.len() < before;
+        if settled {
+            self.rebuild_notification_cache();
+        }
+        let records = self.notification_records_at(now);
+        self.notif_scroll = scene::notifications::offset_for_focus(
+            self.layout(),
+            self.notif_scroll,
+            &records,
+            self.focused_notification_id(),
+        );
+        self.reconcile_pointer_hover();
+        true
+    }
+
+    fn notification_records(&self) -> Vec<CardRecord<'_>> {
+        self.notification_records_at(Instant::now())
+    }
+
+    fn notification_records_at(&self, now: Instant) -> Vec<CardRecord<'_>> {
+        let focused_id = self.focused_notification_id();
+        self.notifications
+            .records
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let expanded = self.notif_expanded.contains(&entry.id);
+                CardRecord {
+                    id: entry.id,
+                    app_name: entry.app_name.as_str(),
+                    age: self.notif_cache.ages.get(index).map_or("", String::as_str),
+                    app_name_width: self
+                        .notif_cache
+                        .app_name_widths
+                        .get(index)
+                        .copied()
+                        .unwrap_or(0.0),
+                    icon_name: entry.app_icon.as_str(),
+                    desktop_entry: entry.desktop_entry.as_str(),
+                    image: entry.image.as_deref(),
+                    summary: entry.summary.as_str(),
+                    body: entry.body.as_str(),
+                    actions: self
+                        .notif_cache
+                        .actions
+                        .get(index)
+                        .map_or(entry.actions.as_slice(), Vec::as_slice),
+                    action_widths: self
+                        .notif_cache
+                        .action_widths
+                        .get(index)
+                        .map_or(&[][..], Vec::as_slice),
+                    links: entry.body_links.as_slice(),
+                    urgency: entry.urgency,
+                    actionable: entry.actionable || entry.file.is_some(),
+                    body_lines: self
+                        .notif_cache
+                        .body_lines
+                        .get(index)
+                        .copied()
+                        .unwrap_or(u16::from(!entry.body.is_empty())),
+                    allows_expansion: true,
+                    expiry_fraction: None,
+                    focused: focused_id == Some(entry.id),
+                    deletes: true,
+                    departure: 0.0,
+                    arrival: 1.0,
+                    opening: self.notif_opening_at(entry.id, now),
+                    expanded,
+                }
+            })
+            .collect()
+    }
+
+    fn toggle_notification_expanded(
+        &mut self,
+        id: NotificationId,
+        target: Option<bool>,
+    ) -> OverlayEffect {
+        let Some(index) = self
+            .notifications
+            .records
+            .iter()
+            .position(|entry| entry.id == id)
+        else {
+            return OverlayEffect::None;
+        };
+        let body_lines = self.notif_cache.body_lines.get(index).copied().unwrap_or(0);
+        if body_lines <= BODY_LINES {
+            return OverlayEffect::None;
+        }
+        let was_expanded = self.notif_expanded.contains(&id);
+        let next_expanded = target.unwrap_or(!was_expanded);
+        if next_expanded == was_expanded {
+            return OverlayEffect::None;
+        }
+        if next_expanded {
+            self.notif_expanded.insert(id);
+        } else {
+            self.notif_expanded.remove(&id);
+        }
+        let now = Instant::now();
+        self.notif_openings.insert(id, now);
+        self.notif_expanded.retain(|live| {
+            self.notifications
+                .records
+                .iter()
+                .any(|entry| entry.id == *live)
+        });
+        self.notif_openings.retain(|live, _| {
+            self.notifications
+                .records
+                .iter()
+                .any(|entry| entry.id == *live)
+        });
+        self.rebuild_notification_cache();
+        let records = self.notification_records_at(now);
+        self.notif_scroll = scene::notifications::offset_for_focus(
+            self.layout(),
+            self.notif_scroll,
+            &records,
+            self.focused_notification_id(),
+        );
+        self.reconcile_pointer_hover();
+        OverlayEffect::Redraw
+    }
+
+    fn dismiss_notification(&mut self, id: NotificationId) -> OverlayEffect {
+        if self.focused_notification_id() == Some(id) {
+            let successor = self
+                .notifications
+                .records
+                .iter()
+                .position(|entry| entry.id == id)
+                .and_then(|index| {
+                    self.notifications
+                        .records
+                        .get(index + 1)
+                        .or_else(|| {
+                            index
+                                .checked_sub(1)
+                                .and_then(|prev| self.notifications.records.get(prev))
+                        })
+                        .map(|entry| entry.id)
+                });
+            self.notif_dismiss_successor = Some((id, successor));
+        }
+        self.send_notification_command(NotificationCommand::Dismiss(id))
+    }
+
+    fn resolve_pointer_hover(&self, x: f32, y: f32) -> Option<ControlTarget> {
+        let layout = self.layout();
+        if let Some(target) = layout.target_at(x, y, &self.rows) {
+            return Some(target);
+        }
+        if self.tab != Tab::Notifications {
+            return None;
+        }
+        let records = self.notification_records();
+        let raw = scene::notifications::target_at(
+            layout,
+            x,
+            y,
+            self.notifications.available,
+            &records,
+            self.notif_scroll,
+        )?;
+        let refined = match raw {
+            NotificationTarget::Card(id, CardZone::Body) => {
+                let row = scene::notifications::rows(layout, &records, self.notif_scroll)
+                    .into_iter()
+                    .find(|row| row.id == id)?;
+                let record = records.get(row.index)?;
+                let has_default = record.actionable
+                    && record
+                        .actions
+                        .iter()
+                        .any(|action| action.key == DEFAULT_ACTION);
+                let zone = match self
+                    .notif_cache
+                    .geometries
+                    .get(row.index)
+                    .and_then(Option::as_ref)
+                {
+                    Some(geometry) => {
+                        let (bx, by) = row.card.body_position(x, y);
+                        match resolve_body_activation(record.links, geometry, bx, by, has_default) {
+                            BodyActivation::Link(_) => CardZone::Body,
+                            BodyActivation::DefaultAction => CardZone::WholeCard,
+                            BodyActivation::Inert => CardZone::Surface,
+                        }
+                    }
+                    None if has_default => CardZone::WholeCard,
+                    None => CardZone::Surface,
+                };
+                NotificationTarget::Card(id, zone)
+            }
+            other => other,
+        };
+        Some(ControlTarget::Notification(refined))
+    }
+
+    fn targets_for_keyboard(&self) -> Vec<ControlTarget> {
+        let layout = self.layout();
+        let mut targets = layout.targets(&self.rows);
+        if self.tab == Tab::Notifications && self.notifications.available {
+            targets.push(ControlTarget::Notification(NotificationTarget::Dnd));
+            if !self.notifications.records.is_empty() {
+                targets.push(ControlTarget::Notification(NotificationTarget::Clear));
+                for entry in &self.notifications.records {
+                    targets.push(ControlTarget::Notification(NotificationTarget::Card(
+                        entry.id,
+                        CardZone::Surface,
+                    )));
+                }
+            }
+        }
+        targets
+    }
+
+    fn press_notification(&mut self, x: f32, y: f32) -> OverlayEffect {
+        let layout = self.layout();
+        let records = self.notification_records();
+        let Some(intent) = scene::notifications::hit(
+            layout,
+            x,
+            y,
+            self.notifications.available,
+            &records,
+            self.notif_scroll,
+        ) else {
+            return OverlayEffect::None;
+        };
+        match intent {
+            CenterIntent::ToggleDoNotDisturb => {
+                self.send_notification_command(NotificationCommand::ToggleDnd)
+            }
+            CenterIntent::ClearHistory => {
+                self.notif_dismiss_successor = None;
+                self.send_notification_command(NotificationCommand::ClearHistory)
+            }
+            CenterIntent::Dismiss(id) => self.dismiss_notification(id),
+            CenterIntent::InvokeAction { id, key } => {
+                self.send_notification_command(NotificationCommand::InvokeAction { id, key })
+            }
+            CenterIntent::ToggleExpanded(id) => self.toggle_notification_expanded(id, None),
+            CenterIntent::PressBody {
+                index,
+                x,
+                y,
+                maximum_lines,
+            } => {
+                let Some(entry) = self.notifications.records.get(index) else {
+                    return OverlayEffect::None;
+                };
+                let has_default = entry.actionable
+                    && entry
+                        .actions
+                        .iter()
+                        .any(|action| action.key == DEFAULT_ACTION);
+                let live_geometry = if maximum_lines > 0 && !entry.body_links.is_empty() {
+                    self.notif_rasterizer.as_mut().and_then(|rasterizer| {
+                        rasterizer
+                            .constrained_geometry(TextRunRequest {
+                                content: &entry.body,
+                                font_stack: FontStack::UI,
+                                pixel_size: BODY_SIZE.round() as u32,
+                                maximum_width: Some(body_width().round() as i32),
+                                maximum_lines,
+                                alignment: TextAlignment::Start,
+                                overflow: TextOverflow::EndEllipsis,
+                                weight: FontWeight::Regular,
+                                color: Color::TRANSPARENT,
+                                tints: &[],
+                            })
+                            .ok()
+                    })
+                } else {
+                    None
+                };
+                let geometry = live_geometry.as_ref().or_else(|| {
+                    self.notif_cache
+                        .geometries
+                        .get(index)
+                        .and_then(Option::as_ref)
+                });
+                if let Some(geometry) = geometry {
+                    match resolve_body_activation(&entry.body_links, geometry, x, y, has_default) {
+                        BodyActivation::Link(target) => {
+                            let target = target.to_owned();
+                            return self
+                                .send_notification_command(NotificationCommand::OpenLink(target));
+                        }
+                        BodyActivation::DefaultAction => {
+                            let id = entry.id;
+                            return self.send_notification_command(
+                                NotificationCommand::InvokeAction {
+                                    id,
+                                    key: DEFAULT_ACTION.to_owned(),
+                                },
+                            );
+                        }
+                        BodyActivation::Inert => return OverlayEffect::None,
+                    }
+                }
+                if has_default {
+                    let id = entry.id;
+                    return self.send_notification_command(NotificationCommand::InvokeAction {
+                        id,
+                        key: DEFAULT_ACTION.to_owned(),
+                    });
+                }
+                OverlayEffect::None
+            }
+        }
+    }
+
+    fn media_action(&mut self, button: MediaButton, fraction: f64) -> OverlayEffect {
+        let (Some(state), Some(client)) = (&self.media, &self.media_client) else {
+            return OverlayEffect::None;
+        };
+        if !state.controls.allows(button) {
+            return OverlayEffect::None;
+        }
+        let sent = client.send(mpris::Command {
+            generation: state.generation,
+            button,
+            fraction,
+        });
+        if sent && button == MediaButton::Seek {
+            let now = Instant::now();
+            let deadline = now + Duration::from_millis(1500);
+            let origin = self
+                .pending_seek
+                .and_then(|seek| seek.origin)
+                .or_else(|| state.elapsed(now));
+            self.pending_seek = Some(PendingSeek {
+                origin,
+                seconds: fraction * state.length,
+                started: now,
+                deadline,
+            });
+            self.media_tick = Some(deadline);
+            return OverlayEffect::Redraw;
+        }
+        OverlayEffect::None
+    }
+
+    fn media_ready(&mut self, readable: bool, now: Instant) -> bool {
+        let update = readable
+            .then(|| self.media_client.as_ref()?.receive())
+            .flatten();
+        let changed = update.is_some();
+        if let Some(next) = update {
+            if self.media.as_ref().map(|s| s.generation) != next.as_ref().map(|s| s.generation)
+                || !next
+                    .as_ref()
+                    .is_some_and(|s| s.controls.allows(MediaButton::Seek))
+            {
+                self.media_drag = None;
+                self.pending_seek = None;
+            } else if let Some(seek) = self.pending_seek
+                && next.as_ref().is_some_and(|s| seek.settled(s, now))
+            {
+                self.pending_seek = None;
+            }
+            self.media = next;
+            let layout = self.layout();
+            self.scroll = layout.clamp_scroll(&self.rows, self.scroll);
+            if let Some(ControlTarget::Media(button)) = self.keyboard_focus
+                && !self
+                    .media
+                    .as_ref()
+                    .is_some_and(|s| s.controls.allows(button))
+            {
+                self.keyboard_focus = None;
+            }
+            self.reconcile_pointer_hover();
+        }
+        let due = self.media_tick.is_some_and(|t| now >= t);
+        if changed || due {
+            if self.pending_seek.is_some_and(|seek| now >= seek.deadline) {
+                self.pending_seek = None;
+            }
+            self.arm_media_tick(now);
+        }
+        changed || due
+    }
+
+    fn arm_media_tick(&mut self, now: Instant) {
+        if let Some(seek) = self.pending_seek {
+            self.media_tick = Some(seek.deadline);
+            return;
+        }
+        self.media_tick = self
+            .media
+            .as_ref()
+            .filter(|s| {
+                s.controls.playing
+                    && s.elapsed(now).is_some_and(|pos| {
+                        if s.rate > 0.0 {
+                            pos < s.length
+                        } else {
+                            s.rate < 0.0 && pos > 0.0
+                        }
+                    })
+                    && self.layout().has_media()
+            })
+            .map(|_| now + Duration::from_secs(1));
     }
 
     fn rebuild(&mut self) {
         let previous_rows = self.rows.clone();
         let focus_position = self.keyboard_focus.and_then(|focus| {
-            self.layout()
-                .targets(&self.rows)
+            self.targets_for_keyboard()
                 .iter()
                 .position(|target| *target == focus)
         });
@@ -718,14 +1531,7 @@ impl ControlCenterFeature {
         if self.apps.is_none() && !self.streams.is_empty() {
             self.apps = Some(apps::discover());
         }
-        let built = self.rows_for_state();
-        // The same panel either way. Compact only collapses the cards that head sections into
-        // one row of buttons; the levels, the open list and everything else stay exactly where
-        // the whole panel puts them.
-        self.rows = match self.compact {
-            Some(_) => compacted(built, self.services.power_profile),
-            None => built,
-        };
+        self.rows = self.rows_for_state();
         // The question is not one of them. It is asked on its own scrim in front of the whole
         // panel, so the rows behind it stay exactly the rows the panel had.
         // An attempt already out. Only the two questions that start one can be busy — the agent's
@@ -765,7 +1571,7 @@ impl ControlCenterFeature {
         }
         let layout = self.layout();
         self.scroll = layout.clamp_scroll(&self.rows, self.scroll);
-        let targets = layout.targets(&self.rows);
+        let targets = self.targets_for_keyboard();
         self.keyboard_focus = focus_position
             .and_then(|position| targets.get(position.min(targets.len().saturating_sub(1))))
             .copied();
@@ -786,7 +1592,7 @@ impl ControlCenterFeature {
     /// question owning it, since nothing behind that scrim answers a press.
     fn reconcile_pointer_hover(&mut self) {
         self.pointer_hover = match self.pointer {
-            Some((x, y)) if self.prompt.is_none() => self.layout().target_at(x, y, &self.rows),
+            Some((x, y)) if self.prompt.is_none() => self.resolve_pointer_hover(x, y),
             _ => None,
         };
     }
@@ -879,12 +1685,22 @@ impl ControlCenterFeature {
         let now = Instant::now();
         let mut due = self.flush_draft(now, false);
         due |= self.settle_draft(now);
+        let mut notif_ages_changed = false;
         // The slider's own deadlines first: what the user is holding is more urgent than
         // anything on a three-second clock, and settling one changes what the rows say.
         if now >= self.next_network || now >= self.next_uptime {
+            let refresh_ages = now >= self.next_uptime;
             self.next_network = now + self.network_poll();
             self.next_uptime = now + UPTIME_POLL;
             self.pending_refresh = true;
+            if refresh_ages
+                && self.tab == Tab::Notifications
+                && !self.notifications.records.is_empty()
+            {
+                let before_ages = self.notif_cache.ages.clone();
+                self.rebuild_notification_cache();
+                notif_ages_changed = self.notif_cache.ages != before_ages;
+            }
             due = true;
         }
         self.flush_pending_actions();
@@ -968,7 +1784,7 @@ impl ControlCenterFeature {
             return OverlayEffect::None;
         }
         let changed = self.rebuilt_changed();
-        self.redraw_if(changed)
+        self.redraw_if(changed || notif_ages_changed)
     }
 
     /// Re-reads what the audio subscription said had moved.
@@ -1147,7 +1963,7 @@ impl ControlCenterFeature {
     /// What a reading has to cover right now: the one section whose list is on screen.
     fn snapshot_scope(&self) -> SnapshotScope {
         SnapshotScope {
-            open: self.open_section,
+            open: self.open_section(),
         }
     }
 
@@ -1302,6 +2118,17 @@ impl ControlCenterFeature {
     /// How long this cycle may wait before something the panel polls falls due.
     fn until_due(&self, now: Instant) -> Duration {
         let mut due = self.next_network.min(self.next_uptime);
+        if let Some(tick) = self.media_tick {
+            due = due.min(tick);
+        }
+        if self.tab == Tab::Notifications && !self.notif_openings.is_empty() {
+            let step = self
+                .notif_opening_remaining(now)
+                .map_or(Duration::ZERO, |remaining| {
+                    remaining.min(NOTIF_ANIMATION_STEP)
+                });
+            due = due.min(now + step);
+        }
         if self.audio_events.is_none() && self.context.is_some() {
             due = due.min(self.audio_retry_at);
         }
@@ -1344,31 +2171,34 @@ impl ControlCenterFeature {
     /// still owns is the gathering: which of its sixty fields are readings and which are its own
     /// machinery, and that a slider under a hand outranks the last thing the machine said.
     fn rows_for_state(&self) -> Vec<Control> {
-        model::rows(&Readings {
-            audio: self.audio,
-            outputs: &self.outputs,
-            inputs: &self.inputs,
-            streams: &self.streams,
-            apps: self.apps.as_deref().unwrap_or_default(),
-            networks: &self.networks,
-            bluetooth_devices: &self.bluetooth_devices,
-            adapters: &self.adapters,
-            bluetooth_adapter: self.bluetooth_adapter.as_ref(),
-            wired_profiles: &self.wired_profiles,
-            brightness: self.brightness,
-            services: &self.services,
-            open_section: self.open_section,
-            wifi_scanning: self.scan.is_running(),
-            joining_device: self
-                .pending_bluetooth_attempt
-                .as_ref()
-                .map(|(path, _, _)| path.as_str()),
-            joining_network: self
-                .pending_wifi_attempt
-                .as_ref()
-                .map(|(ssid, _, _)| ssid.as_str()),
-            held_slider: self.draft.map(|draft| (draft.id, draft.percent)),
-        })
+        model::rows_for_tab(
+            self.tab,
+            &Readings {
+                audio: self.audio,
+                outputs: &self.outputs,
+                inputs: &self.inputs,
+                streams: &self.streams,
+                apps: self.apps.as_deref().unwrap_or_default(),
+                networks: &self.networks,
+                bluetooth_devices: &self.bluetooth_devices,
+                adapters: &self.adapters,
+                bluetooth_adapter: self.bluetooth_adapter.as_ref(),
+                wired_profiles: &self.wired_profiles,
+                brightness: self.brightness,
+                services: &self.services,
+                open_section: self.open_section(),
+                wifi_scanning: self.scan.is_running(),
+                joining_device: self
+                    .pending_bluetooth_attempt
+                    .as_ref()
+                    .map(|(path, _, _)| path.as_str()),
+                joining_network: self
+                    .pending_wifi_attempt
+                    .as_ref()
+                    .map(|(ssid, _, _)| ssid.as_str()),
+                held_slider: self.draft.map(|draft| (draft.id, draft.percent)),
+            },
+        )
     }
 
     /// Asks for a reading of whatever a write may have changed.
@@ -1542,9 +2372,16 @@ impl ControlCenterFeature {
             return OverlayEffect::Dismiss;
         }
         match layout.target_at(x, y, &self.rows) {
+            Some(ControlTarget::Sidebar(tab)) => self.switch_tab(tab),
+            Some(ControlTarget::Media(MediaButton::Seek)) => {
+                self.media_drag = Some(layout.media_fraction(x));
+                OverlayEffect::Redraw
+            }
+            Some(ControlTarget::Media(button)) => self.media_action(button, 0.0),
             Some(ControlTarget::Settings) => self.open_settings(),
-            Some(ControlTarget::Entry { .. }) => OverlayEffect::None,
-            Some(ControlTarget::Quick { row, option }) => self.press_quick(row, option),
+            Some(ControlTarget::Notification(_)) | Some(ControlTarget::Entry { .. }) => {
+                OverlayEffect::None
+            }
             Some(ControlTarget::Track(index)) => {
                 self.dragging = Some(index);
                 let percent = layout.percent_at(&self.rows, index, x);
@@ -1556,7 +2393,7 @@ impl ControlCenterFeature {
                     None => OverlayEffect::None,
                 }
             }
-            // Pressing the open one closes it, and opening another closes the first.
+            // Clicking a Home overview card navigates straight into its dedicated tab.
             Some(ControlTarget::Chevron(index)) => self.fold(index),
             // A row's badge and the control at its trailing edge both mean "act on this row" —
             // the mute a per-application level carries is the same intent the badge used to
@@ -1573,6 +2410,7 @@ impl ControlCenterFeature {
                     None => OverlayEffect::None,
                 }
             }
+            None if self.tab == Tab::Notifications => self.press_notification(x, y),
             None => OverlayEffect::None,
         }
     }
@@ -1583,12 +2421,42 @@ impl ControlCenterFeature {
     /// leaves it alone and the arrows move it instead.
     fn activate_highlight(&mut self) -> OverlayEffect {
         match self.keyboard_focus {
+            Some(ControlTarget::Sidebar(tab)) => self.switch_tab(tab),
+            Some(ControlTarget::Media(MediaButton::Seek)) => OverlayEffect::None,
+            Some(ControlTarget::Media(button)) => self.media_action(button, 0.0),
             Some(ControlTarget::Settings) => self.open_settings(),
+            Some(ControlTarget::Notification(NotificationTarget::Dnd)) => {
+                self.send_notification_command(NotificationCommand::ToggleDnd)
+            }
+            Some(ControlTarget::Notification(NotificationTarget::Clear)) => {
+                self.send_notification_command(NotificationCommand::ClearHistory)
+            }
+            Some(ControlTarget::Notification(NotificationTarget::Card(id, _))) => {
+                let Some(entry) = self
+                    .notifications
+                    .records
+                    .iter()
+                    .find(|entry| entry.id == id)
+                else {
+                    return OverlayEffect::None;
+                };
+                if entry.actionable
+                    && entry
+                        .actions
+                        .iter()
+                        .any(|action| action.key == DEFAULT_ACTION)
+                {
+                    return self.send_notification_command(NotificationCommand::InvokeAction {
+                        id,
+                        key: DEFAULT_ACTION.to_owned(),
+                    });
+                }
+                self.toggle_notification_expanded(id, None)
+            }
             Some(ControlTarget::Entry { .. } | ControlTarget::Track(_)) | None => {
                 OverlayEffect::None
             }
             Some(ControlTarget::Chevron(index)) => self.fold(index),
-            Some(ControlTarget::Quick { row, option }) => self.press_quick(row, option),
             Some(ControlTarget::Glyph(index) | ControlTarget::Mute(index)) => {
                 match self.rows[index].press_intent(None) {
                     Some(intent) => self.perform(intent),
@@ -1612,8 +2480,7 @@ impl ControlCenterFeature {
 
     /// Moves the highlight by one control, wrapping at the ends, and scrolls it into view.
     fn move_highlight(&mut self, delta: isize) -> OverlayEffect {
-        let layout = self.layout();
-        let targets = layout.targets(&self.rows);
+        let targets = self.targets_for_keyboard();
         let Some(count) = isize::try_from(targets.len())
             .ok()
             .filter(|count| *count > 0)
@@ -1639,7 +2506,7 @@ impl ControlCenterFeature {
 
     /// Puts the highlight on the first or last control the walk reaches.
     fn highlight_edge(&mut self, first: bool) -> OverlayEffect {
-        let targets = self.layout().targets(&self.rows);
+        let targets = self.targets_for_keyboard();
         let target = if first {
             targets.first().copied()
         } else {
@@ -1658,42 +2525,44 @@ impl ControlCenterFeature {
     /// Just far enough, and only when it has to: a walk that recentered the list on every step
     /// would move everything the user is reading to keep one row still.
     fn reveal(&mut self, target: ControlTarget) {
+        if let ControlTarget::Notification(NotificationTarget::Card(id, _)) = target {
+            let records = self.notification_records();
+            self.notif_scroll = scene::notifications::offset_for_focus(
+                self.layout(),
+                self.notif_scroll,
+                &records,
+                Some(id),
+            );
+            return;
+        }
         self.scroll = self.layout().reveal_target(&self.rows, target);
     }
 
-    /// Opens or closes the section one row heads, which is what pressing its chevron does.
+    /// Navigates from a Home overview card into its dedicated tab.
     fn fold(&mut self, index: usize) -> OverlayEffect {
-        let section = self.rows[index].section;
-        let before = self.open_section;
-        self.open_section = if self.open_section == section {
-            None
-        } else {
-            section
+        let Some(section) = self.rows.get(index).and_then(|row| row.section) else {
+            return OverlayEffect::None;
         };
-        if wifi_scan_eligible(
-            before,
-            self.open_section,
-            self.services.wireless_enabled,
-            &self.adapters,
-            self.scan.is_running(),
-        ) {
-            self.rescan_wifi();
-        }
-        if before == Some(Section::Wifi) && self.open_section != before {
-            self.scan.stop();
-        }
-        // Opening a section is the moment its list is needed, and a reading taken while it was
-        // closed did not cover it. Asking here is what makes reading by scope work at all: the
-        // list arrives with the section rather than at the next three-second turn.
-        if self.open_section != before {
-            self.pending_refresh = true;
-        }
-        self.rebuild();
-        OverlayEffect::Redraw
+        self.switch_tab(Tab::from_section(section))
     }
 
-    /// Nudges the highlighted slider, and nothing else.
+    /// Nudges the highlighted slider, or expands/collapses a focused notification card.
     fn nudge(&mut self, delta: i16) -> OverlayEffect {
+        if let Some(ControlTarget::Notification(NotificationTarget::Card(id, _))) =
+            self.keyboard_focus
+        {
+            return self.toggle_notification_expanded(id, Some(delta > 0));
+        }
+        if self.keyboard_focus == Some(ControlTarget::Media(MediaButton::Seek))
+            && let Some(state) = &self.media
+            && let Some(fraction) = self
+                .pending_seek
+                .map(|s| s.seconds / state.length)
+                .or_else(|| state.fraction(Instant::now()))
+        {
+            let next = fraction + f64::from(delta.signum()) * 5.0 / state.length;
+            return self.media_action(MediaButton::Seek, next.clamp(0.0, 1.0));
+        }
         let Some(ControlTarget::Track(index)) = self.keyboard_focus else {
             return OverlayEffect::None;
         };
@@ -2171,6 +3040,20 @@ impl OverlayFeature for ControlCenterFeature {
 
     fn prepare_sources(&mut self) -> FeatureSources {
         let mut sources = self.prepare_bus();
+        self.media_source_index = None;
+        if let Some(client) = &self.media_client {
+            self.media_source_index = Some(sources.fds.len());
+            sources
+                .fds
+                .push((client.fd(), crate::platform::timer::POLLIN));
+        }
+        self.notif_source_index = None;
+        if let Some(client) = &self.notification_client
+            && !client.is_closed()
+        {
+            self.notif_source_index = Some(sources.fds.len());
+            sources.fds.push((client.fd(), client.events()));
+        }
         if let Some(worker) = self.worker.as_ref() {
             sources
                 .fds
@@ -2199,7 +3082,17 @@ impl OverlayFeature for ControlCenterFeature {
     /// The panel's whole reconciliation, in one place: what the bus delivered, what the audio
     /// subscription said moved, and whatever fell due while this cycle was waiting.
     fn sources_ready(&mut self, revents: &[i16]) -> OverlayEffect {
+        let media_readable = self
+            .media_source_index
+            .and_then(|index| revents.get(index))
+            .is_some_and(|events| events & crate::platform::timer::POLLIN != 0);
+        let notif_ready = self
+            .notif_source_index
+            .and_then(|index| revents.get(index))
+            .is_some_and(|events| *events != 0);
         let bus = self.dispatch_bus(revents);
+        let media = self.media_ready(media_readable, Instant::now());
+        let notifs = self.notifications_ready(notif_ready);
         if let Some(worker) = self.worker.as_ref() {
             worker.drain_event();
         }
@@ -2209,6 +3102,8 @@ impl OverlayFeature for ControlCenterFeature {
         // of it mattered.
         let audio = self.drain_audio();
         let polled = self.reconcile();
+        let notif_animating =
+            self.tab == Tab::Notifications && self.advance_notif_openings(Instant::now());
         // Redrawn on its own clock rather than waiting for a reading to change: the whole point
         // of the indicator is that it moves while nothing else does. Only when it actually
         // moves, though — a cycle that leaves the mark on the spoke it was already on has
@@ -2221,7 +3116,7 @@ impl OverlayFeature for ControlCenterFeature {
                 return effect;
             }
         }
-        if stepped {
+        if stepped || media || notifs || notif_animating {
             return OverlayEffect::Redraw;
         }
         OverlayEffect::None
@@ -2230,19 +3125,11 @@ impl OverlayFeature for ControlCenterFeature {
     fn resized(&mut self, width: i32, height: i32) {
         self.width = width;
         self.height = height;
+        self.arm_media_tick(Instant::now());
     }
 
     fn panel_bounds(&self, width: i32, height: i32) -> Rect {
-        Layout::anchored_open(
-            width,
-            height,
-            self.anchor_x,
-            self.bar_bottom,
-            &self.rows,
-            self.scroll,
-            self.open_section,
-        )
-        .panel
+        self.layout_at(width, height).panel
     }
 
     /// A menu, not a modal — the reference's own words for this panel. It survives another
@@ -2271,15 +3158,19 @@ impl OverlayFeature for ControlCenterFeature {
         }
         match self.pointer_hover {
             Some(
-                ControlTarget::Settings
+                ControlTarget::Sidebar(_)
+                | ControlTarget::Settings
+                | ControlTarget::Media(_)
                 | ControlTarget::Glyph(_)
                 | ControlTarget::Chevron(_)
                 | ControlTarget::Mute(_)
                 | ControlTarget::Remove { .. }
                 | ControlTarget::Track(_)
-                | ControlTarget::Option { .. }
-                | ControlTarget::Quick { .. },
+                | ControlTarget::Option { .. },
             ) => Some(PointerCursor::Pointer),
+            Some(ControlTarget::Notification(target)) => target
+                .uses_pointer_cursor()
+                .then_some(PointerCursor::Pointer),
             Some(ControlTarget::Entry { .. }) | None => None,
         }
     }
@@ -2324,6 +3215,15 @@ impl OverlayFeature for ControlCenterFeature {
                 input: KeyInput::Action(KeyAction::Activate),
                 ..
             } => self.activate_highlight(),
+            SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Delete { .. } | KeyAction::Backspace { .. }),
+                ..
+            } if self.tab == Tab::Notifications => {
+                if let Some(id) = self.focused_notification_id() {
+                    return self.dismiss_notification(id);
+                }
+                OverlayEffect::None
+            }
             // A slider has no place on it a key can aim at, so the arrows move it in steps
             // instead. On anything else they mean nothing, which is what they do.
             SessionInputEvent::Key {
@@ -2386,11 +3286,15 @@ impl OverlayFeature for ControlCenterFeature {
                 }
                 // A held press on a track keeps setting it, so a drag behaves like a slider
                 // rather than like a series of separate clicks.
+                if self.media_drag.is_some() {
+                    self.media_drag = Some(self.layout().media_fraction(x as f32));
+                    return OverlayEffect::Redraw;
+                }
                 if let Some(index) = self.dragging {
                     let percent = self.layout().percent_at(&self.rows, index, x as f32);
                     return self.slide_to(index, percent);
                 }
-                let hovered = self.layout().target_at(x as f32, y as f32, &self.rows);
+                let hovered = self.resolve_pointer_hover(x as f32, y as f32);
                 if std::mem::replace(&mut self.pointer_hover, hovered) == hovered {
                     return OverlayEffect::None;
                 }
@@ -2400,6 +3304,12 @@ impl OverlayFeature for ControlCenterFeature {
                 button: PointerButton::Left,
                 ..
             } => {
+                if let Some(fraction) = self.media_drag.take() {
+                    if self.prompt.is_none() {
+                        self.media_action(MediaButton::Seek, fraction);
+                    }
+                    return OverlayEffect::Redraw;
+                }
                 if self.dragging.take().is_some() {
                     self.release_draft();
                 }
@@ -2422,6 +3332,23 @@ impl OverlayFeature for ControlCenterFeature {
             }
             SessionInputEvent::PointerScrolled { rows } if rows != 0 => {
                 let layout = self.layout();
+                if self.tab == Tab::Notifications {
+                    if !self
+                        .pointer
+                        .is_some_and(|(x, y)| scene::notifications::viewport(layout).contains(x, y))
+                    {
+                        return OverlayEffect::None;
+                    }
+                    let records = self.notification_records();
+                    let next =
+                        scene::notifications::scroll_by(layout, self.notif_scroll, rows, &records);
+                    if (next - self.notif_scroll).abs() < f32::EPSILON {
+                        return OverlayEffect::None;
+                    }
+                    self.notif_scroll = next;
+                    self.reconcile_pointer_hover();
+                    return OverlayEffect::Redraw;
+                }
                 // A wheel moves what is under it. The header card is fixed and, while a section
                 // is open, so is every card above it — a wheel there was moving a list somewhere
                 // else on the panel, which reads as the panel answering a gesture nobody aimed
@@ -2450,12 +3377,13 @@ impl OverlayFeature for ControlCenterFeature {
                 // panel goes back to showing is the last value that actually went out, which is
                 // what the machine is doing.
                 let dragged = self.dragging.take().is_some();
+                let media_dragged = self.media_drag.take().is_some();
                 if dragged {
                     self.cancel_draft();
                 }
                 let changed = dragged && self.rebuilt_changed();
                 let lit = self.pointer_hover.take().is_some() | self.prompt_hover.take().is_some();
-                if !lit && !changed {
+                if !lit && !changed && !media_dragged {
                     return OverlayEffect::None;
                 }
                 OverlayEffect::Redraw
@@ -2479,10 +3407,23 @@ impl OverlayFeature for ControlCenterFeature {
     }
 
     fn scene(&self, width: i32, height: i32, caret_visible: bool) -> OverlayScene {
-        scene::compose_in(
+        let notif_records = if self.tab == Tab::Notifications {
+            self.notification_records()
+        } else {
+            Vec::new()
+        };
+        let notifications = (self.tab == Tab::Notifications).then_some(NotificationsView {
+            available: self.notifications.available,
+            dnd_enabled: self.notifications.dnd_enabled,
+            records: &notif_records,
+            images: &self.notif_cache.images,
+            geometries: &self.notif_cache.geometries,
+            scroll_offset: self.notif_scroll,
+        });
+        scene::compose_tab(
             scene::View {
                 controls: &self.rows,
-                open: self.open_section,
+                open: self.open_section(),
                 pointer_hover: self.pointer_hover,
                 keyboard_focus: self.keyboard_focus,
                 spin: self.spin.turns(),
@@ -2503,7 +3444,25 @@ impl OverlayFeature for ControlCenterFeature {
                 anchor_x: self.anchor_x,
                 bar_bottom: self.bar_bottom,
             },
+            self.tab,
             self.language,
+            (self.tab == Tab::Home)
+                .then(|| {
+                    self.media.as_ref().map(|state| scene::MediaView {
+                        state,
+                        elapsed: self
+                            .media_drag
+                            .map(|f| f * state.length)
+                            .or_else(|| self.pending_seek.map(|s| s.seconds))
+                            .or_else(|| state.elapsed(Instant::now())),
+                    })
+                })
+                .flatten(),
+            notifications,
+            SidebarIndicators {
+                dnd_enabled: self.notifications.dnd_enabled,
+                unread_count: self.notifications.unread_count as usize,
+            },
         )
     }
 }
@@ -2511,16 +3470,20 @@ impl OverlayFeature for ControlCenterFeature {
 pub(crate) fn run(
     anchor_x: Option<i32>,
     bar_bottom: Option<i32>,
-    quick: Option<Quick>,
+    tab: Option<Tab>,
     control: crate::platform::control::Server,
 ) -> Result<(), String> {
-    let mut feature = ControlCenterFeature::default();
+    let mut feature = ControlCenterFeature {
+        media_client: media_ipc::Client::connect(),
+        notification_client: notification_panel_ipc::Client::connect(),
+        ..ControlCenterFeature::default()
+    };
     if feature.worker.is_none() {
         return Err("control center refresh worker is unavailable".into());
     }
     feature.language = preferences::session_config().language();
     feature.opened_from_a_bar(anchor_x, bar_bottom);
-    feature.open_compact(quick);
+    feature.open_tab(tab.unwrap_or(Tab::Home));
     OverlaySession::with_control(feature, control).run()
 }
 
@@ -2545,6 +3508,145 @@ mod tests {
             input: KeyInput::Action(action),
             reset_caret: false,
         })
+    }
+
+    #[test]
+    fn media_seek_release_does_not_paint_the_old_position_while_waiting() {
+        let dir = std::env::temp_dir().join(format!("rhyven-media-seek-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (mut host, client) = media_ipc::test_pair(&std::fs::File::open(&dir).unwrap().into());
+        let mut feature = fixture();
+        feature.resized(1920, 1080);
+        feature.media_client = Some(client);
+        let mut state = NowPlaying::sample();
+        state.controls.playing = false;
+        state.art = Some(std::sync::Arc::new(crate::platform::icon::IconPixels {
+            width: 1,
+            height: 1,
+            pixels: vec![255; 4],
+        }));
+        host.receive(Some(&state));
+        feature.media_ready(true, Instant::now());
+        host.receive(Some(&state));
+        assert!(
+            feature
+                .scene(1920, 1080, false)
+                .images
+                .iter()
+                .any(|image| image.pixels == state.art)
+        );
+        let shows = |feature: &ControlCenterFeature, label: &str| {
+            feature
+                .scene(1920, 1080, false)
+                .text
+                .iter()
+                .any(|t| t.content == label)
+        };
+        assert!(shows(&feature, "0:30"));
+        feature.media_drag = Some(0.75);
+        assert!(shows(&feature, "1:30"));
+        feature.handle_input(SessionInputEvent::PointerReleased {
+            serial: 0,
+            button: PointerButton::Left,
+            time_millis: 0,
+            x: 0,
+            y: 0,
+        });
+        assert_eq!(host.receive(Some(&state)).unwrap().fraction, 0.75);
+        assert!(
+            shows(&feature, "1:30"),
+            "release must not snap back to 0:30"
+        );
+        host.publish(Some(&state));
+        feature.media_ready(true, Instant::now());
+        assert!(shows(&feature, "1:30"), "old in-flight reading");
+        host.receive(Some(&state));
+        state.position = Some(90.0);
+        host.publish(Some(&state));
+        feature.media_ready(true, Instant::now());
+        assert!(shows(&feature, "1:30"));
+        assert!(feature.pending_seek.is_none());
+        feature.keyboard_focus = Some(ControlTarget::Media(MediaButton::Seek));
+        feature.nudge(-1);
+        feature.nudge(-1);
+        assert!(
+            shows(&feature, "1:20"),
+            "successive nudges use the requested position"
+        );
+        let expiry = feature.pending_seek.unwrap().deadline;
+        assert_eq!(feature.media_tick, Some(expiry));
+        assert!(feature.media_ready(false, expiry));
+        assert!(
+            shows(&feature, "1:30"),
+            "refusal restores the actual position"
+        );
+        assert!(feature.media_tick.is_none());
+        host.receive(Some(&state));
+        feature.nudge(1);
+        state.generation += 1;
+        state.position = Some(3.0);
+        host.publish(Some(&state));
+        feature.media_ready(true, Instant::now());
+        assert!(shows(&feature, "0:03"), "new track supersedes the preview");
+        drop(feature);
+        drop(host);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn media_pending_seek_settles_on_playing_drift_and_keyframe_snaps_but_rejects_stale_replies() {
+        let started = Instant::now();
+        let seek = PendingSeek {
+            origin: Some(30.0),
+            seconds: 90.0,
+            started,
+            deadline: started + Duration::from_millis(1500),
+        };
+        let mut next = NowPlaying::sample();
+        next.controls.playing = true;
+        next.rate = 1.0;
+
+        // Stale pre-seek reading still near 30s must not settle the seek.
+        next.position = Some(30.4);
+        assert!(!seek.settled(&next, started + Duration::from_millis(400)));
+
+        // Playing reply after 800ms of buffering matches the projected 90.8s trajectory.
+        next.position = Some(90.8);
+        assert!(seek.settled(&next, started + Duration::from_millis(800)));
+
+        // HLS/DASH keyframe snap 2s short of 90.4s is far from origin (30.4s) and settles.
+        next.position = Some(88.4);
+        assert!(seek.settled(&next, started + Duration::from_millis(400)));
+
+        // A small 1s seek refused by the player (staying at 30.0s) must not settle early.
+        let tiny = PendingSeek {
+            origin: Some(30.0),
+            seconds: 31.0,
+            started,
+            deadline: started + Duration::from_millis(1500),
+        };
+        next.controls.playing = false;
+        next.position = Some(30.0);
+        assert!(!tiny.settled(&next, started + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn media_ticks_only_while_visible_and_playing() {
+        let mut feature = fixture();
+        let state = NowPlaying::sample();
+        let now = state.sampled;
+        feature.media = Some(state);
+        feature.resized(1920, 1080);
+        feature.arm_media_tick(now);
+        assert_eq!(feature.media_tick, Some(now + Duration::from_secs(1)));
+        assert!(!feature.media_ready(false, now));
+        assert!(feature.media_ready(false, now + Duration::from_secs(1)));
+        feature.media.as_mut().unwrap().controls.playing = false;
+        feature.arm_media_tick(now);
+        assert!(feature.media_tick.is_none());
+        feature.media.as_mut().unwrap().controls.playing = true;
+        feature.resized(400, 180);
+        assert!(feature.media_tick.is_none());
     }
 
     #[test]
@@ -2786,6 +3888,21 @@ mod tests {
     /// A feature with a known state and no bus, so nothing here can reach a real daemon.
     pub(super) fn fixture() -> ControlCenterFeature {
         let mut feature = ControlCenterFeature {
+            media_client: None,
+            media: None,
+            media_tick: None,
+            media_drag: None,
+            pending_seek: None,
+            media_source_index: None,
+            notification_client: None,
+            notif_source_index: None,
+            notifications: NotificationSnapshot::default(),
+            notif_cache: NotificationCache::default(),
+            notif_scroll: 0.0,
+            notif_expanded: HashSet::new(),
+            notif_openings: HashMap::new(),
+            notif_dismiss_successor: None,
+            notif_rasterizer: None,
             bar_bottom: super::scene::BAR_BOTTOM_FALLBACK,
             language: Language::En,
             settings_requested: false,
@@ -2860,8 +3977,7 @@ mod tests {
             adapters: Vec::new(),
             bluetooth_adapter: None,
             wired_profiles: Vec::new(),
-            open_section: None,
-            compact: None,
+            tab: Tab::Home,
             rows: Vec::new(),
             pointer_hover: None,
             pointer: None,
@@ -3055,8 +4171,8 @@ mod tests {
     #[test]
     fn rebuild_clamps_scroll_and_keeps_only_live_focus() {
         let mut feature = with_a_network();
-        feature.open_section = Some(Section::Wifi);
-        feature.resized(420, 220);
+        feature.tab = Tab::Wifi;
+        feature.resized(480, 220);
         feature.rebuild();
         let targets = feature.layout().targets(&feature.rows);
         feature.keyboard_focus = targets.last().copied();
@@ -3125,7 +4241,7 @@ mod tests {
             active: true,
         }];
         feature.resized(1920, 1080);
-        feature.open_section = Some(Section::Ethernet);
+        feature.tab = Tab::Ethernet;
         feature.rebuild();
 
         let layout = feature.layout();
@@ -3325,22 +4441,23 @@ mod tests {
             .iter()
             .position(|row| row.section.is_some())
             .expect("the panel has a section to open");
-        let section = feature.rows[index].section;
+        let section = feature.rows[index].section.expect("section");
         feature.pending_refresh = false;
 
         feature.fold(index);
 
-        assert_eq!(feature.open_section, section, "the section opened");
+        assert_eq!(feature.open_section(), Some(section), "the section opened");
+        assert_eq!(feature.tab, Tab::from_section(section));
         assert!(
             feature.pending_refresh,
             "a reading taken while it was closed did not cover this list, so one is owed now"
         );
 
-        // And closing it asks too: the scope narrowed, and what the panel shows narrowed with it.
+        // Returning to Home via the sidebar narrows the scope back to None.
         feature.pending_refresh = false;
-        feature.fold(index);
-        assert_eq!(feature.open_section, None);
-        assert!(feature.pending_refresh);
+        feature.switch_tab(Tab::Home);
+        assert_eq!(feature.open_section(), None);
+        assert_eq!(feature.tab, Tab::Home);
     }
 
     /// The panel has to keep answering while the machine works, and it was not.
@@ -3469,159 +4586,322 @@ mod tests {
         assert!(feature.draft.is_none(), "and no level was touched");
     }
 
-    /// A compact panel is the same panel: the levels stay, the list stays, and the cards that
-    /// open lists become one row of buttons with the named one already unfolded.
+    /// Opening on a specific tab lands straight on that tab's controls while preserving Home intact.
     #[test]
-    fn opening_on_a_card_collapses_the_cards_and_unfolds_the_one_named() {
+    fn opening_on_a_tab_shows_that_tabs_content_and_sidebar_switches_cleanly() {
         let mut feature = with_a_network();
         feature.services.wireless_enabled = Some(true);
         feature.services.bluetooth = Some(BluetoothState::Powered);
 
-        feature.open_compact(Some(Quick::Wifi));
-
-        assert_eq!(feature.open_section, Some(Section::Wifi));
+        feature.open_tab(Tab::Wifi);
+        assert_eq!(feature.tab, Tab::Wifi);
+        assert_eq!(feature.open_section(), Some(Section::Wifi));
         let ids: Vec<_> = feature.rows.iter().map(|row| row.id).collect();
-        assert!(ids.contains(&ControlId::Quicks), "{ids:?}");
-        assert!(!ids.contains(&ControlId::Wireless), "{ids:?}");
-        assert!(!ids.contains(&ControlId::Bluetooth), "{ids:?}");
-        // Everything else is where the whole panel puts it.
-        assert!(ids.contains(&ControlId::Brightness), "{ids:?}");
+        assert!(ids.contains(&ControlId::Wireless), "{ids:?}");
         assert!(ids.contains(&ControlId::WifiNetworks), "{ids:?}");
-    }
+        assert!(!ids.contains(&ControlId::Brightness), "{ids:?}");
 
-    /// A button is its card's badge with the words taken away, so it carries the badge's own
-    /// intent: turn the thing on or off. Not the card's chevron, which is what opened its list.
-    #[test]
-    fn a_button_carries_the_intent_its_cards_badge_carried() {
-        let mut whole = with_a_network();
-        whole.services.wireless_enabled = Some(true);
-        whole.services.bluetooth = Some(BluetoothState::Powered);
-        whole.open_compact(None);
-        let from_cards: Vec<_> = whole
-            .rows
-            .iter()
-            .filter(|row| !row.is_level())
-            .filter_map(|row| {
-                Quick::ALL
-                    .into_iter()
-                    .find(|quick| quick.control() == Some(row.id))
-                    .map(|quick| (quick, row.press_intent(None)))
-            })
-            .collect();
-
-        let mut compact = with_a_network();
-        compact.services.wireless_enabled = Some(true);
-        compact.services.bluetooth = Some(BluetoothState::Powered);
-        compact.open_compact(Some(Quick::Wifi));
-        let from_buttons: Vec<_> = compact
-            .rows
-            .iter()
-            .find_map(|row| match &row.kind {
-                ControlKind::Quicks { marks } => Some(marks.clone()),
-                _ => None,
-            })
-            .expect("the buttons are a row")
-            .into_iter()
-            .map(|mark| (mark.quick, mark.intent))
-            .collect();
-
-        assert!(!from_cards.is_empty(), "the whole panel has these cards");
-        // Every card's badge, in order — and then the stance, which stands for no card and so
-        // has nowhere else in an order the rows decide.
-        assert_eq!(from_buttons[..from_cards.len()], from_cards[..]);
-        assert_eq!(
-            from_buttons[from_cards.len()..],
-            [(
-                Quick::PowerProfile,
-                Some(ControlIntent::SetPowerProfile(PowerProfile::Performance))
-            )]
-        );
-        assert!(
-            from_cards
-                .iter()
-                .any(|(quick, intent)| *quick == Quick::Bluetooth
-                    && *intent == Some(ControlIntent::SetBluetooth(false))),
-            "{from_cards:?}"
-        );
-    }
-
-    /// And pressing one changes nothing about what the panel is showing. The list under the
-    /// buttons is the one the panel was opened with, whichever button is pressed.
-    #[test]
-    fn pressing_a_button_opens_nothing_and_moves_nothing() {
-        let mut feature = with_a_network();
-        feature.services.wireless_enabled = Some(true);
-        feature.services.bluetooth = Some(BluetoothState::Powered);
-        feature.open_compact(Some(Quick::Wifi));
-        let row = feature
-            .rows
-            .iter()
-            .position(|row| row.id == ControlId::Quicks)
-            .expect("the buttons are a row");
-        let option = match &feature.rows[row].kind {
-            ControlKind::Quicks { marks } => marks
-                .iter()
-                .position(|mark| mark.quick == Quick::Bluetooth)
-                .expect("this machine has an adapter, so it has a button"),
-            _ => unreachable!("that row is the buttons"),
-        };
-        let button = feature.layout().quick_buttons(&feature.rows, row)[option];
-        let before = feature.open_section;
-        let showing: Vec<_> = feature.rows.iter().map(|row| row.id).collect();
-
-        feature.press(
-            button.x + button.width * 0.5,
-            button.y + button.height * 0.5,
-        );
-
-        assert_eq!(feature.open_section, before);
-        assert_eq!(feature.compact, Some(Quick::Wifi));
-        assert_eq!(
-            feature.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
-            showing
-        );
-    }
-
-    /// A button is pressable, so it lights and claims the cursor like everything else that is.
-    #[test]
-    fn a_pointer_on_a_button_lights_it_and_shows_it_can_be_pressed() {
-        let mut feature = with_a_network();
-        feature.services.wireless_enabled = Some(true);
-        feature.open_compact(Some(Quick::Wifi));
-        let row = feature
-            .rows
-            .iter()
-            .position(|row| row.id == ControlId::Quicks)
-            .expect("the buttons are a row");
-        let button = feature.layout().quick_buttons(&feature.rows, row)[0];
-
+        // Clicking the Home sidebar icon brings back the full Home dashboard.
+        let home_btn = feature.layout().sidebar_button(Tab::Home);
         feature.handle_input(SessionInputEvent::PointerMoved {
-            x: (button.x + button.width * 0.5) as i32,
-            y: (button.y + button.height * 0.5) as i32,
+            x: (home_btn.x + home_btn.width * 0.5) as i32,
+            y: (home_btn.y + home_btn.height * 0.5) as i32,
         });
-
         assert_eq!(
             feature.pointer_hover,
-            Some(ControlTarget::Quick { row, option: 0 })
+            Some(ControlTarget::Sidebar(Tab::Home))
         );
         assert_eq!(feature.hovered_cursor(), Some(PointerCursor::Pointer));
+
+        feature.press(
+            home_btn.x + home_btn.width * 0.5,
+            home_btn.y + home_btn.height * 0.5,
+        );
+        assert_eq!(feature.tab, Tab::Home);
+        let home_ids: Vec<_> = feature.rows.iter().map(|row| row.id).collect();
+        assert!(home_ids.contains(&ControlId::OutputVolume), "{home_ids:?}");
+        assert!(home_ids.contains(&ControlId::Brightness), "{home_ids:?}");
+        assert!(home_ids.contains(&ControlId::Wireless), "{home_ids:?}");
     }
 
-    /// The whole panel is what it always was: opened with no card named, every card is still its
-    /// own row and no button row exists.
     #[test]
-    fn the_whole_panel_names_no_card_and_collapses_nothing() {
-        let mut feature = with_a_network();
-        feature.services.wireless_enabled = Some(true);
-        feature.services.bluetooth = Some(BluetoothState::Powered);
+    fn notifications_tab_syncs_ipc_visibility_snapshots_and_actions() {
+        use crate::features::notifications::model::{NotificationAction, NotificationId, Urgency};
+        use crate::platform::notification_panel_ipc::{HostEvent, PanelNotification};
 
-        feature.open_compact(None);
+        let dir = std::env::temp_dir().join(format!("rhyven-cc-notif-tab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let root: std::os::fd::OwnedFd = std::fs::File::open(&dir).unwrap().into();
+        let (mut host, client) = notification_panel_ipc::test_pair(&root);
 
-        let ids: Vec<_> = feature.rows.iter().map(|row| row.id).collect();
-        assert!(!ids.contains(&ControlId::Quicks), "{ids:?}");
-        assert!(ids.contains(&ControlId::Wireless), "{ids:?}");
-        assert!(ids.contains(&ControlId::Bluetooth), "{ids:?}");
-        assert!(ids.contains(&ControlId::Brightness), "{ids:?}");
+        let mut feature = fixture();
+        feature.resized(1920, 1080);
+        feature.notification_client = Some(client);
+
+        let id = NotificationId::new(42).unwrap();
+        let snapshot = NotificationSnapshot {
+            available: true,
+            dnd_enabled: false,
+            unread_count: 1,
+            records: vec![PanelNotification {
+                id,
+                app_name: "Mail".into(),
+                app_icon: String::new(),
+                desktop_entry: String::new(),
+                summary: "New message".into(),
+                body: "Hello from unified center".into(),
+                actions: vec![NotificationAction {
+                    key: "reply".into(),
+                    label: "Reply".into(),
+                }],
+                body_links: Vec::new(),
+                urgency: Urgency::Normal,
+                unread: true,
+                received_unix: 1_700_000_000,
+                actionable: true,
+                file: None,
+                image: None,
+            }],
+        };
+        host.publish(&snapshot);
+        assert!(feature.notifications_ready(true));
+        assert_eq!(feature.notifications.unread_count, 1);
+
+        // Switching into the Notifications tab informs the resident so toasts pause.
+        feature.switch_tab(Tab::Notifications);
+        assert_eq!(
+            host.poll_events(false, true),
+            vec![HostEvent::Command(NotificationCommand::SetVisible(true))]
+        );
+        let scene = feature.scene(1920, 1080, false);
+        assert!(scene.text.iter().any(|t| t.content == "New message"));
+
+        // Pressing DND sends ToggleDnd over IPC.
+        let dnd = scene::notifications::dnd_bounds(feature.layout());
+        feature.press(dnd.x + dnd.width * 0.5, dnd.y + dnd.height * 0.5);
+        assert_eq!(
+            host.poll_events(false, true),
+            vec![HostEvent::Command(NotificationCommand::ToggleDnd)]
+        );
+
+        // Pressing Clear sends ClearHistory over IPC.
+        let clear = scene::notifications::clear_bounds(feature.layout());
+        feature.press(clear.x + clear.width * 0.5, clear.y + clear.height * 0.5);
+        assert_eq!(
+            host.poll_events(false, true),
+            vec![HostEvent::Command(NotificationCommand::ClearHistory)]
+        );
+
+        // Leaving Notifications tab informs the resident so toasts resume.
+        feature.switch_tab(Tab::Home);
+        assert_eq!(
+            host.poll_events(false, true),
+            vec![HostEvent::Command(NotificationCommand::SetVisible(false))]
+        );
+
+        drop(feature);
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notifications_expand_collapse_animates_and_keeps_stable_keyboard_focus() {
+        use crate::features::notifications::model::{NotificationId, Urgency};
+        use crate::platform::notification_panel_ipc::{HostEvent, PanelNotification};
+
+        let dir =
+            std::env::temp_dir().join(format!("rhyven-cc-notif-expand-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let root: std::os::fd::OwnedFd = std::fs::File::open(&dir).unwrap().into();
+        let (mut host, client) = notification_panel_ipc::test_pair(&root);
+
+        let mut feature = fixture();
+        feature.resized(1920, 1080);
+        feature.notification_client = Some(client);
+
+        let id1 = NotificationId::new(101).unwrap();
+        let id2 = NotificationId::new(102).unwrap();
+        let long_body = "One long notification message that wraps well beyond two lines so the \
+                         expand chevron appears and clicking it grows the card smoothly across \
+                         multiple lines without truncating everything to a single line.";
+        let make_entry = |id: NotificationId, summary: &str, body: &str| PanelNotification {
+            id,
+            app_name: "App".into(),
+            app_icon: String::new(),
+            desktop_entry: String::new(),
+            summary: summary.into(),
+            body: body.into(),
+            actions: Vec::new(),
+            body_links: Vec::new(),
+            urgency: Urgency::Normal,
+            unread: true,
+            received_unix: 1_700_000_000,
+            actionable: false,
+            file: None,
+            image: None,
+        };
+        host.publish(&NotificationSnapshot {
+            available: true,
+            dnd_enabled: false,
+            unread_count: 2,
+            records: vec![
+                make_entry(id1, "First", long_body),
+                make_entry(id2, "Second", "Short body"),
+            ],
+        });
+        assert!(feature.notifications_ready(true));
+        feature.switch_tab(Tab::Notifications);
+        let _ = host.poll_events(false, true);
+
+        // At rest, a collapsed long-body card stays at 2 lines (opening == 1.0, expanded == false).
+        let collapsed_records = feature.notification_records();
+        assert!(
+            collapsed_records[0].body_lines > BODY_LINES,
+            "body must wrap past 2 lines: got {}",
+            collapsed_records[0].body_lines
+        );
+        assert_eq!(collapsed_records[0].opening, 1.0);
+        assert!(!collapsed_records[0].expanded);
+        assert_eq!(
+            collapsed_records[0].body_band_lines(),
+            f32::from(BODY_LINES)
+        );
+        assert_eq!(collapsed_records[0].shaped_body_lines(), BODY_LINES);
+        let collapsed_height = collapsed_records[0].height();
+
+        // Click the expand chevron: card enters animated expansion.
+        let placed =
+            scene::notifications::rows(feature.layout(), &collapsed_records, feature.notif_scroll);
+        let expand_btn = placed[0].card.expand.expect("expand chevron must appear");
+        let effect = feature.press(
+            expand_btn.x + expand_btn.width * 0.5,
+            expand_btn.y + expand_btn.height * 0.5,
+        );
+        assert!(matches!(effect, OverlayEffect::Redraw));
+        assert!(feature.notif_expanded.contains(&id1));
+        let started = *feature
+            .notif_openings
+            .get(&id1)
+            .expect("opening motion started");
+
+        // Mid-transition: height is strictly between collapsed and expanded, body uses clipped band.
+        let mid = feature.notification_records_at(started + motion::SHORT / 2);
+        assert!(mid[0].body_band_moving());
+        assert!(mid[0].height() > collapsed_height);
+
+        // After motion::SHORT completes, the card settles at its full expanded height.
+        assert!(feature.advance_notif_openings(started + motion::SHORT));
+        assert!(feature.notif_openings.is_empty());
+        let expanded_records = feature.notification_records();
+        assert_eq!(expanded_records[0].opening, 1.0);
+        assert!(expanded_records[0].expanded);
+        assert_eq!(
+            expanded_records[0].shaped_body_lines(),
+            expanded_records[0].body_lines.min(EXPANDED_BODY_LINES)
+        );
+        let expanded_height = expanded_records[0].height();
+        assert!(expanded_height > collapsed_height);
+
+        // Rendered OverlayText keeps multiline constraint (not forced to 1 line).
+        let expanded_scene = feature.scene(1920, 1080, false);
+        let body_run = expanded_scene
+            .text
+            .iter()
+            .find(|run| run.content == long_body)
+            .expect("expanded body text in scene");
+        assert!(
+            body_run
+                .constraint
+                .is_some_and(|c| c.maximum_lines > BODY_LINES),
+            "expanded body must allow > 2 lines: {:?}",
+            body_run.constraint
+        );
+
+        // Keyboard Left collapses a focused card; Right expands it again.
+        feature.keyboard_focus = Some(ControlTarget::Notification(NotificationTarget::Card(
+            id1,
+            CardZone::Surface,
+        )));
+        assert!(matches!(
+            feature.handle_input(SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Left {
+                    extend: false,
+                    by_word: false,
+                }),
+                serial: 0,
+                reset_caret: false,
+            }),
+            OverlayEffect::Redraw
+        ));
+        assert!(!feature.notif_expanded.contains(&id1));
+        let collapse_started = *feature
+            .notif_openings
+            .get(&id1)
+            .expect("closing motion started");
+        assert!(feature.advance_notif_openings(collapse_started + motion::SHORT));
+        assert_eq!(feature.notification_records()[0].height(), collapsed_height);
+
+        assert!(matches!(
+            feature.handle_input(SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Right {
+                    extend: false,
+                    by_word: false,
+                }),
+                serial: 0,
+                reset_caret: false,
+            }),
+            OverlayEffect::Redraw
+        ));
+        assert!(feature.notif_expanded.contains(&id1));
+        let reopen_started = *feature.notif_openings.get(&id1).unwrap();
+        assert!(feature.advance_notif_openings(reopen_started + motion::SHORT));
+
+        // New notification arriving at the top keeps keyboard focus locked on the same NotificationId.
+        let id0 = NotificationId::new(100).unwrap();
+        feature.keyboard_focus = Some(ControlTarget::Notification(NotificationTarget::Card(
+            id1,
+            CardZone::Surface,
+        )));
+        host.publish(&NotificationSnapshot {
+            available: true,
+            dnd_enabled: false,
+            unread_count: 3,
+            records: vec![
+                make_entry(id0, "Newest", "Fresh"),
+                make_entry(id1, "First", long_body),
+                make_entry(id2, "Second", "Short body"),
+            ],
+        });
+        assert!(feature.notifications_ready(true));
+        assert_eq!(feature.focused_notification_id(), Some(id1));
+
+        // Pressing Delete on focused id1 advances keyboard focus to its successor id2 once removed.
+        feature.handle_input(SessionInputEvent::Key {
+            input: KeyInput::Action(KeyAction::Delete { by_word: false }),
+            serial: 0,
+            reset_caret: false,
+        });
+        assert_eq!(
+            host.poll_events(false, true),
+            vec![HostEvent::Command(NotificationCommand::Dismiss(id1))]
+        );
+        host.publish(&NotificationSnapshot {
+            available: true,
+            dnd_enabled: false,
+            unread_count: 2,
+            records: vec![
+                make_entry(id0, "Newest", "Fresh"),
+                make_entry(id2, "Second", "Short body"),
+            ],
+        });
+        assert!(feature.notifications_ready(true));
+        assert_eq!(feature.focused_notification_id(), Some(id2));
+
+        drop(feature);
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The header card is not the list, and a wheel on it is not aimed at the list.
@@ -4132,25 +5412,34 @@ mod tests {
     }
 
     #[test]
-    fn pressing_a_card_keeps_the_hover_the_pointer_never_left() {
+    fn pressing_a_card_reconciles_hover_under_the_stationary_pointer() {
         let mut feature = with_a_network();
         let opener = section_opener(&feature, Section::Wifi);
         let x = (opener.x + opener.width * 0.5) as i32;
         let y = (opener.y + opener.height * 0.5) as i32;
 
         feature.handle_input(SessionInputEvent::PointerMoved { x, y });
-        let lit = feature.pointer_hover.expect("the pointer is on the opener");
+        assert!(feature.pointer_hover.is_some());
 
-        // Opening rewrites the list under a pointer that has not moved, so the thing just
-        // pressed is still the thing under it.
+        // Clicking a Home overview card switches into its tab and re-resolves pointer hover.
         feature.press(x as f32, y as f32);
-        assert_eq!(feature.open_section, Some(Section::Wifi));
-        assert_eq!(feature.pointer_hover, Some(lit));
+        assert_eq!(feature.tab, Tab::Wifi);
+        assert_eq!(
+            feature.pointer_hover,
+            feature.resolve_pointer_hover(x as f32, y as f32)
+        );
 
-        // And it is still pressable: a second press closes the section it opened.
-        feature.press(x as f32, y as f32);
-        assert!(feature.open_section.is_none());
-        assert_eq!(feature.pointer_hover, Some(lit));
+        // Clicking the Home sidebar icon returns to Home.
+        let home = feature.layout().sidebar_button(Tab::Home);
+        let hx = (home.x + home.width * 0.5) as i32;
+        let hy = (home.y + home.height * 0.5) as i32;
+        feature.handle_input(SessionInputEvent::PointerMoved { x: hx, y: hy });
+        feature.press(hx as f32, hy as f32);
+        assert_eq!(feature.tab, Tab::Home);
+        assert_eq!(
+            feature.pointer_hover,
+            Some(ControlTarget::Sidebar(Tab::Home))
+        );
     }
 
     #[test]
@@ -4166,7 +5455,7 @@ mod tests {
         feature.handle_input(SessionInputEvent::PointerLeft);
         assert!(feature.pointer.is_none());
 
-        feature.open_section = Some(Section::Wifi);
+        feature.tab = Tab::Wifi;
         feature.rebuild();
 
         // The rows really did change; there is simply no pointer left to resolve against.
@@ -4175,7 +5464,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_section_shows_its_list_and_closing_it_hides_it_again() {
+    fn opening_a_section_shows_its_list_and_returning_home_hides_it_again() {
         let mut feature = with_a_network();
         let closed = feature.rows.len();
         assert!(
@@ -4187,7 +5476,7 @@ mod tests {
 
         press_section(&mut feature, Section::Wifi);
 
-        assert_eq!(feature.open_section, Some(Section::Wifi));
+        assert_eq!(feature.tab, Tab::Wifi);
         assert!(
             feature
                 .rows
@@ -4195,9 +5484,9 @@ mod tests {
                 .any(|row| row.id == ControlId::WifiNetworks)
         );
 
-        press_section(&mut feature, Section::Wifi);
+        feature.switch_tab(Tab::Home);
 
-        assert!(feature.open_section.is_none());
+        assert_eq!(feature.tab, Tab::Home);
         assert_eq!(feature.rows.len(), closed);
     }
 
@@ -4220,7 +5509,7 @@ mod tests {
             icon: None,
             battery: None,
         }];
-        feature.open_section = Some(Section::Bluetooth);
+        feature.tab = Tab::Bluetooth;
         feature.rebuild();
 
         let action = |feature: &ControlCenterFeature| {
@@ -4302,7 +5591,7 @@ mod tests {
             icon: None,
             battery: None,
         }];
-        feature.open_section = Some(Section::Bluetooth);
+        feature.tab = Tab::Bluetooth;
         feature.rebuild();
         feature.perform(ControlIntent::UseBluetoothDevice { path: path.into() });
         feature.pending_actions.clear();
@@ -4361,7 +5650,7 @@ mod tests {
             icon: None,
             battery: None,
         }];
-        feature.open_section = Some(Section::Bluetooth);
+        feature.tab = Tab::Bluetooth;
         feature.rebuild();
         feature.perform(ControlIntent::UseBluetoothDevice { path: path.into() });
         feature.pending_actions.clear();
@@ -4407,7 +5696,7 @@ mod tests {
                 icon: None,
                 battery: None,
             }];
-            feature.open_section = Some(Section::Bluetooth);
+            feature.tab = Tab::Bluetooth;
             feature.rebuild();
             let row = feature
                 .rows
@@ -4462,7 +5751,7 @@ mod tests {
             icon: None,
             battery: None,
         }];
-        feature.open_section = Some(Section::Bluetooth);
+        feature.tab = Tab::Bluetooth;
         feature.rebuild();
         feature.perform(ControlIntent::UseBluetoothDevice { path: path.into() });
 
@@ -4524,9 +5813,9 @@ mod tests {
         feature.rebuild();
 
         press_section(&mut feature, Section::Wifi);
-        press_section(&mut feature, Section::Bluetooth);
+        feature.switch_tab(Tab::Bluetooth);
 
-        assert_eq!(feature.open_section, Some(Section::Bluetooth));
+        assert_eq!(feature.open_section(), Some(Section::Bluetooth));
         assert!(
             !feature
                 .rows
@@ -4666,9 +5955,9 @@ mod tests {
         // The panel routes its own presses through it.
         let mut feature = fixture();
         press_section(&mut feature, Section::Wifi);
-        assert_eq!(feature.open_section, Some(Section::Wifi));
-        press_section(&mut feature, Section::Wifi);
-        assert_eq!(feature.open_section, None);
+        assert_eq!(feature.open_section(), Some(Section::Wifi));
+        feature.switch_tab(Tab::Home);
+        assert_eq!(feature.open_section(), None);
     }
 
     #[test]
@@ -4759,7 +6048,7 @@ mod tests {
             },
         ];
         // Folded, the whole stretch is absent and there is no order to check.
-        feature.open_section = Some(Section::Wifi);
+        feature.tab = Tab::Wifi;
         feature.rebuild();
 
         // The report the radio makes still opens the stretch — it heads the adapter, not a list —
@@ -4845,7 +6134,7 @@ mod tests {
             ssid: "Home".into(),
         });
         feature.typed = field("hunter2");
-        feature.open_section = Some(Section::Wifi);
+        feature.tab = Tab::Wifi;
 
         feature.perform(ControlIntent::AnswerSecret { accept: true });
 
@@ -4891,7 +6180,7 @@ mod tests {
             address: None,
             carrier: true,
         }];
-        feature.open_section = Some(Section::Wifi);
+        feature.tab = Tab::Wifi;
         feature.rebuild();
         feature
     }
@@ -5696,7 +6985,7 @@ mod tests {
         let mut feature = with_a_network();
         let now = Instant::now();
         feature.pending_wifi_attempt = Some(("Home".into(), true, now - Duration::from_secs(1)));
-        feature.open_section = Some(Section::Wifi);
+        feature.tab = Tab::Wifi;
         feature.rebuild();
         assert!(feature.rows.iter().any(|row| matches!(&row.kind, ControlKind::Devices { options } if options.iter().any(|option| option.action == RowAction::Busy))));
         assert!(feature.until_due(now) <= Duration::from_secs(1));
@@ -5731,7 +7020,7 @@ mod tests {
             state: network_devices::LinkState::Disconnected,
             carrier: true,
         });
-        feature.open_section = Some(Section::Wifi);
+        feature.tab = Tab::Wifi;
         feature.scan.start(Instant::now());
         feature.rebuild();
 

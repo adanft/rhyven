@@ -8,10 +8,6 @@ use crate::features::notifications::card::{
     CardZone, DEFAULT_ACTION, EXPANDED_BODY_LINES, HEADER_SIZE, UNDERLINE_HEIGHT, UNDERLINE_OFFSET,
     body_width, resolve_body_activation,
 };
-use crate::features::notifications::center::{
-    CenterIntent, CenterLayout, CenterPalette, CenterZone, PANEL_HEIGHT as CENTER_HEIGHT,
-    PANEL_WIDTH as CENTER_WIDTH,
-};
 use crate::features::notifications::dbus::{DbusRequest, NotificationDbus};
 use crate::features::notifications::markup::BodyLink;
 use crate::features::notifications::model::{
@@ -54,8 +50,9 @@ use crate::platform::icon_worker::{Admission, IconBitmapKey, IconRequest, IconWo
 use crate::platform::log::{self, Level, Log};
 use crate::platform::logind::Logind;
 use crate::platform::network::NetworkTraffic;
-use crate::platform::notification_ipc::{
-    Action as NotificationIpcAction, Server as NotificationIpc,
+use crate::platform::notification_panel_ipc::{
+    self, HostEvent as NotificationPanelEvent, NotificationCommand, NotificationSnapshot,
+    PanelNotification,
 };
 use crate::platform::notification_store::{NotificationStoreWorker, Snapshot, StoreRoot};
 use crate::platform::preferences;
@@ -82,9 +79,7 @@ use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
 use crate::runtime::paced_timer::PacedTimer;
 use crate::runtime::scroll::{AxisSource, AxisStepAccumulator};
 use crate::runtime::surface_scale::SurfaceScale;
-use crate::shared::ui::Motion;
 use crate::shared::ui::motion::{self, MotionSet};
-use crate::shared::ui::seam;
 use crate::shared::ui::{
     Clip, Color, ConstrainedTextGeometry, CornerRadii, EditAction, FontStack, FontWeight,
     IconGlyph, Rect, RoundedRect, Text, TextAlignment, TextConstraint, TextInput, TextOverflow,
@@ -99,10 +94,12 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The status bar's hosting half: everything that exists only to put modules on a bar.
 mod bar;
+mod media;
 
 /// Starting `rhyven lock` for whoever asked, and holding sleep off until it is up.
 mod lock;
@@ -125,11 +122,10 @@ const SHUTDOWN_UNMAP_ACK_TIMEOUT: Duration = Duration::from_millis(250);
 /// stretch triggered it, which is usually the Wayland dispatch answering a frame callback but
 /// need not be. So it is measured where it happens and discounted from the stretch that
 /// contains it, and every clause in a breakdown still adds up to the turn.
-const RENDER_TARGETS: [&str; 5] = [
+const RENDER_TARGETS: [&str; 4] = [
     "render.wallpaper",
     "render.toasts",
     "render.prompt",
-    "render.center",
     "render.bars",
 ];
 /// How much of a slow turn a stretch must hold to be worth naming. A turn is only reported at
@@ -162,62 +158,13 @@ fn turn_breakdown(phases: &[(&'static str, Duration)]) -> String {
     format!(", in {}", parts.join(" then "))
 }
 
-/// Which level each surface asks for, named so the relationships between them can be stated.
-///
-/// A question waiting on a device outranks the panel somebody opened, and the panel outranks
-/// nothing at all — these used to be the same level, and which landed on top was then a matter
-/// of what the compositor happened to do with two surfaces that asked for the same thing.
-const CENTER_LAYER: u32 = LAYER_TOP;
 const PROMPT_LAYER: u32 = LAYER_OVERLAY;
 /// A pairing question takes the seat outright while it is up. It is the one surface here a device
 /// is waiting on, it accepts a typed PIN, and it opens over a panel that asks for the same thing —
 /// asking for less leaves the panel holding the pointer.
 const PROMPT_KEYBOARD_MODE: u32 = KEYBOARD_EXCLUSIVE;
 const TOAST_LAYER: u32 = LAYER_OVERLAY;
-/// The center is anchored to two edges, so it sits in the corner instead of being centered
-/// along one edge like the toast column.
-const CENTER_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
-/// The toast column is anchored to the same corner as the center, and for the same reason: it is
-/// the corner the panel it belongs to lives in, and a column down the middle of the screen sits
-/// over whatever the user is actually looking at.
 const TOAST_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT;
-/// What the center keeps from the bar it was opened from, and from the screen when no bar
-/// placed it.
-///
-/// The compositor has already moved this surface past the bar's reserved strip — it claims no
-/// zone of its own and respects the ones that exist — so the margin left to set is the seam, and
-/// nothing more. It was twenty-four, which put the center twenty-one pixels below the control
-/// center opened from the same bar: that one covers the whole output and adds the seam to the end
-/// the bar told it, while this one had already been moved to that end and added a gap on top.
-const CENTER_MARGIN: i32 = 24;
-
-/// Where the center's right edge sits, as a margin from the output's own.
-///
-/// The panel hangs under the module that opened it, the way the control center's does — centered
-/// on it and clamped so the whole panel stays on the screen. Both are panels a bar module opens,
-/// and one of them snapping to a corner while the other follows its module was a difference
-/// nothing justified. It became visible when a lane could name `notifications` anywhere: the
-/// module could sit on the left and the panel still opened on the right.
-///
-/// The anchor is a bar coordinate, so the width it is measured against is the bar's own. Nothing
-/// opened by a press has one — the command asks for the center with no module behind it — and
-/// that keeps the corner.
-fn center_right_margin(anchor_x: Option<i32>, bar: BarFrame) -> i32 {
-    // Lined up with the bar's own far edge, not the screen's. A panel flush with the screen when
-    // the bar is held in from it lines up with nothing a person can see.
-    let corner = bar.margin_beyond_far_edge();
-    let Some(anchor_x) = anchor_x else {
-        return corner;
-    };
-    // A bar too narrow to hold the panel between its own edges has no room to clamp into; its far
-    // corner is the one answer still on the screen.
-    let near = bar.margin_beyond_near_edge() + bar.width() - CENTER_WIDTH as i32;
-    if near < corner {
-        return corner;
-    }
-    let centered = bar.output_width() - anchor_x - CENTER_WIDTH as i32 / 2;
-    centered.clamp(corner, near)
-}
 
 /// Where a bar sits on its output, for the surfaces that open against it.
 ///
@@ -239,21 +186,9 @@ impl BarFrame {
         }
     }
 
-    fn output_width(self) -> i32 {
-        self.output_width.round() as i32
-    }
-
-    fn width(self) -> i32 {
-        self.box_of_the_bar.width.round() as i32
-    }
-
     /// What a surface anchored to the output's far edge must keep to line up with the bar's.
     pub(crate) fn margin_beyond_far_edge(self) -> i32 {
         (self.output_width - (self.box_of_the_bar.x + self.box_of_the_bar.width)).round() as i32
-    }
-
-    fn margin_beyond_near_edge(self) -> i32 {
-        self.box_of_the_bar.x.round() as i32
     }
 }
 /// How long a pairing question waits before it gives up on its own.
@@ -478,8 +413,7 @@ enum PointerFocus {
     /// a toast column is added or removed, and a stale one silently sends the press to the wrong
     /// place.
     Toast(*mut wl_surface),
-    Center,
-    /// The pairing question, which is its own surface and can be up alongside the center.
+    /// The pairing question surface.
     Prompt,
     /// The bar's own surface, not its index. An index captured on enter goes stale the moment a
     /// bar is added or removed, and a stale one silently sends the press to the wrong place.
@@ -582,15 +516,8 @@ struct ResidentRuntime {
     /// The resident loop owns GLib dispatch independently of any one D-Bus feature. The tray and
     /// other session integrations keep receiving events after notification admission is disabled.
     glib: GlibContext,
-    notification_ipc: Option<NotificationIpc>,
-    /// The output whose bar opened the center, so the panel appears on the screen that was
-    /// pressed rather than on whichever one the compositor considers focused.
-    ///
-    /// None when nothing pressed it — the `rhyven notifications` command has no origin to
-    /// offer, and neither does a bar that has since gone.
-    center_origin: Option<u32>,
-    /// Where on the bar the module that opened the center sits, and nothing when no module did.
-    center_anchor_x: Option<i32>,
+    /// Private stream IPC syncing notifications into the unified Control Center overlay.
+    notification_panel: Option<notification_panel_ipc::Host>,
     /// What each distinct body wraps onto, and how wide each distinct sender name draws.
     ///
     /// Keyed by the text rather than by the record it came from. A notification that replaces
@@ -608,9 +535,6 @@ struct ResidentRuntime {
     /// [`MEASURED_TEXT_CEILING`] and swept back down to what is on screen — kilobytes for the
     /// bodies a session actually sees, against a frame budget it was otherwise spending twice.
     measured: MeasuredText,
-    /// Bounded recovery for the open-center socket. It carries one command and nothing else, so
-    /// a socket that cannot be bound costs `rhyven notifications` and leaves the rest running.
-    notification_ipc_retry: ServiceRetry,
     /// Bounded recovery for the exported D-Bus service itself, which is the whole feature.
     notification_service_retry: ServiceRetry,
     /// When a save that failed is worth offering again. A full disk is the usual reason and it
@@ -735,10 +659,11 @@ struct ResidentRuntime {
         crate::platform::system_services_worker::RadioAction,
     )>,
     pending_services: Option<ServicesDemand>,
-    /// The session bus, used only for the tray. Separate from the system bus because the tray's
+    /// The session bus, used for the tray and MPRIS. Separate from the system bus because the tray's
     /// protocol lives beside the user's own applications rather than beside the machine's
     /// daemons.
     session_bus: Option<SystemBus>,
+    media: media::Media,
     tray_worker: Option<TrayWorker>,
     /// Decodes backgrounds, which are photographs the size of a monitor and take seconds.
     wallpaper_worker: Option<WallpaperWorker>,
@@ -898,7 +823,6 @@ struct ResidentRuntime {
     cursor_shape_device: *mut wp_cursor_shape_device_v1,
     outputs: Vec<NamedOutput>,
     toasts: Toasts,
-    center: LayerSurface,
     /// The surface a pairing question is drawn on.
     ///
     /// Its own, rather than a row inside the center. A pairing question arrives without anyone
@@ -946,19 +870,10 @@ struct ResidentRuntime {
     /// center, which meant BlueZ could only ask a question while that panel happened to be open
     /// — and a pairing somebody started from their phone had nowhere to ask at all.
     bluetooth_agent: Option<BluetoothAgent>,
-    /// Authoritative logical distance from the notification history's leading edge.
-    center_scroll_offset: f32,
-    /// The body line count each visible card measured on its last paint. Hover resolution tests
-    /// pointer motion against these rather than re-shaping text on every motion event, which
-    /// would Pango-shape up to [`crate::features::notifications::state`]'s whole history hundreds of times
-    /// a second. Empty until the first render; hover resolution no-ops against an empty cache
-    /// rather than hit-testing stale geometry.
     toast_body_lines: Vec<u16>,
-    center_body_lines: Vec<u16>,
     /// Visible multiline byte geometry from the last paint, index-parallel to each host's cards.
     /// Pointer motion reads these caches instead of reshaping text on every event.
     toast_body_geometry: Vec<Option<ConstrainedTextGeometry>>,
-    center_body_geometry: Vec<Option<ConstrainedTextGeometry>>,
     /// Each visible card's measured action-label widths, from that host's last paint.
     ///
     /// Cached for the same reason the body-line counts beside it are: a button is now as wide as
@@ -969,7 +884,6 @@ struct ResidentRuntime {
     /// measurements it was drawn with, and by then it is out of the list they came from.
     toast_name_widths: Vec<f32>,
     toast_action_widths: Vec<Vec<f32>>,
-    center_action_widths: Vec<Vec<f32>>,
     /// Each visible card's own action list, from that host's last paint.
     ///
     /// Cached for the same reason the widths beside it are. A card's buttons are not always the
@@ -977,7 +891,6 @@ struct ResidentRuntime {
     /// loses the rest — so a press resolved against the sender's list would be testing against
     /// buttons that are not on screen.
     toast_actions: Vec<Vec<NotificationAction>>,
-    center_actions: Vec<Vec<NotificationAction>>,
     /// When each visible toast first appeared, so a new one slides in and the rest do not.
     ///
     /// Keyed by lifecycle rather than by id: a replacement reuses the id, and a replaced toast
@@ -989,18 +902,7 @@ struct ResidentRuntime {
     /// and copying five of those sixty times a second to be ready for a departure that may never
     /// come is paying continuously for something that happens once.
     departures: Departures,
-    /// When each card in the center was last opened or closed, while it is still moving.
-    ///
-    /// Only the ones in flight. A card that has finished has nothing left to remember, and
-    /// keeping every card anyone ever opened would be a set bounded by a session rather than by
-    /// what is on screen.
-    center_openings: HashMap<NotificationId, Duration>,
     /// When the toast that is opening or closing started, while it is still moving.
-    ///
-    /// Kept apart from `center_openings` rather than shared with it: the two hosts name their
-    /// cards by different identities, and a toast replaced by its sender must not inherit the
-    /// movement of the message it replaced. Only the ones in flight, for the same reason the
-    /// center keeps only those.
     toast_openings: MotionSet<LifecycleToken>,
     /// The one toast the user opened to read in full.
     ///
@@ -1037,15 +939,6 @@ struct ResidentRuntime {
     /// What the backgrounds were last drawn for, so an unrelated write to the directory does
     /// not repaint them.
     wallpaper_chosen: Option<std::path::PathBuf>,
-    /// Which notifications the user opened to read in full.
-    ///
-    /// Kept by identity rather than by position: history shifts as notifications arrive and are
-    /// dismissed, and an index would silently start pointing at somebody else's message. Cleared
-    /// entries are pruned when history is, so the set cannot grow without bound.
-    expanded: HashSet<NotificationId>,
-    /// Which record the keyboard is on, by identity for the same reason `expanded` is: history
-    /// shifts as notifications arrive, and an index would silently move to somebody else's.
-    center_focus: Option<NotificationId>,
     toast_hover: Option<(usize, CardZone)>,
     /// The toast card under the pointer, independent of `toast_hover`'s zone: a countdown pauses
     /// on any part of the card without depending on visual or cursor policy. Generation-bearing
@@ -1059,7 +952,6 @@ struct ResidentRuntime {
     /// remainder, so two independent pausers would either resume a record the other still holds
     /// or latch one forever. Whatever this names was paused by this runtime and is resumed by it.
     toast_expiry_pause: Option<LifecycleToken>,
-    center_hover: Option<CenterZone>,
     seat: *mut wl_seat,
     seat_global: Option<u32>,
     pointer: *mut wl_pointer,
@@ -1074,13 +966,10 @@ struct ResidentRuntime {
     pointer_serial: u32,
     pointer_axis: AxisStepAccumulator,
     keyboard: *mut wl_keyboard,
-    keyboard_on_center: bool,
-    /// Whether the keyboard is on the pairing question rather than the center. Tracked apart:
-    /// both can be up, and only one of them is being typed into.
+    /// Whether the keyboard is on the pairing question.
     keyboard_on_prompt: bool,
     /// Absent when xkb is unavailable: keys are then ignored rather than guessed.
     xkb: Option<XkbKeyboard>,
-    target: Option<String>,
     hypr_json: Option<String>,
     presentation_disabled: bool,
     /// Prevents a second shutdown drain. The private queue only dispatches its sync callback;
@@ -1259,11 +1148,8 @@ impl ResidentRuntime {
             state: NotificationState::default(),
             dbus,
             glib,
-            notification_ipc: None,
-            center_origin: None,
-            center_anchor_x: None,
+            notification_panel: None,
             measured: MeasuredText::default(),
-            notification_ipc_retry: ServiceRetry::default(),
             notification_service_retry: ServiceRetry::default(),
             store_retry: ServiceRetry::default(),
             bar_retries: HashMap::new(),
@@ -1329,6 +1215,7 @@ impl ResidentRuntime {
             },
             session_bus: None,
             tray_worker: TrayWorker::new().ok(),
+            media: media::Media::default(),
             wallpaper_worker: WallpaperWorker::new().ok(),
             tray_generation: 0,
             tray_refresh_pending: false,
@@ -1407,7 +1294,6 @@ impl ResidentRuntime {
             cursor_shape_device: ptr::null_mut(),
             outputs: Vec::new(),
             toasts: Toasts::default(),
-            center: LayerSurface::default(),
             prompt: LayerSurface::default(),
             prompt_hover: None,
             prompt_cursor: WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
@@ -1418,19 +1304,13 @@ impl ResidentRuntime {
             pending_call: None,
             pairing_typed: TextInput::default(),
             bluetooth_agent: None,
-            center_scroll_offset: 0.0,
             toast_body_lines: Vec::new(),
-            center_body_lines: Vec::new(),
             toast_body_geometry: Vec::new(),
-            center_body_geometry: Vec::new(),
             toast_name_widths: Vec::new(),
             toast_action_widths: Vec::new(),
-            center_action_widths: Vec::new(),
             toast_actions: Vec::new(),
-            center_actions: Vec::new(),
             toast_arrivals: MotionSet::lasting(motion::NORMAL),
             departures: Departures::default(),
-            center_openings: HashMap::new(),
             toast_openings: MotionSet::lasting(motion::SHORT),
             toast_expanded: None,
             // What `create_toast` allocates before any output has said how tall it is.
@@ -1440,12 +1320,9 @@ impl ResidentRuntime {
             wallpaper_settle: RefreshDebounce::default(),
             config_settle,
             wallpaper_chosen: preferences::wallpaper(),
-            expanded: HashSet::new(),
-            center_focus: None,
             toast_hover: None,
             toast_hovered: None,
             toast_expiry_pause: None,
-            center_hover: None,
             seat: ptr::null_mut(),
             seat_global: None,
             pointer: ptr::null_mut(),
@@ -1454,10 +1331,8 @@ impl ResidentRuntime {
             pointer_serial: 0,
             pointer_axis: AxisStepAccumulator::default(),
             keyboard: ptr::null_mut(),
-            keyboard_on_center: false,
             keyboard_on_prompt: false,
             xkb: None,
-            target: None,
             hypr_json: None,
             presentation_disabled: false,
             presentation_draining: false,
@@ -1538,6 +1413,14 @@ impl ResidentRuntime {
         self.advance_clock();
         self.advance_stats();
         self.connect_audio();
+        self.media.start();
+        self.notification_panel = notification_panel_ipc::Host::start();
+        if self.notification_panel.is_none() {
+            self.log.error(
+                "notifications.panel_ipc",
+                "unable to bind notification panel socket; Control Center notifications tab disabled",
+            );
+        }
         // Through the ensuring paths rather than the connecting ones, so a bus that is not there
         // yet arms its backoff on this first miss instead of being forgotten for the session.
         let now = self.now();
@@ -1645,10 +1528,6 @@ impl ResidentRuntime {
                 events,
                 revents: 0,
             }));
-            let ipc_start = self.notification_ipc.as_ref().map(|server| {
-                let start = server.append_poll_fds(&mut fds);
-                (start, server.poll_fd_count())
-            });
             let hypr_index = self.hypr_events.as_ref().map(|events| {
                 let index = fds.len();
                 fds.push(PollFd {
@@ -1676,6 +1555,29 @@ impl ResidentRuntime {
                 });
                 index
             });
+            let media_indices = self.media.prepare(&mut fds);
+            let notif_panel_listener = self.notification_panel.as_ref().map(|host| {
+                let index = fds.len();
+                fds.push(PollFd {
+                    fd: host.listener_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                index
+            });
+            let notif_panel_peer = self
+                .notification_panel
+                .as_ref()
+                .and_then(|host| host.peer_fd())
+                .map(|(fd, events)| {
+                    let index = fds.len();
+                    fds.push(PollFd {
+                        fd,
+                        events,
+                        revents: 0,
+                    });
+                    index
+                });
             let tray_index = self.tray_worker.as_ref().map(|worker| {
                 let index = fds.len();
                 fds.push(PollFd {
@@ -1801,20 +1703,13 @@ impl ResidentRuntime {
                 .map(|fd| fd.revents)
                 .collect();
             self.glib.complete_poll(plan, &glib_revents)?;
-            self.ensure_notification_ipc(self.now());
             self.ensure_system_bus(self.now());
             self.ensure_tray(self.now());
-            let ipc_revents: Option<Vec<_>> = ipc_start.map(|(start, count)| {
-                fds[start..start + count]
-                    .iter()
-                    .map(|fd| fd.revents)
-                    .collect()
-            });
-            if let (Some(revents), Some(server)) = (ipc_revents, self.notification_ipc.as_mut())
-                && let Some(NotificationIpcAction::OpenCenter) =
-                    server.process_poll(&revents, Instant::now())
-            {
-                self.toggle_center(None, None);
+            let notif_listener_ready =
+                notif_panel_listener.is_some_and(|index| fds[index].revents != 0);
+            let notif_peer_ready = notif_panel_peer.is_some_and(|index| fds[index].revents != 0);
+            if notif_listener_ready || notif_peer_ready {
+                self.drain_notification_panel(notif_listener_ready, notif_peer_ready);
             }
             self.drain_logind();
             self.follow_lock();
@@ -1957,6 +1852,7 @@ impl ResidentRuntime {
             self.refresh_system_services();
             self.retry_services_snapshot(self.now());
             self.refresh_tray();
+            self.refresh_media(media_indices, &fds);
             self.reduce_mailbox();
             self.resolve_presentation();
             self.sweep_measurements();
@@ -2092,14 +1988,8 @@ impl ResidentRuntime {
         if !self.measured.is_over_budget() {
             return;
         }
-        let bodies: HashSet<&str> = card_bodies(&self.state)
-            .into_iter()
-            .chain(toast_bodies(&self.state))
-            .collect();
-        let names: HashSet<&str> = card_names(&self.state)
-            .into_iter()
-            .chain(toast_names(&self.state))
-            .collect();
+        let bodies: HashSet<&str> = toast_bodies(&self.state).into_iter().collect();
+        let names: HashSet<&str> = toast_names(&self.state).into_iter().collect();
         self.measured.keep_only(&bodies, &names);
     }
 
@@ -2169,18 +2059,12 @@ impl ResidentRuntime {
             .motion_remaining(self.now())
             .into_iter()
             .chain(self.bars.frame_recovery_remaining(self.now()))
-            .chain(crate::runtime::layer_surface::frame_recovery_deadline(
-                self.center.pacing.is_dirty(),
-                self.center.frame_submitted_at,
-                self.now(),
-            ))
             .chain(self.toast_arrival_remaining())
             .chain(self.toast_departure_remaining())
             // A running countdown is a movement too: its bar owes a frame for the same reason
             // a sliding card does, and stops owing them the moment it pauses or runs out.
             .chain(self.toast_countdown_remaining())
             .chain(self.toast_opening_remaining())
-            .chain(self.center_opening_remaining())
             .min()
             .map_or(timeout, |left| {
                 // One frame, not the rest of the movement. What is left says when the movement
@@ -2221,6 +2105,7 @@ impl ResidentRuntime {
             // doing so the moment either interval changed.
             .chain(self.wallpaper_settle.timeout(self.now()))
             .chain(self.config_settle.timeout(self.now()))
+            .chain(self.media.remaining(Instant::now()))
             // A crossfade is a movement: without this it finishes on whatever unrelated event
             // happens next, which is a jump with a wait in front of it rather than a fade.
             .chain(
@@ -2235,7 +2120,6 @@ impl ResidentRuntime {
             .chain(self.backlight_worker_retry.remaining(self.now()))
             .chain(self.hypr_worker_retry.remaining(self.now()))
             .chain(self.hypr_snapshot_retry.remaining(self.now()))
-            .chain(self.notification_ipc_retry.remaining(self.now()))
             .chain(self.notification_service_retry.remaining(self.now()))
             .chain(self.store_retry.remaining(self.now()))
             .chain(self.system_bus_retry.remaining(self.now()))
@@ -2329,40 +2213,7 @@ impl ResidentRuntime {
         self.departures.remaining(self.now())
     }
 
-    /// How far each card in the center has opened, index-parallel to the history.
-    fn center_openings(&mut self) -> Vec<f32> {
-        let now = self.now();
-        // A card that has finished is dropped, and so is one history has evicted: what is left
-        // is only what is still moving.
-        self.center_openings.retain(|_, started| {
-            Motion::starting(*started, motion::SHORT)
-                .remaining(now)
-                .is_some()
-        });
-        self.state
-            .history()
-            .iter()
-            .map(|entry| {
-                self.center_openings.get(&entry.id).map_or(1.0, |started| {
-                    Motion::starting(*started, motion::SHORT).at(now)
-                })
-            })
-            .collect()
-    }
-
-    /// How long until every card has finished opening, or nothing when they all have.
-    fn center_opening_remaining(&self) -> Option<Duration> {
-        self.center_openings
-            .values()
-            .filter_map(|started| Motion::starting(*started, motion::SHORT).remaining(self.now()))
-            .max()
-    }
-
     /// How far each visible toast has opened, index-parallel to the records.
-    ///
-    /// The toast half of what [`Self::center_openings`] does for the panel: a card that has
-    /// finished moving is dropped, and so is one that has left the column, so what is left is
-    /// only what is still moving on screen.
     fn toast_opening_progress(&mut self) -> Vec<f32> {
         let now = self.now();
         let visible = self.state.visible_toasts().to_vec();
@@ -2528,7 +2379,6 @@ impl ResidentRuntime {
         }
         if font_changed || language_changed {
             self.toasts.mark_all_dirty();
-            self.center.pacing.mark_dirty();
             self.prompt.pacing.mark_dirty();
             self.try_render();
         }
@@ -2625,7 +2475,6 @@ impl ResidentRuntime {
         // cache is keyed by one, so a repaint is the whole of adopting a theme.
         self.bars.mark_all_dirty();
         self.toasts.mark_all_dirty();
-        self.center.pacing.mark_dirty();
         self.try_render();
         self.log
             .state("theme", &format!("panels adopted {}", entry.label()));
@@ -2952,7 +2801,6 @@ impl ResidentRuntime {
     /// double free that only became reachable once the question could be drawn at all.
     fn retire_frame(&mut self, callback: *mut wl_callback) -> bool {
         self.toasts.retire_frame(callback)
-            || self.center.retire_frame(callback)
             || self.prompt.retire_frame(callback)
             || self.bars.retire_frame(callback)
             || self.wallpapers.retire_frame(callback)
@@ -3156,37 +3004,6 @@ impl ResidentRuntime {
         }
     }
 
-    /// Binds the open-center socket once the bus name is held, no more often than backoff allows.
-    ///
-    /// Never fatal. This socket carries one command — the `rhyven notifications` toggle — and
-    /// the reasons binding fails are a runtime directory that is not there yet, a stale object
-    /// under the name, a descriptor ceiling. Ending the session over any of them would trade
-    /// every feature this process runs for the one it could not export.
-    fn ensure_notification_ipc(&mut self, now: Duration) {
-        if self.notification_ipc.is_some()
-            || !self.dbus.as_ref().is_some_and(NotificationDbus::owns_name)
-            || !self.notification_ipc_retry.ready(now)
-        {
-            return;
-        }
-        // Before the attempt, so a failure arms a fresh deadline rather than finding the expired
-        // one already set and leaving this to be retried every turn.
-        self.notification_ipc_retry.cancel();
-        match NotificationIpc::start() {
-            Ok(server) => {
-                self.notification_ipc_retry.healthy();
-                self.notification_ipc = Some(server);
-            }
-            Err(error) => {
-                self.notification_ipc_retry.failed(now);
-                self.log.error(
-                    "notifications.ipc",
-                    &format!("the open-center socket is unavailable; retrying: {error}"),
-                );
-            }
-        }
-    }
-
     fn connect_wayland(&mut self) -> Result<(), String> {
         // SAFETY: the display is exclusively owned by this runtime thread.
         self.display = unsafe { wl_display_connect(ptr::null()) };
@@ -3344,8 +3161,6 @@ impl ResidentRuntime {
         }
         // SAFETY: the runtime exclusively owns the prompt surface and its test placeholder.
         unmapped += usize::from(unsafe { self.prompt.unmap_before_destroy(synthetic) });
-        // SAFETY: the runtime exclusively owns the center surface and its test placeholder.
-        unmapped += usize::from(unsafe { self.center.unmap_before_destroy(synthetic) });
         for bar in self.bars.bars_mut() {
             // SAFETY: each bar owns its live surface; synthetic tests use inert placeholders.
             unmapped += usize::from(unsafe { bar.surface.unmap_before_destroy(synthetic) });
@@ -3687,8 +3502,8 @@ impl ResidentRuntime {
                     }
                     self.deliver_effects(outcome.effects);
                     self.toasts.mark_all_dirty();
-                    self.center.pacing.mark_dirty();
                     self.history_dirty = true;
+                    self.publish_notification_panel();
                 }
                 DbusRequest::Close { invocation, id } => {
                     let Some(lifecycle) = self.lifecycle_for(id) else {
@@ -3709,6 +3524,7 @@ impl ResidentRuntime {
                     }
                     self.deliver_effects(outcome.effects);
                     self.toasts.mark_all_dirty();
+                    self.publish_notification_panel();
                 }
                 DbusRequest::Capabilities { invocation } => {
                     if let Some(dbus) = self.dbus.as_ref() {
@@ -3723,7 +3539,6 @@ impl ResidentRuntime {
                 // Another notification server holds the name. The request stays queued, so the
                 // shell keeps running and takes the name over if that server unregisters.
                 DbusRequest::NameReleased => {
-                    self.notification_ipc = None;
                     log::line(
                         Level::State,
                         "notifications.dbus",
@@ -3742,14 +3557,11 @@ impl ResidentRuntime {
 
     fn disable_notifications(&mut self, message: &str) {
         let was_enabled = self.dbus.take().is_some();
-        self.notification_ipc = None;
         self.destroy_toasts();
-        self.destroy_center();
         self.timer = None;
-        // Both of these recover things the service owns. With it gone they own nothing, and a
-        // deadline left armed would keep shortening the poll to wake this loop for an attempt
-        // whose own precondition now refuses it. They arm again behind the service itself.
-        self.notification_ipc_retry.healthy();
+        // Recovers something the service owns. With it gone it owns nothing, and a deadline left
+        // armed would keep shortening the poll to wake this loop for an attempt whose own
+        // precondition now refuses it. It arms again behind the service itself.
         self.expiry_timer_retry.healthy();
         // The service's own recovery, armed rather than cleared. Not only because an export that
         // just failed is a poor thing to ask for again immediately: dropping the service above
@@ -3766,21 +3578,15 @@ impl ResidentRuntime {
         }
         self.history_dirty = false;
         self.state = NotificationState::default();
-        self.expanded.clear();
-        self.center_focus = None;
         self.toast_arrivals.clear();
         self.departures.clear();
-        self.center_openings.clear();
         self.toast_openings.clear();
         self.toast_body_lines.clear();
-        self.center_body_lines.clear();
         self.toast_body_geometry.clear();
-        self.center_body_geometry.clear();
         self.toast_name_widths.clear();
         self.toast_action_widths.clear();
-        self.center_action_widths.clear();
         self.toast_actions.clear();
-        self.center_actions.clear();
+        self.publish_notification_panel();
         if was_enabled {
             self.log.state("notifications.dbus", message);
         }
@@ -3801,7 +3607,6 @@ impl ResidentRuntime {
             return;
         }
         self.resolve_toasts();
-        self.resolve_center();
         self.resolve_wallpapers();
         self.resolve_bars();
         self.try_render();
@@ -4191,19 +3996,6 @@ impl ResidentRuntime {
     /// reserved strip, so anything added here is added twice — which is how it came to sit
     /// twenty-one pixels below the control center opened from the same bar.
     ///
-    /// An owner beside [`Self::center_margin_from_the_far_edge`], for the same reason: the two
-    /// are the whole placement and the Wayland call that takes them cannot be reached by a test.
-    pub(super) fn center_margin_from_the_bar(&self) -> i32 {
-        seam::UNDER_THE_BAR as i32
-    }
-
-    pub(super) fn center_margin_from_the_far_edge(&self) -> i32 {
-        match self.bar_frame(self.center_origin) {
-            Some(bar) => center_right_margin(self.center_anchor_x, bar),
-            None => CENTER_MARGIN,
-        }
-    }
-
     /// Where the bar on one output sits, for whatever is opening against it.
     ///
     /// Read when it is needed rather than carried from a press: the bar can be reconfigured or an
@@ -4219,205 +4011,171 @@ impl ResidentRuntime {
         Some(BarFrame::new(width, self.bar_layout(width).bar_box()))
     }
 
-    fn toggle_center(&mut self, origin: Option<u32>, anchor_x: Option<i32>) {
-        if self.dbus.is_none() {
+    fn build_notification_panel_snapshot(&self) -> NotificationSnapshot {
+        let actionable = actionable_ids(&self.state);
+        let records = self
+            .state
+            .history()
+            .iter()
+            .map(|entry| PanelNotification {
+                id: entry.id,
+                app_name: entry.app_name.clone(),
+                app_icon: entry.app_icon.clone(),
+                desktop_entry: entry.desktop_entry.clone(),
+                summary: entry.summary.clone(),
+                body: entry.body.clone(),
+                actions: entry.actions.clone(),
+                body_links: entry.body_links.clone(),
+                urgency: entry.urgency,
+                unread: entry.unread,
+                received_unix: entry.received_unix,
+                actionable: actionable.contains(&entry.id),
+                file: entry.file.clone(),
+                image: entry.image.clone().map(Arc::new),
+            })
+            .collect();
+        let unread_count = self
+            .state
+            .history()
+            .iter()
+            .filter(|entry| entry.unread)
+            .count() as u32;
+        NotificationSnapshot {
+            available: self.dbus.is_some(),
+            dnd_enabled: self.state.dnd_enabled(),
+            unread_count,
+            records,
+        }
+    }
+
+    pub(super) fn publish_notification_panel(&mut self) {
+        if !self
+            .notification_panel
+            .as_ref()
+            .is_some_and(notification_panel_ipc::Host::has_peer)
+        {
             return;
         }
-        if self.state.center_open() {
-            self.state.close_center();
-            self.center_origin = None;
-            self.center_anchor_x = None;
-        } else {
-            // Recorded before the surface is resolved, which is the one moment either is read.
-            self.center_origin = origin;
-            self.center_anchor_x = anchor_x;
-            // A reopened center always starts at the newest record.
-            self.center_scroll_offset = 0.0;
-            // Checked as it opens, which is the one moment somebody is about to read the list.
-            // Doing it per paint would be a stat per record per frame.
-            self.state.prune_missing_files();
-            self.state.open_center(self.now());
-            // The column the open card belonged to is going away, and the panel behind it shows
-            // the same record in full anyway.
-            self.abandon_toast_expansion();
-            if self.abandon_toast_hover() {
-                self.apply_cursor_shape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
-            }
-            // The toast column just emptied: its surfaces have to repaint before the panel
-            // covers a card that is no longer part of the presentation.
-            self.toasts.mark_all_dirty();
-            // Opening consumes the unread markers, which are part of the stored snapshot.
-            self.history_dirty = true;
-        }
-        self.resolve_center();
-        self.try_render();
-    }
-
-    /// Below layer-shell version 4 the panel takes no keyboard focus at all: losing the escape
-    /// key is a smaller cost than a non-modal panel holding exclusive focus.
-    fn center_keyboard_mode(&self) -> u32 {
-        if self.layer_shell_version >= 4 {
-            KEYBOARD_ON_DEMAND
-        } else {
-            KEYBOARD_NONE
-        }
-    }
-
-    /// Applies one translated key. Only the center consumes keys; toasts take no focus.
-    fn press_center_key(&mut self, evdev_key: u32) {
-        let Some(action) = self
-            .xkb
+        let snapshot = self.build_notification_panel_snapshot();
+        let connected = self
+            .notification_panel
             .as_mut()
-            .and_then(|keyboard| keyboard.input_for_key(evdev_key))
-            .and_then(|input| match input {
-                KeyInput::Action(action) => Some(action),
-                KeyInput::Text(_) | KeyInput::ComposedText(_) => None,
-            })
+            .is_none_or(|host| host.publish(&snapshot));
+        if !connected && self.state.center_open() {
+            self.state.close_center();
+            self.bars.mark_all_dirty();
+            self.try_render();
+        }
+    }
+
+    fn drain_notification_panel(&mut self, listener_ready: bool, peer_ready: bool) {
+        let Some(events) = self
+            .notification_panel
+            .as_mut()
+            .map(|host| host.poll_events(listener_ready, peer_ready))
         else {
             return;
         };
-        match action {
-            KeyAction::Dismiss => self.close_center_presentation(),
-            // Moving the focus rather than only the view. Scrolling past a card the keyboard is
-            // not on leaves nothing to act on when the user stops, which is the whole reason a
-            // list has a selection.
-            KeyAction::Up => self.move_center_focus(-1),
-            KeyAction::Down | KeyAction::Tab => self.move_center_focus(1),
-            KeyAction::Home { .. } => self.focus_center_edge(true),
-            KeyAction::End { .. } => self.focus_center_edge(false),
-            KeyAction::Activate => self.activate_center_focus(),
-            KeyAction::Delete { .. } | KeyAction::Backspace { .. } => self.dismiss_center_focus(),
-            _ => {}
+        for event in events {
+            match event {
+                NotificationPanelEvent::Connected => self.publish_notification_panel(),
+                NotificationPanelEvent::Command(command) => {
+                    self.apply_notification_panel_command(command)
+                }
+                NotificationPanelEvent::Disconnected => {
+                    if self.state.center_open() {
+                        self.state.close_center();
+                        self.bars.mark_all_dirty();
+                        self.try_render();
+                    }
+                }
+            }
         }
     }
 
-    /// Moves the keyboard one card up or down the list, and brings it into view.
-    ///
-    /// With nothing focused the first press lands on whatever is already showing rather than on
-    /// the top of the list: a user who scrolled to the bottom and then reached for the keyboard
-    /// means the card in front of them.
-    fn move_center_focus(&mut self, delta: i32) {
-        let ids = self.center_ids();
-        if ids.is_empty() {
-            return;
+    fn apply_notification_panel_command(&mut self, command: NotificationCommand) {
+        match command {
+            NotificationCommand::SetVisible(true) => {
+                if self.dbus.is_none() {
+                    self.publish_notification_panel();
+                    return;
+                }
+                self.state.prune_missing_files();
+                self.state.open_center(self.now());
+                self.abandon_toast_expansion();
+                if self.abandon_toast_hover() {
+                    self.apply_cursor_shape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+                }
+                self.toasts.mark_all_dirty();
+                self.bars.mark_all_dirty();
+                self.history_dirty = true;
+                self.publish_notification_panel();
+                self.try_render();
+            }
+            NotificationCommand::SetVisible(false) => {
+                if self.state.center_open() {
+                    self.state.close_center();
+                    self.bars.mark_all_dirty();
+                    self.try_render();
+                }
+            }
+            NotificationCommand::ToggleDnd => {
+                if self.dbus.is_none() {
+                    return;
+                }
+                let enabled = !self.state.dnd_enabled();
+                self.state.set_dnd_enabled(enabled, self.now());
+                self.toasts.mark_all_dirty();
+                self.bars.mark_all_dirty();
+                self.history_dirty = true;
+                self.publish_notification_panel();
+                self.try_render();
+            }
+            NotificationCommand::ClearHistory => {
+                self.state.clear_history();
+                self.bars.mark_all_dirty();
+                self.history_dirty = true;
+                self.reconcile_toast_hover();
+                self.publish_notification_panel();
+                self.try_render();
+            }
+            NotificationCommand::Dismiss(id) => {
+                self.state.dismiss_history(id);
+                if let Some(lifecycle) = self.lifecycle_for(id.get()) {
+                    let outcome = self
+                        .state
+                        .close(lifecycle, CloseReason::Dismissed, self.now());
+                    self.deliver_effects(outcome.effects);
+                    self.toasts.mark_all_dirty();
+                }
+                self.bars.mark_all_dirty();
+                self.history_dirty = true;
+                self.reconcile_toast_hover();
+                self.publish_notification_panel();
+                self.try_render();
+            }
+            NotificationCommand::InvokeAction { id, key } => {
+                if let Some(action) = FileAction::parse(&key) {
+                    self.open_record_file(id, action);
+                    self.publish_notification_panel();
+                    return;
+                }
+                let Some(lifecycle) = self.lifecycle_for(id.get()) else {
+                    return;
+                };
+                let outcome = self.state.invoke_action(lifecycle, &key, self.now());
+                self.deliver_effects(outcome.effects);
+                self.toasts.mark_all_dirty();
+                self.bars.mark_all_dirty();
+                self.history_dirty = true;
+                self.reconcile_toast_hover();
+                self.publish_notification_panel();
+                self.try_render();
+            }
+            NotificationCommand::OpenLink(target) => {
+                open_target(&target);
+            }
         }
-        let next = match self.focused_index(&ids) {
-            Some(index) => index
-                .saturating_add_signed(delta as isize)
-                .min(ids.len() - 1),
-            None => self.first_visible_center_index().min(ids.len() - 1),
-        };
-        self.set_center_focus(Some(ids[next]));
-    }
-
-    /// Focuses the newest card or the oldest one.
-    fn focus_center_edge(&mut self, newest: bool) {
-        let ids = self.center_ids();
-        let focus = if newest { ids.first() } else { ids.last() };
-        if let Some(id) = focus.copied() {
-            self.set_center_focus(Some(id));
-        }
-    }
-
-    /// Invokes the focused card's default action, which is what pressing the card itself does.
-    fn activate_center_focus(&mut self) {
-        let Some(id) = self.center_focus else {
-            return;
-        };
-        self.apply_center_intent(CenterIntent::InvokeAction {
-            id,
-            key: DEFAULT_ACTION.to_owned(),
-        });
-    }
-
-    /// Deletes the focused card, and moves the keyboard to whatever takes its place.
-    ///
-    /// To the card that slides up into the same position rather than to the one after it: the
-    /// user is looking at a spot on screen, and holding delete should clear the list from there
-    /// rather than skip every second entry.
-    fn dismiss_center_focus(&mut self) {
-        let Some(id) = self.center_focus else {
-            return;
-        };
-        let ids = self.center_ids();
-        let successor = self.focused_index(&ids).and_then(|index| {
-            ids.get(index + 1)
-                .or_else(|| index.checked_sub(1).and_then(|previous| ids.get(previous)))
-                .copied()
-        });
-        self.apply_center_intent(CenterIntent::Dismiss(id));
-        self.set_center_focus(successor);
-    }
-
-    /// Every card in the center, in the order they are drawn.
-    ///
-    /// Identities rather than records: navigation only needs to know what comes after what, and
-    /// building records means measuring every body against the font.
-    fn center_ids(&self) -> Vec<NotificationId> {
-        self.state.history().iter().map(|entry| entry.id).collect()
-    }
-
-    /// Where the focused record sits in the list, if it is still in it.
-    fn focused_index(&self, ids: &[NotificationId]) -> Option<usize> {
-        let focus = self.center_focus?;
-        ids.iter().position(|id| *id == focus)
-    }
-
-    /// The first card intersecting the current offset, used when keyboard focus starts.
-    fn first_visible_center_index(&mut self) -> usize {
-        let ages = card_ages(&self.state, wall_clock_seconds());
-        let bodies = card_bodies(&self.state);
-        let lines = self
-            .measured
-            .body_lines(self.center.renderer.as_mut(), &bodies);
-        let records = card_records(
-            &self.state,
-            Measured {
-                ages: &ages,
-                lines: &lines,
-                action_widths: &self.center_action_widths,
-                actions: &self.center_actions,
-                ..Measured::default()
-            },
-            &self.expanded,
-            self.center_focus,
-        );
-        CenterLayout::new()
-            .rows(&records, self.center_scroll_offset)
-            .first()
-            .map_or(0, |row| row.index)
-    }
-
-    /// Sets the focus and scrolls the list the least it can to show it.
-    fn set_center_focus(&mut self, id: Option<NotificationId>) {
-        self.center_focus = id;
-        let ages = card_ages(&self.state, wall_clock_seconds());
-        let bodies = card_bodies(&self.state);
-        let lines = self
-            .measured
-            .body_lines(self.center.renderer.as_mut(), &bodies);
-        let records = card_records(
-            &self.state,
-            Measured {
-                ages: &ages,
-                lines: &lines,
-                action_widths: &self.center_action_widths,
-                actions: &self.center_actions,
-                ..Measured::default()
-            },
-            &self.expanded,
-            self.center_focus,
-        );
-        let layout = CenterLayout::new();
-        self.center_scroll_offset = center_offset_for_focus(
-            layout,
-            self.center_scroll_offset,
-            &records,
-            self.center_focus,
-        );
-        drop(records);
-        self.center.pacing.mark_dirty();
-        self.try_render();
     }
 
     fn drain_icons(&mut self) {
@@ -4436,7 +4194,6 @@ impl ResidentRuntime {
             }
         }
         self.toasts.mark_all_dirty();
-        self.center.pacing.mark_dirty();
     }
 
     /// Restricts one toast column's input to the cards it draws. Empty space stays click-through,
@@ -4488,7 +4245,6 @@ impl ResidentRuntime {
         let (x, y) = self.pointer_position;
         match self.pointer_focus {
             PointerFocus::Toast(surface) => self.resolve_toast_hover(surface, x, y),
-            PointerFocus::Center => self.resolve_center_hover(x, y),
             PointerFocus::Bar(surface) => self.resolve_bar_hover(surface, x, y),
             PointerFocus::Prompt => self.resolve_prompt_hover(x, y),
             PointerFocus::None => {}
@@ -4620,45 +4376,6 @@ impl ResidentRuntime {
             .flatten()
     }
 
-    /// Tests hover against `center_body_lines`, for the same reason [`Self::resolve_toast_hover`]
-    /// tests against `toast_body_lines`.
-    fn resolve_center_hover(&mut self, x: f32, y: f32) {
-        if self.center.renderer.is_none() {
-            return;
-        }
-        let ages = card_ages(&self.state, wall_clock_seconds());
-        let records = card_records(
-            &self.state,
-            Measured {
-                ages: &ages,
-                lines: &self.center_body_lines,
-                action_widths: &self.center_action_widths,
-                actions: &self.center_actions,
-                ..Measured::default()
-            },
-            &self.expanded,
-            self.center_focus,
-        );
-        let layout = CenterLayout::new();
-        let hover = refined_center_hover(
-            layout,
-            layout.hover(x, y, &records, self.center_scroll_offset),
-            &records,
-            &self.center_body_geometry,
-            self.center_scroll_offset,
-            x,
-            y,
-        );
-        drop(records);
-        if self.center_hover == hover {
-            return;
-        }
-        self.center_hover = hover;
-        self.apply_cursor_shape(cursor_shape_for_center_hover(hover));
-        self.center.pacing.mark_dirty();
-        self.try_render();
-    }
-
     /// Clears every surface's hover state and resets the cursor. Nothing is under the pointer
     /// anywhere once it has left every surface this runtime owns.
     ///
@@ -4671,17 +4388,13 @@ impl ResidentRuntime {
     fn clear_hover(&mut self) {
         self.pointer_focus = PointerFocus::None;
         let toast_changed = self.abandon_toast_hover();
-        let center_changed = self.center_hover.take().is_some();
         let previous_bar = self.bars.hovered_output();
         let bar_changed = self.bars.set_hover(None);
-        if !toast_changed && !center_changed && !bar_changed {
+        if !toast_changed && !bar_changed {
             return;
         }
         if toast_changed {
             self.toasts.mark_all_dirty();
-        }
-        if center_changed {
-            self.center.pacing.mark_dirty();
         }
         if bar_changed {
             if let Some(output) = previous_bar {
@@ -4796,8 +4509,8 @@ impl ResidentRuntime {
         };
         self.deliver_effects(effects);
         self.toasts.mark_all_dirty();
-        self.center.pacing.mark_dirty();
         self.reconcile_toast_hover();
+        self.publish_notification_panel();
         self.try_render();
     }
 
@@ -4839,363 +4552,22 @@ impl ResidentRuntime {
         resolved_body_activation(&record.body_links, &geometry, x, y, has_default_action)
     }
 
-    /// Resolves a press inside the center. A press that hits nothing is inert.
-    fn press_center(&mut self, x: f32, y: f32) {
-        let ages = card_ages(&self.state, wall_clock_seconds());
-        let bodies = card_bodies(&self.state);
-        let lines = self
-            .measured
-            .body_lines(self.center.renderer.as_mut(), &bodies);
-        let records = card_records(
-            &self.state,
-            Measured {
-                ages: &ages,
-                lines: &lines,
-                action_widths: &self.center_action_widths,
-                actions: &self.center_actions,
-                ..Measured::default()
-            },
-            &self.expanded,
-            self.center_focus,
-        );
-        let intent = CenterLayout::new().hit(x, y, &records, self.center_scroll_offset);
-        drop(records);
-        if let Some(intent) = intent {
-            self.apply_center_intent(intent);
-        }
-    }
-
-    fn apply_center_intent(&mut self, intent: CenterIntent) {
-        let layout = CenterLayout::new();
-        match intent {
-            CenterIntent::ToggleDoNotDisturb => {
-                let enabled = !self.state.dnd_enabled();
-                self.state.set_dnd_enabled(enabled, self.now());
-                // DND changes toast admission, so every toast column is stale too.
-                self.toasts.mark_all_dirty();
-            }
-            CenterIntent::ClearHistory => {
-                self.state.clear_history();
-                self.center_scroll_offset = 0.0;
-                self.expanded.clear();
-                self.center_focus = None;
-            }
-            CenterIntent::Dismiss(id) => {
-                let ids = self.center_ids();
-                let successor = self.focused_index(&ids).and_then(|index| {
-                    ids.get(index + 1)
-                        .or_else(|| index.checked_sub(1).and_then(|previous| ids.get(previous)))
-                        .copied()
-                });
-                self.state.dismiss_history(id);
-                // A notification that is gone cannot be open. Without this the set would keep one
-                // entry per card ever expanded, for as long as the shell runs.
-                self.expanded.remove(&id);
-                // And it cannot hold the keyboard. Left pointing at a deleted record, the next
-                // Enter would invoke an action on a notification the user threw away.
-                if self.center_focus == Some(id) {
-                    self.center_focus = successor;
-                }
-                // Deleting the record must also end its presentation: a card the user deleted
-                // cannot keep sitting on screen as a toast.
-                if let Some(lifecycle) = self.lifecycle_for(id.get()) {
-                    let outcome = self
-                        .state
-                        .close(lifecycle, CloseReason::Dismissed, self.now());
-                    self.deliver_effects(outcome.effects);
-                    self.toasts.mark_all_dirty();
-                }
-                // Clearing shortens the list, so a scroll offset that pointed past its new end
-                // has to come back before the next frame reads it.
-                let ages = card_ages(&self.state, wall_clock_seconds());
-                let bodies = card_bodies(&self.state);
-                let lines = self
-                    .measured
-                    .body_lines(self.center.renderer.as_mut(), &bodies);
-                let remaining = card_records(
-                    &self.state,
-                    Measured {
-                        ages: &ages,
-                        lines: &lines,
-                        action_widths: &self.center_action_widths,
-                        actions: &self.center_actions,
-                        ..Measured::default()
-                    },
-                    &self.expanded,
-                    self.center_focus,
-                );
-                self.center_scroll_offset = center_offset_for_focus(
-                    layout,
-                    self.center_scroll_offset,
-                    &remaining,
-                    self.center_focus,
-                );
-            }
-            CenterIntent::ToggleExpanded(id) => {
-                if !self.expanded.remove(&id) {
-                    self.expanded.insert(id);
-                }
-                // Restarted from now rather than reversed from where it was: pressing the
-                // control twice quickly is two decisions, and the second one is the answer.
-                self.center_openings.insert(id, self.now());
-                // History also evicts its oldest silently, which reaches no handler. Pruning
-                // against what history actually holds is what bounds this set by history's own
-                // cap rather than by how many cards were ever opened.
-                let live: HashSet<NotificationId> =
-                    self.state.history().iter().map(|entry| entry.id).collect();
-                self.expanded.retain(|id| live.contains(id));
-                // The card changed height, so every row below it moved and the offset that was
-                // valid a moment ago may now point past the end.
-                let ages = card_ages(&self.state, wall_clock_seconds());
-                let bodies = card_bodies(&self.state);
-                let lines = self
-                    .measured
-                    .body_lines(self.center.renderer.as_mut(), &bodies);
-                let records = card_records(
-                    &self.state,
-                    Measured {
-                        ages: &ages,
-                        lines: &lines,
-                        action_widths: &self.center_action_widths,
-                        actions: &self.center_actions,
-                        ..Measured::default()
-                    },
-                    &self.expanded,
-                    self.center_focus,
-                );
-                self.center_scroll_offset = center_offset_for_focus(
-                    layout,
-                    self.center_scroll_offset,
-                    &records,
-                    self.center_focus,
-                );
-            }
-            CenterIntent::PressBody {
-                index,
-                x,
-                y,
-                maximum_lines,
-            } => {
-                let Some(record) = self.state.history().get(index) else {
-                    return;
-                };
-                let id = record.id;
-                match self.resolve_center_body(index, x, y, maximum_lines) {
-                    ResolvedBodyActivation::Link(target) => {
-                        open_target(&target);
-                        return;
-                    }
-                    ResolvedBodyActivation::DefaultAction => {
-                        return self.apply_center_intent(CenterIntent::InvokeAction {
-                            id,
-                            key: DEFAULT_ACTION.to_owned(),
-                        });
-                    }
-                    ResolvedBodyActivation::Inert => return,
-                }
-            }
-            // A history entry whose record already closed or expired has nothing to invoke.
-            CenterIntent::InvokeAction { id, key } => {
-                // Before the live-record check, because this is the whole point: the sender is
-                // long gone and the file it wrote is still there.
-                if let Some(action) = FileAction::parse(&key) {
-                    self.open_record_file(id, action);
-                    return;
-                }
-                let Some(lifecycle) = self.lifecycle_for(id.get()) else {
-                    return;
-                };
-                let outcome = self.state.invoke_action(lifecycle, &key, self.now());
-                self.deliver_effects(outcome.effects);
-                self.toasts.mark_all_dirty();
-            }
-        }
-        self.center.pacing.mark_dirty();
-        self.history_dirty = true;
-        // A dismiss or invoked action from the center can remove a record that also happens to
-        // be the currently-hovered toast, even though the press itself landed elsewhere.
-        self.reconcile_toast_hover();
-        if self.pointer_focus == PointerFocus::Center {
-            let (x, y) = self.pointer_position;
-            self.resolve_center_hover(x, y);
-        }
-        self.try_render();
-    }
-
-    /// Resolves a center body press to a visible link, then to the card's default action.
-    ///
-    /// The line is shaped under the same constraint it is drawn with, so the byte the pointer
-    /// lands on is the byte the user sees. A miss falls through to `default` only while the record
-    /// remains actionable.
-    fn resolve_center_body(
-        &mut self,
-        index: usize,
-        x: f32,
-        y: f32,
-        maximum_lines: u16,
-    ) -> ResolvedBodyActivation {
-        let Some(record) = self.state.history().get(index) else {
-            return ResolvedBodyActivation::Inert;
-        };
-        let has_default_action = self.lifecycle_for(record.id.get()).is_some()
-            && record
-                .actions
-                .iter()
-                .any(|action| action.key == DEFAULT_ACTION);
-        let Some(renderer) = self.center.renderer.as_mut() else {
-            return if has_default_action {
-                ResolvedBodyActivation::DefaultAction
-            } else {
-                ResolvedBodyActivation::Inert
-            };
-        };
-        let Ok(geometry) =
-            renderer.constrained_text_geometry(body_text(&record.body, maximum_lines))
-        else {
-            return if has_default_action {
-                ResolvedBodyActivation::DefaultAction
-            } else {
-                ResolvedBodyActivation::Inert
-            };
-        };
-        resolved_body_activation(&record.body_links, &geometry, x, y, has_default_action)
-    }
-
-    fn scroll_center(&mut self, delta_rows: i32) {
-        let ages = card_ages(&self.state, wall_clock_seconds());
-        let bodies = card_bodies(&self.state);
-        let lines = self
-            .measured
-            .body_lines(self.center.renderer.as_mut(), &bodies);
-        let records = card_records(
-            &self.state,
-            Measured {
-                ages: &ages,
-                lines: &lines,
-                action_widths: &self.center_action_widths,
-                actions: &self.center_actions,
-                ..Measured::default()
-            },
-            &self.expanded,
-            self.center_focus,
-        );
-        let next = CenterLayout::new().scroll_by(self.center_scroll_offset, delta_rows, &records);
-        if next == self.center_scroll_offset {
-            return;
-        }
-        self.center_scroll_offset = next;
-        self.center.pacing.mark_dirty();
-        if self.pointer_focus == PointerFocus::Center {
-            let (x, y) = self.pointer_position;
-            self.resolve_center_hover(x, y);
-        }
-        self.try_render();
-    }
-
     fn apply_axis_steps(&mut self, steps: i32) {
         if steps == 0 {
             return;
         }
-        match self.pointer_focus {
-            PointerFocus::Center => self.scroll_center(steps),
+        if let PointerFocus::Bar(surface) = self.pointer_focus {
             // Up raises. Wayland reports downward motion as positive, opposite to a level.
-            PointerFocus::Bar(surface) => self.scroll_bar_module(surface, steps.saturating_neg()),
-            _ => {}
+            self.scroll_bar_module(surface, steps.saturating_neg());
         }
-    }
-
-    /// Creates or tears down the center surface to match the authoritative open state.
-    fn resolve_center(&mut self) {
-        if !self.state.center_open() {
-            self.destroy_center();
-            return;
-        }
-        if !self.center.surface.is_null()
-            || self.presentation_disabled
-            || self.display.is_null()
-            || self.compositor.is_null()
-            || self.compositor_version < 3
-            || self.layer_shell.is_null()
-        {
-            return;
-        }
-        // Resolved once per open session: this whole function returns early above the moment
-        // `self.center.surface` exists, so a target chosen here holds until the center closes
-        // and reopens, without needing a separate sticky flag the way the toast once did.
-        self.target =
-            match resolve_target(&self.outputs, self.hypr_json.as_deref(), self.center_origin) {
-                TargetResolution::Pressed(name) | TargetResolution::Focused(name) => Some(name),
-                TargetResolution::Fallback(name) => {
-                    self.log.state(
-                        "notifications.output",
-                        "no focused monitor reported; falling back to the first named output",
-                    );
-                    Some(name)
-                }
-                TargetResolution::Unavailable => None,
-            };
-        let Some((global, scale)) = self.target.as_deref().and_then(|target| {
-            self.outputs
-                .iter()
-                .find(|output| output.name == target)
-                .map(|output| (output.global, output.scale))
-        }) else {
-            return;
-        };
-        self.center.scale = SurfaceScale::Integer(scale.max(1));
-        let output = self.output_proxy(global);
-        // SAFETY: compositor, layer shell and target output are live proxies.
-        unsafe {
-            self.center.surface = compositor_create_surface(self.compositor);
-            if self.center.surface.is_null() {
-                return;
-            }
-            self.center.layer = layer_shell_get_surface(
-                self.layer_shell,
-                self.center.surface,
-                output,
-                CENTER_LAYER,
-                self.layer_shell_version,
-            );
-            let data = (self as *mut Self).cast();
-            let listener = &self.layer_listener;
-            if self.center.layer.is_null()
-                || add_listener(self.center.layer.cast(), listener, data).is_err()
-            {
-                self.destroy_center();
-                return;
-            }
-            layer_set_size(self.center.layer, CENTER_WIDTH, CENTER_HEIGHT);
-            layer_set_anchor(self.center.layer, CENTER_ANCHOR);
-            layer_set_margin(
-                self.center.layer,
-                self.center_margin_from_the_bar(),
-                self.center_margin_from_the_far_edge(),
-                0,
-                0,
-            );
-            layer_set_exclusive_zone(self.center.layer, 0);
-            layer_set_keyboard_interactivity(self.center.layer, self.center_keyboard_mode());
-            surface_set_buffer_scale(self.center.surface, self.center.scale.buffer_scale());
-            surface_commit(self.center.surface);
-        }
-        self.sync_focus_grab();
     }
 
     /// Which surface owns input right now, or none.
-    ///
-    /// A pairing question outranks the panel it opens over. That is not a preference: the control
-    /// center is a separate process on the same layer and it is a modal, so it holds a focus grab
-    /// of its own — and a grab routes every press to what it names and nothing to anyone else. A
-    /// question drawn over that reads as being underneath, because its input is.
-    ///
-    /// The notification center keeps it otherwise, which is the rule this started as: a press
-    /// anywhere else dismisses the center instead of reaching whatever is beneath it.
     fn focus_grab_surface(&self) -> *mut wl_surface {
         if !self.prompt.surface.is_null() && self.pairing.pending().is_some() {
             return self.prompt.surface;
         }
-        self.center.surface
+        ptr::null_mut()
     }
 
     /// Points the grab at whichever surface owns input, taking or dropping one as that changes.
@@ -5297,14 +4669,6 @@ impl ResidentRuntime {
                 unsafe { proxy_destroy(output.proxy.cast()) };
             }
         }
-        if self
-            .target
-            .as_ref()
-            .is_some_and(|target| !self.outputs.iter().any(|output| &output.name == target))
-        {
-            self.destroy_center();
-            self.target = None;
-        }
         self.destroy_toast(global);
         self.destroy_bar(global);
         self.resolve_presentation();
@@ -5324,10 +4688,8 @@ impl ResidentRuntime {
         mark = self.note_render(1, mark);
         self.render_prompt();
         mark = self.note_render(2, mark);
-        self.render_center();
-        mark = self.note_render(3, mark);
         self.render_bars();
-        self.note_render(4, mark);
+        self.note_render(3, mark);
     }
 
     /// Closes one stretch of the turn, charging it the wall time it took minus whatever of that
@@ -5676,212 +5038,6 @@ impl ResidentRuntime {
         }
     }
 
-    fn render_center(&mut self) {
-        let now = self.now();
-        // One bounded recovery commit, sharing the same retained callback as the bar.
-        self.center.recover_stale_frame(now);
-        let data = (self as *mut Self).cast();
-        // SAFETY: the display owns this surface and the runtime outlives its frame listener.
-        let (width, height) = match unsafe {
-            prepare_frame(
-                &mut self.center,
-                &mut self.egl,
-                self.display,
-                &self.frame_listener,
-                data,
-                now,
-            )
-        } {
-            FramePrep::Skip => return,
-            FramePrep::RendererLost => {
-                self.close_center_presentation();
-                return;
-            }
-            FramePrep::Ready { width, height } => (width, height),
-        };
-        let language = self.session_config.language();
-        let ages = card_ages_in(&self.state, wall_clock_seconds(), language);
-        let names = card_names(&self.state);
-        let bodies = card_bodies(&self.state);
-        let actions = card_action_lists_in(&self.state, language);
-        let labels = action_labels_of(&actions);
-        let widths = self
-            .measured
-            .name_widths(self.center.renderer.as_mut(), &names);
-        let lines = self
-            .measured
-            .body_lines(self.center.renderer.as_mut(), &bodies);
-        let action_widths = action_label_widths(self.center.renderer.as_mut(), &labels);
-        // Hover resolution tests against exactly what this paint measured, so it never needs to
-        // re-shape text on a motion event.
-        self.center_body_lines = lines.clone();
-        self.center_action_widths = action_widths.clone();
-        self.center_actions = actions.clone();
-        // A resize frame must keep keyboard focus visible. Ordinary frames only clamp so a wheel
-        // step is not silently undone merely because the keyboard focus remains on another card.
-        let reveal_focus = !self.center_openings.is_empty();
-        let openings = self.center_openings();
-        let focus_replaced = self
-            .center_focus
-            .is_some_and(|focus| !self.state.history().iter().any(|entry| entry.id == focus))
-            .then(|| self.state.history().last().map(|entry| entry.id));
-        if let Some(replacement) = focus_replaced {
-            self.center_focus = replacement;
-        }
-        let records = card_records(
-            &self.state,
-            Measured {
-                ages: &ages,
-                widths: &widths,
-                lines: &lines,
-                action_widths: &action_widths,
-                actions: &actions,
-                arrivals: &[],
-                openings: &openings,
-                ..Measured::default()
-            },
-            &self.expanded,
-            self.center_focus,
-        );
-        self.center_body_geometry = body_geometries(self.center.renderer.as_mut(), &records);
-        let layout = CenterLayout::new();
-        self.center_scroll_offset = if reveal_focus || focus_replaced.is_some() {
-            center_offset_for_focus(
-                layout,
-                self.center_scroll_offset,
-                &records,
-                self.center_focus,
-            )
-        } else {
-            layout.clamp_scroll_offset(self.center_scroll_offset, &records)
-        };
-        let resolved_hover = (self.pointer_focus == PointerFocus::Center)
-            .then(|| {
-                let (x, y) = self.pointer_position;
-                refined_center_hover(
-                    layout,
-                    layout.hover(x, y, &records, self.center_scroll_offset),
-                    &records,
-                    &self.center_body_geometry,
-                    self.center_scroll_offset,
-                    x,
-                    y,
-                )
-            })
-            .flatten();
-        let hover_changed = self.center_hover != resolved_hover;
-        self.center_hover = resolved_hover;
-        // Scratch for the counted title; the scene borrows it for this frame, like the bar's
-        // pill labels.
-        let mut title_scratch = String::new();
-        let mut tint_scratch = Vec::new();
-        let composed = CenterLayout::new().scene_in(
-            &records,
-            self.state.dnd_enabled(),
-            self.center_scroll_offset,
-            self.center_hover,
-            self.center.scale.factor(),
-            CenterPalette::resolve(&self.theme.palette),
-            language,
-            &mut title_scratch,
-            &mut tint_scratch,
-        );
-        let mut shapes = composed.shapes;
-        // Underlines are the only part of the center that needs measurement, so they are added
-        // here rather than in the pure layout.
-        let factor = self.center.scale.factor();
-        let rows = layout.rows(&records, self.center_scroll_offset);
-        for row in &rows {
-            let record = &records[row.index];
-            if record.links.is_empty() {
-                continue;
-            }
-            let Some(geometry) = self
-                .center_body_geometry
-                .get(row.index)
-                .and_then(Option::as_ref)
-            else {
-                continue;
-            };
-            shapes.extend(underlines(
-                geometry,
-                record.links,
-                row.card.layout.body_row,
-                row.clip,
-                factor,
-                CardColors::resolve(&self.theme.palette),
-            ));
-        }
-        let slots: Vec<_> = rows
-            .iter()
-            .map(|row| (row.card.icon, records[row.index]))
-            .collect();
-        let keys = card_icons(&mut self.icon_cache, self.icons.as_ref(), &slots, factor);
-        let mut icons = render_icons(
-            &slots,
-            &keys,
-            &self.icon_cache,
-            factor,
-            CardColors::resolve(&self.theme.palette),
-        );
-        for (icon, row) in icons.iter_mut().zip(&rows) {
-            icon.clip = row.clip.map(|clip| scaled_rect(clip, factor));
-        }
-        icons.extend(
-            composed
-                .clipped_icon_glyphs
-                .iter()
-                .map(|(clip, glyph)| RenderIcon {
-                    bitmap: None,
-                    pixels: None,
-                    bounds: glyph.visual_bounds,
-                    clip: Some(*clip),
-                    fallback: *glyph,
-                }),
-        );
-        let scene = RenderScene {
-            shapes: &shapes,
-            text: &composed.text,
-            icon_glyphs: &composed.icon_glyphs,
-            icons: &icons,
-            images: &[],
-            editor_clip: None,
-            confined_text: &[],
-            underlays: &[],
-            clipped_text: &[],
-            scissored_text: &composed.clipped_text,
-            editor_overlays: &[],
-            overlays: &[],
-        };
-        // SAFETY: the center renderer and surface were prepared for exactly this frame.
-        let result = unsafe {
-            self.center
-                .renderer
-                .as_mut()
-                .expect("renderer exists")
-                .render(self.center.surface, width, height, scene)
-        };
-        if result.is_ok() {
-            self.center.pacing.mark_render_succeeded();
-            if hover_changed {
-                self.apply_cursor_shape(cursor_shape_for_center_hover(self.center_hover));
-            }
-        } else {
-            self.log.error(
-                "notifications.center",
-                "the notification center could not be drawn",
-            );
-            self.close_center_presentation();
-        }
-    }
-
-    /// A center that cannot present is closed rather than retried, so a failing surface is
-    /// never recreated on the next loop turn. Toasts and the D-Bus service are unaffected.
-    fn close_center_presentation(&mut self) {
-        self.destroy_center();
-        self.state.close_center();
-    }
-
     /// Closes every record whose deadline has passed.
     ///
     /// Safe to call on a turn where nothing is due, which is what lets the loop drive it from the
@@ -5907,6 +5063,7 @@ impl ResidentRuntime {
         // An unrelated toast timing out shifts every later index; the one the pointer is still
         // sitting on may no longer be the one this runtime thinks it paused.
         self.reconcile_toast_hover();
+        self.publish_notification_panel();
     }
     /// Opens the file one record named, or says why it could not.
     ///
@@ -5931,8 +5088,8 @@ impl ResidentRuntime {
             );
             self.state.forget_file(id);
             self.history_dirty = true;
-            self.center.pacing.mark_dirty();
             self.toasts.mark_all_dirty();
+            self.publish_notification_panel();
             self.try_render();
             return;
         }
@@ -6067,6 +5224,7 @@ impl ResidentRuntime {
             self.store = open_store();
             self.restore_history();
             self.start_store_worker();
+            self.publish_notification_panel();
         }
     }
 
@@ -6418,45 +5576,11 @@ impl ResidentRuntime {
         self.sync_focus_grab();
     }
 
-    fn destroy_center(&mut self) {
-        self.release_focus_grab();
-        // What the panel measured is the panel's, and it is gone. Replaced rather than cleared:
-        // clearing a vector keeps the allocation it grew to, so a history of five hundred cards
-        // would leave its rows behind for a panel nobody is looking at — tens of kilobytes of
-        // outer rows plus every action label it had cloned and every link it had shaped.
-        //
-        // Nothing reads them while it is closed: hover and body resolution both return early
-        // without a renderer, and the next open measures from scratch.
-        self.center_body_lines = Vec::new();
-        self.center_body_geometry = Vec::new();
-        self.center_action_widths = Vec::new();
-        self.center_actions = Vec::new();
-        // An opening that will never finish, because there is no longer anything opening.
-        self.center_openings = HashMap::new();
-        let synthetic = self.uses_synthetic_proxies();
-        // Only when the pointer was on the panel that is going. `resolve_presentation` runs
-        // every turn of the loop and tears this down whenever the center is not open — which is
-        // nearly always — so clearing the accumulator here cleared it a hundred times a second,
-        // and what it cleared was travel the bar had gathered under a finger.
-        //
-        // A wheel never felt it: the compositor counts its detents and the gathered travel is
-        // not what a wheel uses. A finger has nothing else, so a touchpad only ever worked when
-        // one report was a whole step by itself — which is to say when the swipe was fast.
-        if self.pointer_focus == PointerFocus::Center {
-            self.pointer_focus = PointerFocus::None;
-            self.pointer_axis.reset();
-        }
-        self.keyboard_on_center = false;
-        // SAFETY: the center surface owns every proxy it destroys here.
-        unsafe { self.center.destroy(synthetic) };
-    }
     fn disable_presentation(&mut self) {
         self.destroy_toasts();
         self.destroy_prompt();
-        self.destroy_center();
         self.destroy_bars();
         self.destroy_wallpapers();
-        self.target = None;
         self.layer_shell = ptr::null_mut();
     }
     fn release_pointer(&mut self) {
@@ -6467,7 +5591,6 @@ impl ResidentRuntime {
         // the capability is lost.
         self.pointer_serial = 0;
         self.abandon_toast_hover();
-        self.center_hover = None;
         let previous_bar = self.bars.hovered_output();
         if self.bars.set_hover(None)
             && let Some(output) = previous_bar
@@ -6483,7 +5606,6 @@ impl ResidentRuntime {
         unsafe { proxy_destroy(pointer.cast()) };
     }
     fn release_keyboard(&mut self) {
-        self.keyboard_on_center = false;
         self.xkb = None;
         let keyboard = std::mem::replace(&mut self.keyboard, ptr::null_mut());
         if self.uses_synthetic_proxies() {
@@ -6633,13 +5755,6 @@ fn cursor_shape_for_prompt_hover(hover: Option<PromptZone>, typing_band: bool) -
     }
 }
 
-fn cursor_shape_for_center_hover(hover: Option<CenterZone>) -> u32 {
-    match hover {
-        Some(zone) if zone.uses_pointer_cursor() => WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
-        _ => WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
-    }
-}
-
 /// Maps authoritative state onto the shared card view. Taking the state alone rather than the
 /// whole runtime keeps the borrow narrow enough for the renderer to stay reachable.
 ///
@@ -6678,15 +5793,6 @@ fn toast_bodies(state: &NotificationState) -> Vec<&str> {
         .collect()
 }
 
-/// The bodies of the history entries, index-parallel to [`card_records`].
-fn card_bodies(state: &NotificationState) -> Vec<&str> {
-    state
-        .history()
-        .iter()
-        .map(|entry| entry.body.as_str())
-        .collect()
-}
-
 /// The sender names of the visible toasts, index-parallel to [`toast_records`].
 fn toast_names(state: &NotificationState) -> Vec<&str> {
     state
@@ -6699,15 +5805,6 @@ fn toast_names(state: &NotificationState) -> Vec<&str> {
                 .find(|record| record.lifecycle == *token)
         })
         .map(|record| record.app_name.as_str())
-        .collect()
-}
-
-/// The sender names of the history entries, index-parallel to [`card_records`].
-fn card_names(state: &NotificationState) -> Vec<&str> {
-    state
-        .history()
-        .iter()
-        .map(|entry| entry.app_name.as_str())
         .collect()
 }
 
@@ -6915,31 +6012,6 @@ fn toast_files(state: &NotificationState) -> Vec<(&[NotificationAction], Option<
         .collect()
 }
 
-/// Each card in history and what it offers, index-parallel to [`card_records`].
-#[cfg(test)]
-fn card_action_lists(state: &NotificationState) -> Vec<Vec<NotificationAction>> {
-    card_action_lists_in(state, crate::shared::i18n::Language::En)
-}
-
-fn card_action_lists_in(
-    state: &NotificationState,
-    language: crate::shared::i18n::Language,
-) -> Vec<Vec<NotificationAction>> {
-    let actionable = actionable_ids(state);
-    state
-        .history()
-        .iter()
-        .map(|entry| {
-            card_actions_in(
-                &entry.actions,
-                entry.file.as_deref(),
-                actionable.contains(&entry.id),
-                language,
-            )
-        })
-        .collect()
-}
-
 /// The labels to measure, index-parallel to the lists they came from.
 fn action_labels_of(actions: &[Vec<NotificationAction>]) -> Vec<Vec<&str>> {
     actions
@@ -7055,25 +6127,6 @@ fn toast_ages_in(
         })
         .map(|record| {
             crate::shared::i18n::format_relative_age(language, now_unix, record.received_unix)
-        })
-        .collect()
-}
-
-/// The ages of the history entries, index-parallel to [`card_records`].
-fn card_ages(state: &NotificationState, now_unix: u64) -> Vec<String> {
-    card_ages_in(state, now_unix, crate::shared::i18n::Language::En)
-}
-
-fn card_ages_in(
-    state: &NotificationState,
-    now_unix: u64,
-    language: crate::shared::i18n::Language,
-) -> Vec<String> {
-    state
-        .history()
-        .iter()
-        .map(|entry| {
-            crate::shared::i18n::format_relative_age(language, now_unix, entry.received_unix)
         })
         .collect()
 }
@@ -7261,60 +6314,7 @@ fn actionable_ids(state: &NotificationState) -> HashSet<NotificationId> {
         .collect()
 }
 
-fn card_records<'a>(
-    state: &'a NotificationState,
-    measured: Measured<'a>,
-    expanded: &HashSet<NotificationId>,
-    focused: Option<NotificationId>,
-) -> Vec<CardRecord<'a>> {
-    let Measured {
-        ages,
-        widths,
-        lines,
-        action_widths,
-        actions,
-        openings,
-        ..
-    } = measured;
-    let actionable = actionable_ids(state);
-    state
-        .history()
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| CardRecord {
-            allows_expansion: true,
-            id: entry.id,
-            app_name: entry.app_name.as_str(),
-            age: age_at(ages, index),
-            app_name_width: width_at(widths, index),
-            body_lines: lines_at(lines, index),
-            icon_name: entry.app_icon.as_str(),
-            image: entry.image.as_ref(),
-            focused: focused == Some(entry.id),
-            // In the center there is nothing to close — the record itself is what goes.
-            deletes: true,
-            desktop_entry: entry.desktop_entry.as_str(),
-            summary: entry.summary.as_str(),
-            body: entry.body.as_str(),
-            actions: actions_at(actions, index, entry.actions.as_slice()),
-            action_widths: action_widths_at(action_widths, index),
-            links: entry.body_links.as_slice(),
-            urgency: entry.urgency,
-            actionable: actionable.contains(&entry.id),
-            // Never in the center: a record being read in the panel is not on its way anywhere,
-            // so no history card ever wears a countdown bar.
-            expiry_fraction: None,
-            expanded: expanded.contains(&entry.id),
-            // Nothing in the center arrives: it is a list somebody opened, and every card in it
-            // was already there.
-            arrival: 1.0,
-            departure: 0.0,
-            opening: openings.get(index).copied().unwrap_or(1.0),
-        })
-        .collect()
-}
-
-/// The exact constrained body run both notification hosts draw. Measurement and drawing must
+/// The exact constrained body run notification cards draw. Measurement and drawing must
 /// agree, so activation, underlines, and rendering all go through this description.
 fn body_text(body: &str, maximum_lines: u16) -> Text<'_> {
     Text {
@@ -7484,36 +6484,6 @@ fn refined_toast_hover(
     ))
 }
 
-fn refined_center_hover(
-    layout: CenterLayout,
-    hover: Option<CenterZone>,
-    records: &[CardRecord<'_>],
-    geometries: &[Option<ConstrainedTextGeometry>],
-    scroll_offset: f32,
-    x: f32,
-    y: f32,
-) -> Option<CenterZone> {
-    let Some(CenterZone::Card(index, zone)) = hover else {
-        return hover;
-    };
-    let row = layout
-        .rows(records, scroll_offset)
-        .into_iter()
-        .find(|row| row.index == index)?;
-    let record = records.get(index)?;
-    Some(CenterZone::Card(
-        index,
-        refined_card_hover(
-            zone,
-            &row.card,
-            record,
-            geometries.get(index).and_then(Option::as_ref),
-            x,
-            y,
-        ),
-    ))
-}
-
 /// Hands a validated target to the desktop handler with literal arguments and no shell. The
 /// scheme was restricted when the body was sanitized; this is only the delivery.
 fn open_target(target: &str) {
@@ -7590,20 +6560,6 @@ fn scaled_rect(rect: Rect, factor: f32) -> Rect {
         rect.width * factor,
         rect.height * factor,
     )
-}
-
-fn center_offset_for_focus(
-    layout: CenterLayout,
-    scroll_offset: f32,
-    records: &[CardRecord<'_>],
-    focus: Option<NotificationId>,
-) -> f32 {
-    focus
-        .and_then(|focus| records.iter().position(|record| record.id == focus))
-        .map_or_else(
-            || layout.clamp_scroll_offset(scroll_offset, records),
-            |index| layout.reveal(scroll_offset, index, records),
-        )
 }
 
 /// Pairs each reserved slot with whatever the cache has for it. A missing bitmap is normal:
@@ -7921,7 +6877,6 @@ unsafe extern "C" fn output_description(_: *mut c_void, _: *mut wl_output, _: *c
 enum LayerOwner {
     Toast,
     Wallpaper,
-    Center,
     Prompt,
     Bar,
     None,
@@ -7935,8 +6890,6 @@ fn layer_owner(app: &ResidentRuntime, layer: *mut zwlr_layer_surface_v1) -> Laye
         .any(|t| t.surface.owns_layer(layer))
     {
         LayerOwner::Toast
-    } else if app.center.owns_layer(layer) {
-        LayerOwner::Center
     } else if app.prompt.owns_layer(layer) {
         LayerOwner::Prompt
     } else if app.bars.bars().iter().any(|b| b.surface.owns_layer(layer)) {
@@ -7971,7 +6924,6 @@ unsafe extern "C" fn layer_configure(
                     wallpaper.surface.configure(serial, width, height);
                 }
             }
-            LayerOwner::Center => app.center.configure(serial, width, height),
             // The pairing question. Missing from this chain, its surface was created, given a
             // size and committed — and then never acknowledged, so it never counted as
             // configured, so it could never render. BlueZ asked, the shell answered nothing, and
@@ -7988,11 +6940,6 @@ unsafe extern "C" fn layer_configure(
 }
 unsafe extern "C" fn layer_closed(data: *mut c_void, layer: *mut zwlr_layer_surface_v1) {
     if let Some(app) = unsafe { app(data) } {
-        // A closed center is a feature-local dismissal, not a presentation failure.
-        if app.center.owns_layer(layer) {
-            app.close_center_presentation();
-            return;
-        }
         // And a closed question is the compositor taking the dialog away, which is the same
         // thing as nobody answering it: the device is told rather than left waiting.
         if app.prompt.owns_layer(layer) {
@@ -8101,8 +7048,6 @@ unsafe extern "C" fn pointer_enter(
             PointerFocus::None
         } else if surface == app.prompt.surface {
             PointerFocus::Prompt
-        } else if surface == app.center.surface {
-            PointerFocus::Center
         } else if app.toasts.find_surface(surface).is_some() {
             PointerFocus::Toast(surface)
         } else if app.bars.find_surface(surface).is_some() {
@@ -8158,7 +7103,6 @@ unsafe extern "C" fn pointer_button(
     };
     let (x, y) = app.pointer_position;
     match (button, app.pointer_focus) {
-        (BTN_LEFT, PointerFocus::Center) => app.press_center(x, y),
         (BTN_LEFT, PointerFocus::Prompt) => app.press_prompt(x, y),
         (BTN_LEFT, PointerFocus::Toast(surface)) => app.press_toast(surface, x, y),
         (BTN_LEFT, PointerFocus::Bar(surface)) => app.press_bar(surface, x, y),
@@ -8188,10 +7132,7 @@ unsafe extern "C" fn pointer_axis(
     }
     if axis == WL_POINTER_AXIS_VERTICAL_SCROLL
         && let Some(app) = unsafe { app(data) }
-        && matches!(
-            app.pointer_focus,
-            PointerFocus::Center | PointerFocus::Bar(_)
-        )
+        && matches!(app.pointer_focus, PointerFocus::Bar(_))
     {
         app.pointer_axis.accumulate(value);
     }
@@ -8244,17 +7185,7 @@ unsafe extern "C" fn focus_grab_cleared(data: *mut c_void, _: *mut hyprland_focu
     let Some(app) = (unsafe { app(data) }) else {
         return;
     };
-    // Whose grab this was, before letting go of it. The proxy is inert once cleared, so holding
-    // it would leave `sync_focus_grab` believing input is still ours to hand out.
-    let was_center = app.focus_grabbed == app.center.surface;
     app.release_focus_grab();
-    // Only the center's own grab dismisses the center. A question holds one too and covers the
-    // whole output, so nothing about that one being cleared says a press landed outside a panel.
-    if was_center && app.state.center_open() {
-        app.close_center_presentation();
-        app.try_render();
-        return;
-    }
     // A question outliving its grab would be a question nobody can press, so it asks again.
     app.sync_focus_grab();
 }
@@ -8291,7 +7222,6 @@ unsafe extern "C" fn keyboard_enter(
 ) {
     if let Some(app) = unsafe { app(data) } {
         app.keyboard_on_prompt = !surface.is_null() && surface == app.prompt.surface;
-        app.keyboard_on_center = !surface.is_null() && surface == app.center.surface;
     }
 }
 unsafe extern "C" fn keyboard_leave(
@@ -8301,7 +7231,6 @@ unsafe extern "C" fn keyboard_leave(
     _: *mut wl_surface,
 ) {
     if let Some(app) = unsafe { app(data) } {
-        app.keyboard_on_center = false;
         app.keyboard_on_prompt = false;
     }
 }
@@ -8319,12 +7248,8 @@ unsafe extern "C" fn keyboard_key(
     let Some(app) = (unsafe { app(data) }) else {
         return;
     };
-    // The question wins where both are up. Something outside is waiting on it, and a keystroke
-    // meant for an answer must not scroll a list instead.
     if app.keyboard_on_prompt {
         app.press_prompt_key(key);
-    } else if app.keyboard_on_center {
-        app.press_center_key(key);
     }
 }
 unsafe extern "C" fn keyboard_modifiers(
@@ -9310,38 +8235,27 @@ mod tests {
     #[test]
     fn everything_a_bar_opens_hangs_at_the_same_height_under_it() {
         use crate::features::controlcenter;
+        use crate::features::controlcenter::model::Tab;
 
         let runtime = runtime_with_notification();
-        let bar_bottom = runtime.bar_reserved_height();
+        let bar_bottom = runtime.bar_reserved_height() as f32;
 
-        // The layer surface: already at the bar's end, so it adds the seam to nothing.
-        let center = bar_bottom as f32 + runtime.center_margin_from_the_bar() as f32;
-
-        // The control center's overlay: the whole output, so it adds the seam to the end it was
-        // told.
-        let panel = controlcenter::scene::Layout::anchored_open(
-            1920,
-            1080,
-            960.0,
-            bar_bottom as f32,
-            &[],
-            0,
-            None,
-        );
-
-        assert_eq!(
-            panel.panel.y, center,
-            "the control center and the center opened from one bar"
-        );
-        // The tray menu is the third and its scene is private to its own feature, which is right:
-        // widening a module so a test elsewhere can see it is a worse trade than pinning each
-        // surface to the shared seam where it lives. Its own test does that, and this holds the
-        // half that makes them all one answer.
-        assert_eq!(
-            runtime.center_margin_from_the_bar() as f32,
-            crate::shared::ui::seam::UNDER_THE_BAR,
-            "every one of them measures from the same seam"
-        );
+        for tab in Tab::ALL {
+            let panel = controlcenter::scene::Layout::anchored_tab(
+                1920,
+                1080,
+                960.0,
+                bar_bottom,
+                tab,
+                &[],
+                0,
+            );
+            assert_eq!(
+                panel.panel.y,
+                bar_bottom + crate::shared::ui::seam::UNDER_THE_BAR,
+                "{tab:?} tab hangs at the shared seam under the bar"
+            );
+        }
     }
 
     /// A focus change still re-reads workspaces, now that its event carries a payload.
@@ -9608,183 +8522,71 @@ mod tests {
         assert_notification_runtime_remains_alive(&mut runtime);
     }
 
-    /// A bar spanning `output`, held in from it by `inset` on each side.
-    fn frame(output: f32, inset: f32) -> super::BarFrame {
-        super::BarFrame::new(
-            output,
-            crate::shared::ui::Rect::new(inset, 6.0, output - inset * 2.0, 30.0),
-        )
-    }
-
-    /// The center hangs under the module that opened it, the way the control center's does.
-    ///
-    /// Both are panels a bar module opens. One snapping to a corner while the other followed its
-    /// module was a difference nothing justified, and it became wrong rather than merely odd when
-    /// a lane could name `notifications` anywhere: the module could sit on the left and the panel
-    /// still opened on the right.
     #[test]
-    fn the_center_hangs_under_the_module_that_opened_it() {
-        let bar = frame(1920.0, 0.0);
-        let panel = CENTER_WIDTH as i32;
+    fn notification_panel_ipc_controls_visibility_history_actions_and_disconnect() {
+        let dir = std::env::temp_dir().join(format!(
+            "rhyven-resident-notif-panel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let root: std::os::fd::OwnedFd = std::fs::File::open(&dir).unwrap().into();
+        let (host, mut client) = notification_panel_ipc::test_pair(&root);
 
-        let middle = super::center_right_margin(Some(960), bar);
-        assert_eq!(middle, 1920 - 960 - panel / 2, "centered on the module");
-        let left = super::center_right_margin(Some(760), bar);
-        assert_eq!(
-            left - middle,
-            200,
-            "the panel follows its module one for one"
-        );
-    }
-
-    /// Nothing opened by a press lines up with the bar's own far edge, not the screen's.
-    ///
-    /// A panel flush with the screen when the bar is held in from it lines up with nothing a
-    /// person can see. The bar is what the panel belongs to, so the bar is what it is placed
-    /// against — and when a file moves the bar, the panel moves with it.
-    #[test]
-    fn a_center_with_no_module_behind_it_lines_up_with_its_bar() {
-        for inset in [0.0, 6.0, 24.0] {
-            assert_eq!(
-                super::center_right_margin(None, frame(1920.0, inset)),
-                inset as i32,
-                "a bar held in by {inset} puts the panel there too"
-            );
-        }
-    }
-
-    /// Pressing the bell hands the center where the bell is.
-    ///
-    /// The anchor was already computed for every module press and this one arm threw it away —
-    /// the arithmetic above would have been correct and reached nothing. That is the half of a
-    /// change like this that no test of the placement can see.
-    #[test]
-    fn pressing_the_indicator_hands_the_center_where_it_was_pressed() {
         let mut runtime = runtime_with_notification();
-        assert!(runtime.center_anchor_x.is_none(), "nothing has opened it");
+        let id = runtime.state.history()[0].id;
+        runtime.notification_panel = Some(host);
 
-        runtime.press_bar_module(
-            crate::features::bar::model::ModuleId::Notifications,
-            Some(640),
-            7,
-        );
-        assert!(runtime.state.center_open(), "the bell opens the center");
-        assert_eq!(
-            runtime.center_anchor_x,
-            Some(640),
-            "and hands it the module's own place on the bar"
+        // Initial snapshot pushed when the client connects.
+        runtime.publish_notification_panel();
+        let snap = client.poll_ready().expect("initial snapshot");
+        assert!(snap.available);
+        assert!(!snap.dnd_enabled);
+        assert_eq!(snap.unread_count, 1);
+        assert_eq!(snap.records.len(), 1);
+        assert_eq!(snap.records[0].id, id);
+
+        // Opening the Notifications tab suppresses toasts and marks history read.
+        assert!(client.send(NotificationCommand::SetVisible(true)));
+        runtime.drain_notification_panel(false, true);
+        assert!(runtime.state.center_open());
+        let snap = client.poll_ready().expect("visible snapshot");
+        assert_eq!(snap.unread_count, 0);
+
+        // Toggling DND updates resident state and mirrors back.
+        assert!(client.send(NotificationCommand::ToggleDnd));
+        runtime.drain_notification_panel(false, true);
+        assert!(runtime.state.dnd_enabled());
+        assert!(client.poll_ready().expect("dnd snapshot").dnd_enabled);
+
+        // Dismiss removes both history entry and active toast record.
+        assert!(client.send(NotificationCommand::Dismiss(id)));
+        runtime.drain_notification_panel(false, true);
+        assert!(runtime.state.history().is_empty());
+        assert!(runtime.state.records().is_empty());
+        assert!(
+            client
+                .poll_ready()
+                .expect("dismiss snapshot")
+                .records
+                .is_empty()
         );
 
-        // Closing forgets it, so a center opened by the command next does not inherit a place
-        // from a press nobody remembers making.
-        runtime.press_bar_module(
-            crate::features::bar::model::ModuleId::Notifications,
-            Some(640),
-            7,
-        );
+        // Closing the client stream automatically exits center_open so toasts resume.
+        drop(client);
+        runtime.drain_notification_panel(false, true);
         assert!(!runtime.state.center_open());
-        assert_eq!(runtime.center_anchor_x, None);
+        assert!(runtime.dbus.is_some());
+        assert!(runtime.glib.prepare_poll().is_ok());
 
-        assert_notification_runtime_remains_alive(&mut runtime);
-    }
-
-    /// The surface's own margin is the placement, not a constant beside it.
-    ///
-    /// The arithmetic can be right and reach nothing. This holds the one method the Wayland call
-    /// asks, against a bar on the output the center was opened from — which is also where the
-    /// width comes from, because the anchor is a bar coordinate.
-    #[test]
-    fn the_margin_the_surface_keeps_is_the_placement_it_was_given() {
-        use crate::runtime::bar::Bar;
-        use crate::runtime::layer_surface::LayerSurface;
-
-        let mut runtime = runtime_with_notification();
-        runtime.bars.push(Bar {
-            output_global: 7,
-            surface: LayerSurface {
-                width: 1920,
-                ..LayerSurface::default()
-            },
-        });
-
-        // No bar on the center's own output: nothing to measure against, so the corner.
-        runtime.center_origin = Some(9);
-        runtime.center_anchor_x = Some(400);
-        assert_eq!(
-            runtime.center_margin_from_the_far_edge(),
-            CENTER_MARGIN,
-            "a bar that is not there places nothing"
-        );
-
-        // And on the output that has one, the placement the anchor asks for.
-        runtime.center_origin = Some(7);
-        assert_eq!(
-            runtime.center_margin_from_the_far_edge(),
-            center_right_margin(
-                Some(400),
-                runtime.bar_frame(Some(7)).expect("a bar on that output")
-            )
-        );
-        assert_ne!(
-            runtime.center_margin_from_the_far_edge(),
-            CENTER_MARGIN,
-            "a module four hundred in does not put the panel in the corner"
-        );
-
-        assert_notification_runtime_remains_alive(&mut runtime);
-    }
-
-    /// The panel is clamped to the bar it opens against.
-    ///
-    /// A module at either end would otherwise hang half the panel past the bar, which is the same
-    /// clamp the control center keeps and for the same reason.
-    #[test]
-    fn the_center_is_clamped_to_the_bar_it_opens_against() {
-        let output = 1920.0;
-        let inset = 12.0;
-        let bar = frame(output, inset);
-        let panel = CENTER_WIDTH as i32;
-        let (far, near) = (inset as i32, output as i32 - inset as i32 - panel);
-
-        for anchor in [-500, 0, 20, 960, 1900, 1920, 2400] {
-            let margin = super::center_right_margin(Some(anchor), bar);
-            assert!(
-                (far..=near).contains(&margin),
-                "an anchor at {anchor} put the panel at {margin}, off its bar"
-            );
-        }
-        assert_eq!(
-            super::center_right_margin(Some(1920), bar),
-            far,
-            "hard against the bar's far edge"
-        );
-        assert_eq!(
-            super::center_right_margin(Some(0), bar),
-            near,
-            "and its near one"
-        );
-    }
-
-    /// A bar too narrow to hold the panel between its own edges keeps its far corner.
-    ///
-    /// There is no room to clamp into there — the near bound is past the far one — and a clamp
-    /// with its bounds crossed is a panic, not a placement.
-    #[test]
-    fn a_bar_too_narrow_to_clamp_into_keeps_the_corner() {
-        let panel = CENTER_WIDTH as f32;
-        for output in [0.0, 1.0, panel, panel + 12.0] {
-            let bar = frame(output, 6.0);
-            assert_eq!(
-                super::center_right_margin(Some(output as i32 / 2), bar),
-                bar.margin_beyond_far_edge(),
-                "a bar of {output} has nowhere to put a panel of {panel}"
-            );
-        }
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use super::*;
     use crate::features::notifications::toast_stack::surface_height;
     use crate::platform::icon::IconPixels;
+    use crate::shared::ui::Motion;
 
     #[test]
     fn a_stretch_is_charged_what_it_took_minus_what_it_spent_drawing() {
@@ -9797,7 +8599,7 @@ mod tests {
         // Two hundred milliseconds of Wayland dispatch, a hundred and eighty of which was a
         // frame callback drawing bars.
         runtime.render_elapsed = Duration::from_millis(180);
-        runtime.render_cost[4] = Duration::from_millis(180);
+        runtime.render_cost[3] = Duration::from_millis(180);
         runtime.note_phase(
             "wayland",
             &mut phases,
@@ -10364,7 +9166,6 @@ mod tests {
             output_global: 1,
             surface: LayerSurface::default(),
         });
-        runtime.center.pacing.mark_render_succeeded();
         for toast in runtime.toasts.toasts_mut() {
             toast.surface.pacing.mark_render_succeeded();
         }
@@ -10396,7 +9197,6 @@ mod tests {
         assert!(
             runtime.audio == state
                 && runtime.bars.bars()[0].surface.pacing.is_dirty()
-                && !runtime.center.pacing.is_dirty()
                 && !runtime.toasts.toasts()[0].surface.pacing.is_dirty()
         );
     }
@@ -10518,20 +9318,6 @@ mod tests {
         ]));
     }
 
-    /// The center's records as a frame would build them, without a renderer to measure with.
-    fn center_records(runtime: &ResidentRuntime) -> Vec<CardRecord<'_>> {
-        let ages = card_ages(&runtime.state, wall_clock_seconds());
-        // Leaking the ages keeps the borrow simple in a test helper; the process is about to end.
-        card_records(
-            &runtime.state,
-            Measured {
-                ages: Box::leak(ages.into_boxed_slice()),
-                ..Measured::default()
-            },
-            &runtime.expanded,
-            runtime.center_focus,
-        )
-    }
     use crate::features::notifications::model::{
         NotificationAction, NotificationRequest, Timeout, Urgency,
     };
@@ -10554,12 +9340,10 @@ mod tests {
         }
     }
 
-    /// A runtime holding `count` notifications, newest first, for the navigation tests.
     #[test]
     fn a_theme_chosen_elsewhere_repaints_every_surface_exactly_once() {
         let mut runtime = runtime_with_notification();
         // A clean slate: whatever the fixture marked on its way up is not what this asserts.
-        runtime.center.pacing.mark_render_succeeded();
         for toast in runtime.toasts.toasts_mut() {
             toast.surface.pacing.mark_render_succeeded();
         }
@@ -10574,16 +9358,19 @@ mod tests {
         assert!(runtime.adopt_theme(Some(other)));
 
         assert_eq!(runtime.theme, other.theme());
-        assert!(runtime.center.pacing.can_render(400, 400));
         for toast in runtime.toasts.toasts() {
             assert!(toast.surface.pacing.can_render(400, 400));
         }
 
         // The same theme again is not a change. Every preference lives in one directory, so a
         // wallpaper written beside the theme must not cost a repaint of the whole shell.
-        runtime.center.pacing.mark_render_succeeded();
+        for toast in runtime.toasts.toasts_mut() {
+            toast.surface.pacing.mark_render_succeeded();
+        }
         assert!(!runtime.adopt_theme(Some(other)));
-        assert!(!runtime.center.pacing.can_render(400, 400));
+        for toast in runtime.toasts.toasts() {
+            assert!(!toast.surface.pacing.can_render(400, 400));
+        }
     }
 
     #[test]
@@ -10596,7 +9383,9 @@ mod tests {
             .find(|entry| entry.theme() != runtime.theme)
             .expect("the catalogue holds more than one theme");
         runtime.adopt_theme(Some(chosen));
-        runtime.center.pacing.mark_render_succeeded();
+        for toast in runtime.toasts.toasts_mut() {
+            toast.surface.pacing.mark_render_succeeded();
+        }
 
         // What a truncated write, an empty file, or a name from a future version comes back as.
         // Snapping to a default nobody chose would make a half-finished write look like a theme
@@ -10606,7 +9395,9 @@ mod tests {
         assert!(!runtime.adopt_theme(None));
 
         assert_eq!(runtime.theme, chosen.theme());
-        assert!(!runtime.center.pacing.can_render(400, 400));
+        for toast in runtime.toasts.toasts() {
+            assert!(!toast.surface.pacing.can_render(400, 400));
+        }
     }
 
     #[test]
@@ -10911,38 +9702,22 @@ mod tests {
     #[test]
     fn a_finished_frame_is_retired_from_the_surface_that_asked_for_it() {
         let mut runtime = runtime_with_notification();
-        // Distinct addresses: every dangling pointer is the same one, and a fixture's toast
-        // already holds it.
         let prompt = 0x3000 as *mut wl_callback;
-        let center = 0x4000 as *mut wl_callback;
         runtime.prompt.frame = prompt;
-        runtime.center.frame = center;
 
-        // The question was missing from this chain. The handler destroys the callback whether or
-        // not anybody claims it, so an unclaimed one stayed on its surface as a pointer to freed
-        // memory — and went to `wl_proxy_destroy` a second time when the question was torn down.
         assert!(runtime.retire_frame(prompt), "nobody claimed the question");
         assert!(
             runtime.prompt.frame.is_null(),
             "claimed and still holding the freed pointer"
         );
-
-        assert!(runtime.retire_frame(center));
-        assert!(runtime.center.frame.is_null());
-        // And one nobody asked for is nobody's, which is what an unclaimed callback has to stay.
         assert!(!runtime.retire_frame(0x5000 as *mut wl_callback));
     }
 
-    /// A question with a device waiting on it outranks the panel somebody opened.
+    /// A question with a device waiting on it outranks ordinary layers.
     #[test]
-    fn a_pairing_question_sits_above_the_panel_rather_than_beside_it() {
+    fn a_pairing_question_sits_above_ordinary_layers() {
         const {
-            // They used to be the same level, and which landed on top was then whatever the
-            // compositor did with two surfaces asking for the same thing. It put the question
-            // under the panel, and a question nobody can see is a question nobody answers.
-            assert!(PROMPT_LAYER > CENTER_LAYER);
-            // And a question is at least as urgent as a toast, which is the other thing here
-            // allowed to punch through a fullscreen client.
+            assert!(PROMPT_LAYER > LAYER_TOP);
             assert!(PROMPT_LAYER >= TOAST_LAYER);
         }
     }
@@ -11020,19 +9795,9 @@ mod tests {
     fn a_pairing_question_asks_the_seat_for_as_much_as_the_panel_it_opens_over() {
         const {
             assert!(PROMPT_KEYBOARD_MODE == KEYBOARD_EXCLUSIVE);
-            // Strictly more than the notification center, which is content to be typed into when
-            // somebody points at it and must not take the seat off whatever is already up.
             assert!(PROMPT_KEYBOARD_MODE != KEYBOARD_ON_DEMAND);
             assert!(PROMPT_KEYBOARD_MODE != KEYBOARD_NONE);
         }
-        // And it asks for it whatever the compositor's layer-shell version is. On-demand arrived
-        // in version four, so the center has to fall back to asking for nothing on an older one —
-        // exclusive has been there since the first, and a question falling back to nothing is a
-        // question that cannot be typed into.
-        let mut runtime = runtime_with_notification();
-        runtime.layer_shell_version = 1;
-        assert_eq!(runtime.center_keyboard_mode(), KEYBOARD_NONE);
-        assert_eq!(PROMPT_KEYBOARD_MODE, KEYBOARD_EXCLUSIVE);
     }
 
     /// The follow-up keeps the cycle awake, because nothing else will.
@@ -11063,65 +9828,16 @@ mod tests {
         assert_eq!(runtime.link_wakeup(-1), -1);
     }
 
-    /// Tearing down a panel that is not there does nothing, and touches nothing.
-    ///
-    /// `resolve_presentation` runs on every turn of the loop, and it tears the notification
-    /// center down whenever the center is not open — which is nearly always. That teardown ran
-    /// its whole body each time, and part of its body was clearing the scroll accumulator.
-    ///
-    /// So every turn of the loop threw away travel gathered on the bar. A wheel never noticed:
-    /// its detents are counted by the compositor and the gathered travel is not what it uses. A
-    /// finger has nothing else — so a touchpad only ever worked when one single report was a
-    /// whole step by itself, which is to say when the swipe was fast. Reported exactly that way,
-    /// four times, and this is what it was.
     #[test]
-    fn tearing_down_a_panel_that_is_not_there_keeps_what_the_bar_was_gathering() {
+    fn a_pairing_question_takes_the_input_grab_while_pending() {
         let mut runtime = runtime_with_notification();
-        assert!(runtime.center.surface.is_null(), "no center is open here");
-
-        // Half a step of finger, gathered on the bar.
-        runtime
-            .pointer_axis
-            .source(crate::runtime::scroll::AxisSource::Finger);
-        runtime.pointer_axis.accumulate(10 * 256);
-        assert_eq!(runtime.pointer_axis.frame(Duration::from_millis(0)), 0);
-
-        // A turn of the loop, which tears down a center that was never up.
-        runtime.destroy_center();
-
-        // The other half arrives and the two make a step, as they would have without the turn.
-        runtime.pointer_axis.accumulate(10 * 256);
-        assert_eq!(
-            runtime.pointer_axis.frame(Duration::from_millis(10)),
-            1,
-            "a turn of the loop threw away what the bar had gathered"
-        );
-    }
-
-    /// Input follows the question, because the panel it opens over holds a grab of its own.
-    ///
-    /// The control center is a separate process on the same layer, and it is a modal: it takes
-    /// the compositor's focus grab, which routes every press to it and nothing to anyone else.
-    /// A question drawn over that is a question that cannot be pressed — it looked like it was
-    /// underneath, which is what was reported, and it was the input that was underneath.
-    #[test]
-    fn a_pairing_question_takes_the_input_grab_from_whatever_is_already_open() {
-        let mut runtime = runtime_with_notification();
-        runtime.center.surface = 0x2000 as *mut wl_surface;
         runtime.prompt.surface = 0x1000 as *mut wl_surface;
+        assert!(runtime.focus_grab_surface().is_null());
 
-        // With nothing asked, the notification center owns input exactly as it always has.
-        assert_eq!(runtime.focus_grab_surface(), runtime.center.surface);
-
-        // A device waiting on an answer outranks a panel somebody opened.
         asking(&mut runtime, PairingPrompt::Confirm { passkey: 42 });
         assert_eq!(runtime.focus_grab_surface(), runtime.prompt.surface);
 
-        // And when the question is gone, input goes back to whatever is still open rather than
-        // to nothing at all.
         runtime.prompt.surface = std::ptr::null_mut();
-        assert_eq!(runtime.focus_grab_surface(), runtime.center.surface);
-        runtime.center.surface = std::ptr::null_mut();
         assert!(runtime.focus_grab_surface().is_null());
     }
 
@@ -11129,25 +9845,13 @@ mod tests {
     #[test]
     fn every_layer_this_shell_owns_is_recognised_from_its_own_layer() {
         let mut runtime = runtime_with_notification();
-        // Distinct addresses, because every dangling pointer is the same one and a fixture's
-        // toast already holds it.
         let prompt = 0x1000 as *mut zwlr_layer_surface_v1;
-        let center = 0x2000 as *mut zwlr_layer_surface_v1;
         runtime.prompt.layer = prompt;
 
-        // The one the chain used to drop. Toasts, the center and the bars were each named in it
-        // and the question was not, so a configure meant for it fell through to nothing — and
-        // nothing is a legitimate answer here, which is why the hole looked like one.
         assert_eq!(layer_owner(&runtime, prompt), LayerOwner::Prompt);
 
-        // The center, on the same footing.
         runtime.prompt.layer = std::ptr::null_mut();
-        runtime.center.layer = center;
-        assert_eq!(layer_owner(&runtime, center), LayerOwner::Center);
-
-        // And a layer nobody owns is still nobody's, which is the answer a hole imitates.
-        runtime.center.layer = std::ptr::null_mut();
-        assert_eq!(layer_owner(&runtime, center), LayerOwner::None);
+        assert_eq!(layer_owner(&runtime, prompt), LayerOwner::None);
     }
 
     fn asking(runtime: &mut ResidentRuntime, prompt: PairingPrompt) {
@@ -11539,56 +10243,14 @@ mod tests {
         );
         let id = runtime.state.history()[0].id;
 
-        // Built the way a paint builds them, so the buttons are the ones a frame would draw.
-        let actions = card_action_lists(&runtime.state);
-        runtime.center_actions.clone_from(&actions);
-        let records = card_records(
-            &runtime.state,
-            Measured {
-                actions: &actions,
-                ..Measured::default()
-            },
-            &runtime.expanded,
-            None,
-        );
-        let row = CenterLayout::new()
-            .rows(&records, 0.0)
-            .into_iter()
-            .find(|row| row.id == id)
-            .expect("the record has a row");
-        let open = row
-            .card
-            .actions()
-            .iter()
-            .find(|action| {
-                FileAction::parse(&records[row.index].actions[action.index].key)
-                    == Some(FileAction::Open)
-            })
-            .expect("a record that named a file offers to open it")
-            .bounds;
-        drop(records);
-
-        // The middle of the button, which is where a person aims.
-        runtime.press_center(open.x + open.width * 0.5, open.y + open.height * 0.5);
+        runtime.apply_notification_panel_command(NotificationCommand::InvokeAction {
+            id,
+            key: FileAction::Open.key().to_owned(),
+        });
 
         // The press reached the file, found it gone, and stopped offering it — which is only
         // reachable through `open_record_file`.
         assert_eq!(runtime.state.history()[0].file, None);
-
-        // And a press just outside the same button reaches nothing, so the hitbox is the button
-        // rather than the card it sits on.
-        runtime.state.restore(
-            vec![HistoryRecord {
-                file: Some("/nonexistent/rhyven/capture.png".to_owned()),
-                ..runtime.state.history()[0].clone()
-            }],
-            false,
-        );
-        runtime.press_center(open.x - 4.0, open.y + open.height * 0.5);
-        assert_eq!(
-            runtime.state.history()[0].file.as_deref(),
-            Some("/nonexistent/rhyven/capture.png")
-        );
     }
 
     #[test]
@@ -11695,28 +10357,10 @@ mod tests {
         assert!(runtime.toasts.toasts().is_empty());
     }
 
-    fn arm_center_surface(runtime: &mut ResidentRuntime) {
-        runtime.state.open_center(runtime.now());
-        runtime.center.surface = std::ptr::NonNull::<wl_surface>::dangling().as_ptr();
-        runtime.center.layer = (&raw mut CENTER_LAYER_PLACEHOLDER).cast::<zwlr_layer_surface_v1>();
-        runtime.center.configured = true;
-    }
-
-    /// A distinct address, so the center layer proxy never aliases the toast placeholder.
-    static mut CENTER_LAYER_PLACEHOLDER: u8 = 0;
-
-    fn assert_center_torn_down(runtime: &ResidentRuntime) {
-        assert!(runtime.center.surface.is_null());
-        assert!(runtime.center.layer.is_null());
-        assert!(runtime.center.renderer.is_none());
-        assert!(!runtime.center.configured);
-    }
-
     #[test]
     fn shutdown_unmaps_every_configured_surface_before_destroying_ownership() {
         let mut runtime = runtime_with_notification();
         runtime.prompt = synthetic_toast_surface();
-        arm_center_surface(&mut runtime);
         runtime.bars.push(Bar {
             output_global: 2,
             surface: synthetic_toast_surface(),
@@ -11726,18 +10370,16 @@ mod tests {
             surface: synthetic_toast_surface(),
         });
         let toast_surface = runtime.toasts.toasts()[0].surface.surface;
-        let center_surface = runtime.center.surface;
 
         assert_eq!(
             runtime.unmap_presentation_before_destroy(),
             QueuedUnmaps {
-                count: 5,
+                count: 4,
                 can_acknowledge: true,
             }
         );
         assert!(!runtime.toasts.toasts()[0].surface.configured);
         assert!(!runtime.prompt.configured);
-        assert!(!runtime.center.configured);
         assert!(!runtime.bars.bars()[0].surface.configured);
         assert!(
             !runtime
@@ -11748,7 +10390,6 @@ mod tests {
                 .configured
         );
         assert_eq!(runtime.toasts.toasts()[0].surface.surface, toast_surface);
-        assert_eq!(runtime.center.surface, center_surface);
         assert_eq!(
             runtime.unmap_presentation_before_destroy(),
             QueuedUnmaps {
@@ -11910,7 +10551,6 @@ mod tests {
         .expect("resident runtime");
 
         assert!(runtime.dbus.is_none());
-        assert!(runtime.notification_ipc.is_none());
         assert!(runtime.timer.is_none());
         assert!(runtime.store.is_none());
         let plan = runtime.glib.prepare_poll().expect("shared GLib polling");
@@ -11922,8 +10562,6 @@ mod tests {
     fn feature_lost_removes_only_notifications_and_is_idempotent() {
         let mut runtime = runtime_with_notification();
         let lifecycle = runtime.state.records()[0].lifecycle;
-        runtime.notification_ipc = Some(NotificationIpc::test_stub());
-        arm_center_surface(&mut runtime);
         runtime.bars.push(crate::runtime::bar::Bar {
             output_global: 91,
             surface: LayerSurface::default(),
@@ -11934,13 +10572,11 @@ mod tests {
         runtime.reduce_dbus_requests(vec![DbusRequest::FeatureLost]);
 
         assert!(runtime.dbus.is_none());
-        assert!(runtime.notification_ipc.is_none());
         assert!(runtime.timer.is_none());
         assert!(runtime.store.is_none());
         assert!(runtime.store_worker.is_none());
         assert!(runtime.state.records().is_empty());
         assert_presentation_torn_down(&runtime);
-        assert_center_torn_down(&runtime);
         assert!(runtime.bars.has_output(91));
         assert_eq!(runtime.tray_generation, 17);
         assert_eq!(runtime.hypr_connection_epoch, 23);
@@ -12010,52 +10646,14 @@ mod tests {
         assert!(ids.contains(&live.id));
         assert!(!ids.contains(&retired.id));
 
-        let ages = card_ages(&runtime.state, TEST_WALL_CLOCK);
-        let records = card_records(
-            &runtime.state,
-            Measured {
-                ages: &ages,
-                ..Measured::default()
-            },
-            &HashSet::new(),
-            None,
-        );
-        for record in &records {
+        let snapshot = runtime.build_notification_panel_snapshot();
+        for record in &snapshot.records {
             assert_eq!(
                 record.actionable,
                 record.id == live.id,
                 "a card offers its buttons only while there is something to invoke them on"
             );
         }
-    }
-
-    /// A closed panel is not a panel with a smaller list; it is one that measured nothing.
-    #[test]
-    fn closing_the_center_releases_what_it_measured() {
-        let mut runtime = runtime_with_notification();
-        runtime.center_body_lines = vec![3; 500];
-        runtime.center_action_widths = vec![vec![40.0]; 500];
-        runtime.center_actions = vec![
-            vec![NotificationAction {
-                key: "open".into(),
-                label: "Open".into(),
-            }];
-            500
-        ];
-        runtime
-            .center_openings
-            .insert(runtime.state.history()[0].id, Duration::ZERO);
-
-        runtime.close_center_presentation();
-
-        // Capacity as well as length: clearing a vector keeps what it grew to, which is most of
-        // what there was to give back.
-        assert_eq!(runtime.center_body_lines.capacity(), 0);
-        assert_eq!(runtime.center_action_widths.capacity(), 0);
-        assert_eq!(runtime.center_actions.capacity(), 0);
-        assert_eq!(runtime.center_body_geometry.capacity(), 0);
-        assert!(runtime.center_openings.is_empty());
-        assert!(!runtime.state.center_open());
     }
 
     /// The tray used to be read from the bus every second, which woke every application that
@@ -12264,12 +10862,10 @@ mod tests {
         runtime
             .state
             .receive(transient, runtime.now(), TEST_WALL_CLOCK);
-        let bodies = card_bodies(&runtime.state);
         let toasts = toast_bodies(&runtime.state);
-        assert!(bodies.contains(&"body"), "history holds the retained body");
         assert!(
-            toasts.contains(&"transient body") && !bodies.contains(&"transient body"),
-            "the transient body is presented without being retained"
+            toasts.contains(&"body") && toasts.contains(&"transient body"),
+            "both retained and transient visible toasts stay in the column"
         );
 
         runtime.measured.bodies.insert("body".into(), 2);
@@ -12291,12 +10887,12 @@ mod tests {
         assert_eq!(
             runtime.measured.bodies.get("body").copied(),
             Some(2),
-            "a body the center still lists keeps its shape"
+            "a retained visible toast keeps its shape"
         );
         assert_eq!(
             runtime.measured.bodies.get("transient body").copied(),
             Some(3),
-            "so does one only the column is showing"
+            "so does a transient one the column is showing"
         );
         assert_eq!(runtime.measured.names.get("test app").copied(), Some(40.0));
         assert!(
@@ -12487,10 +11083,6 @@ mod tests {
         // Cleared with the feature it belonged to. Left armed it would keep shortening the poll
         // to wake this loop for an attempt whose own precondition now refuses it.
         assert_eq!(runtime.expiry_timer_retry.remaining(runtime.now()), None);
-        assert_eq!(
-            runtime.notification_ipc_retry.remaining(runtime.now()),
-            None
-        );
 
         // And the attempt itself refuses, however long the loop runs.
         runtime.ensure_expiry_timer(runtime.now() + Duration::from_secs(120));
@@ -12985,7 +11577,6 @@ mod tests {
     fn target_output_removal_tears_down_only_toast_presentation() {
         let mut runtime = runtime_with_notification();
         runtime.outputs = outputs();
-        runtime.target = Some("DP-1".into());
 
         // SAFETY: The callback receives a valid, exclusively borrowed test runtime. All proxy
         // fields are null, so the lifecycle path performs no Wayland request or destruction.
@@ -12999,7 +11590,6 @@ mod tests {
 
         assert_eq!(runtime.outputs.len(), 1);
         assert_eq!(runtime.outputs[0].name, "HDMI-A-1");
-        assert!(runtime.target.is_none());
         assert_presentation_torn_down(&runtime);
         assert_notification_runtime_remains_alive(&mut runtime);
     }
@@ -13025,8 +11615,6 @@ mod tests {
     #[test]
     fn layer_closed_retires_only_its_wallpaper_and_recreates_unconfigured() {
         let mut runtime = runtime_with_notification();
-        arm_center_surface(&mut runtime);
-        let center_layer = runtime.center.layer;
         let mut proxies = [0_u8; 2];
         runtime.outputs = outputs();
         for (output, proxy) in runtime.outputs.iter_mut().zip(proxies.iter_mut()) {
@@ -13054,8 +11642,6 @@ mod tests {
         assert!(!runtime.wallpapers.has_output(1));
         assert!(!runtime.wallpapers.retire_frame(frame));
         assert!(runtime.wallpapers.find_layer_ref(other_layer));
-        assert_eq!(runtime.center.layer, center_layer);
-        assert!(runtime.center.configured);
         assert_toast_presentation_intact(&runtime);
         assert_notification_runtime_remains_alive(&mut runtime);
 
@@ -13097,7 +11683,6 @@ mod tests {
     #[test]
     fn presentation_unavailable_does_not_stop_notification_service() {
         let mut runtime = runtime_with_notification();
-        runtime.target = Some("DP-1".into());
         runtime.layer_shell_global = Some(8);
 
         // SAFETY: The callback receives a valid, exclusively borrowed test runtime with no
@@ -13112,7 +11697,6 @@ mod tests {
 
         assert!(runtime.presentation_disabled);
         assert!(runtime.layer_shell.is_null());
-        assert!(runtime.target.is_none());
         assert_presentation_torn_down(&runtime);
         assert_notification_runtime_remains_alive(&mut runtime);
     }
@@ -13131,116 +11715,6 @@ mod tests {
         assert!(!runtime.presentation_disabled);
         assert_presentation_torn_down(&runtime);
         assert_notification_runtime_remains_alive(&mut runtime);
-    }
-
-    fn receive(runtime: &mut ResidentRuntime, summary: &str) -> LifecycleToken {
-        runtime
-            .state
-            .receive(
-                NotificationRequest {
-                    image: None,
-                    replaces_id: None,
-                    app_name: "test app".into(),
-                    app_icon: "example".into(),
-                    desktop_entry: "org.example.App".into(),
-                    summary: summary.into(),
-                    body: "body".into(),
-                    actions: Vec::new(),
-                    urgency: Urgency::Normal,
-                    timeout: Timeout::SenderDefault,
-                    body_links: Vec::new(),
-                    resident: false,
-                    transient: false,
-                    file: None,
-                },
-                Duration::ZERO,
-                TEST_WALL_CLOCK,
-            )
-            .accepted
-            .expect("notification should be accepted")
-    }
-
-    #[test]
-    fn pressing_the_switch_toggles_do_not_disturb_and_redraws_both_surfaces() {
-        let mut runtime = runtime_with_notification();
-        let toggle = CenterLayout::new().dnd_bounds();
-
-        runtime.press_center(toggle.x + 1.0, toggle.y + 1.0);
-        assert!(runtime.state.dnd_enabled());
-
-        runtime.press_center(toggle.x + 1.0, toggle.y + 1.0);
-        assert!(!runtime.state.dnd_enabled());
-        assert_notification_runtime_remains_alive(&mut runtime);
-    }
-
-    #[test]
-    fn pressing_clear_empties_history_without_closing_active_records() {
-        let mut runtime = runtime_with_notification();
-        receive(&mut runtime, "second");
-        let clear = CenterLayout::new().clear_bounds();
-        runtime.center_scroll_offset = 123.0;
-        let focused = runtime.state.history()[0].id;
-        runtime.center_focus = Some(focused);
-        runtime.expanded.insert(focused);
-
-        runtime.press_center(clear.x + 1.0, clear.y + 1.0);
-
-        assert!(runtime.state.history().is_empty());
-        assert_eq!(runtime.state.records().len(), 2);
-        assert_eq!(runtime.center_scroll_offset, 0.0);
-        assert!(runtime.center_focus.is_none());
-        assert!(runtime.expanded.is_empty());
-    }
-
-    #[test]
-    fn dismissing_a_center_card_deletes_the_record_and_ends_its_presentation() {
-        let mut runtime = runtime_with_notification();
-        receive(&mut runtime, "second");
-        let layout = CenterLayout::new();
-        let ages = card_ages(&runtime.state, wall_clock_seconds());
-        let records = card_records(
-            &runtime.state,
-            Measured {
-                ages: &ages,
-                ..Measured::default()
-            },
-            &runtime.expanded,
-            runtime.center_focus,
-        );
-        let rows = layout.rows(&records, 0.0);
-        let (dismissed, kept) = (rows[0].id, rows[1].id);
-        let dismiss = rows[0].card.dismiss;
-
-        runtime.press_center(dismiss.x + 1.0, dismiss.y + 1.0);
-
-        // Gone from history, and gone from the screen: a deleted record cannot keep toasting.
-        assert_eq!(
-            runtime
-                .state
-                .history()
-                .iter()
-                .map(|entry| entry.id)
-                .collect::<Vec<_>>(),
-            vec![kept]
-        );
-        assert!(
-            !runtime
-                .state
-                .records()
-                .iter()
-                .any(|record| record.lifecycle.id == dismissed)
-        );
-        assert!(
-            !runtime
-                .state
-                .visible_toasts()
-                .iter()
-                .any(|token| token.id == dismissed)
-        );
-        // The untouched notification keeps both its record and its card.
-        assert_eq!(runtime.state.records().len(), 1);
-        assert_eq!(runtime.state.history().len(), 1);
-        assert_eq!(runtime.state.history()[0].id, kept);
     }
 
     #[test]
@@ -13339,22 +11813,6 @@ mod tests {
         }
     }
 
-    /// Presses one key as the compositor would deliver it.
-    fn press_key(runtime: &mut ResidentRuntime, action: KeyAction) {
-        match action {
-            KeyAction::Dismiss => runtime.close_center_presentation(),
-            KeyAction::Up => runtime.move_center_focus(-1),
-            KeyAction::Down | KeyAction::Tab => runtime.move_center_focus(1),
-            KeyAction::Home { .. } => runtime.focus_center_edge(true),
-            KeyAction::End { .. } => runtime.focus_center_edge(false),
-            KeyAction::Activate => runtime.activate_center_focus(),
-            KeyAction::Delete { .. } | KeyAction::Backspace { .. } => {
-                runtime.dismiss_center_focus()
-            }
-            _ => {}
-        }
-    }
-
     #[test]
     fn one_notch_of_the_wheel_moves_a_level_by_one_step() {
         assert_eq!(bar::stepped_volume(40, 1), 40 + bar::VOLUME_STEP as u8);
@@ -13394,199 +11852,8 @@ mod tests {
     }
 
     #[test]
-    fn coupled_discrete_and_continuous_axis_events_reach_the_center_once() {
-        let mut runtime = runtime_with_notifications(20);
-        runtime.pointer_focus = PointerFocus::Center;
-        let data = (&mut runtime as *mut ResidentRuntime).cast();
-
-        // SAFETY: every callback receives the live test runtime and null, unused proxy values.
-        unsafe {
-            // The axis is given as the number that comes down the wire rather than as the
-            // constant naming it, so this checks the constant too: passing the symbol to the
-            // handler that compares against the same symbol agrees with itself whatever the
-            // value is.
-            const VERTICAL_SCROLL: u32 = 0;
-            pointer_axis_discrete(data, ptr::null_mut(), VERTICAL_SCROLL, 3);
-            pointer_axis(data, ptr::null_mut(), 0, VERTICAL_SCROLL, 15 * 256);
-            pointer_frame(data, ptr::null_mut());
-        }
-
-        assert_eq!(
-            runtime.center_scroll_offset,
-            3.0 * crate::features::notifications::center::SCROLL_STEP
-        );
-    }
-
-    #[test]
-    fn the_keyboard_walks_the_list_and_stops_at_both_ends() {
-        // Wrapping would take a user holding Down from the oldest card back to the newest, which
-        // reads as the list having no end rather than as having reached it.
-        let mut runtime = runtime_with_notifications(3);
-        let ids = runtime.center_ids();
-
-        press_key(&mut runtime, KeyAction::Down);
-        assert_eq!(runtime.center_focus, Some(ids[0]));
-
-        press_key(&mut runtime, KeyAction::Down);
-        press_key(&mut runtime, KeyAction::Down);
-        press_key(&mut runtime, KeyAction::Down);
-        assert_eq!(runtime.center_focus, Some(ids[2]));
-
-        for _ in 0..5 {
-            press_key(&mut runtime, KeyAction::Up);
-        }
-        assert_eq!(runtime.center_focus, Some(ids[0]));
-    }
-
-    #[test]
-    fn keyboard_focus_starts_on_the_first_visible_card_and_reveals_it_minimally() {
-        let mut runtime = runtime_with_notifications(20);
-        runtime.scroll_center(5);
-        let before = runtime.center_scroll_offset;
-        let records = center_records(&runtime);
-        let layout = CenterLayout::new();
-        let first = layout
-            .rows(&records, before)
-            .first()
-            .expect("scrolled history has a visible card")
-            .index;
-        let expected = layout.reveal(before, first, &records);
-        let id = records[first].id;
-        drop(records);
-
-        press_key(&mut runtime, KeyAction::Down);
-
-        assert_eq!(runtime.center_focus, Some(id));
-        assert_eq!(runtime.center_scroll_offset, expected);
-    }
-
-    #[test]
-    fn the_ends_are_reachable_in_one_press() {
-        let mut runtime = runtime_with_notifications(3);
-        let ids = runtime.center_ids();
-
-        press_key(&mut runtime, KeyAction::End { extend: false });
-        assert_eq!(runtime.center_focus, Some(ids[2]));
-
-        press_key(&mut runtime, KeyAction::Home { extend: false });
-        assert_eq!(runtime.center_focus, Some(ids[0]));
-    }
-
-    #[test]
-    fn home_and_end_leave_the_focused_card_fully_visible() {
-        let mut runtime = runtime_with_notifications(20);
-        let ids = runtime.center_ids();
-        let layout = CenterLayout::new();
-
-        press_key(&mut runtime, KeyAction::End { extend: false });
-        let records = center_records(&runtime);
-        let rows = layout.rows(&records, runtime.center_scroll_offset);
-        assert_eq!(rows.last().map(|row| row.id), ids.last().copied());
-        assert_eq!(
-            runtime.center_scroll_offset,
-            layout.max_scroll_offset(&records)
-        );
-        drop(records);
-
-        press_key(&mut runtime, KeyAction::Home { extend: false });
-        let records = center_records(&runtime);
-        let rows = layout.rows(&records, runtime.center_scroll_offset);
-        assert_eq!(rows.first().map(|row| row.id), ids.first().copied());
-        assert_eq!(runtime.center_scroll_offset, 0.0);
-    }
-
-    #[test]
-    fn deleting_the_focused_card_moves_the_keyboard_to_what_takes_its_place() {
-        // The user is looking at a spot on screen. Skipping to the card after the one that slid
-        // up would clear every second entry while they held the key.
-        let mut runtime = runtime_with_notifications(3);
-        let ids = runtime.center_ids();
-        press_key(&mut runtime, KeyAction::Down);
-
-        press_key(&mut runtime, KeyAction::Delete { by_word: false });
-
-        assert_eq!(runtime.center_focus, Some(ids[1]));
-        assert_eq!(runtime.state.history().len(), 2);
-        let records = center_records(&runtime);
-        assert!(runtime.center_scroll_offset <= CenterLayout::new().max_scroll_offset(&records));
-        assert!(
-            CenterLayout::new()
-                .rows(&records, runtime.center_scroll_offset)
-                .iter()
-                .any(|row| row.id == ids[1])
-        );
-    }
-
-    #[test]
-    fn deleting_the_last_card_leaves_the_keyboard_on_the_one_before_it() {
-        let mut runtime = runtime_with_notifications(2);
-        let ids = runtime.center_ids();
-        press_key(&mut runtime, KeyAction::End { extend: false });
-
-        press_key(&mut runtime, KeyAction::Delete { by_word: false });
-
-        assert_eq!(runtime.center_focus, Some(ids[0]));
-    }
-
-    #[test]
-    fn emptying_the_list_leaves_the_keyboard_on_nothing() {
-        // Left pointing at a deleted record, the next Enter would invoke an action on a
-        // notification the user threw away.
-        let mut runtime = runtime_with_notification();
-        press_key(&mut runtime, KeyAction::Down);
-
-        press_key(&mut runtime, KeyAction::Delete { by_word: false });
-
-        assert!(runtime.center_focus.is_none());
-        assert!(runtime.state.history().is_empty());
-    }
-
-    #[test]
-    fn clearing_the_history_takes_the_keyboard_with_it() {
-        let mut runtime = runtime_with_notifications(2);
-        press_key(&mut runtime, KeyAction::Down);
-
-        runtime.apply_center_intent(CenterIntent::ClearHistory);
-
-        assert!(runtime.center_focus.is_none());
-    }
-
-    #[test]
-    fn pressing_a_key_with_an_empty_list_does_nothing() {
-        let mut runtime = runtime_with_notification();
-        runtime.state.clear_history();
-
-        for action in [
-            KeyAction::Down,
-            KeyAction::Up,
-            KeyAction::Home { extend: false },
-            KeyAction::End { extend: false },
-            KeyAction::Activate,
-            KeyAction::Delete { by_word: false },
-        ] {
-            press_key(&mut runtime, action);
-        }
-
-        assert!(runtime.center_focus.is_none());
-    }
-
-    #[test]
-    fn the_focused_card_is_the_only_one_marked() {
-        // The ring is what tells the user where Enter will land.
-        let mut runtime = runtime_with_notifications(2);
-        press_key(&mut runtime, KeyAction::Down);
-
-        let records = center_records(&runtime);
-
-        assert_eq!(records.iter().filter(|record| record.focused).count(), 1);
-        assert!(records[0].focused);
-    }
-
-    #[test]
     fn a_toast_is_never_focused() {
-        // It is not a list, and nothing can be aimed at it.
-        let mut runtime = runtime_with_notification();
-        press_key(&mut runtime, KeyAction::Down);
+        let runtime = runtime_with_notification();
         let ages = toast_ages(&runtime.state, 0);
 
         let toasts = toast_records(
@@ -13599,78 +11866,6 @@ mod tests {
         );
 
         assert!(toasts.iter().all(|record| !record.focused));
-    }
-
-    #[test]
-    fn opening_a_card_and_closing_it_again_leaves_nothing_behind() {
-        let mut runtime = runtime_with_notification();
-        let id = runtime.state.history()[0].id;
-
-        runtime.apply_center_intent(CenterIntent::ToggleExpanded(id));
-        assert!(runtime.expanded.contains(&id));
-
-        runtime.apply_center_intent(CenterIntent::ToggleExpanded(id));
-        assert!(runtime.expanded.is_empty());
-    }
-
-    #[test]
-    fn every_expansion_frame_keeps_the_focused_terminal_card_visible() {
-        let layout = CenterLayout::new();
-        let mut records: Vec<_> = (1..=20)
-            .map(|id| CardRecord {
-                allows_expansion: true,
-                id: NotificationId::new(id).expect("nonzero identifier"),
-                ..sample_card_record()
-            })
-            .collect();
-        let target = records.len() - 1;
-        let focus = Some(records[target].id);
-        let mut scroll = layout.reveal(0.0, target, &records);
-        let collapsed_scroll = scroll;
-        records[target].body_lines = 12;
-        records[target].expanded = true;
-
-        for opening in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            records[target].opening = opening;
-            scroll = center_offset_for_focus(layout, scroll, &records, focus);
-            let row = layout
-                .rows(&records, scroll)
-                .into_iter()
-                .find(|row| row.index == target)
-                .expect("focused card stays in the rendered window");
-            let viewport = layout.viewport();
-            assert!(row.card.layout.bounds.y >= viewport.y);
-            assert!(
-                row.card.layout.bounds.y + row.card.layout.bounds.height
-                    <= viewport.y + viewport.height
-            );
-            assert!(scroll <= layout.max_scroll_offset(&records));
-        }
-
-        assert!(scroll > collapsed_scroll);
-    }
-
-    #[test]
-    fn a_notification_that_is_gone_cannot_still_be_open() {
-        // Otherwise the set keeps one entry per card ever expanded, for as long as the shell runs.
-        let mut runtime = runtime_with_notification();
-        let id = runtime.state.history()[0].id;
-        runtime.apply_center_intent(CenterIntent::ToggleExpanded(id));
-
-        runtime.apply_center_intent(CenterIntent::Dismiss(id));
-
-        assert!(runtime.expanded.is_empty());
-    }
-
-    #[test]
-    fn clearing_the_history_closes_everything_with_it() {
-        let mut runtime = runtime_with_notification();
-        let id = runtime.state.history()[0].id;
-        runtime.apply_center_intent(CenterIntent::ToggleExpanded(id));
-
-        runtime.apply_center_intent(CenterIntent::ClearHistory);
-
-        assert!(runtime.expanded.is_empty());
     }
 
     #[test]
@@ -14048,25 +12243,7 @@ mod tests {
     }
 
     #[test]
-    fn center_records_allow_bounded_expansion_without_falsifying_measurement() {
-        let runtime = runtime_with_notification();
-        let records = card_records(
-            &runtime.state,
-            Measured {
-                lines: &[u16::MAX],
-                ..Measured::default()
-            },
-            &runtime.expanded,
-            runtime.center_focus,
-        );
-
-        assert_eq!(records[0].body_lines, u16::MAX);
-        assert!(records[0].allows_expansion);
-        assert!(records[0].can_expand());
-    }
-
-    #[test]
-    fn dismissing_an_already_closed_center_card_only_deletes_it() {
+    fn dismissing_an_already_closed_history_record_only_deletes_it() {
         let mut runtime = runtime_with_notification();
         let id = runtime.state.history()[0].id;
         let lifecycle = runtime.state.records()[0].lifecycle;
@@ -14074,7 +12251,7 @@ mod tests {
             .state
             .close(lifecycle, CloseReason::Expired, Duration::ZERO);
 
-        runtime.apply_center_intent(CenterIntent::Dismiss(id));
+        runtime.apply_notification_panel_command(NotificationCommand::Dismiss(id));
 
         assert!(runtime.state.history().is_empty());
         assert!(runtime.state.records().is_empty());
@@ -14198,41 +12375,7 @@ mod tests {
     }
 
     #[test]
-    fn a_toast_card_carries_the_same_content_as_its_center_card() {
-        let mut runtime = runtime_with_notification();
-        let toast_age = toast_ages(&runtime.state, wall_clock_seconds());
-        let center_age = card_ages(&runtime.state, wall_clock_seconds());
-        let toast = toast_records(
-            &runtime.state,
-            runtime.departures.leaving(),
-            Measured {
-                ages: &toast_age,
-                ..Measured::default()
-            },
-        );
-        let center = card_records(
-            &runtime.state,
-            Measured {
-                ages: &center_age,
-                ..Measured::default()
-            },
-            &runtime.expanded,
-            runtime.center_focus,
-        );
-
-        // One card, two hosts: the record they draw is the same in everything that matters.
-        assert_eq!(toast.len(), 1);
-        assert_eq!(center.len(), 1);
-        assert_eq!(toast[0].id, center[0].id);
-        assert_eq!(toast[0].summary, center[0].summary);
-        assert_eq!(toast[0].body, center[0].body);
-        assert_eq!(toast[0].actions, center[0].actions);
-        assert!(toast[0].actionable && center[0].actionable);
-        assert_notification_runtime_remains_alive(&mut runtime);
-    }
-
-    #[test]
-    fn pressing_an_action_button_closes_the_record_it_belongs_to() {
+    fn invoking_a_panel_action_closes_the_record_and_ignores_unknown_actions() {
         let mut runtime = runtime_with_notification();
         let lifecycle = runtime
             .state
@@ -14261,22 +12404,12 @@ mod tests {
             )
             .accepted
             .expect("notification should be accepted");
-        let layout = CenterLayout::new();
-        let ages = card_ages(&runtime.state, wall_clock_seconds());
-        let records = card_records(
-            &runtime.state,
-            Measured {
-                ages: &ages,
-                ..Measured::default()
-            },
-            &runtime.expanded,
-            runtime.center_focus,
-        );
-        let button = layout.rows(&records, 0.0)[0].card.actions()[0].bounds;
 
-        runtime.press_center(button.x + 1.0, button.y + 1.0);
+        runtime.apply_notification_panel_command(NotificationCommand::InvokeAction {
+            id: lifecycle.id,
+            key: "open".into(),
+        });
 
-        // The active record is gone, while the untouched one and the whole history remain.
         assert!(
             !runtime
                 .state
@@ -14286,93 +12419,14 @@ mod tests {
         );
         assert_eq!(runtime.state.records().len(), 1);
         assert_eq!(runtime.state.history().len(), 2);
-    }
 
-    #[test]
-    fn an_action_on_an_already_closed_record_is_inert() {
-        let mut runtime = runtime_with_notification();
-
-        // The seeded notification carries no action, so nothing on it can be invoked.
-        runtime.apply_center_intent(CenterIntent::InvokeAction {
-            id: runtime.state.history()[0].id,
+        // An unknown action on a notification without actions stays inert.
+        runtime.apply_notification_panel_command(NotificationCommand::InvokeAction {
+            id: runtime.state.history()[1].id,
             key: "open".into(),
         });
-
         assert_eq!(runtime.state.records().len(), 1);
         assert_notification_runtime_remains_alive(&mut runtime);
-    }
-
-    #[test]
-    fn a_press_on_empty_center_space_changes_nothing() {
-        let mut runtime = runtime_with_notification();
-        let layout = CenterLayout::new();
-        let title = layout.title();
-        let ages = card_ages(&runtime.state, wall_clock_seconds());
-        let records = card_records(
-            &runtime.state,
-            Measured {
-                ages: &ages,
-                ..Measured::default()
-            },
-            &runtime.expanded,
-            runtime.center_focus,
-        );
-        let card = layout.rows(&records, 0.0)[0].card.layout.bounds;
-
-        runtime.press_center(title.x + 1.0, title.y + 1.0);
-        runtime.press_center(card.x + 1.0, card.y + 1.0);
-
-        assert_eq!(runtime.state.history().len(), 1);
-        assert!(!runtime.state.dnd_enabled());
-        assert_eq!(runtime.center_scroll_offset, 0.0);
-    }
-
-    #[test]
-    fn scrolling_the_center_moves_by_fixed_distance_and_is_bounded_by_its_history() {
-        let mut runtime = runtime_with_notification();
-        for index in 1..12 {
-            receive(&mut runtime, &format!("entry {index}"));
-        }
-        let maximum = CenterLayout::new().max_scroll_offset(&center_records(&runtime));
-
-        runtime.scroll_center(3);
-        assert_eq!(
-            runtime.center_scroll_offset,
-            3.0 * crate::features::notifications::center::SCROLL_STEP
-        );
-
-        runtime.scroll_center(99);
-        assert_eq!(runtime.center_scroll_offset, maximum);
-
-        runtime.scroll_center(-99);
-        assert_eq!(runtime.center_scroll_offset, 0.0);
-    }
-
-    #[test]
-    fn a_history_shrink_preserves_live_focus_and_pulls_the_offset_inside_content() {
-        let mut runtime = runtime_with_notification();
-        for index in 1..12 {
-            receive(&mut runtime, &format!("entry {index}"));
-        }
-        let layout = CenterLayout::new();
-        runtime.center_scroll_offset = layout.max_scroll_offset(&center_records(&runtime));
-        let focused = runtime.state.history()[runtime.state.history().len() - 2].id;
-        runtime.set_center_focus(Some(focused));
-        let last = runtime.state.history()[runtime.state.history().len() - 1].id;
-
-        runtime.apply_center_intent(CenterIntent::Dismiss(last));
-
-        assert_eq!(runtime.center_focus, Some(focused));
-        assert_eq!(
-            runtime.center_scroll_offset,
-            layout.max_scroll_offset(&center_records(&runtime))
-        );
-        assert!(
-            layout
-                .rows(&center_records(&runtime), runtime.center_scroll_offset)
-                .iter()
-                .any(|row| row.id == focused)
-        );
     }
 
     #[test]
@@ -14418,11 +12472,9 @@ mod tests {
         let mut runtime = runtime_with_notification();
         settle_paced_timers(&mut runtime);
         runtime.bars = crate::runtime::bar::Bars::default();
-        runtime.center_openings.clear();
         runtime.toast_arrivals.clear();
         runtime.departures.clear();
         runtime.hypr_sockets = None;
-        runtime.center.pacing.mark_render_succeeded();
         runtime.prompt.pacing.mark_render_succeeded();
         for toast in runtime.toasts.toasts_mut() {
             toast.surface.pacing.mark_render_succeeded();
@@ -14459,7 +12511,6 @@ mod tests {
         let mut runtime = runtime_with_notification();
         settle_paced_timers(&mut runtime);
         runtime.bars = crate::runtime::bar::Bars::default();
-        runtime.center_openings.clear();
         runtime.toast_arrivals.clear();
         runtime.departures.clear();
         runtime.hypr_sockets = None;
@@ -14470,7 +12521,6 @@ mod tests {
             output_global: 1,
             surface,
         });
-        runtime.center.pacing.mark_render_succeeded();
         runtime.prompt.pacing.mark_render_succeeded();
         for toast in runtime.toasts.toasts_mut() {
             toast.surface.pacing.mark_render_succeeded();
@@ -14483,7 +12533,6 @@ mod tests {
         let mut due_runtime = runtime_with_notification();
         settle_paced_timers(&mut due_runtime);
         due_runtime.bars = crate::runtime::bar::Bars::default();
-        due_runtime.center_openings.clear();
         due_runtime.toast_arrivals.clear();
         due_runtime.departures.clear();
         due_runtime.hypr_sockets = None;
@@ -14610,14 +12659,6 @@ mod tests {
         runtime.state.pause_expiry(token, now);
         let paused = toast_records(&runtime.state, runtime.departures.leaving(), measured);
         assert!(paused[0].expiry_fraction.is_some());
-
-        // The center reads the very same state and never wears one: a record being read in the
-        // panel is not on its way anywhere.
-        assert!(
-            center_records(&runtime)
-                .iter()
-                .all(|record| record.expiry_fraction.is_none())
-        );
     }
 
     #[test]
@@ -14757,46 +12798,6 @@ mod tests {
     }
 
     #[test]
-    fn the_center_takes_on_demand_focus_only_where_layer_shell_supports_it() {
-        let mut runtime = runtime_with_notification();
-
-        runtime.layer_shell_version = 4;
-        assert_eq!(runtime.center_keyboard_mode(), KEYBOARD_ON_DEMAND);
-
-        runtime.layer_shell_version = 3;
-        assert_eq!(runtime.center_keyboard_mode(), KEYBOARD_NONE);
-    }
-
-    #[test]
-    fn keys_are_ignored_while_xkb_is_unavailable() {
-        let mut runtime = runtime_with_notification();
-        runtime.toggle_center(None, None);
-        assert!(runtime.xkb.is_none());
-
-        runtime.press_center_key(1);
-
-        assert!(runtime.state.center_open());
-        assert_eq!(runtime.center_scroll_offset, 0.0);
-        assert_notification_runtime_remains_alive(&mut runtime);
-    }
-
-    #[test]
-    fn destroying_the_center_drops_its_pointer_and_keyboard_focus() {
-        let mut runtime = runtime_with_notification();
-        arm_center_surface(&mut runtime);
-        runtime.pointer_focus = PointerFocus::Center;
-        runtime.keyboard_on_center = true;
-        runtime.pointer_axis.accumulate(400);
-
-        runtime.destroy_center();
-
-        assert_eq!(runtime.pointer_focus, PointerFocus::None);
-        assert!(!runtime.keyboard_on_center);
-        assert_eq!(runtime.pointer_axis.frame(Duration::ZERO), 0);
-        assert_center_torn_down(&runtime);
-    }
-
-    #[test]
     fn losing_the_grab_protocol_forgets_its_manager_and_the_name_it_was_bound_under() {
         let mut runtime = ResidentRuntime::isolated();
         runtime.synthetic_proxies = true;
@@ -14814,97 +12815,6 @@ mod tests {
         // And the name it answered to is forgotten. Keeping it would make this branch fire for
         // whatever global the compositor hands that number to next.
         assert_eq!(runtime.focus_grab_manager_global, None);
-    }
-
-    #[test]
-    fn closing_the_center_always_releases_its_focus_grab() {
-        let mut runtime = runtime_with_notification();
-        arm_center_surface(&mut runtime);
-        runtime.focus_grab = (&raw mut CENTER_LAYER_PLACEHOLDER).cast();
-
-        runtime.destroy_center();
-
-        // A grab that outlived its surface would keep swallowing every click on the desktop.
-        assert!(runtime.focus_grab.is_null());
-        assert_center_torn_down(&runtime);
-    }
-
-    #[test]
-    fn without_the_protocol_the_center_still_opens_and_closes() {
-        let mut runtime = runtime_with_notification();
-        assert!(runtime.focus_grab_manager.is_null());
-
-        runtime.toggle_center(None, None);
-        assert!(runtime.state.center_open());
-        // No manager means no grab, and the indicator keeps toggling rather than becoming inert.
-        assert!(runtime.focus_grab.is_null());
-
-        runtime.toggle_center(None, None);
-        assert!(!runtime.state.center_open());
-        assert_notification_runtime_remains_alive(&mut runtime);
-    }
-
-    #[test]
-    fn a_repeated_center_command_toggles_the_panel_and_marks_history_read() {
-        let mut runtime = runtime_with_notification();
-        assert!(!runtime.state.center_open());
-        assert!(runtime.state.history()[0].unread);
-
-        runtime.toggle_center(None, None);
-
-        assert!(runtime.state.center_open());
-        assert!(runtime.state.history().iter().all(|entry| !entry.unread));
-
-        runtime.toggle_center(None, None);
-
-        assert!(!runtime.state.center_open());
-        assert_center_torn_down(&runtime);
-        assert_toast_presentation_intact(&runtime);
-        assert_notification_runtime_remains_alive(&mut runtime);
-    }
-
-    #[test]
-    fn a_closed_center_layer_leaves_toast_presentation_alive() {
-        let mut runtime = runtime_with_notification();
-        runtime.target = Some("DP-1".into());
-        arm_center_surface(&mut runtime);
-        let center_layer = runtime.center.layer;
-
-        // SAFETY: The callback receives a valid, exclusively borrowed test runtime whose
-        // synthetic proxies are never destroyed or dereferenced.
-        unsafe {
-            layer_closed((&mut runtime as *mut ResidentRuntime).cast(), center_layer);
-        }
-
-        assert!(!runtime.state.center_open());
-        assert_center_torn_down(&runtime);
-        assert!(!runtime.presentation_disabled);
-        assert_eq!(runtime.target.as_deref(), Some("DP-1"));
-        assert_toast_presentation_intact(&runtime);
-        assert_notification_runtime_remains_alive(&mut runtime);
-    }
-
-    #[test]
-    fn target_output_removal_tears_down_the_center_with_the_toast() {
-        let mut runtime = runtime_with_notification();
-        runtime.outputs = outputs();
-        runtime.target = Some("DP-1".into());
-        arm_center_surface(&mut runtime);
-
-        // SAFETY: The callback receives a valid, exclusively borrowed test runtime. All proxy
-        // fields are synthetic, so the lifecycle path performs no Wayland request.
-        unsafe {
-            registry_remove(
-                (&mut runtime as *mut ResidentRuntime).cast(),
-                ptr::null_mut(),
-                1,
-            );
-        }
-
-        assert!(runtime.target.is_none());
-        assert_presentation_torn_down(&runtime);
-        assert_center_torn_down(&runtime);
-        assert_notification_runtime_remains_alive(&mut runtime);
     }
 
     #[test]
@@ -14987,10 +12897,6 @@ mod tests {
                 cursor_shape_for_card_hover(Some(zone)),
                 WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT
             );
-            assert_eq!(
-                cursor_shape_for_center_hover(Some(CenterZone::Card(0, zone))),
-                WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT
-            );
         }
         for zone in [
             CardZone::Dismiss,
@@ -15002,23 +12908,9 @@ mod tests {
                 cursor_shape_for_card_hover(Some(zone)),
                 WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER
             );
-            assert_eq!(
-                cursor_shape_for_center_hover(Some(CenterZone::Card(0, zone))),
-                WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER
-            );
-        }
-        for zone in [CenterZone::ClearButton, CenterZone::Dnd] {
-            assert_eq!(
-                cursor_shape_for_center_hover(Some(zone)),
-                WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER
-            );
         }
         assert_eq!(
             cursor_shape_for_card_hover(None),
-            WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT
-        );
-        assert_eq!(
-            cursor_shape_for_center_hover(None),
             WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT
         );
     }
@@ -15385,7 +13277,7 @@ mod tests {
         runtime.toast_hover = Some((0, CardZone::WholeCard));
         runtime.toast_expiry_pause = Some(paused);
 
-        runtime.toggle_center(None, None);
+        runtime.apply_notification_panel_command(NotificationCommand::SetVisible(true));
 
         assert!(runtime.state.center_open());
         assert!(runtime.toast_hover.is_none());

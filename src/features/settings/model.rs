@@ -191,6 +191,10 @@ pub(crate) const fn slot_meta(slot: Slot) -> SlotMeta {
             glyph: "\u{f08c6}",
             label: "Window title",
         },
+        Slot::Fixed(ModuleId::Media) => SlotMeta {
+            glyph: "\u{f075a}",
+            label: "Media",
+        },
         Slot::Fixed(ModuleId::Processor) => SlotMeta {
             glyph: "\u{f04c5}",
             label: "Processor",
@@ -560,6 +564,7 @@ impl SettingsModel {
                     || self.bar.center != standard.center
                     || self.bar.right != standard.right
                     || self.bar.bare != standard.bare
+                    || self.bar.media_mode != standard.media_mode
             }
             Tab::Session => {
                 let standard = SessionConfig::standard();
@@ -593,6 +598,7 @@ impl SettingsModel {
             && self.bar.center == standard.center
             && self.bar.right == standard.right
             && self.bar.bare == standard.bare
+            && self.bar.media_mode == standard.media_mode
         {
             return Change::NONE;
         }
@@ -600,6 +606,7 @@ impl SettingsModel {
         self.bar.center = standard.center;
         self.bar.right = standard.right;
         self.bar.bare = standard.bare;
+        self.bar.media_mode = standard.media_mode;
         Change::BAR
     }
 

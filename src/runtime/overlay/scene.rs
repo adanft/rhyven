@@ -110,6 +110,9 @@ impl Hash for BitmapIconRequest {
 #[derive(Debug, Clone)]
 pub(crate) struct OverlayIcon {
     pub(crate) bitmap: Option<BitmapIconSlot>,
+    /// Pre-decoded RGBA pixels (for example an attached notification image), outranking `bitmap`
+    /// when present so the image still shares `OverlayIcon`'s viewport clipping.
+    pub(crate) pixels: Option<Arc<IconPixels>>,
     pub(crate) bounds: Rect,
     /// The rectangle this icon is cut to, when it belongs to something that scrolls.
     ///
@@ -243,6 +246,7 @@ mod tests {
                     desktop_entry: "org.example.App.desktop".into(),
                     icon_name: "example".into(),
                 }),
+                pixels: None,
                 bounds: fallback.visual_bounds,
                 clip: None,
                 fallback: fallback.clone(),

@@ -47,7 +47,22 @@ fn main() {
             }
         }
         cli::Command::Notifications => {
-            if let Err(error) = platform::notification_ipc::request_open_center() {
+            if let Err(error) = run_overlay_for(
+                platform::control::Command::ControlCenter,
+                Some(
+                    features::controlcenter::model::Tab::Notifications
+                        .token()
+                        .to_owned(),
+                ),
+                move |control| {
+                    features::controlcenter::run(
+                        None,
+                        None,
+                        Some(features::controlcenter::model::Tab::Notifications),
+                        control,
+                    )
+                },
+            ) {
                 eprintln!("rhyven: {error}");
                 std::process::exit(1);
             }
@@ -140,16 +155,19 @@ fn main() {
         cli::Command::ControlCenter {
             anchor_x,
             bar_bottom,
-            quick,
+            tab,
         } => {
-            // The card it opens on is its identity, so pressing one module twice closes the
-            // panel and pressing a different one replaces it in that same press — the rule the
-            // tray menu already runs on. The whole panel has no identity, which makes it a
-            // different thing from every compact one and so replaces them rather than toggling.
+            // The tab it opens on is its identity, so pressing one bar module twice closes the
+            // panel and pressing a different one replaces it on that tab in one press.
+            let identity = Some(
+                tab.unwrap_or(features::controlcenter::model::Tab::Home)
+                    .token()
+                    .to_owned(),
+            );
             if let Err(error) = run_overlay_for(
                 platform::control::Command::ControlCenter,
-                quick.map(|quick| quick.token().to_owned()),
-                move |control| features::controlcenter::run(anchor_x, bar_bottom, quick, control),
+                identity,
+                move |control| features::controlcenter::run(anchor_x, bar_bottom, tab, control),
             ) {
                 eprintln!("rhyven: {error}");
                 std::process::exit(1);

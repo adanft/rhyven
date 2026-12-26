@@ -418,6 +418,7 @@ pub(crate) fn compose_in(
                     desktop_entry: String::new(),
                     icon_name: icon.to_owned(),
                 }),
+                pixels: None,
                 bounds: slot,
                 clip: None,
                 fallback: OverlayIconGlyph {

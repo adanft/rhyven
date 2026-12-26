@@ -442,6 +442,17 @@ impl SettingsFeature {
                 self.reconcile_layout();
                 OverlayEffect::Redraw
             }
+            Target::MediaMode => {
+                use crate::features::bar::config::MediaMode;
+                self.model.bar.media_mode = match self.model.bar.media_mode {
+                    MediaMode::Compact => MediaMode::Normal,
+                    MediaMode::Normal => MediaMode::Full,
+                    MediaMode::Full => MediaMode::Compact,
+                };
+                self.commit_change(Change::BAR, true, Instant::now());
+                self.reconcile_layout();
+                OverlayEffect::Redraw
+            }
             Target::ModulePlate(slot) => {
                 let change = self.model.toggle_slot_plate(slot);
                 self.commit_change(change, true, Instant::now());
@@ -838,6 +849,29 @@ mod tests {
         assert_eq!(writes(&feature).0.len(), 2);
         assert_eq!(writes(&feature).0[1].shape.margin.top, 22.0);
         assert!(feature.prepare_sources().timeout.is_none());
+    }
+
+    #[test]
+    fn media_mode_is_reachable_after_adding_the_module_and_persists_in_bar_settings() {
+        use crate::features::bar::config::MediaMode;
+        let mut feature = test_feature();
+        feature.activate(Target::Tab(Tab::Modules));
+        feature.activate(Target::ModuleLane(
+            Slot::Fixed(ModuleId::Media),
+            LaneView::Center,
+        ));
+        feature.activate(Target::LaneView(LaneView::Center));
+        assert!(
+            feature
+                .ensure_layout()
+                .targets()
+                .contains(&Target::MediaMode)
+        );
+        for mode in [MediaMode::Full, MediaMode::Compact, MediaMode::Normal] {
+            feature.activate(Target::MediaMode);
+            assert_eq!(writes(&feature).0.last().unwrap().media_mode, mode);
+        }
+        assert!(writes(&feature).1.is_empty());
     }
 
     #[test]

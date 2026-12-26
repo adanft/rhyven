@@ -13,13 +13,13 @@ use crate::platform::bluetooth::{AdapterInfo, Device as BluetoothDevice};
 #[cfg(test)]
 use crate::platform::network_devices::LinkState;
 use crate::platform::network_devices::{Adapter, NetworkDevice, Profile};
-use crate::platform::system_services::{
-    BluetoothState, PowerProfile, SystemServices, WirelessConnection,
-};
+#[cfg(test)]
+use crate::platform::system_services::PowerProfile;
+use crate::platform::system_services::{BluetoothState, SystemServices, WirelessConnection};
 use crate::platform::wifi::Network;
 use crate::shared::ui::glyph::{
-    BALANCED, BLUETOOTH, BLUETOOTH_CONNECTED, BLUETOOTH_OFF, MICROPHONE, MICROPHONE_MUTED,
-    PERFORMANCE, POWER_SAVER, WIFI_CONNECTED, WIFI_IDLE, WIFI_OFF,
+    BLUETOOTH, BLUETOOTH_CONNECTED, BLUETOOTH_OFF, MICROPHONE, MICROPHONE_MUTED, WIFI_CONNECTED,
+    WIFI_IDLE, WIFI_OFF,
 };
 use crate::shared::ui::volume;
 
@@ -61,9 +61,6 @@ pub(crate) enum ControlId {
     BluetoothScan,
     /// The devices the adapter knows about, when it is on.
     BluetoothDevices,
-    /// The one row the compact panel draws instead of the cards that head sections: their marks,
-    /// side by side, each still answering the press its card did.
-    Quicks,
     /// A network asking for its password. The same row shape, a different question.
     Secret,
     /// A network asking for an account, which is a name and a secret rather than one field.
@@ -114,12 +111,6 @@ pub(crate) enum ControlKind {
     /// pressing it again asks for another; the daemon rate-limits that itself, which is the one
     /// place that rule belongs.
     Scan { busy: bool },
-    /// The cards that head sections, collapsed to one row of buttons.
-    ///
-    /// A row rather than geometry of its own beside the panel: measured, scrolled, hit-tested and
-    /// clipped by everything that already does those things for a row, which is what "the same
-    /// panel, compact" has to mean if it is not to become a second panel.
-    Quicks { marks: Vec<QuickMark> },
     /// A list of devices, one of them the current default.
     ///
     /// The labels are long — a device is called "AD107 High Definition Audio Controller Digital
@@ -551,9 +542,6 @@ pub(crate) enum ControlIntent {
         direction: Direction,
     },
     SetWireless(bool),
-    /// Step the machine's stance to the next one. Carries the profile it lands on rather than
-    /// "next", so what the panel asked for is the same thing the daemon is told.
-    SetPowerProfile(PowerProfile),
     SetBluetooth(bool),
     /// Carries the device's internal name, which is what the sound server addresses it by. The
     /// description is only ever for the user.
@@ -715,91 +703,125 @@ pub(crate) enum Section {
     Bluetooth,
 }
 
-/// One of the panel's fixed cards, named from outside the panel.
-///
-/// A bar module that shows a level or a radio opens the panel on its own card rather than on the
-/// whole list, so something has to name that card from the bar. The name crosses a process
-/// boundary — the overlay is spawned and its arguments are the only way across — which is why
-/// each one carries the word it is written as rather than being matched by position.
-///
-/// Not every fixed card is here. The master volume at the top of the panel is the same level the
-/// output section restates under its own heading, so opening the panel "on" it would open it on a
-/// duplicate; the readings that control nothing are not cards anybody opens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Quick {
-    Sound,
-    Microphone,
-    Wifi,
+/// Top-level navigation tabs in the unified Control Center's left icon rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Tab {
+    #[default]
+    Home,
     Ethernet,
+    Wifi,
     Bluetooth,
-    Brightness,
-    /// The stance the whole machine has taken. The one quick control with no card behind it:
-    /// the panel has never listed it, and this button does not add it to the panel — it is a
-    /// third thing the bar can hand over, beside a level and a radio.
-    PowerProfile,
+    Microphone,
+    Sound,
+    Notifications,
 }
 
-impl Quick {
-    /// Every one of them.
-    ///
-    /// The order is this list's own and decides nothing: the buttons are laid out in the order
-    /// the panel already lists the cards, so moving an entry here moves no mark on any screen.
+impl Tab {
     pub(crate) const ALL: [Self; 7] = [
-        Self::Sound,
-        Self::Microphone,
-        Self::Wifi,
+        Self::Home,
         Self::Ethernet,
+        Self::Wifi,
         Self::Bluetooth,
-        Self::Brightness,
-        Self::PowerProfile,
+        Self::Microphone,
+        Self::Sound,
+        Self::Notifications,
     ];
 
-    /// The card this one names, where it names one.
-    pub(crate) fn control(self) -> Option<ControlId> {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Sound => Some(ControlId::Output),
-            Self::Microphone => Some(ControlId::Input),
-            Self::Wifi => Some(ControlId::Wireless),
-            Self::Ethernet => Some(ControlId::Ethernet),
-            Self::Bluetooth => Some(ControlId::Bluetooth),
-            Self::Brightness => Some(ControlId::Brightness),
-            // Read from the machine's own state instead. The panel lists no such card, and this
-            // button does not put one there.
-            Self::PowerProfile => None,
+            Self::Home => "Home",
+            Self::Ethernet => "Ethernet",
+            Self::Wifi => "Wi-Fi",
+            Self::Bluetooth => "Bluetooth",
+            Self::Microphone => "Microphone",
+            Self::Sound => "Sound",
+            Self::Notifications => "Notifications",
         }
     }
 
-    /// The section it expands, where it has one.
-    ///
-    /// Brightness has none, and that is not an omission: it is a level, the level is the whole
-    /// control, and there is no list under it to unfold.
-    pub(crate) fn section(self) -> Option<Section> {
+    pub(crate) const fn glyph(self) -> &'static str {
         match self {
-            Self::Sound => Some(Section::Output),
-            Self::Microphone => Some(Section::Input),
-            Self::Wifi => Some(Section::Wifi),
+            Self::Home => "\u{f02dc}",
+            Self::Ethernet => "\u{f0200}",
+            Self::Wifi => WIFI_CONNECTED,
+            Self::Bluetooth => BLUETOOTH,
+            Self::Microphone => MICROPHONE,
+            Self::Sound => volume::UP,
+            Self::Notifications => "\u{f009a}",
+        }
+    }
+
+    pub(crate) const fn section(self) -> Option<Section> {
+        match self {
             Self::Ethernet => Some(Section::Ethernet),
+            Self::Wifi => Some(Section::Wifi),
             Self::Bluetooth => Some(Section::Bluetooth),
-            Self::Brightness | Self::PowerProfile => None,
+            Self::Microphone => Some(Section::Input),
+            Self::Sound => Some(Section::Output),
+            Self::Home | Self::Notifications => None,
         }
     }
 
-    /// The word this is written as on a command line, and the identity the running panel is
-    /// known by — so pressing the same module twice closes it and a different one replaces it.
-    pub(crate) fn token(self) -> &'static str {
+    pub(crate) const fn from_section(section: Section) -> Self {
+        match section {
+            Section::Ethernet => Self::Ethernet,
+            Section::Wifi => Self::Wifi,
+            Section::Bluetooth => Self::Bluetooth,
+            Section::Input => Self::Microphone,
+            Section::Output => Self::Sound,
+        }
+    }
+
+    pub(crate) const fn token(self) -> &'static str {
         match self {
-            Self::Sound => "sound",
-            Self::Microphone => "microphone",
-            Self::Wifi => "wifi",
+            Self::Home => "home",
             Self::Ethernet => "ethernet",
+            Self::Wifi => "wifi",
             Self::Bluetooth => "bluetooth",
-            Self::Brightness => "brightness",
-            Self::PowerProfile => "powerprofile",
+            Self::Microphone => "microphone",
+            Self::Sound => "sound",
+            Self::Notifications => "notifications",
         }
     }
 
     pub(crate) fn from_token(token: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|quick| quick.token() == token)
+        match token {
+            "home" | "brightness" => Some(Self::Home),
+            "ethernet" => Some(Self::Ethernet),
+            "wifi" => Some(Self::Wifi),
+            "bluetooth" => Some(Self::Bluetooth),
+            "microphone" => Some(Self::Microphone),
+            "sound" => Some(Self::Sound),
+            "notifications" => Some(Self::Notifications),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn empty_copy(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Ethernet => (
+                "Ethernet unavailable",
+                "No wired network adapter was detected.",
+            ),
+            Self::Wifi => (
+                "Wi-Fi unavailable",
+                "No wireless network adapter was detected.",
+            ),
+            Self::Bluetooth => (
+                "Bluetooth unavailable",
+                "No Bluetooth adapter was detected.",
+            ),
+            Self::Microphone => (
+                "Microphone unavailable",
+                "No audio input device was detected.",
+            ),
+            Self::Sound => ("Sound unavailable", "No audio output device was detected."),
+            Self::Notifications => (
+                "Notifications unavailable",
+                "The notification service is not running.",
+            ),
+            Self::Home => ("Nothing to control here", ""),
+        }
     }
 }
 
@@ -910,140 +932,13 @@ pub(crate) fn is_section_detail(id: ControlId, section: Section) -> bool {
         .is_some_and(|(_, hidden, _)| hidden(id))
 }
 
-/// The mark a stance wears.
-pub(crate) const fn power_profile_glyph(profile: PowerProfile) -> &'static str {
-    match profile {
-        PowerProfile::PowerSaver => POWER_SAVER,
-        PowerProfile::Balanced => BALANCED,
-        PowerProfile::Performance => PERFORMANCE,
-    }
-}
-
-/// One card of the compact panel, drawn as a button: which card, how it looks, whether the thing
-/// it controls is on, and what pressing it does.
-///
-/// The mark is the card's own glyph rather than a fixed picture per kind, because those glyphs
-/// carry state — how loud, how strong the signal, whether the radio is off. Buttons drawn from
-/// fixed pictures would be a second opinion about the machine, and the wrong one every time
-/// something changed.
-///
-/// The intent is the card's own too. A button is the card's badge with the words taken away, and
-/// a badge turns the thing on and off; it never opened anything, and neither does this.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct QuickMark {
-    pub quick: Quick,
-    pub glyph: &'static str,
-    /// Whether this is on, which is what fills the button. The same fact the card says in a word.
-    pub on: bool,
-    /// What a press does — the card's own. Absent where the card could not act either.
-    pub intent: Option<ControlIntent>,
-    /// The stance this button stands for, on the one button that stands for one.
-    ///
-    /// Carried rather than derived from `quick`, because it is what the button is drawn from: a
-    /// stance is always one of three and each wears its own hue, where every other button here
-    /// has only on and off to say.
-    pub stance: Option<PowerProfile>,
-}
-
 /// Whether a card's badge is lit: the thing it stands for is on, or up, or in use.
-///
-/// Here rather than beside the drawing because it is a fact about the control, and the compact
-/// row asks it too. Two places deciding what "on" means is two places that can disagree about a
-/// muted output while drawing the same panel.
 pub(crate) fn card_is_lit(control: &Control) -> bool {
     match control.kind {
         ControlKind::Switch { on, .. } => on,
         ControlKind::Info { healthy, .. } => healthy,
         _ => false,
     }
-}
-
-/// The cards the compact panel draws as buttons, in the order the panel already lists them.
-///
-/// Only the ones with a list behind them. The two levels stay levels: a slider says its value by
-/// where its handle sits, and a button says on or off — compacting a level into one would throw
-/// the value away, which is why brightness is the one card with nothing under it.
-///
-/// Taken in row order rather than in the order [`Quick::ALL`] declares, so the buttons read left
-/// to right the way the cards read top to bottom, and one list decides both.
-pub(crate) fn quick_marks(rows: &[Control], profile: Option<PowerProfile>) -> Vec<QuickMark> {
-    let mut marks: Vec<QuickMark> = rows
-        .iter()
-        .filter(|row| !row.is_level())
-        .filter_map(|row| {
-            let quick = Quick::ALL
-                .into_iter()
-                .find(|quick| quick.control() == Some(row.id))?;
-            Some(QuickMark {
-                quick,
-                glyph: row.glyph,
-                on: card_is_lit(row),
-                intent: row.press_intent(None),
-                stance: None,
-            })
-        })
-        .collect();
-    // Last, and only on a machine that reports one. It stands for no card, so it has nowhere
-    // else to be in the order the rows decide.
-    if let Some(profile) = profile {
-        marks.push(QuickMark {
-            quick: Quick::PowerProfile,
-            glyph: power_profile_glyph(profile),
-            // A machine always has a stance. There is no off to draw, and the mark is what says
-            // which of the three it is.
-            on: true,
-            intent: Some(ControlIntent::SetPowerProfile(profile.next())),
-            stance: Some(profile),
-        });
-    }
-    marks
-}
-
-/// The same panel with its openable cards collapsed into one row of buttons.
-///
-/// Nothing is removed. The levels stay where they are, the open section's list stays under them,
-/// and the cards that head a section stop writing their names — that is the whole compaction.
-/// The buttons take the place of the first of those cards, so the panel keeps its order.
-///
-/// Run after [`sectioned`], which is what put the open section's rows back in. Run before it,
-/// this would collapse cards whose own lists had not been restored yet.
-pub(crate) fn compacted(rows: Vec<Control>, profile: Option<PowerProfile>) -> Vec<Control> {
-    let marks = quick_marks(&rows, profile);
-    // Nothing to offer, so no row. Reachable now that a button can come from somewhere other
-    // than a card: a machine with no such card and no stance has nothing to put in one, and an
-    // empty row would be a gap the panel cannot explain.
-    if marks.is_empty() {
-        return rows;
-    }
-    let buttons = Control {
-        id: ControlId::Quicks,
-        section: None,
-        glyph: "",
-        label: String::new(),
-        kind: ControlKind::Quicks { marks },
-    };
-    let mut collapsed = Vec::with_capacity(rows.len());
-    let mut placed = false;
-    for row in rows {
-        let is_button = !row.is_level()
-            && Quick::ALL
-                .into_iter()
-                .any(|quick| quick.control() == Some(row.id));
-        if !is_button {
-            collapsed.push(row);
-            continue;
-        }
-        if !placed {
-            collapsed.push(buttons.clone());
-            placed = true;
-        }
-    }
-    // Nothing to stand in for, but something to offer: a machine with no such card can still
-    // have a stance, and that button is then the only one there is.
-    if !placed {
-        collapsed.push(buttons);
-    }
-    collapsed
 }
 
 pub(crate) fn sectioned(mut rows: Vec<Control>, open: Option<Section>) -> Vec<Control> {
@@ -1924,250 +1819,26 @@ mod tests {
         AudioState { sink, source }
     }
 
-    /// A machine with sound, a radio, an adapter and a backlight — every card the strip can hold
-    /// except the wired one, which needs a cable.
-    fn furnished() -> Vec<Control> {
-        let services = SystemServices {
-            wireless_enabled: Some(true),
-            bluetooth: Some(BluetoothState::Powered),
-            ..SystemServices::default()
-        };
-        let rows = controls(
-            AudioInputs {
-                state: audio(live(60, false), live(40, false)),
-                outputs: Vec::new(),
-                inputs: Vec::new(),
-                streams: Vec::new(),
-            },
-            None,
-            &services,
-            Vec::new(),
-            BluetoothInputs::default(),
-        );
-        sectioned(rows, Some(Section::Wifi))
-    }
-
     #[test]
-    fn a_button_stands_for_every_card_that_opens_a_list_and_no_other() {
-        let rows = furnished();
-
+    fn tabs_cover_all_seven_sections_in_sidebar_order_and_round_trip_tokens() {
         assert_eq!(
-            quick_marks(&rows, None)
-                .into_iter()
-                .map(|mark| mark.quick)
-                .collect::<Vec<_>>(),
-            // In the order the panel already lists them, and only the ones with something to
-            // open: no cable so no Ethernet, and brightness stays a level rather than a button.
-            vec![
-                Quick::Wifi,
-                Quick::Sound,
-                Quick::Microphone,
-                Quick::Bluetooth
+            Tab::ALL,
+            [
+                Tab::Home,
+                Tab::Ethernet,
+                Tab::Wifi,
+                Tab::Bluetooth,
+                Tab::Microphone,
+                Tab::Sound,
+                Tab::Notifications,
             ]
         );
-    }
-
-    /// A button wears its card's own glyph, so it says what the card said: how loud, how strong,
-    /// whether the radio is off. A fixed picture per kind would be a second opinion.
-    #[test]
-    fn a_button_wears_the_glyph_and_the_state_of_the_card_it_stands_for() {
-        let rows = furnished();
-
-        for mark in quick_marks(&rows, None) {
-            let card = mark
-                .quick
-                .control()
-                .expect("every one of these stands for a card");
-            assert_eq!(mark.glyph, row_with(&rows, card).glyph);
+        for tab in Tab::ALL {
+            assert_eq!(Tab::from_token(tab.token()), Some(tab));
+            assert_eq!(tab.glyph().chars().count(), 1, "{tab:?}");
         }
-
-        // And both move with the card. A muted output draws a different glyph and stops being on.
-        let quiet = sectioned(
-            controls(
-                AudioInputs {
-                    state: audio(live(60, true), live(40, false)),
-                    outputs: Vec::new(),
-                    inputs: Vec::new(),
-                    streams: Vec::new(),
-                },
-                None,
-                &SystemServices::default(),
-                Vec::new(),
-                BluetoothInputs::default(),
-            ),
-            None,
-        );
-        let loud = quick_marks(&rows, None)
-            .into_iter()
-            .find(|mark| mark.quick == Quick::Sound)
-            .expect("the sound card is there");
-        let muted = quick_marks(&quiet, None)
-            .into_iter()
-            .find(|mark| mark.quick == Quick::Sound)
-            .expect("still there when muted");
-        assert!(loud.on && !muted.on);
-        assert_ne!(loud.glyph, muted.glyph);
-    }
-
-    /// The stance is a button and nothing else: it stands for no card, so it must not appear as
-    /// a row on any panel — the compact one included.
-    /// The stance button survives a machine with nothing else to put beside it.
-    ///
-    /// The row is placed where the first card it replaces stood. With no such card there is no
-    /// such place, and the row was silently dropped — taking the one button that stands for no
-    /// card with it, on exactly the machine where it was the only button there was.
-    #[test]
-    fn a_machine_with_no_such_card_still_gets_its_stance_button() {
-        let rows = sectioned(
-            controls(
-                AudioInputs {
-                    state: audio(Endpoint::default(), Endpoint::default()),
-                    outputs: Vec::new(),
-                    inputs: Vec::new(),
-                    streams: Vec::new(),
-                },
-                None,
-                &SystemServices::default(),
-                Vec::new(),
-                BluetoothInputs::default(),
-            ),
-            None,
-        );
-        assert!(
-            !rows.iter().any(|row| !row.is_level()
-                && Quick::ALL.into_iter().any(|q| q.control() == Some(row.id))),
-            "this machine is supposed to have no card that becomes a button"
-        );
-
-        let compact = compacted(rows, Some(PowerProfile::Balanced));
-
-        assert!(
-            compact.iter().any(|row| row.id == ControlId::Quicks),
-            "{:?}",
-            ids_of(&compact)
-        );
-    }
-
-    #[test]
-    fn the_stance_is_a_button_and_never_a_row() {
-        let rows = furnished();
-        let before = ids_of(&rows);
-
-        let marks = quick_marks(&rows, Some(PowerProfile::Balanced));
-        let compact = compacted(rows, Some(PowerProfile::Balanced));
-
-        assert_eq!(
-            marks.last().map(|mark| mark.quick),
-            Some(Quick::PowerProfile)
-        );
-        assert_eq!(Quick::PowerProfile.control(), None);
-        // The rows are exactly what they were, minus the cards that became buttons. Nothing was
-        // added for the stance.
-        let after = ids_of(&compact);
-        assert_eq!(
-            after.iter().filter(|id| **id == ControlId::Quicks).count(),
-            1
-        );
-        assert!(
-            after
-                .iter()
-                .all(|id| *id == ControlId::Quicks || before.contains(id))
-        );
-    }
-
-    /// It steps, it does not switch off. A machine always has a stance, so the button is always
-    /// filled and its mark is what says which of the three.
-    #[test]
-    fn the_stance_button_steps_to_the_next_one_and_is_never_off() {
-        let rows = furnished();
-
-        for profile in PowerProfile::ALL {
-            let mark = quick_marks(&rows, Some(profile))
-                .pop()
-                .expect("the stance is last");
-
-            assert!(mark.on, "{profile:?} drew as off");
-            assert_eq!(mark.glyph, power_profile_glyph(profile));
-            assert_eq!(
-                mark.intent,
-                Some(ControlIntent::SetPowerProfile(profile.next()))
-            );
-        }
-        // Spelled out rather than compared against `next` itself, which is what the loop above
-        // does: an intent checked against the very function that built it agrees with a broken
-        // one exactly as readily. Three steps also come back where they started, so no press is
-        // a dead end — and stating the cycle says that too.
-        assert_eq!(PowerProfile::PowerSaver.next(), PowerProfile::Balanced);
-        assert_eq!(PowerProfile::Balanced.next(), PowerProfile::Performance);
-        assert_eq!(PowerProfile::Performance.next(), PowerProfile::PowerSaver);
-    }
-
-    /// A machine with no such daemon gets no such button, rather than one that answers nothing.
-    #[test]
-    fn a_machine_with_no_stance_gets_no_stance_button() {
-        let rows = furnished();
-
-        assert!(
-            quick_marks(&rows, None)
-                .iter()
-                .all(|mark| mark.quick != Quick::PowerProfile)
-        );
-    }
-
-    #[test]
-    fn compacting_collapses_those_cards_into_one_row_and_keeps_everything_else() {
-        let rows = furnished();
-        let before = ids_of(&rows);
-
-        let compact = compacted(rows, None);
-        let ids = ids_of(&compact);
-
-        // The cards that opened lists are gone as rows and present as one.
-        assert_eq!(ids.iter().filter(|id| **id == ControlId::Quicks).count(), 1);
-        for card in [
-            ControlId::Wireless,
-            ControlId::Bluetooth,
-            ControlId::Output,
-            ControlId::Input,
-        ] {
-            assert!(!ids.contains(&card), "{card:?} is still a row: {ids:?}");
-        }
-        // Nothing else moved. The levels stay levels and the open list stays under them.
-        assert!(ids.contains(&ControlId::OutputVolume), "{ids:?}");
-        assert!(ids.contains(&ControlId::Brightness), "{ids:?}");
-        assert!(ids.contains(&ControlId::WifiNetworks), "{ids:?}");
-        // And the button row stands where the first of the cards it replaced stood, so the panel
-        // keeps its order rather than growing a row at one end.
-        let first_card = before
-            .iter()
-            .position(|id| *id == ControlId::Wireless)
-            .expect("the radio card heads them");
-        let leading: Vec<_> = before[..first_card].to_vec();
-        assert_eq!(&ids[..first_card], leading.as_slice(), "{ids:?}");
-        assert_eq!(ids[first_card], ControlId::Quicks, "{ids:?}");
-    }
-
-    /// A panel with nothing to open is left exactly as it was. A row of no buttons would be a
-    /// gap the panel cannot explain.
-    #[test]
-    fn compacting_a_panel_with_no_such_card_changes_nothing() {
-        let rows = sectioned(
-            controls(
-                AudioInputs {
-                    state: audio(Endpoint::default(), Endpoint::default()),
-                    outputs: Vec::new(),
-                    inputs: Vec::new(),
-                    streams: Vec::new(),
-                },
-                None,
-                &SystemServices::default(),
-                Vec::new(),
-                BluetoothInputs::default(),
-            ),
-            None,
-        );
-
-        assert_eq!(ids_of(&compacted(rows.clone(), None)), ids_of(&rows));
+        assert_eq!(Tab::from_token("brightness"), Some(Tab::Home));
+        assert_eq!(Tab::from_token("unknown"), None);
     }
 
     #[test]
@@ -4326,6 +3997,63 @@ pub(crate) fn rows(readings: &Readings<'_>) -> Vec<Control> {
         *value = percent;
     }
     rows
+}
+
+/// Builds the rows belonging to one tab of the unified Control Center.
+///
+/// `Home` keeps the exact overview rows (with chevrons pointing to each detail tab).
+/// Section tabs keep only their pinned primary switch (for Ethernet/Wi-Fi/Bluetooth) and
+/// their section details, or an explicit unavailable card when hardware is absent.
+/// `Notifications` renders through its dedicated view and carries no control rows.
+pub(crate) fn rows_for_tab(tab: Tab, readings: &Readings<'_>) -> Vec<Control> {
+    match tab {
+        Tab::Home => {
+            let home_readings = Readings {
+                open_section: None,
+                ..*readings
+            };
+            rows(&home_readings)
+        }
+        Tab::Notifications => Vec::new(),
+        Tab::Ethernet | Tab::Wifi | Tab::Bluetooth | Tab::Microphone | Tab::Sound => {
+            let Some(section) = tab.section() else {
+                return Vec::new();
+            };
+            let tab_readings = Readings {
+                open_section: Some(section),
+                ..*readings
+            };
+            let header_id = match tab {
+                Tab::Ethernet => Some(ControlId::Ethernet),
+                Tab::Wifi => Some(ControlId::Wireless),
+                Tab::Bluetooth => Some(ControlId::Bluetooth),
+                _ => None,
+            };
+            let mut filtered: Vec<Control> = rows(&tab_readings)
+                .into_iter()
+                .filter_map(|mut row| {
+                    if header_id == Some(row.id) {
+                        row.section = None;
+                        return Some(row);
+                    }
+                    is_section_detail(row.id, section).then_some(row)
+                })
+                .collect();
+            if filtered.is_empty() {
+                let (label, detail) = tab.empty_copy();
+                filtered.push(Control {
+                    id: ControlId::Heading(label),
+                    section: None,
+                    glyph: tab.glyph(),
+                    label: label.to_owned(),
+                    kind: ControlKind::Empty {
+                        detail: detail.to_owned(),
+                    },
+                });
+            }
+            filtered
+        }
+    }
 }
 
 /// Marks the option an attempt is against as busy, wherever it sits.

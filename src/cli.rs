@@ -1,7 +1,7 @@
-use crate::features::controlcenter::model::Quick;
+use crate::features::controlcenter::model::Tab;
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage: rhyven [command]\n\nWithout a command, run the resident desktop shell service.\n\nOptions:\n  -h, --help            Print this usage message and exit\n  -V, --version         Print version information and exit\n\nCommands:\n  polkit                Run the optional native authentication agent\n  notifications         Open the resident notification center\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  calendar [X Y]        Show the calendar panel, optionally anchored at X Y\n  lock                  Cover the session until the password opens it\n  controlcenter [X] [CARD]  Show quick controls, centered on screen x X. CARD opens\n                        compact on one of sound, microphone, wifi, ethernet,\n                        bluetooth, brightness\n  settings              Show live bar and session settings\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
+pub(crate) const USAGE: &str = "Usage: rhyven [command]\n\nWithout a command, run the resident desktop shell service.\n\nOptions:\n  -h, --help            Print this usage message and exit\n  -V, --version         Print version information and exit\n\nCommands:\n  polkit                Run the optional native authentication agent\n  notifications         Open the control center on the Notifications tab\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  calendar [X Y]        Show the calendar panel, optionally anchored at X Y\n  lock                  Cover the session until the password opens it\n  controlcenter [X] [TAB]  Show the unified control center, centered on screen x X. TAB opens\n                        on one of home, ethernet, wifi, bluetooth, microphone,\n                        sound, notifications\n  settings              Show live bar and session settings\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -42,9 +42,8 @@ pub(crate) enum Command {
         /// Where the bar this was opened from ends, so the panel hangs under that bar rather than
         /// under a height written down in another process.
         bar_bottom: Option<i32>,
-        /// Which fixed card to open on, showing that one expanded above a strip of the rest.
-        /// Absent opens the whole panel, which is what the control center module itself does.
-        quick: Option<Quick>,
+        /// Which tab to open directly on. Absent opens on `Home`.
+        tab: Option<Tab>,
     },
     ThemeSelector,
     /// Print the available themes and which one is selected.
@@ -171,16 +170,16 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         [command] if command == "controlcenter" => Ok(Command::ControlCenter {
             anchor_x: None,
             bar_bottom: None,
-            quick: None,
+            tab: None,
         }),
-        // One argument is either the anchor or the card, and it cannot be both: no card is
+        // One argument is either the anchor or the tab, and it cannot be both: no tab is
         // written as a number. Deciding by shape rather than by position is what lets a person
         // type `controlcenter wifi` without also having to know where the panel should hang.
-        [command, one] if command == "controlcenter" && Quick::from_token(one).is_some() => {
+        [command, one] if command == "controlcenter" && Tab::from_token(one).is_some() => {
             Ok(Command::ControlCenter {
                 anchor_x: None,
                 bar_bottom: None,
-                quick: Quick::from_token(one),
+                tab: Tab::from_token(one),
             })
         }
         // A coordinate that will not parse is dropped rather than refused, exactly as the tray
@@ -188,28 +187,28 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         [command, x] if command == "controlcenter" => Ok(Command::ControlCenter {
             anchor_x: x.parse().ok(),
             bar_bottom: None,
-            quick: None,
+            tab: None,
         }),
         // Where the module sits and where the bar ends. Two numbers, told from the pair below by
-        // shape rather than by position — no card is written as a number, which is the same rule
+        // shape rather than by position — no tab is written as a number, which is the same rule
         // the single argument above already turns on.
         [command, x, y] if command == "controlcenter" && y.parse::<i32>().is_ok() => {
             Ok(Command::ControlCenter {
                 anchor_x: x.parse().ok(),
                 bar_bottom: y.parse().ok(),
-                quick: None,
+                tab: None,
             })
         }
-        [command, x, quick] if command == "controlcenter" => Ok(Command::ControlCenter {
+        [command, x, tab] if command == "controlcenter" => Ok(Command::ControlCenter {
             anchor_x: x.parse().ok(),
             bar_bottom: None,
-            quick: Quick::from_token(quick),
+            tab: Tab::from_token(tab),
         }),
-        // All three, which is what the bar sends when a module opens its own card.
-        [command, x, y, quick] if command == "controlcenter" => Ok(Command::ControlCenter {
+        // All three, which is what the bar sends when a module opens its tab.
+        [command, x, y, tab] if command == "controlcenter" => Ok(Command::ControlCenter {
             anchor_x: x.parse().ok(),
             bar_bottom: y.parse().ok(),
-            quick: Quick::from_token(quick),
+            tab: Tab::from_token(tab),
         }),
         [command, rest @ ..] if command == "screenshot-capture" => match rest {
             [target, cursor, delay] | [target, cursor, delay, _] => {
@@ -291,7 +290,7 @@ mod tests {
         assert!(super::USAGE.contains("\n  polkit "));
         assert!(!super::USAGE.contains("auth-agent"));
     }
-    use super::{Command, ParseError, Quick, parse};
+    use super::{Command, ParseError, Tab, parse};
     use std::path::PathBuf;
 
     #[test]
@@ -300,7 +299,7 @@ mod tests {
     }
 
     /// One argument decides by shape, not by position: a number is where the panel hangs, a word
-    /// is which card it opens on, and neither can be read as the other.
+    /// is which tab it opens on, and neither can be read as the other.
     #[test]
     fn a_lone_control_center_argument_is_read_as_what_it_looks_like() {
         assert_eq!(
@@ -308,7 +307,15 @@ mod tests {
             Ok(Command::ControlCenter {
                 anchor_x: None,
                 bar_bottom: None,
-                quick: Some(Quick::Wifi)
+                tab: Some(Tab::Wifi)
+            })
+        );
+        assert_eq!(
+            parse(["controlcenter".into(), "notifications".into()]),
+            Ok(Command::ControlCenter {
+                anchor_x: None,
+                bar_bottom: None,
+                tab: Some(Tab::Notifications)
             })
         );
         assert_eq!(
@@ -316,16 +323,12 @@ mod tests {
             Ok(Command::ControlCenter {
                 anchor_x: Some(500),
                 bar_bottom: None,
-                quick: None
+                tab: None
             })
         );
     }
 
-    /// What the bar sends: where the module sits, where the bar ends, and which card it is about.
-    ///
-    /// The bar's own end has to come from the bar. The panel used to hold that number itself —
-    /// forty-two, written down in another process — and a bar whose height a file decides makes
-    /// a copy of it wrong the first time somebody changes a margin.
+    /// What the bar sends: where the module sits, where the bar ends, and which tab it is about.
     #[test]
     fn the_bar_sends_the_anchor_its_own_end_and_the_card() {
         assert_eq!(
@@ -338,24 +341,21 @@ mod tests {
             Ok(Command::ControlCenter {
                 anchor_x: Some(1620),
                 bar_bottom: Some(54),
-                quick: Some(Quick::Brightness)
+                tab: Some(Tab::Home)
             })
         );
-        // And without a card, which is what a module that opens the whole panel sends.
+        // And without a tab, which is what a module that opens Home sends.
         assert_eq!(
             parse(["controlcenter".into(), "1620".into(), "54".into()]),
             Ok(Command::ControlCenter {
                 anchor_x: Some(1620),
                 bar_bottom: Some(54),
-                quick: None
+                tab: None
             })
         );
     }
 
     /// Two arguments are told apart by shape, not by position.
-    ///
-    /// A bar's end is a number and a card never is, which is the same rule the single argument
-    /// already turns on — so `controlcenter 1620 wifi` still means the card and not an end.
     #[test]
     fn a_second_control_center_argument_is_read_as_what_it_looks_like() {
         assert_eq!(
@@ -363,13 +363,12 @@ mod tests {
             Ok(Command::ControlCenter {
                 anchor_x: Some(1620),
                 bar_bottom: None,
-                quick: Some(Quick::Wifi)
+                tab: Some(Tab::Wifi)
             })
         );
     }
 
-    /// A card nobody has is still worth opening the panel for. Refusing would turn a typo into a
-    /// press that does nothing at all, where dropping it opens the whole panel.
+    /// A tab nobody has is still worth opening the panel for.
     #[test]
     fn an_unknown_card_opens_the_whole_panel_rather_than_nothing() {
         assert_eq!(
@@ -377,7 +376,7 @@ mod tests {
             Ok(Command::ControlCenter {
                 anchor_x: Some(1620),
                 bar_bottom: None,
-                quick: None
+                tab: None
             })
         );
     }

@@ -18,7 +18,8 @@ use super::{
 use crate::features::bar::layout::{BarColors, BarIntent, BarLayout, BarZone, value_measure_style};
 use crate::features::bar::model::{IndicatorState, ModuleContent, ModuleId};
 use crate::features::bar::modules as bar_modules;
-use crate::features::controlcenter::model::Quick;
+use crate::features::controlcenter::model::Tab;
+use crate::features::media::Button as MediaButton;
 use crate::features::notifications::card::CardColors;
 use crate::platform::audio;
 use crate::platform::audio::{AudioEvents, AudioState};
@@ -52,7 +53,7 @@ use crate::platform::wayland::{
     layer_set_keyboard_interactivity, layer_set_margin, layer_set_size, layer_shell_get_surface,
     surface_commit, surface_set_buffer_scale, wl_surface,
 };
-use crate::render::{RenderIcon, RenderScene};
+use crate::render::{ImageData, ImageReveal, RenderIcon, RenderImage, RenderScene};
 use crate::runtime::bar::{BAR_ANCHOR, Bar, Bars, FocusAdoption, bar_exclusive_zone, bar_size};
 use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
 use crate::runtime::surface_scale::SurfaceScale;
@@ -351,9 +352,6 @@ impl ResidentRuntime {
             .mark_moving_outputs_dirty(now, |global| output_name_in(outputs, global));
         if self.toast_column_owes_a_frame() {
             self.toasts.mark_all_dirty();
-        }
-        if self.center_opening_remaining().is_some() {
-            self.center.pacing.mark_dirty();
         }
         if self.wallpaper_fade_remaining().is_some() {
             self.wallpapers.mark_all_dirty();
@@ -990,6 +988,7 @@ impl ResidentRuntime {
             bus.watch_interface(tray::WATCHER_INTERFACE, Some(tray::WATCHER_PATH), flag);
             // Any path: an item's object path is chosen by the application that publishes it.
             bus.watch_interface(tray::ITEM_INTERFACE, None, flag);
+            self.media.watch(&mut bus);
         });
         self.session_bus = Some(bus);
         self.submit_tray_snapshot();
@@ -1444,6 +1443,7 @@ impl ResidentRuntime {
                 }
             }
             ModuleId::Sound => self.toggle_endpoint_mute(audio::Direction::Output),
+            ModuleId::Media => self.media.press(MediaButton::PlayPause),
             ModuleId::Microphone => self.toggle_endpoint_mute(audio::Direction::Input),
             ModuleId::Bluetooth => self.toggle_bluetooth_radio(),
             ModuleId::Wifi => self.toggle_wireless_radio(),
@@ -1510,6 +1510,7 @@ impl ResidentRuntime {
         // tint is what just changed.
         self.toasts.mark_all_dirty();
         self.bars.mark_all_dirty();
+        self.publish_notification_panel();
         self.try_render();
     }
 
@@ -1531,6 +1532,13 @@ impl ResidentRuntime {
             Some(ModuleId::Sound) => audio::Direction::Output,
             Some(ModuleId::Microphone) => audio::Direction::Input,
             Some(ModuleId::Backlight) => return self.scroll_backlight(notches),
+            Some(ModuleId::Media) => {
+                return self.media.press(if notches > 0 {
+                    MediaButton::Previous
+                } else {
+                    MediaButton::Next
+                });
+            }
             _ => return,
         };
         let endpoint = match direction {
@@ -1669,14 +1677,11 @@ impl ResidentRuntime {
 
     /// What pressing each right-side module does. The layout reports only which module was
     /// pressed; every behavior a module has lives here, so adding one never touches geometry.
-    pub(super) fn press_bar_module(&mut self, id: ModuleId, anchor_x: Option<i32>, origin: u32) {
+    pub(super) fn press_bar_module(&mut self, id: ModuleId, anchor_x: Option<i32>, _origin: u32) {
         match id {
-            // The panel opens on the screen this bar is on, not on whichever one the compositor
-            // reports as focused — those are the same monitor only by coincidence.
-            ModuleId::Notifications if self.dbus.is_some() => {
-                self.toggle_center(Some(origin), anchor_x)
+            ModuleId::Notifications => {
+                self.open_control_center(anchor_x, Some(Tab::Notifications))
             }
-            ModuleId::Notifications => {}
             // A tray press is sent back to the application that published the item. The
             // position is resolved against the list the frame was drawn from, so an item that
             // vanished between the draw and the press activates nothing rather than its
@@ -1685,9 +1690,10 @@ impl ResidentRuntime {
             // The profile module acts in place: a press steps to the next profile, the way the
             // reference's does. It is a three-state switch, and a switch opens nothing.
             ModuleId::PowerProfile => self.cycle_power_profile(),
-            // The whole panel, which is what this module has always meant: it names no one
-            // control, so it opens all of them.
-            ModuleId::ControlCenter => self.open_control_center(anchor_x, None),
+            // Home dashboard (profile, media, sliders, overview cards).
+            ModuleId::ControlCenter | ModuleId::Media | ModuleId::Backlight => {
+                self.open_control_center(anchor_x, None)
+            }
             ModuleId::Date => {
                 let argv = vec![
                     "/proc/self/exe".to_owned(),
@@ -1697,18 +1703,11 @@ impl ResidentRuntime {
                 ];
                 self.launch(&argv, "bar.calendar");
             }
-            // Everything the control center can actually change opens it on its own card. A
-            // module that shows a level the user can adjust and then does nothing when pressed is
-            // the shell knowing where to send them and refusing to; one that opened the whole
-            // panel made them find, among a dozen cards, the one they had just pressed.
-            ModuleId::Wifi => self.open_control_center(anchor_x, Some(Quick::Wifi)),
-            ModuleId::Bluetooth => self.open_control_center(anchor_x, Some(Quick::Bluetooth)),
-            ModuleId::Sound => self.open_control_center(anchor_x, Some(Quick::Sound)),
-            ModuleId::Microphone => self.open_control_center(anchor_x, Some(Quick::Microphone)),
-            // The backlight opens on its own level. It used to open nothing, on the reasoning
-            // that the wheel was all its module promised and a whole panel would out-promise it —
-            // which was true of the whole panel and is not true of one card.
-            ModuleId::Backlight => self.open_control_center(anchor_x, Some(Quick::Brightness)),
+            // Dedicated tabs inside the same unified Control Center panel.
+            ModuleId::Wifi => self.open_control_center(anchor_x, Some(Tab::Wifi)),
+            ModuleId::Bluetooth => self.open_control_center(anchor_x, Some(Tab::Bluetooth)),
+            ModuleId::Sound => self.open_control_center(anchor_x, Some(Tab::Sound)),
+            ModuleId::Microphone => self.open_control_center(anchor_x, Some(Tab::Microphone)),
             // Readings with nothing behind them. Throughput and load are facts rather
             // than settings, and a panel opened from one would have nothing in it about the thing
             // that was pressed.
@@ -1757,33 +1756,19 @@ impl ResidentRuntime {
     /// build directory has to open its own panel, not whichever older copy happens to be
     /// installed. Reached through `/proc/self/exe`, which keeps working after an upgrade has
     /// replaced the file on disk — see `LockChild::spawn` for why `current_exe()` does not.
-    fn open_control_center(&mut self, anchor_x: Option<i32>, quick: Option<Quick>) {
+    pub(super) fn open_control_center(&mut self, anchor_x: Option<i32>, tab: Option<Tab>) {
         let executable = "/proc/self/exe";
-        // Where the pressed module sits goes along, the same way the tray menu's anchor does:
-        // the overlay is its own process, and its arguments are the only way across. The card
-        // travels the same way, and it is also what the running panel is known by, so pressing
-        // one module twice closes it and a different one replaces it in one press.
-        let argv = self.control_center_argv(executable, anchor_x, quick);
+        let argv = self.control_center_argv(executable, anchor_x, tab);
         self.launch(&argv, "bar.controlcenter");
     }
 
-    /// Launches one of the overlays a press opens, and says so when it cannot.
-    ///
-    /// A press that opens nothing is the whole failure a person sees. Swallowed, it left them
-    /// with a button that did nothing and nothing anywhere to say why.
-    /// What this bar tells an overlay it opens.
-    ///
-    /// Owners for the same reason the layout and the colours are: the call that spawns a process
-    /// cannot be reached by a test, and the numbers these carry are this bar's own. A panel told
-    /// a height somebody wrote down instead of the one this bar actually reserves opens inside
-    /// it, and nothing reports that.
     pub(super) fn control_center_argv(
         &self,
         executable: &str,
         anchor_x: Option<i32>,
-        quick: Option<Quick>,
+        tab: Option<Tab>,
     ) -> Vec<String> {
-        control_center_argv(executable, anchor_x, self.bar_reserved_height(), quick)
+        control_center_argv(executable, anchor_x, self.bar_reserved_height(), tab)
     }
 
     pub(super) fn tray_menu_argv(
@@ -2139,6 +2124,11 @@ impl ResidentRuntime {
                 .and_then(bar_modules::window_title),
         );
         pool.push(bar_modules::microphone(self.audio.source));
+        if self.bar_config.shows(ModuleId::Media)
+            && let Some(state) = &self.media.state
+        {
+            pool.push(bar_modules::media(state, self.bar_config.media_mode));
+        }
         let indicator = self.dbus.is_some().then(|| {
             IndicatorState::resolve(self.state.dnd_enabled(), !self.state.history().is_empty())
         });
@@ -2518,12 +2508,32 @@ impl ResidentRuntime {
                 })
             })
             .collect();
+        let art_key;
+        let mut covers = Vec::new();
+        if let Some(state) = &self.media.state
+            && let Some(pixels) = &state.art
+            && let Some((_, slot)) = composed
+                .bitmap_slots
+                .iter()
+                .find(|(id, _)| *id == ModuleId::Media)
+        {
+            art_key = std::path::PathBuf::from(format!("media:{}", state.generation));
+            covers.push(RenderImage {
+                source: &art_key,
+                data: ImageData::Decoded(pixels),
+                bounds: scaled_rect(*slot, factor),
+                opacity: if state.controls.playing { 1.0 } else { 0.55 },
+                reveal: ImageReveal::Whole,
+                progress: 1.0,
+                corner_radius: 4.0 * factor,
+            });
+        }
         let scene = RenderScene {
             shapes: &composed.shapes,
             text: &composed.text,
             icon_glyphs: &composed.icon_glyphs,
             icons: &icons,
-            images: &[],
+            images: &covers,
             editor_clip: None,
             confined_text: &[],
             underlays: &[],
@@ -2573,17 +2583,15 @@ fn control_center_argv(
     executable: &str,
     anchor_x: Option<i32>,
     bar_bottom: i32,
-    quick: Option<Quick>,
+    tab: Option<Tab>,
 ) -> Vec<String> {
     let mut argv = vec![executable.to_owned(), "controlcenter".to_owned()];
     if let Some(anchor_x) = anchor_x {
         argv.push(anchor_x.to_string());
         argv.push(bar_bottom.to_string());
     }
-    if let Some(quick) = quick {
-        // The card is last whatever came before it, and the parser tells it from a coordinate by
-        // shape rather than by position: no card is written as a number.
-        argv.push(quick.token().to_owned());
+    if let Some(tab) = tab {
+        argv.push(tab.token().to_owned());
     }
     argv
 }
@@ -3118,13 +3126,13 @@ mod tests {
     fn the_bar_tells_the_control_center_where_it_ends() {
         use crate::cli::{Command, parse};
 
-        let argv = control_center_argv("/w", Some(1620), 54, Some(Quick::Brightness));
+        let argv = control_center_argv("/w", Some(1620), 54, Some(Tab::Notifications));
         assert_eq!(
             parse(argv[1..].to_vec()),
             Ok(Command::ControlCenter {
                 anchor_x: Some(1620),
                 bar_bottom: Some(54),
-                quick: Some(Quick::Brightness),
+                tab: Some(Tab::Notifications),
             })
         );
 
@@ -3135,18 +3143,18 @@ mod tests {
             Ok(Command::ControlCenter {
                 anchor_x: Some(1620),
                 bar_bottom: Some(96),
-                quick: None,
+                tab: None,
             })
         );
 
         // Nothing pressed it: no anchor and no end, because neither is about a bar.
-        let bare = control_center_argv("/w", None, 54, Some(Quick::Wifi));
+        let bare = control_center_argv("/w", None, 54, Some(Tab::Wifi));
         assert_eq!(
             parse(bare[1..].to_vec()),
             Ok(Command::ControlCenter {
                 anchor_x: None,
                 bar_bottom: None,
-                quick: Some(Quick::Wifi),
+                tab: Some(Tab::Wifi),
             })
         );
     }

@@ -38,9 +38,10 @@ pub(crate) enum Slot {
 
 impl Slot {
     /// Every slot this bar recognizes, in display order for configuration UIs.
-    pub(crate) const ALL: [Self; 18] = [
+    pub(crate) const ALL: [Self; 19] = [
         Self::Fixed(ModuleId::Workspaces),
         Self::Fixed(ModuleId::WindowTitle),
+        Self::Fixed(ModuleId::Media),
         Self::Fixed(ModuleId::Processor),
         Self::Fixed(ModuleId::Ram),
         Self::Fixed(ModuleId::Temperature),
@@ -60,7 +61,7 @@ impl Slot {
     ];
 
     /// The name a person writes for this slot, and the only spelling this shell answers to.
-    const NAMES: [(&'static str, Self); 18] = [
+    const NAMES: [(&'static str, Self); 19] = [
         ("processor", Self::Fixed(ModuleId::Processor)),
         ("ram", Self::Fixed(ModuleId::Ram)),
         ("temperature", Self::Fixed(ModuleId::Temperature)),
@@ -79,6 +80,7 @@ impl Slot {
         ("clock", Self::Fixed(ModuleId::Clock)),
         ("workspaces", Self::Fixed(ModuleId::Workspaces)),
         ("window-title", Self::Fixed(ModuleId::WindowTitle)),
+        ("media", Self::Fixed(ModuleId::Media)),
         ("control-center", Self::Fixed(ModuleId::ControlCenter)),
         ("power-profile", Self::Fixed(ModuleId::PowerProfile)),
     ];
@@ -102,6 +104,7 @@ impl Slot {
             Self::Fixed(ModuleId::Clock) => "clock",
             Self::Fixed(ModuleId::Workspaces) => "workspaces",
             Self::Fixed(ModuleId::WindowTitle) => "window-title",
+            Self::Fixed(ModuleId::Media) => "media",
             Self::Fixed(ModuleId::ControlCenter) => "control-center",
             Self::Fixed(ModuleId::PowerProfile) => "power-profile",
         }
@@ -144,6 +147,7 @@ impl Slot {
                     | (ModuleId::Clock, ModuleId::Clock)
                     | (ModuleId::Workspaces, ModuleId::Workspaces)
                     | (ModuleId::WindowTitle, ModuleId::WindowTitle)
+                    | (ModuleId::Media, ModuleId::Media)
             ),
             Self::Tray => matches!(id, ModuleId::Tray(_)),
         }
@@ -177,6 +181,7 @@ impl Group {
 /// the file's answer too and is not a lane.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BarConfig {
+    pub(crate) media_mode: MediaMode,
     /// How the bar is held in from the screen, how far its corners are turned, and whether it
     /// paints a plate of its own. One value, because the geometry reads them together.
     pub(crate) shape: BarShape,
@@ -200,6 +205,23 @@ pub(crate) struct BarConfig {
     pub(crate) right: Vec<Group>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MediaMode {
+    Compact,
+    Normal,
+    Full,
+}
+
+impl MediaMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Normal => "Normal",
+            Self::Full => "Full",
+        }
+    }
+}
+
 impl BarConfig {
     /// What this shell draws when nobody has said otherwise.
     ///
@@ -209,6 +231,7 @@ impl BarConfig {
         let fixed = |id| Group::alone(Slot::Fixed(id));
         Self {
             shape: BarShape::standard(),
+            media_mode: MediaMode::Normal,
             bare: None,
             left: vec![
                 fixed(ModuleId::Workspaces),
@@ -345,6 +368,7 @@ pub(crate) fn parse(text: &str) -> (BarConfig, Vec<String>) {
     }
 
     let mut lanes = BarConfig::standard();
+    let mut media_seen = false;
     let mut seen = (false, false, false, false, false, false);
     // Collected rather than applied, and resolved once the whole file has been read. What a side
     // falls back to depends on whether the bar has a ground, and `background` may be written
@@ -398,6 +422,28 @@ pub(crate) fn parse(text: &str) -> (BarConfig, Vec<String>) {
         let (key, value) = (key.trim().to_owned(), value.trim().to_owned());
         match table.as_deref() {
             Some("bar") => {}
+            Some("bar.media") => {
+                match (key.as_str(), value.as_str(), media_seen) {
+                    ("mode", _, true) => {
+                        complaints.push(format!("line {line}: duplicate media mode"))
+                    }
+                    ("mode", mode, false) => {
+                        lanes.media_mode = match mode {
+                            "\"compact\"" => MediaMode::Compact,
+                            "\"normal\"" => MediaMode::Normal,
+                            "\"full\"" => MediaMode::Full,
+                            _ => {
+                                complaints
+                                    .push(format!("line {line}: expected compact, normal or full"));
+                                continue;
+                            }
+                        };
+                        media_seen = true;
+                    }
+                    _ => complaints.push(format!("line {line}: unknown media key `{key}`")),
+                }
+                continue;
+            }
             Some("bar.margin") => {
                 apply_edges("margin", &key, &value, line, &mut margins, &mut complaints);
                 continue;
@@ -539,6 +585,13 @@ pub(crate) fn format(config: &BarConfig) -> String {
     let _ = writeln!(out, "reading = {}", format_edge(spacing.reading));
     let _ = writeln!(out, "padding = {}", format_edge(spacing.padding));
     let _ = writeln!(out, "pills = {}", format_edge(spacing.pills));
+    if config.shows(ModuleId::Media) || config.media_mode != MediaMode::Normal {
+        let _ = writeln!(
+            out,
+            "\n[bar.media]\nmode = \"{}\"",
+            config.media_mode.label().to_ascii_lowercase()
+        );
+    }
 
     out
 }
@@ -841,6 +894,24 @@ fn quoted(entry: &str, line: usize, complaints: &mut Vec<String>) -> Option<Slot
 mod tests {
     use super::*;
     use crate::features::bar::model::ModuleTint;
+
+    #[test]
+    fn media_modes_round_trip_through_settings_without_changing_default_lanes() {
+        assert!(!BarConfig::standard().shows(ModuleId::Media));
+        for mode in [MediaMode::Compact, MediaMode::Normal, MediaMode::Full] {
+            let (config, errors) = parse(&format!(
+                "[bar]\ncenter = [\"media\"]\n[bar.media]\nmode = \"{}\"",
+                mode.label().to_lowercase()
+            ));
+            assert!(errors.is_empty());
+            assert!(config.shows(ModuleId::Media));
+            assert_eq!(config.media_mode, mode);
+            assert_eq!(parse(&format(&config)), (config, vec![]));
+        }
+        let (config, errors) = parse("[bar.media]\nmode = \"invalid\"");
+        assert_eq!(config.media_mode, MediaMode::Normal);
+        assert_eq!(errors.len(), 1);
+    }
 
     fn module(id: ModuleId) -> ModuleContent {
         ModuleContent::glyph(id, "x", ModuleTint::Normal)
@@ -1770,6 +1841,7 @@ mod tests {
         assert_eq!(parsed, standard);
 
         let custom = BarConfig {
+            media_mode: MediaMode::Full,
             shape: BarShape {
                 ground: true,
                 rounding: Rounding::new(8.0),

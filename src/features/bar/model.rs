@@ -99,6 +99,7 @@ pub(crate) enum ModuleId {
     /// The one module whose reading a third party writes: the title is whatever the focused
     /// application put in its title bar.
     WindowTitle,
+    Media,
     /// The time.
     ///
     /// A module like the rest. It used to be the one thing the layout carried itself, on a plate

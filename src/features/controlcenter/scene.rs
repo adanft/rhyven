@@ -1,14 +1,16 @@
 //! Pure geometry and drawing for the control center.
 
-use super::model::{self, Control, ControlId, ControlKind, DeviceOption, RowAction, Section};
+use super::model::{self, Control, ControlId, ControlKind, DeviceOption, RowAction, Section, Tab};
 use super::prompt::{self, PromptView};
+use crate::features::media::{
+    Button as MediaButton, Controls as MediaControls, NowPlaying, Repeat,
+};
 use crate::runtime::overlay::{
     BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayImage,
     OverlayRotatedIconGlyph, OverlayScene, OverlayText,
 };
 use crate::shared::i18n::{Language, tr, translate_control_text};
 use crate::shared::ui::role;
-use crate::shared::ui::stance;
 use crate::shared::ui::{
     Border, Clip, Color, ControlColors, CornerRadii, FontStack, Pill, Rect, RoundedRect,
     RowGeometry, TextAlignment, TextConstraint, TextOverflow, TextStyle, ToggleSwitch, control,
@@ -16,9 +18,25 @@ use crate::shared::ui::{
 };
 use crate::theme::{Palette, Theme};
 
+mod media;
+pub(crate) mod notifications;
+pub(crate) use notifications::{NotificationTarget, NotificationsView};
+
+/// Width of the left vertical tab navigation rail.
+pub(crate) const SIDEBAR_WIDTH: f32 = 52.0;
+const SIDEBAR_BUTTON: f32 = 36.0;
+const SIDEBAR_GAP: f32 = 6.0;
+const SIDEBAR_ICON_SIZE: f32 = 18.0;
+const SIDEBAR_RADIUS: f32 = 10.0;
+const SIDEBAR_BADGE_SIZE: f32 = 7.0;
+const SIDEBAR_MIN_HEIGHT: f32 = PANEL_PADDING * 2.0 + SIDEBAR_BUTTON * 7.0 + SIDEBAR_GAP * 6.0;
+const TAB_HEADER_HEIGHT: f32 = 30.0;
+const TAB_TITLE_SIZE: f32 = 16.0;
+const CONTENT_WIDTH: f32 = 420.0;
+
 /// How wide the panel is drawn. Shared with the question this panel opens, which is asked at the
 /// same measure so it does not read as a second program's window opening over the first.
-pub(crate) const PANEL_WIDTH: f32 = 420.0;
+pub(crate) const PANEL_WIDTH: f32 = SIDEBAR_WIDTH + CONTENT_WIDTH;
 const PANEL_PADDING: f32 = 12.0;
 const PANEL_RADIUS: f32 = 16.0;
 /// How far under the bar the panel's top edge sits.
@@ -40,9 +58,10 @@ pub(crate) use crate::shared::ui::seam::UNDER_THE_BAR as PANEL_GAP;
 pub(crate) const BAR_BOTTOM_FALLBACK: f32 = 42.0;
 /// The closest the panel may sit to any screen edge, the reference's `space8`.
 const EDGE_MARGIN: f32 = 8.0;
-/// As tall as the panel is allowed to get. Past this it scrolls, because a panel taller than the
-/// screen it opens on has controls nobody can reach at all.
-const PANEL_MAX_HEIGHT: f32 = 624.0;
+/// Fixed height of the unified control center panel across all tabs and states,
+/// clamped only when the display itself is shorter than this plus edge margins.
+pub(crate) const PANEL_HEIGHT: f32 = 520.0;
+const _: () = assert!(PANEL_HEIGHT >= SIDEBAR_MIN_HEIGHT);
 const ROW_HEIGHT: f32 = 54.0;
 /// A heading is one muted line: barely taller than its own text.
 const HEADING_HEIGHT: f32 = 18.0;
@@ -69,22 +88,6 @@ const ROW_RADIUS: f32 = 12.0;
 /// having opened the panel, where a name and an uptime are two facts about the machine that are
 /// otherwise nowhere on screen.
 const HEADER_HEIGHT: f32 = 88.0;
-/// How big one quick button is, drawn square.
-///
-/// A card's own height, because that is what it is: the compact panel keeps the cards it always
-/// had and only stops writing their names. A button one card tall makes their row exactly the
-/// height the row of cards it replaced would have been, so nothing below it moves by a number
-/// this panel does not already use anywhere else.
-const QUICK_BUTTON: f32 = ROW_HEIGHT;
-/// The mark inside a quick button. A step above a card's badge mark, because the mark is now the
-/// whole of what the button says — there is no name beside it carrying the other half.
-const QUICK_GLYPH_SIZE: f32 = BADGE_GLYPH_SIZE + 2.0;
-/// How tall the row that holds them stands: the buttons, and the card's own air around them.
-///
-/// They sit in a card, exactly as the person and the uptime at the top do. Loose on the panel
-/// they were five separate things that happened to be in a line; in a card they are one control
-/// with five parts, which is what they are.
-const QUICK_ROW_HEIGHT: f32 = QUICK_BUTTON + PANEL_PADDING * 2.0;
 const USER_NAME_SIZE: f32 = 16.0;
 const USER_UPTIME_SIZE: f32 = 12.0;
 
@@ -306,8 +309,13 @@ impl Colors {
 /// moving the volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlTarget {
+    /// One tab icon in the left vertical navigation rail.
+    Sidebar(Tab),
+    Media(MediaButton),
     /// The gear button in the top-right corner of the user profile card.
     Settings,
+    /// One interactive control inside the integrated Notifications tab.
+    Notification(NotificationTarget),
     Glyph(usize),
     /// The control that opens or closes a row's list.
     Chevron(usize),
@@ -334,19 +342,13 @@ pub(crate) enum ControlTarget {
         row: usize,
         option: usize,
     },
-    /// One button of the compact row. Its own variant for the same reason [`Self::Mute`] is: a
-    /// device entry's `Option` already means "one of this row's listed things", and a button is
-    /// a card standing in one row rather than an entry in a list.
-    Quick {
-        row: usize,
-        option: usize,
-    },
 }
 
 /// The panel's geometry for one surface size and row count.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Layout {
     pub panel: Rect,
+    media: Option<media::Card>,
     rows: usize,
     /// How many whole lines have been scrolled past.
     ///
@@ -355,6 +357,7 @@ pub(crate) struct Layout {
     /// whole lines means every row is either wholly on screen or not drawn at all, and the panel
     /// needs no clipping to be correct.
     scroll: usize,
+    pub(crate) tab: Tab,
     open: Option<Section>,
     language: Language,
 }
@@ -385,17 +388,7 @@ impl Layout {
         )
     }
 
-    /// Hangs the panel under the bar, horizontally centered on the module that opened it and
-    /// clamped to the screen — the reference's placement. Sized to its actual rows: a device
-    /// list is taller than a slider, so a fixed row height would either clip the list or leave
-    /// a gap under everything else.
-    ///
-    /// Up to a ceiling. Past that the body scrolls: a panel taller than the screen it opened on
-    /// has controls at the bottom that nobody can reach by any means at all.
-    ///
-    /// This is what production calls. The paragraphs above used to sit on the wrapper beside it,
-    /// which production never reaches — the explanation of how a panel is placed was on the one
-    /// function that only the tests use.
+    #[cfg(test)]
     pub(crate) fn anchored_open(
         width: i32,
         height: i32,
@@ -405,51 +398,54 @@ impl Layout {
         scroll: usize,
         open: Option<Section>,
     ) -> Self {
-        let rows = controls.len();
-        let scroll = if open.is_some() {
-            scroll
-        } else {
-            scroll.min(Self::max_scroll(controls))
-        };
-        let probe = Self {
-            panel: Rect::new(0.0, 0.0, PANEL_WIDTH, 0.0),
-            rows,
-            scroll,
+        Self::anchored_with(
+            width,
+            height,
+            anchor_x,
+            bar_bottom,
+            Tab::Home,
             open,
-            language: Language::En,
-        };
-        let measured = if controls.is_empty() {
-            ROW_HEIGHT
-        } else {
-            // Only what is on screen. Sizing to everything would leave the panel reaching past
-            // the display for rows it is not currently drawing.
-            let heights = probe.line_heights(controls);
-            let showing: Vec<f32> = if open.is_some()
-                || controls
-                    .iter()
-                    .any(|control| matches!(control.kind, ControlKind::Devices { .. }))
-            {
-                heights
-            } else {
-                heights
-                    .into_iter()
-                    .skip(scroll)
-                    .take(Self::visible_lines(controls))
-                    .collect()
-            };
-            showing.iter().sum::<f32>() + ROW_GAP * (showing.len().saturating_sub(1)) as f32
-        };
-        let safe_available = (height as f32 - 16.0).clamp(0.0, PANEL_MAX_HEIGHT);
-        let natural = probe.above_body() + measured + PANEL_PADDING * 2.0;
-        // An open section takes all the height the display allows, up to the shared ceiling.
-        // A fraction-of-the-screen cap looked tidy on a tall display and, on a short one,
-        // pushed a section's last rows below the fold with nothing on screen to say so —
-        // now only content taller than the display itself ever needs the scroll.
-        let panel_height = if open.is_some() {
-            natural.min(safe_available)
-        } else {
-            natural.max(360.0).min(safe_available)
-        };
+            controls,
+            scroll,
+        )
+    }
+
+    /// Hangs the unified panel under the bar, horizontally centered on the module that opened it
+    /// and clamped to the screen.
+    pub(crate) fn anchored_tab(
+        width: i32,
+        height: i32,
+        anchor_x: f32,
+        bar_bottom: f32,
+        tab: Tab,
+        controls: &[Control],
+        scroll: usize,
+    ) -> Self {
+        Self::anchored_with(
+            width,
+            height,
+            anchor_x,
+            bar_bottom,
+            tab,
+            tab.section(),
+            controls,
+            scroll,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn anchored_with(
+        width: i32,
+        height: i32,
+        anchor_x: f32,
+        bar_bottom: f32,
+        tab: Tab,
+        open: Option<Section>,
+        controls: &[Control],
+        scroll: usize,
+    ) -> Self {
+        let rows = controls.len();
+        let panel_height = (height as f32 - EDGE_MARGIN * 2.0).clamp(0.0, PANEL_HEIGHT);
         // The reference's clamps exactly: x follows the anchor's center until an edge pushes
         // back, and y is the fixed under-bar offset unless the screen is shorter than the panel.
         let x = (anchor_x - PANEL_WIDTH * 0.5)
@@ -460,20 +456,60 @@ impl Layout {
             .max(EDGE_MARGIN);
         let panel = Rect::new(x, y, PANEL_WIDTH, panel_height);
         let unscrolled = Self {
+            media: None,
             panel,
             rows,
             scroll: 0,
+            tab,
             open,
             language: Language::En,
         };
         let max_scroll = unscrolled.detail_max_scroll(controls, open);
         Self {
+            media: None,
             panel,
             rows,
             scroll: scroll.min(max_scroll),
+            tab,
             open,
             language: Language::En,
         }
+    }
+
+    pub(crate) fn sidebar_pane(self) -> Rect {
+        Rect::new(self.panel.x, self.panel.y, SIDEBAR_WIDTH, self.panel.height)
+    }
+
+    pub(crate) fn content_pane(self) -> Rect {
+        Rect::new(
+            self.panel.x + SIDEBAR_WIDTH,
+            self.panel.y,
+            (self.panel.width - SIDEBAR_WIDTH).max(0.0),
+            self.panel.height,
+        )
+    }
+
+    pub(crate) fn sidebar_button(self, tab: Tab) -> Rect {
+        let index = Tab::ALL
+            .iter()
+            .position(|&candidate| candidate == tab)
+            .unwrap_or(0);
+        Rect::new(
+            self.panel.x + (SIDEBAR_WIDTH - SIDEBAR_BUTTON) * 0.5,
+            self.panel.y + PANEL_PADDING + index as f32 * (SIDEBAR_BUTTON + SIDEBAR_GAP),
+            SIDEBAR_BUTTON,
+            SIDEBAR_BUTTON,
+        )
+    }
+
+    pub(crate) fn tab_header(self) -> Rect {
+        let content = self.content_pane();
+        Rect::new(
+            content.x + PANEL_PADDING,
+            self.panel.y + PANEL_PADDING,
+            (content.width - PANEL_PADDING * 2.0).max(0.0),
+            TAB_HEADER_HEIGHT,
+        )
     }
 
     pub(crate) const fn with_language(mut self, language: Language) -> Self {
@@ -508,7 +544,6 @@ impl Layout {
             // moves, and the lone name centers in it rather than holding the upper line's place.
             Some(ControlKind::Info { .. }) if controls[index].is_compact() => ROW_HEIGHT,
             Some(ControlKind::Info { .. }) => INFO_HEIGHT,
-            Some(ControlKind::Quicks { .. }) => QUICK_ROW_HEIGHT,
             Some(ControlKind::Scan { .. }) => SCAN_HEIGHT,
             Some(ControlKind::Heading) => HEADING_HEIGHT,
             Some(ControlKind::Empty { .. }) => EMPTY_HEIGHT,
@@ -618,12 +653,13 @@ impl Layout {
         self.device_word(controls, index, option)
     }
 
-    /// The user profile card across the top of the panel.
+    /// The user profile card across the top of the Home tab.
     pub(crate) fn header_card(self) -> Rect {
+        let content = self.content_pane();
         Rect::new(
-            self.panel.x + PANEL_PADDING,
+            content.x + PANEL_PADDING,
             self.panel.y + PANEL_PADDING,
-            self.panel.width - PANEL_PADDING * 2.0,
+            (content.width - PANEL_PADDING * 2.0).max(0.0),
             HEADER_HEIGHT,
         )
     }
@@ -639,14 +675,13 @@ impl Layout {
         )
     }
 
-    /// How much of the panel stands above the body: the card at the top, and the air under it.
-    ///
-    /// One expression rather than eleven copies of it. Every measurement of the body — where it
-    /// starts, how much room it has, how far it can scroll — is that number subtracted from the
-    /// panel, and eleven places subtracting it by hand is eleven chances to subtract a different
-    /// thing.
+    /// How much of the content pane stands above the body.
     fn above_body(self) -> f32 {
-        HEADER_HEIGHT + ROW_GAP
+        if self.tab == Tab::Home {
+            (HEADER_HEIGHT + ROW_GAP) * if self.media.is_some() { 2.0 } else { 1.0 }
+        } else {
+            TAB_HEADER_HEIGHT + ROW_GAP
+        }
     }
 
     /// A row's bounds, accounting for every row above it that may be taller than the default.
@@ -656,7 +691,8 @@ impl Layout {
     /// that paired differently from the drawing would resolve a press to the row beside the one
     /// under the pointer, and only on the lines where the two disagreed.
     pub(crate) fn row_for(self, controls: &[Control], index: usize) -> Rect {
-        let content_width = self.panel.width - PANEL_PADDING * 2.0;
+        let content = self.content_pane();
+        let content_width = (content.width - PANEL_PADDING * 2.0).max(0.0);
         let line = Self::line_of(controls, index).unwrap_or(0);
         let base_y = self.panel.y
             + PANEL_PADDING
@@ -672,13 +708,13 @@ impl Layout {
             .into_iter()
             .find_map(|(at, column, of)| (at == index).then_some((column, of)))
             .unwrap_or((0, 1));
-        let width = if of > 1 {
+        let width = if of > 1 && self.tab == Tab::Home {
             (content_width - ROW_GAP) * 0.5
         } else {
             content_width
         };
         Rect::new(
-            self.panel.x + PANEL_PADDING + column as f32 * (width + ROW_GAP),
+            content.x + PANEL_PADDING + column as f32 * (width + ROW_GAP),
             y,
             width,
             self.row_height(controls, index),
@@ -768,10 +804,11 @@ impl Layout {
                 .take(first_line)
                 .map(|height| height + ROW_GAP)
                 .sum::<f32>();
+        let content = self.content_pane();
         Some(Rect::new(
-            self.panel.x + PANEL_PADDING,
+            content.x + PANEL_PADDING,
             top,
-            self.panel.width - PANEL_PADDING * 2.0,
+            (content.width - PANEL_PADDING * 2.0).max(0.0),
             (self.panel.y + self.panel.height - PANEL_PADDING - top).max(0.0),
         ))
     }
@@ -788,30 +825,34 @@ impl Layout {
     /// one place rather than measured twice and left to drift apart.
     pub(crate) fn scroll_viewport(self, controls: &[Control]) -> Rect {
         self.detail_viewport(controls).unwrap_or_else(|| {
+            let content = self.content_pane();
             let top = self.panel.y + PANEL_PADDING + self.above_body();
             let bottom = self.panel.y + self.panel.height - PANEL_PADDING;
             Rect::new(
-                self.panel.x + PANEL_PADDING,
+                content.x + PANEL_PADDING,
                 top,
-                self.panel.width - PANEL_PADDING * 2.0,
+                (content.width - PANEL_PADDING * 2.0).max(0.0),
                 (bottom - top).max(0.0),
             )
         })
     }
 
-    /// How many lines fit under the card, given the panel's own ceiling.
+    /// How many lines fit under the card, given the panel's fixed height.
     ///
     /// At least one, always. A viewport that fitted nothing would scroll forever without ever
     /// showing what it was scrolling to.
+    #[cfg(test)]
     pub(crate) fn visible_lines(controls: &[Control]) -> usize {
         let probe = Self {
-            panel: Rect::new(0.0, 0.0, PANEL_WIDTH, 0.0),
+            media: None,
+            panel: Rect::new(0.0, 0.0, PANEL_WIDTH, PANEL_HEIGHT),
             rows: controls.len(),
             scroll: 0,
+            tab: Tab::Home,
             open: None,
             language: Language::En,
         };
-        let room = PANEL_MAX_HEIGHT - probe.above_body() - PANEL_PADDING * 2.0;
+        let room = PANEL_HEIGHT - probe.above_body() - PANEL_PADDING * 2.0;
         let lines = probe.line_heights(controls);
         let window = RowGeometry::new(&lines, room, ROW_GAP).window(0);
         window
@@ -856,16 +897,19 @@ impl Layout {
         self.detail_max_scroll(controls, self.open)
     }
 
+    #[cfg(test)]
     pub(crate) fn max_scroll(controls: &[Control]) -> usize {
         let probe = Self {
-            panel: Rect::new(0.0, 0.0, PANEL_WIDTH, PANEL_MAX_HEIGHT),
+            media: None,
+            panel: Rect::new(0.0, 0.0, PANEL_WIDTH, PANEL_HEIGHT),
             rows: controls.len(),
             scroll: 0,
+            tab: Tab::Home,
             open: None,
             language: Language::En,
         };
         let lines = probe.line_heights(controls);
-        let room = PANEL_MAX_HEIGHT - probe.above_body() - PANEL_PADDING * 2.0;
+        let room = PANEL_HEIGHT - probe.above_body() - PANEL_PADDING * 2.0;
         RowGeometry::new(&lines, room, ROW_GAP).last_page_first()
     }
 
@@ -899,7 +943,13 @@ impl Layout {
     }
 
     pub(crate) fn reveal_target(self, controls: &[Control], target: ControlTarget) -> usize {
-        if target == ControlTarget::Settings {
+        if matches!(
+            target,
+            ControlTarget::Sidebar(_)
+                | ControlTarget::Settings
+                | ControlTarget::Media(_)
+                | ControlTarget::Notification(_)
+        ) {
             return self.scroll;
         }
         let target_line = Self::target_line(controls, target);
@@ -938,8 +988,15 @@ impl Layout {
                 ControlKind::Devices { options } => options.len(),
                 _ => 1,
             };
-            return line < self.scroll + Self::visible_lines(controls)
-                && line.saturating_add(count) > self.scroll;
+            let lines = self.line_heights(controls);
+            let room = self.panel.height - self.above_body() - PANEL_PADDING * 2.0;
+            let window = RowGeometry::new(&lines, room, ROW_GAP).window(self.scroll);
+            let range = if window.fully_visible.is_empty() {
+                window.visible
+            } else {
+                window.fully_visible
+            };
+            return line < range.end && line.saturating_add(count) > range.start;
         };
         let row = self.row_for(controls, index);
         if model::is_section_detail(controls[index].id, open) {
@@ -1048,52 +1105,6 @@ impl Layout {
             CHEVRON_SIZE,
             CHEVRON_SIZE,
         ))
-    }
-
-    /// Where each button of the compact row sits, in order. Empty on any other row.
-    ///
-    /// Square and a fixed size, spread across the row with equal air between them and centered as
-    /// a group once that air reaches its cap. Sharing the width instead would make the buttons
-    /// themselves change size with how much hardware the machine has, so the same panel would
-    /// draw a different-sized Wi-Fi button on a laptop and on a desktop.
-    pub(crate) fn quick_buttons(self, controls: &[Control], index: usize) -> Vec<Rect> {
-        let Some(ControlKind::Quicks { marks }) = controls.get(index).map(|row| &row.kind) else {
-            return Vec::new();
-        };
-        if marks.is_empty() {
-            return Vec::new();
-        }
-        // Inside the card's own air, the way everything the header card holds is.
-        let card = self.row_for(controls, index);
-        let row = Rect::new(
-            card.x + PANEL_PADDING,
-            card.y + PANEL_PADDING,
-            (card.width - PANEL_PADDING * 2.0).max(0.0),
-            QUICK_BUTTON,
-        );
-        let count = marks.len() as f32;
-        // What is left over after the buttons, shared evenly between them. The row is theirs, so
-        // they take its whole width rather than huddling in the middle of it — and never less
-        // than the gap two cards keep on one line, which is what stops them touching if a panel
-        // ever holds more of them than it has room to spread.
-        let spare = row.width - QUICK_BUTTON * count;
-        let gap = if marks.len() > 1 {
-            (spare / (count - 1.0)).max(ROW_GAP)
-        } else {
-            0.0
-        };
-        let span = QUICK_BUTTON * count + gap * (count - 1.0);
-        let start = row.x + (row.width - span) * 0.5;
-        (0..marks.len())
-            .map(|at| {
-                Rect::new(
-                    start + at as f32 * (QUICK_BUTTON + gap),
-                    row.y,
-                    QUICK_BUTTON,
-                    QUICK_BUTTON,
-                )
-            })
-            .collect()
     }
 
     /// A slider's draggable track.
@@ -1307,7 +1318,22 @@ impl Layout {
     /// Scrolled-past rows are included. A walk that stopped at the fold could not reach the
     /// controls below it, and the caller scrolls the one it lands on back into view.
     pub(crate) fn targets(self, controls: &[Control]) -> Vec<ControlTarget> {
-        let mut targets = vec![ControlTarget::Settings];
+        let mut targets: Vec<ControlTarget> =
+            Tab::ALL.into_iter().map(ControlTarget::Sidebar).collect();
+        if self.tab == Tab::Home {
+            targets.push(ControlTarget::Settings);
+            if let Some(media) = self.media {
+                targets.extend(
+                    MediaButton::ALL
+                        .into_iter()
+                        .filter(|&b| media.controls.allows(b))
+                        .map(ControlTarget::Media),
+                );
+            }
+        }
+        if self.tab == Tab::Notifications {
+            return targets;
+        }
         for (index, control) in controls.iter().enumerate().take(self.rows) {
             if pressable_scan(control) {
                 targets.push(ControlTarget::Glyph(index));
@@ -1332,11 +1358,6 @@ impl Layout {
                 targets.push(ControlTarget::Glyph(index));
             }
             match &control.kind {
-                ControlKind::Quicks { marks } => {
-                    for option in 0..marks.len() {
-                        targets.push(ControlTarget::Quick { row: index, option });
-                    }
-                }
                 // A level with no hardware behind it offers no track: a walk that landed on it
                 // would put the keyboard on a control that answers nothing.
                 ControlKind::Slider { .. } if control.can_act() => {
@@ -1389,15 +1410,17 @@ impl Layout {
     /// Which row a target belongs to, for scrolling it back into view.
     pub(crate) const fn target_row(target: ControlTarget) -> usize {
         match target {
-            ControlTarget::Settings => 0,
+            ControlTarget::Sidebar(_)
+            | ControlTarget::Settings
+            | ControlTarget::Media(_)
+            | ControlTarget::Notification(_) => 0,
             ControlTarget::Glyph(index)
             | ControlTarget::Chevron(index)
             | ControlTarget::Mute(index)
             | ControlTarget::Track(index) => index,
             ControlTarget::Entry { row, .. }
             | ControlTarget::Remove { row, .. }
-            | ControlTarget::Option { row, .. }
-            | ControlTarget::Quick { row, .. } => row,
+            | ControlTarget::Option { row, .. } => row,
         }
     }
 
@@ -1440,8 +1463,29 @@ impl Layout {
     }
 
     pub(crate) fn target_at(self, x: f32, y: f32, controls: &[Control]) -> Option<ControlTarget> {
-        if self.settings_button().contains(x, y) {
-            return Some(ControlTarget::Settings);
+        if self.sidebar_pane().contains(x, y) {
+            for tab in Tab::ALL {
+                if self.sidebar_button(tab).contains(x, y) {
+                    return Some(ControlTarget::Sidebar(tab));
+                }
+            }
+            return None;
+        }
+        if self.tab == Tab::Home {
+            if self.settings_button().contains(x, y) {
+                return Some(ControlTarget::Settings);
+            }
+            if let Some(media) = self.media
+                && self.media_card().contains(x, y)
+            {
+                return MediaButton::ALL
+                    .into_iter()
+                    .find(|&b| media.controls.allows(b) && self.media_button(b).contains(x, y))
+                    .map(ControlTarget::Media);
+            }
+        }
+        if self.tab == Tab::Notifications {
+            return None;
         }
         for (index, control) in controls.iter().enumerate().take(self.rows) {
             // A row off the panel answers nothing. One that did would act on something the
@@ -1477,15 +1521,6 @@ impl Layout {
                 return Some(ControlTarget::Glyph(index));
             }
             match &control.kind {
-                ControlKind::Quicks { .. } => {
-                    if let Some(option) = self
-                        .quick_buttons(controls, index)
-                        .into_iter()
-                        .position(|button| button.contains(x, y))
-                    {
-                        return Some(ControlTarget::Quick { row: index, option });
-                    }
-                }
                 // A level with no hardware behind it answers neither a press nor a drag, and
                 // resolving to nothing is also what keeps the pointer from lighting on it.
                 ControlKind::Slider { .. } if !control.can_act() => {}
@@ -1636,10 +1671,45 @@ pub(crate) struct View<'a> {
 
 #[cfg(test)]
 pub(crate) fn compose(view: View<'_>) -> OverlayScene {
-    compose_in(view, Language::En)
+    compose_in(view, Language::En, None)
 }
 
-pub(crate) fn compose_in(view: View<'_>, language: Language) -> OverlayScene {
+pub(crate) struct MediaView<'a> {
+    pub state: &'a NowPlaying,
+    pub elapsed: Option<f64>,
+}
+
+/// Notification status reflected on the left sidebar icon regardless of active tab.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SidebarIndicators {
+    pub dnd_enabled: bool,
+    pub unread_count: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn compose_in(
+    view: View<'_>,
+    language: Language,
+    media: Option<MediaView<'_>>,
+) -> OverlayScene {
+    compose_tab(
+        view,
+        Tab::Home,
+        language,
+        media,
+        None,
+        SidebarIndicators::default(),
+    )
+}
+
+pub(crate) fn compose_tab(
+    view: View<'_>,
+    tab: Tab,
+    language: Language,
+    media: Option<MediaView<'_>>,
+    notifications: Option<NotificationsView<'_>>,
+    sidebar: SidebarIndicators,
+) -> OverlayScene {
     let View {
         controls,
         open,
@@ -1655,14 +1725,26 @@ pub(crate) fn compose_in(view: View<'_>, language: Language) -> OverlayScene {
         height,
         ..
     } = view;
-    let layout = Layout::anchored_open(
+    let effective_open = if tab == Tab::Home {
+        open
+    } else {
+        tab.section()
+    };
+    let layout = Layout::anchored_with(
         width,
         height,
         view.anchor_x,
         view.bar_bottom,
+        tab,
+        effective_open,
         controls,
         view.scroll,
-        open,
+    )
+    .with_media(
+        controls,
+        height,
+        view.scroll,
+        media.as_ref().map(|m| m.state),
     )
     .with_language(language);
     let colors = Colors::resolve(&theme.palette);
@@ -1676,122 +1758,169 @@ pub(crate) fn compose_in(view: View<'_>, language: Language) -> OverlayScene {
         color: colors.panel_border,
     });
     scene.shapes.push(panel);
-    // The card the panel opens with, on the rung a card sits on rather than the panel's own
-    // floor — it is a thing on the panel, not part of it.
-    let card = layout.header_card();
-    scene.shapes.push(RoundedRect::new(
-        card,
-        CornerRadii::all(ROW_RADIUS),
-        colors.row,
-    ));
-
-    let settings_bounds = layout.settings_button();
-    let settings_hovered = pointer_hover == Some(ControlTarget::Settings);
-    let settings_focused = keyboard_focus == Some(ControlTarget::Settings);
-    let settings_lit = settings_hovered || settings_focused;
-    let settings_fill = if settings_lit {
-        colors.control.hover
-    } else {
-        colors.panel
-    };
-    let mut settings_shape = control::circle(settings_bounds, settings_fill);
-    if settings_focused {
-        settings_shape.border = Some(Border {
-            width: 2.0,
-            color: colors.accent,
-        });
-    }
-    scene.shapes.push(settings_shape);
-    scene.icon_glyphs.push(OverlayIconGlyph {
-        content: GLYPH_SETTINGS.to_owned(),
-        visual_bounds: settings_bounds,
-        style: TextStyle::new(
-            FontStack::SYMBOLS,
-            SETTINGS_GLYPH_SIZE,
-            colors.control.mark(settings_lit),
-        ),
-    });
-
-    // The picture keeps a fixed place whether or not it is there, so the name beside it starts
-    // at the same offset on a machine that has set one and a machine that has not.
-    let avatar_bounds = Rect::new(
-        card.x + PANEL_PADDING,
-        card.y + (card.height - AVATAR_SIZE) * 0.5,
-        AVATAR_SIZE,
-        AVATAR_SIZE,
+    draw_sidebar(
+        &mut scene,
+        layout,
+        tab,
+        sidebar,
+        colors,
+        pointer_hover,
+        keyboard_focus,
     );
-    // The ring is drawn under the picture and slightly larger, so it reads as an edge around a
-    // circle rather than as a border cutting into it.
-    scene.shapes.push(RoundedRect::new(
-        Rect::new(
-            avatar_bounds.x - AVATAR_RING,
-            avatar_bounds.y - AVATAR_RING,
-            AVATAR_SIZE + AVATAR_RING * 2.0,
-            AVATAR_SIZE + AVATAR_RING * 2.0,
-        ),
-        CornerRadii::all(AVATAR_SIZE * 0.5 + AVATAR_RING),
-        colors.accent,
-    ));
-    if let Some(avatar) = avatar {
-        scene.images.push(OverlayImage {
-            source: avatar.to_path_buf(),
-            pixels: None,
-            bounds: avatar_bounds,
-            // A full corner radius on a square is a circle, which is how every other shell draws
-            // a person rather than a picture.
-            corner_radius: AVATAR_SIZE * 0.5,
-            opacity: 1.0,
+
+    if tab == Tab::Notifications {
+        let view = notifications.unwrap_or(NotificationsView {
+            available: false,
+            dnd_enabled: sidebar.dnd_enabled,
+            records: &[],
+            images: &[],
+            geometries: &[],
+            scroll_offset: 0.0,
         });
-    } else {
-        // No picture is still a person. A filled circle keeps the card's shape rather than
-        // leaving the ring around a hole.
-        scene.shapes.push(RoundedRect::new(
-            avatar_bounds,
-            CornerRadii::all(AVATAR_SIZE * 0.5),
-            colors.track,
-        ));
-    }
-
-    let text_x = avatar_bounds.x + AVATAR_SIZE + PANEL_PADDING;
-    let text_width = (settings_bounds.x - ROW_GAP - text_x).max(0.0);
-    // A machine that cannot say how long it has been up leaves this card with one line, and that
-    // line centers beside the picture rather than staying where the first of two sat.
-    let (name_baseline, uptime_baseline) =
-        stacked_baselines(card, USER_NAME_SIZE, uptime.map(|_| USER_UPTIME_SIZE));
-    let text_column = Rect::new(text_x, card.y, text_width, card.height);
-    let has_user_name = name.is_some();
-    scene.text.push(text(
-        name.unwrap_or("Logged in"),
-        text_column,
-        name_baseline,
-        USER_NAME_SIZE,
-        colors.text,
-        TextAlignment::Start,
-    ));
-    if let Some((uptime, baseline)) = uptime.zip(uptime_baseline) {
-        scene.text.push(text(
-            uptime,
-            text_column,
-            baseline,
-            USER_UPTIME_SIZE,
-            colors.text_muted,
-            TextAlignment::Start,
-        ));
-    }
-
-    if controls.is_empty() {
-        scene.text.push(text(
-            "Nothing to control here",
-            layout.panel,
-            layout.panel.y + layout.panel.height * 0.5,
-            LABEL_SIZE,
-            colors.text_muted,
-            TextAlignment::Center,
-        ));
-        translate_scene_runs(&mut scene, language, has_user_name);
+        notifications::draw(
+            &mut scene,
+            layout,
+            view,
+            theme,
+            language,
+            pointer_hover,
+            keyboard_focus,
+        );
         draw_prompt(&mut scene, width, height, prompt, language);
         return scene;
     }
+
+    let has_user_name = if tab == Tab::Home {
+        // The card the panel opens with, on the rung a card sits on rather than the panel's own
+        // floor — it is a thing on the panel, not part of it.
+        let card = layout.header_card();
+        scene.shapes.push(RoundedRect::new(
+            card,
+            CornerRadii::all(ROW_RADIUS),
+            colors.row,
+        ));
+
+        let settings_bounds = layout.settings_button();
+        let settings_hovered = pointer_hover == Some(ControlTarget::Settings);
+        let settings_focused = keyboard_focus == Some(ControlTarget::Settings);
+        let settings_lit = settings_hovered || settings_focused;
+        let settings_fill = if settings_lit {
+            colors.control.hover
+        } else {
+            colors.panel
+        };
+        let mut settings_shape = control::circle(settings_bounds, settings_fill);
+        if settings_focused {
+            settings_shape.border = Some(Border {
+                width: 2.0,
+                color: colors.accent,
+            });
+        }
+        scene.shapes.push(settings_shape);
+        scene.icon_glyphs.push(OverlayIconGlyph {
+            content: GLYPH_SETTINGS.to_owned(),
+            visual_bounds: settings_bounds,
+            style: TextStyle::new(
+                FontStack::SYMBOLS,
+                SETTINGS_GLYPH_SIZE,
+                colors.control.mark(settings_lit),
+            ),
+        });
+
+        // The picture keeps a fixed place whether or not it is there, so the name beside it starts
+        // at the same offset on a machine that has set one and a machine that has not.
+        let avatar_bounds = Rect::new(
+            card.x + PANEL_PADDING,
+            card.y + (card.height - AVATAR_SIZE) * 0.5,
+            AVATAR_SIZE,
+            AVATAR_SIZE,
+        );
+        // The ring is drawn under the picture and slightly larger, so it reads as an edge around a
+        // circle rather than as a border cutting into it.
+        scene.shapes.push(RoundedRect::new(
+            Rect::new(
+                avatar_bounds.x - AVATAR_RING,
+                avatar_bounds.y - AVATAR_RING,
+                AVATAR_SIZE + AVATAR_RING * 2.0,
+                AVATAR_SIZE + AVATAR_RING * 2.0,
+            ),
+            CornerRadii::all(AVATAR_SIZE * 0.5 + AVATAR_RING),
+            colors.accent,
+        ));
+        if let Some(avatar) = avatar {
+            scene.images.push(OverlayImage {
+                source: avatar.to_path_buf(),
+                pixels: None,
+                bounds: avatar_bounds,
+                // A full corner radius on a square is a circle, which is how every other shell draws
+                // a person rather than a picture.
+                corner_radius: AVATAR_SIZE * 0.5,
+                opacity: 1.0,
+            });
+        } else {
+            // No picture is still a person. A filled circle keeps the card's shape rather than
+            // leaving the ring around a hole.
+            scene.shapes.push(RoundedRect::new(
+                avatar_bounds,
+                CornerRadii::all(AVATAR_SIZE * 0.5),
+                colors.track,
+            ));
+        }
+
+        let text_x = avatar_bounds.x + AVATAR_SIZE + PANEL_PADDING;
+        let text_width = (settings_bounds.x - ROW_GAP - text_x).max(0.0);
+        // A machine that cannot say how long it has been up leaves this card with one line, and that
+        // line centers beside the picture rather than staying where the first of two sat.
+        let (name_baseline, uptime_baseline) =
+            stacked_baselines(card, USER_NAME_SIZE, uptime.map(|_| USER_UPTIME_SIZE));
+        let text_column = Rect::new(text_x, card.y, text_width, card.height);
+        scene.text.push(text(
+            name.unwrap_or("Logged in"),
+            text_column,
+            name_baseline,
+            USER_NAME_SIZE,
+            colors.text,
+            TextAlignment::Start,
+        ));
+        if let Some((uptime, baseline)) = uptime.zip(uptime_baseline) {
+            scene.text.push(text(
+                uptime,
+                text_column,
+                baseline,
+                USER_UPTIME_SIZE,
+                colors.text_muted,
+                TextAlignment::Start,
+            ));
+        }
+
+        if controls.is_empty() && layout.media.is_none() {
+            let content = layout.content_pane();
+            scene.text.push(text(
+                "Nothing to control here",
+                content,
+                content.y + content.height * 0.5,
+                LABEL_SIZE,
+                colors.text_muted,
+                TextAlignment::Center,
+            ));
+        }
+        name.is_some()
+    } else {
+        let header = layout.tab_header();
+        let mut title = text(
+            tab.label(),
+            header,
+            header.y + 20.0,
+            TAB_TITLE_SIZE,
+            colors.text,
+            TextAlignment::Start,
+        );
+        title.style = title
+            .style
+            .with_weight(crate::shared::ui::FontWeight::Semibold);
+        scene.text.push(title);
+        false
+    };
 
     for index in 0..controls.len() {
         // Nothing off the panel is drawn. Overlay text carries no clip, so a row that started
@@ -1807,8 +1936,7 @@ pub(crate) fn compose_in(view: View<'_>, language: Language) -> OverlayScene {
                 index,
                 controls,
                 RowPaint {
-                    open,
-                    palette: theme.palette,
+                    open: effective_open,
                     pointer_hover,
                     keyboard_focus,
                     colors,
@@ -1816,7 +1944,8 @@ pub(crate) fn compose_in(view: View<'_>, language: Language) -> OverlayScene {
                 },
             );
             if let Some(viewport) = layout.detail_viewport(controls)
-                && open.is_some_and(|section| model::is_section_detail(controls[index].id, section))
+                && effective_open
+                    .is_some_and(|section| model::is_section_detail(controls[index].id, section))
             {
                 // Everything a row draws is confined by one rect, so a card is never partly
                 // present and partly missing. Surfaces, words and glyphs alike are cut per pixel
@@ -1848,8 +1977,99 @@ pub(crate) fn compose_in(view: View<'_>, language: Language) -> OverlayScene {
         }
     }
     translate_scene_runs(&mut scene, language, has_user_name);
+    if tab == Tab::Home
+        && let Some(media) = media.filter(|_| layout.media.is_some())
+    {
+        media::draw(
+            &mut scene,
+            layout,
+            media,
+            colors,
+            pointer_hover,
+            keyboard_focus,
+        );
+    }
     draw_prompt(&mut scene, width, height, prompt, language);
     scene
+}
+
+fn draw_sidebar(
+    scene: &mut OverlayScene,
+    layout: Layout,
+    active_tab: Tab,
+    indicators: SidebarIndicators,
+    colors: Colors,
+    pointer_hover: Option<ControlTarget>,
+    keyboard_focus: Option<ControlTarget>,
+) {
+    scene.shapes.push(RoundedRect::new(
+        Rect::new(
+            layout.panel.x + SIDEBAR_WIDTH,
+            layout.panel.y + PANEL_PADDING,
+            1.0,
+            (layout.panel.height - PANEL_PADDING * 2.0).max(0.0),
+        ),
+        CornerRadii::all(0.0),
+        colors.panel_border,
+    ));
+
+    for tab in Tab::ALL {
+        let bounds = layout.sidebar_button(tab);
+        let active = tab == active_tab;
+        let hovered = pointer_hover == Some(ControlTarget::Sidebar(tab));
+        let focused = keyboard_focus == Some(ControlTarget::Sidebar(tab));
+        let lit = hovered || focused;
+
+        if active || lit {
+            let fill = if active {
+                colors.accent
+            } else {
+                colors.row_hover
+            };
+            let mut shape = RoundedRect::new(bounds, CornerRadii::all(SIDEBAR_RADIUS), fill);
+            if focused {
+                shape.border = Some(Border {
+                    width: 2.0,
+                    color: if active { colors.text } else { colors.accent },
+                });
+            }
+            scene.shapes.push(shape);
+        }
+
+        let glyph = if tab == Tab::Notifications && indicators.dnd_enabled {
+            notifications::DND_GLYPH
+        } else {
+            tab.glyph()
+        };
+        let ink = if active || lit {
+            colors.on_accent
+        } else {
+            colors.text_muted
+        };
+        scene.icon_glyphs.push(OverlayIconGlyph {
+            content: glyph.to_owned(),
+            visual_bounds: bounds,
+            style: TextStyle::new(FontStack::SYMBOLS, SIDEBAR_ICON_SIZE, ink),
+        });
+
+        if tab == Tab::Notifications && indicators.unread_count > 0 {
+            let dot = Rect::new(
+                bounds.x + bounds.width - SIDEBAR_BADGE_SIZE - 3.0,
+                bounds.y + 3.0,
+                SIDEBAR_BADGE_SIZE,
+                SIDEBAR_BADGE_SIZE,
+            );
+            scene.shapes.push(RoundedRect::new(
+                dot,
+                CornerRadii::all(SIDEBAR_BADGE_SIZE * 0.5),
+                if active {
+                    colors.on_accent
+                } else {
+                    colors.accent
+                },
+            ));
+        }
+    }
 }
 
 fn translate_scene_runs(scene: &mut OverlayScene, language: Language, skip_first_text: bool) {
@@ -1985,9 +2205,6 @@ fn stacked_baselines(within: Rect, title: f32, detail: Option<f32>) -> (f32, Opt
 #[derive(Debug, Clone, Copy)]
 struct RowPaint {
     open: Option<Section>,
-    /// The roles a row may need that are not among the panel's own named slots — the three hues a
-    /// stance wears, which the bar draws from the same roles.
-    palette: Palette,
     pointer_hover: Option<ControlTarget>,
     keyboard_focus: Option<ControlTarget>,
     colors: Colors,
@@ -2080,6 +2297,7 @@ fn draw_app_level(
     }
     scene.icons.push(OverlayIcon {
         bitmap,
+        pixels: None,
         bounds: slot,
         // Nothing resolved is still a row about an application. The generic mark reads in the
         // muted ink rather than in the row's own: it is standing in for a picture, not saying
@@ -2223,7 +2441,6 @@ fn draw_row(
 ) {
     let RowPaint {
         open,
-        palette,
         pointer_hover,
         keyboard_focus,
         colors,
@@ -2232,59 +2449,6 @@ fn draw_row(
     let highlighted = |target| pointer_hover == Some(target) || keyboard_focus == Some(target);
     let control = &all[index];
     let bounds = layout.row_for(all, index);
-    // The cards this row stands for, as buttons. Each says the same two things its card said —
-    // which thing it is, and whether that thing is on — in a mark and a fill instead of a name
-    // and a word.
-    if let ControlKind::Quicks { marks } = &control.kind {
-        // The card first, on the rung a card sits on: these are one control with five parts, and
-        // a plate is what says so.
-        scene.shapes.push(RoundedRect::new(
-            bounds,
-            CornerRadii::all(ROW_RADIUS),
-            colors.row,
-        ));
-        for (option, (mark, button)) in marks
-            .iter()
-            .zip(layout.quick_buttons(all, index))
-            .enumerate()
-        {
-            // A card's badge exactly, because that is now what this is — a mark inside a card.
-            // The accent while the thing is on, the panel's own floor while it is off so the
-            // button reads as a hole in the plate, and the hover tone under the pointer.
-            let lit = highlighted(ControlTarget::Quick { row: index, option });
-            scene.shapes.push(RoundedRect::new(
-                button,
-                CornerRadii::all(ROW_RADIUS),
-                if lit {
-                    colors.row_hover
-                } else if let Some(stance) = mark.stance {
-                    // The one button whose fill says more than on or off: a stance is always one
-                    // of three and each wears its own hue, exactly as the bar tints the same
-                    // module. The hover is untouched — a pointer means the same thing here as
-                    // everywhere else on this panel.
-                    stance::power_profile_tone(stance, &palette)
-                } else if mark.on {
-                    colors.accent
-                } else {
-                    colors.panel
-                },
-            ));
-            // Every filled badge writes in the fill's own foreground: accent and hover fills
-            // alike drown ordinary ink.
-            scene.text.push(glyph_text(
-                mark.glyph,
-                button,
-                button.glyph_baseline(QUICK_GLYPH_SIZE),
-                QUICK_GLYPH_SIZE,
-                if lit || mark.on {
-                    colors.on_accent
-                } else {
-                    colors.text
-                },
-            ));
-        }
-        return;
-    }
     // A heading is words on the panel and nothing else: no card, no badge, nothing to press.
     if matches!(
         control.kind,
@@ -2642,9 +2806,6 @@ fn draw_row(
     }
 
     match &control.kind {
-        // Drawn whole above, where the row returns. Named here only because the match is
-        // exhaustive and a button shares nothing with a card's badge, name and trailing control.
-        ControlKind::Quicks { .. } => {}
         ControlKind::Slider { value, .. } => {
             let track = layout.track(all, index);
             scene.shapes.push(RoundedRect::new(
@@ -3021,6 +3182,171 @@ mod tests {
 
     const COLORS: Colors = Colors::resolve(&Theme::DEFAULT.palette);
 
+    #[test]
+    fn media_hover_uses_the_shared_fill_and_ink_without_an_outline() {
+        let state = NowPlaying::sample();
+        let rows = [wifi_control(vec![])];
+        let layout =
+            Layout::anchored(1920, 1080, 960.0, &rows, 0).with_media(&rows, 1080, 0, Some(&state));
+        for button in MediaButton::ALL {
+            if button == MediaButton::Seek {
+                continue;
+            }
+            let bounds = layout.media_button(button);
+            let scene = compose_in(
+                View {
+                    pointer_hover: Some(ControlTarget::Media(button)),
+                    ..view(&rows)
+                },
+                Language::En,
+                Some(MediaView {
+                    state: &state,
+                    elapsed: Some(30.0),
+                }),
+            );
+            let shape = scene.shapes.iter().find(|s| s.bounds == bounds).unwrap();
+            assert_eq!(shape.border, None, "{button:?}");
+            assert_eq!(shape.fill, COLORS.control.hover, "{button:?}");
+            let ink = if button == MediaButton::Player {
+                scene
+                    .text
+                    .iter()
+                    .find(|t| t.content == state.source)
+                    .unwrap()
+                    .style
+                    .color
+            } else {
+                scene
+                    .icon_glyphs
+                    .iter()
+                    .find(|g| g.visual_bounds == bounds)
+                    .unwrap()
+                    .style
+                    .color
+            };
+            assert_eq!(ink, COLORS.control.hover_ink, "{button:?}");
+        }
+    }
+
+    #[test]
+    fn media_hour_labels_leave_room_for_the_same_seek_target_while_dragging() {
+        let rows = [wifi_control(vec![])];
+        let mut state = NowPlaying::sample();
+        let plain = Layout::anchored(1920, 1080, 960.0, &rows, 0);
+        let short = plain.with_media(&rows, 1080, 0, Some(&state));
+        assert_eq!(short.media_button(MediaButton::Seek).width, 206.0);
+        state.length = 36_001.0;
+        let layout = plain.with_media(&rows, 1080, 0, Some(&state));
+        let track = layout.media_button(MediaButton::Seek);
+        assert_eq!(layout.media_fraction(track.x + track.width / 2.0), 0.5);
+        for (elapsed, expected) in [(3599.0, "59:59"), (9285.0, "2:34:45")] {
+            let scene = compose_in(
+                view(&rows),
+                Language::En,
+                Some(MediaView {
+                    state: &state,
+                    elapsed: Some(elapsed),
+                }),
+            );
+            let current = scene.text.iter().find(|t| t.content == expected).unwrap();
+            let total = scene.text.iter().find(|t| t.content == "10:00:01").unwrap();
+            assert!(
+                current.baseline.0 + current.constraint.as_ref().unwrap().maximum_width < track.x
+            );
+            assert!(track.x + track.width < total.baseline.0);
+            assert!(
+                scene
+                    .shapes
+                    .iter()
+                    .any(|s| s.bounds.x == track.x && s.bounds.width == track.width)
+            );
+        }
+    }
+
+    #[test]
+    fn media_matches_profile_and_moves_paint_and_hits_together() {
+        let rows = [wifi_control(vec![])];
+        let mut state = NowPlaying::sample();
+        let plain = Layout::anchored(1920, 1080, 960.0, &rows, 0);
+        let layout = plain.with_media(&rows, 1080, 0, Some(&state));
+        let profile = layout.header_card();
+        let card = layout.media_card();
+        assert_eq!(profile, plain.header_card());
+        assert_eq!(
+            (card.x, card.width, card.height),
+            (profile.x, profile.width, profile.height)
+        );
+        assert_eq!(card.y, profile.y + profile.height + ROW_GAP);
+        assert_eq!(layout.row_for(&rows, 0).y, card.y + card.height + ROW_GAP);
+        assert_eq!(plain.row_for(&rows, 0).y, card.y);
+        let scene = compose_in(
+            view(&rows),
+            Language::En,
+            Some(MediaView {
+                state: &state,
+                elapsed: Some(30.0),
+            }),
+        );
+        assert!(scene.shapes.iter().any(|s| s.bounds == card));
+        assert!(scene.text.iter().any(|t| t.content == "0:30"));
+        for button in MediaButton::ALL {
+            let target = ControlTarget::Media(button);
+            let bounds = layout.media_button(button);
+            let (x, y) = (
+                bounds.x + bounds.width * 0.5,
+                bounds.y + bounds.height * 0.5,
+            );
+            assert!(layout.targets(&rows).contains(&target));
+            assert_eq!(layout.target_at(x, y, &rows), Some(target));
+        }
+        state.controls.enabled = 0;
+        let disabled = plain.with_media(&rows, 1080, 0, Some(&state));
+        let bar = disabled.media_button(MediaButton::Seek);
+        assert_eq!(disabled.target_at(bar.x + 1.0, bar.y + 1.0, &rows), None);
+        assert_eq!(disabled.media_fraction(bar.x - 1.0), 0.0);
+        assert_eq!(disabled.media_fraction(bar.x + bar.width + 1.0), 1.0);
+        assert_eq!(disabled.targets(&rows), plain.targets(&rows));
+    }
+
+    #[test]
+    fn media_empty_controls_keeps_fixed_height_and_short_screen_scroll_stays_consistent() {
+        let state = NowPlaying::sample();
+        let plain_empty = Layout::anchored(1920, 1080, 960.0, &[], 0);
+        let empty = plain_empty.with_media(&[], 1080, 0, Some(&state));
+        assert_eq!(plain_empty.panel.height, PANEL_HEIGHT);
+        assert_eq!(empty.panel.height, PANEL_HEIGHT);
+
+        // 6 full-width rows (354px) fit inside the fixed 520px panel without media, but must
+        // scroll once the media card claims an extra header row above the body.
+        let rows: Vec<Control> = (0..6).map(|_| quick_row(50)).collect();
+        let plain = Layout::anchored(1280, 720, 640.0, &rows, 0);
+        assert_eq!(plain.panel.height, PANEL_HEIGHT);
+        assert_eq!(plain.max_scroll_for(&rows), 0);
+        let top = plain.with_media(&rows, 720, 0, Some(&state));
+        assert_eq!(top.panel.height, PANEL_HEIGHT);
+        let max_scroll = top.max_scroll_for(&rows);
+        assert!(max_scroll > 0);
+        let bottom = Layout::anchored(1280, 720, 640.0, &rows, max_scroll).with_media(
+            &rows,
+            720,
+            max_scroll,
+            Some(&state),
+        );
+        assert_eq!(bottom.scroll, max_scroll);
+        assert!(
+            bottom.is_visible(&rows, rows.len() - 1),
+            "last row must remain visible at max scroll"
+        );
+        assert!(
+            !bottom.is_visible(&rows, 0),
+            "scrolled-past row must not draw over the media card"
+        );
+        let viewport = bottom.scroll_viewport(&rows);
+        let last = bottom.row_for(&rows, rows.len() - 1);
+        assert!(last.y >= viewport.y);
+        assert!(last.y + last.height <= viewport.y + viewport.height + 0.01);
+    }
+
     /// The panel hangs under the bar that opened it, whatever that bar measures.
     ///
     /// This process used to hold the bar's height as a number of its own — forty-two, written
@@ -3137,7 +3463,10 @@ mod tests {
     /// The center of one target's own rectangle, which is where a press aimed at it would land.
     fn center_of(layout: Layout, controls: &[Control], target: ControlTarget) -> Option<Rect> {
         Some(match target {
+            ControlTarget::Sidebar(tab) => layout.sidebar_button(tab),
             ControlTarget::Settings => layout.settings_button(),
+            ControlTarget::Media(button) => layout.media_button(button),
+            ControlTarget::Notification(_) => return None,
             ControlTarget::Chevron(index) => layout.chevron(controls, index)?,
             ControlTarget::Track(index) => layout.track(controls, index),
             ControlTarget::Glyph(index) => match controls[index].kind {
@@ -3149,9 +3478,6 @@ mod tests {
             },
             ControlTarget::Mute(index) => layout.mute(controls, index)?,
             ControlTarget::Entry { row, option } => layout.device(controls, row, option),
-            ControlTarget::Quick { row, option } => {
-                *layout.quick_buttons(controls, row).get(option)?
-            }
             ControlTarget::Remove { row, option } => layout.remove(controls, row, option)?,
             ControlTarget::Option { row, option } => match &controls[row].kind {
                 ControlKind::Devices { .. } => layout.device_action(controls, row, option)?,
@@ -3497,9 +3823,9 @@ mod tests {
     }
 
     #[test]
-    fn inactive_control_center_respects_reference_minimum_height() {
+    fn inactive_control_center_keeps_fixed_height_and_clamps_to_short_displays() {
         let layout = Layout::anchored_open(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, &[], 0, None);
-        assert_eq!(layout.panel.height, 360.0);
+        assert_eq!(layout.panel.height, PANEL_HEIGHT);
 
         let short = Layout::anchored_open(1920, 360, 960.0, BAR_BOTTOM_FALLBACK, &[], 0, None);
         assert_eq!(short.panel.height, 344.0);
@@ -3521,7 +3847,7 @@ mod tests {
             0,
             Some(Section::Wifi),
         );
-        assert!(layout.panel.height <= PANEL_MAX_HEIGHT);
+        assert_eq!(layout.panel.height, PANEL_HEIGHT);
 
         // A short display no longer halves the panel: it grants everything above its own
         // margins, so a section that fits the screen is never pushed below the fold.
@@ -4297,12 +4623,12 @@ mod tests {
         let present = vec![level(false)];
         let layout = |controls: &[Control]| Layout::anchored(1920, 1080, 960.0, controls, 0);
 
-        // Nothing on the absent backlight row can be walked onto (only the header settings button
-        // remains), and nothing the pointer resolves anywhere along the row.
-        assert_eq!(
-            layout(&absent).targets(&absent),
-            vec![ControlTarget::Settings]
-        );
+        // Nothing on the absent backlight row can be walked onto (only the sidebar tabs and
+        // header settings button remain), and nothing the pointer resolves anywhere along the row.
+        let mut expected: Vec<ControlTarget> =
+            Tab::ALL.into_iter().map(ControlTarget::Sidebar).collect();
+        expected.push(ControlTarget::Settings);
+        assert_eq!(layout(&absent).targets(&absent), expected);
         let row = layout(&absent).row_for(&absent, 0);
         for across in [0.1_f32, 0.5, 0.9] {
             assert_eq!(
@@ -4583,7 +4909,7 @@ mod tests {
     fn compact_controls_pair_two_to_a_line_and_the_rest_take_the_width() {
         let controls = every_control();
         let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
-        let full = layout.panel.width - PANEL_PADDING * 2.0;
+        let full = layout.content_pane().width - PANEL_PADDING * 2.0;
 
         for index in 0..controls.len() {
             let row = layout.row_for(&controls, index);
@@ -4864,7 +5190,7 @@ mod tests {
         let controls = tall();
         let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
 
-        assert!(layout.panel.height <= PANEL_MAX_HEIGHT);
+        assert_eq!(layout.panel.height, PANEL_HEIGHT);
         // And it did need to be held back: without a ceiling these rows would have reached well
         // past it, which on a short display is a panel with controls nobody can get to.
         assert!(Layout::max_scroll(&controls) > 0);
@@ -5629,9 +5955,9 @@ mod tests {
         // Never in the middle of the screen: the panel belongs to the bar module that opened
         // it, so it hangs just under the bar, centered on that module's x.
         let controls = [empty()];
-        let layout = Layout::anchored(1920, 1080, 1700.0, &controls, 0);
+        let layout = Layout::anchored(1920, 1080, 1500.0, &controls, 0);
         assert_eq!(layout.panel.y, BAR_BOTTOM_FALLBACK + PANEL_GAP);
-        assert_eq!(layout.panel.x, 1700.0 - PANEL_WIDTH * 0.5);
+        assert_eq!(layout.panel.x, 1500.0 - PANEL_WIDTH * 0.5);
 
         // Until an edge pushes back, on either side.
         assert_eq!(
@@ -5670,266 +5996,212 @@ mod tests {
         }
     }
 
-    /// The buttons are a row of the panel, so they are square and evenly placed inside it — not
-    /// stretched to fill it, which would make the same card a different size on a machine with
-    /// more hardware than on one with less.
     #[test]
-    fn the_buttons_are_square_evenly_spaced_and_centered_in_their_row() {
-        let controls = vec![quicks(4)];
-        let layout =
-            Layout::anchored_open(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, &controls, 0, None);
-        let card = layout.row_for(&controls, 0);
-        // The card's own air around them, the same air the header card keeps.
-        let row = Rect::new(
-            card.x + PANEL_PADDING,
-            card.y + PANEL_PADDING,
-            card.width - PANEL_PADDING * 2.0,
-            QUICK_BUTTON,
+    fn sidebar_lists_all_seven_tabs_in_order_and_hit_tests_cleanly() {
+        let controls = [slider()];
+        let layout = Layout::anchored_tab(
+            1920,
+            1080,
+            960.0,
+            BAR_BOTTOM_FALLBACK,
+            Tab::Home,
+            &controls,
+            0,
         );
-        let buttons = layout.quick_buttons(&controls, 0);
+        let sidebar = layout.sidebar_pane();
+        let content = layout.content_pane();
+        assert_eq!(sidebar.width, SIDEBAR_WIDTH);
+        assert_eq!(content.x, sidebar.x + sidebar.width);
+        assert_eq!(sidebar.width + content.width, PANEL_WIDTH);
 
-        assert_eq!(card.height, QUICK_BUTTON + PANEL_PADDING * 2.0);
-        assert_eq!(buttons.len(), 4);
-        for button in &buttons {
-            assert_eq!((button.width, button.height), (QUICK_BUTTON, QUICK_BUTTON));
-            assert_eq!(button.y, row.y);
-            assert!(button.x >= row.x, "{button:?} breaks the card's air");
-            assert!(
-                button.x + button.width <= row.x + row.width,
-                "{button:?} breaks the card's air"
-            );
-        }
-        // One gap, not several, and the group sits in the middle of what is left.
-        let gaps: Vec<f32> = buttons
-            .windows(2)
-            .map(|pair| pair[1].x - (pair[0].x + pair[0].width))
-            .collect();
-        assert!(
-            gaps.windows(2).all(|pair| pair[0] == pair[1]),
-            "uneven gaps: {gaps:?}"
-        );
-        let leading = buttons[0].x - row.x;
-        let trailing = row.x + row.width - (buttons[3].x + buttons[3].width);
-        assert!(
-            (leading - trailing).abs() < 0.001,
-            "{leading} vs {trailing}"
-        );
-    }
-
-    /// Every card this panel can ever have a button for fits in one row without touching.
-    ///
-    /// The count is decided by the model, not by the geometry: one button per section, and the
-    /// panel declares its sections in one place. This is the test that says the row still holds
-    /// them — the day somebody adds enough sections to overflow it, this fails and says so rather
-    /// than the buttons quietly reaching past the panel.
-    #[test]
-    fn every_section_this_panel_can_have_gets_a_button_that_fits() {
-        let most = crate::features::controlcenter::model::Quick::ALL
-            .into_iter()
-            .filter(|quick| quick.section().is_some())
-            .count();
-        let controls = vec![quicks(most)];
-        let layout =
-            Layout::anchored_open(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, &controls, 0, None);
-        let card = layout.row_for(&controls, 0);
-        let buttons = layout.quick_buttons(&controls, 0);
-
-        assert_eq!(buttons.len(), most);
-        assert!(
-            buttons[0].x >= card.x + PANEL_PADDING,
-            "the first button breaks the card's air"
-        );
-        let last = buttons[most - 1];
-        assert!(
-            last.x + last.width <= card.x + card.width - PANEL_PADDING,
-            "the last button breaks the card's air"
-        );
-        for pair in buttons.windows(2) {
-            assert!(
-                pair[1].x - (pair[0].x + pair[0].width) >= ROW_GAP,
-                "two buttons stand closer than two cards on one line"
-            );
-        }
-    }
-
-    /// The row is what a press resolves against, so every button answers and the air between
-    /// them does not.
-    #[test]
-    fn every_button_answers_a_press_and_the_air_between_them_does_not() {
-        let controls = vec![quicks(4)];
-        let layout =
-            Layout::anchored_open(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, &controls, 0, None);
-        let buttons = layout.quick_buttons(&controls, 0);
-
-        for (option, button) in buttons.iter().enumerate() {
+        let mut prev_bottom = layout.panel.y;
+        for tab in Tab::ALL {
+            let button = layout.sidebar_button(tab);
+            assert!(button.x >= sidebar.x && button.x + button.width <= sidebar.x + sidebar.width);
+            assert!(button.y >= prev_bottom);
+            prev_bottom = button.y + button.height;
             assert_eq!(
                 layout.target_at(
                     button.x + button.width * 0.5,
                     button.y + button.height * 0.5,
-                    &controls
+                    &controls,
                 ),
-                Some(ControlTarget::Quick { row: 0, option })
+                Some(ControlTarget::Sidebar(tab))
             );
         }
-        assert_eq!(
-            layout.target_at(
-                buttons[0].x + buttons[0].width + 1.0,
-                buttons[0].y + buttons[0].height * 0.5,
-                &controls
-            ),
-            None
-        );
-        // And the keyboard reaches each of them, in the same order, after the profile settings button.
-        assert_eq!(
-            layout.targets(&controls),
-            std::iter::once(ControlTarget::Settings)
-                .chain((0..4).map(|option| ControlTarget::Quick { row: 0, option }))
-                .collect::<Vec<_>>()
-        );
+        assert!(prev_bottom <= layout.panel.y + layout.panel.height);
     }
 
-    /// The three fills are the whole of what a button says, so each is checked where the panel
-    /// draws it rather than where it is chosen.
     #[test]
-    fn a_button_says_on_off_and_pointed_at_in_three_fills() {
-        use crate::features::controlcenter::model::{Quick, QuickMark};
-        let controls = vec![Control {
-            kind: ControlKind::Quicks {
-                marks: vec![
-                    QuickMark {
-                        quick: Quick::Wifi,
-                        glyph: "",
-                        on: true,
-                        intent: None,
-                        stance: None,
-                    },
-                    QuickMark {
-                        quick: Quick::Bluetooth,
-                        glyph: "",
-                        on: false,
-                        intent: None,
-                        stance: None,
-                    },
-                    QuickMark {
-                        quick: Quick::Sound,
-                        glyph: "",
-                        on: false,
-                        intent: None,
-                        stance: None,
-                    },
-                ],
-            },
-            ..quicks(1)
-        }];
-        let layout =
-            Layout::anchored_open(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, &controls, 0, None);
-        let buttons = layout.quick_buttons(&controls, 0);
-        let mut view = view(&controls);
-        // The pointer on the last one, which is off — so the hover tone is told apart from both
-        // the accent and the plate rather than only from one of them.
-        view.pointer_hover = Some(ControlTarget::Quick { row: 0, option: 2 });
-
-        let scene = compose(view);
-        let fill = |at: usize| {
-            scene
-                .shapes
-                .iter()
-                .find(|shape| shape.bounds == buttons[at])
-                .map(|shape| shape.fill)
-                .expect("every button is drawn")
-        };
-
-        assert_eq!(fill(0), COLORS.accent, "on");
-        assert_eq!(fill(1), COLORS.panel, "off");
-        assert_eq!(fill(2), COLORS.row_hover, "under the pointer");
-        // The card they sit in, which is what makes the off tone read at all: on the panel's own
-        // floor an off button would be a mark with no shape behind it.
-        assert_eq!(
-            scene
-                .shapes
-                .iter()
-                .find(|shape| shape.bounds == layout.row_for(&controls, 0))
-                .map(|shape| shape.fill),
-            Some(COLORS.row)
-        );
-        assert_ne!(COLORS.row, COLORS.panel);
-    }
-
-    /// The one button whose fill says which of three, not on or off — drawn in the hue the bar
-    /// gives the same stance. Its hover is untouched: a pointer means the same thing here as
-    /// everywhere else on the panel.
-    #[test]
-    fn the_stance_button_wears_its_own_hue_and_the_ordinary_hover() {
-        use crate::features::controlcenter::model::{Quick, QuickMark, power_profile_glyph};
-        use crate::platform::system_services::PowerProfile;
-        use crate::shared::ui::stance::power_profile_tone;
-
-        for profile in PowerProfile::ALL {
-            let controls = vec![Control {
-                kind: ControlKind::Quicks {
-                    marks: vec![QuickMark {
-                        quick: Quick::PowerProfile,
-                        glyph: power_profile_glyph(profile),
-                        on: true,
-                        intent: None,
-                        stance: Some(profile),
-                    }],
-                },
-                ..quicks(1)
-            }];
-            let layout =
-                Layout::anchored_open(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, &controls, 0, None);
-            let button = layout.quick_buttons(&controls, 0)[0];
-            let fill = |view: View<'_>| {
-                compose(view)
-                    .shapes
-                    .iter()
-                    .find(|shape| shape.bounds == button)
-                    .map(|shape| shape.fill)
-                    .expect("the button is drawn")
-            };
-
-            assert_eq!(
-                fill(view(&controls)),
-                power_profile_tone(profile, &Theme::DEFAULT.palette),
-                "{profile:?} did not wear its own hue"
-            );
-            // Not the accent every other filled button takes, or the hue would be saying nothing.
-            if power_profile_tone(profile, &Theme::DEFAULT.palette) != COLORS.accent {
-                assert_ne!(fill(view(&controls)), COLORS.accent, "{profile:?}");
-            }
-
-            let mut pointed = view(&controls);
-            pointed.pointer_hover = Some(ControlTarget::Quick { row: 0, option: 0 });
-            assert_eq!(
-                fill(pointed),
-                COLORS.row_hover,
-                "{profile:?} under a pointer"
-            );
-        }
-    }
-
-    fn quicks(count: usize) -> Control {
-        Control {
-            id: ControlId::Quicks,
+    fn section_tab_draws_title_and_expands_single_header_card_to_full_content_width() {
+        let wifi = Control {
+            id: ControlId::Wireless,
             section: None,
-            glyph: "",
-            label: String::new(),
-            kind: ControlKind::Quicks {
-                marks: crate::features::controlcenter::model::Quick::ALL
-                    .into_iter()
-                    .filter(|quick| quick.section().is_some())
-                    .take(count)
-                    .map(|quick| crate::features::controlcenter::model::QuickMark {
-                        quick,
-                        glyph: "",
-                        on: false,
-                        intent: None,
-                        stance: None,
-                    })
-                    .collect(),
+            glyph: "\u{f05a9}",
+            label: "Wi-Fi".into(),
+            kind: ControlKind::Switch {
+                on: true,
+                state: "HomeNet".into(),
             },
+        };
+        let controls = [wifi];
+        let layout = Layout::anchored_tab(
+            1920,
+            1080,
+            960.0,
+            BAR_BOTTOM_FALLBACK,
+            Tab::Wifi,
+            &controls,
+            0,
+        );
+        let row = layout.row_for(&controls, 0);
+        let content = layout.content_pane();
+        assert_eq!(row.width, content.width - PANEL_PADDING * 2.0);
+        assert!(row.y >= layout.tab_header().y + layout.tab_header().height);
+        assert!(layout.panel.height >= SIDEBAR_MIN_HEIGHT);
+
+        let scene = compose_tab(
+            view(&controls),
+            Tab::Wifi,
+            Language::En,
+            None,
+            None,
+            SidebarIndicators::default(),
+        );
+        assert!(scene.text.iter().any(|run| run.content == "Wi-Fi"));
+    }
+
+    #[test]
+    fn notifications_tab_draws_dnd_clear_and_sidebar_unread_badge() {
+        let layout = Layout::anchored_tab(
+            1920,
+            1080,
+            960.0,
+            BAR_BOTTOM_FALLBACK,
+            Tab::Notifications,
+            &[],
+            0,
+        );
+        assert_eq!(layout.panel.height, PANEL_HEIGHT);
+        let header = notifications::header_bounds(layout);
+        let vp = notifications::viewport(layout);
+        assert_eq!(header.x, vp.x);
+        assert_eq!(header.width, vp.width);
+        let scene = compose_tab(
+            view(&[]),
+            Tab::Notifications,
+            Language::Es,
+            None,
+            Some(NotificationsView {
+                available: true,
+                dnd_enabled: true,
+                records: &[],
+                images: &[],
+                geometries: &[],
+                scroll_offset: 0.0,
+            }),
+            SidebarIndicators {
+                dnd_enabled: true,
+                unread_count: 3,
+            },
+        );
+        assert!(scene.text.iter().any(|run| run.content == "Notificaciones"));
+        assert!(
+            scene
+                .text
+                .iter()
+                .any(|run| run.content == "Sin notificaciones")
+        );
+        assert!(
+            scene
+                .icon_glyphs
+                .iter()
+                .any(|glyph| glyph.content == notifications::DND_GLYPH)
+        );
+    }
+
+    #[test]
+    fn all_tabs_and_states_keep_exact_fixed_panel_dimensions() {
+        let controls = every_control();
+        let media = NowPlaying::sample();
+        for tab in Tab::ALL {
+            let empty = Layout::anchored_tab(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, tab, &[], 0);
+            let full =
+                Layout::anchored_tab(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, tab, &controls, 0);
+            let with_media = full.with_media(&controls, 1080, 0, Some(&media));
+            assert_eq!(empty.panel.width, PANEL_WIDTH, "{tab:?} empty width");
+            assert_eq!(empty.panel.height, PANEL_HEIGHT, "{tab:?} empty height");
+            assert_eq!(full.panel.width, PANEL_WIDTH, "{tab:?} full width");
+            assert_eq!(full.panel.height, PANEL_HEIGHT, "{tab:?} full height");
+            assert_eq!(with_media.panel.width, PANEL_WIDTH, "{tab:?} media width");
+            assert_eq!(
+                with_media.panel.height, PANEL_HEIGHT,
+                "{tab:?} media height"
+            );
         }
+    }
+
+    #[test]
+    fn focused_notification_card_uses_focus_ring_without_pointer_hover() {
+        use crate::features::notifications::card::{CardColors, CardRecord, CardZone};
+        use crate::features::notifications::model::{NotificationId, Urgency};
+
+        let id = NotificationId::new(11).unwrap();
+        let record = CardRecord {
+            id,
+            app_name: "Chat",
+            age: "now",
+            app_name_width: 30.0,
+            icon_name: "",
+            desktop_entry: "",
+            image: None,
+            summary: "Ping",
+            body: "Hello",
+            actions: &[],
+            action_widths: &[],
+            links: &[],
+            urgency: Urgency::Normal,
+            actionable: false,
+            body_lines: 1,
+            allows_expansion: true,
+            expiry_fraction: None,
+            focused: true,
+            deletes: true,
+            departure: 0.0,
+            arrival: 1.0,
+            opening: 1.0,
+            expanded: false,
+        };
+        let mut v = view(&[]);
+        v.keyboard_focus = Some(ControlTarget::Notification(NotificationTarget::Card(
+            id,
+            CardZone::Surface,
+        )));
+        let scene = compose_tab(
+            v,
+            Tab::Notifications,
+            Language::En,
+            None,
+            Some(NotificationsView {
+                available: true,
+                dnd_enabled: false,
+                records: &[record],
+                images: &[None],
+                geometries: &[None],
+                scroll_offset: 0.0,
+            }),
+            SidebarIndicators::default(),
+        );
+        let card_colors = CardColors::resolve_for(&Theme::DEFAULT.palette, true);
+        let card_shape = scene
+            .shapes
+            .iter()
+            .find(|shape| shape.fill == card_colors.card_background)
+            .expect("notification card background shape");
+        assert_eq!(
+            card_shape.border.map(|b| b.color),
+            Some(card_colors.focus_ring)
+        );
     }
 
     fn info() -> Control {
@@ -6144,7 +6416,7 @@ mod tests {
         let scene = compose(view(&controls));
         let colors = Colors::resolve(&Theme::DEFAULT.palette);
 
-        assert_eq!(row.width, layout.panel.width - PANEL_PADDING * 2.0);
+        assert_eq!(row.width, layout.content_pane().width - PANEL_PADDING * 2.0);
         assert_eq!(track.x + track.width, row.x + row.width - REPORT_INSET);
         assert!(scene.shapes.iter().any(|shape| shape.bounds == handle));
         assert!(!scene.text.iter().any(|run| run.content == "50%"));
@@ -6803,74 +7075,6 @@ mod tests {
             })
             .collect();
         let controls = vec![
-            compact(
-                ControlId::OutputVolume,
-                "",
-                "Volume",
-                ControlKind::Slider {
-                    value: 50,
-                    muted: false,
-                    app: None,
-                },
-            ),
-            compact(
-                ControlId::Brightness,
-                "",
-                "Brightness",
-                ControlKind::Slider {
-                    value: 50,
-                    muted: false,
-                    app: None,
-                },
-            ),
-            compact(
-                ControlId::Ethernet,
-                "",
-                "Ethernet",
-                ControlKind::Info {
-                    detail: None,
-                    state: "Connected".into(),
-                    healthy: true,
-                },
-            ),
-            compact(
-                ControlId::Wireless,
-                "",
-                "Wi-Fi",
-                ControlKind::Switch {
-                    on: true,
-                    state: "Connected".into(),
-                },
-            ),
-            compact(
-                ControlId::Output,
-                "\u{f04c3}",
-                "Built-in Speakers",
-                ControlKind::Info {
-                    detail: None,
-                    state: "50%".into(),
-                    healthy: true,
-                },
-            ),
-            compact(
-                ControlId::Input,
-                "\u{ed03}",
-                "Microphone",
-                ControlKind::Info {
-                    detail: None,
-                    state: "50%".into(),
-                    healthy: true,
-                },
-            ),
-            compact(
-                ControlId::Bluetooth,
-                "",
-                "Bluetooth",
-                ControlKind::Switch {
-                    on: true,
-                    state: "Enabled".into(),
-                },
-            ),
             heading_control("Output volume"),
             compact(
                 ControlId::OutputLevel,
@@ -6892,22 +7096,40 @@ mod tests {
             },
         ];
         assert_eq!(HEADING_HEIGHT, 18.0);
-        let layout = Layout::anchored(1920, 1080, 960.0, &controls, 0);
+        let layout = Layout::anchored_tab(
+            1920,
+            1080,
+            960.0,
+            BAR_BOTTOM_FALLBACK,
+            Tab::Sound,
+            &controls,
+            0,
+        );
         let device_row = controls
             .iter()
             .position(|control| control.id == ControlId::OutputDevice)
             .unwrap();
-        assert!(Layout::visible_lines(&controls) > Layout::line_of(&controls, device_row).unwrap());
-        let scene = compose(View {
-            controls: &controls,
-            ..view(&controls)
-        });
+        let scene = compose_tab(
+            View {
+                controls: &controls,
+                ..view(&controls)
+            },
+            Tab::Sound,
+            Language::En,
+            None,
+            None,
+            SidebarIndicators::default(),
+        );
+        let all_text: Vec<&OverlayText> = scene
+            .text
+            .iter()
+            .chain(scene.confined_text.iter().map(|(_, run)| run))
+            .collect();
         for name in ["Built-in Speakers", "USB Headset", "HDMI Monitor"] {
-            assert!(scene.text.iter().any(|text| text.content == name));
+            assert!(all_text.iter().any(|text| text.content == name));
         }
         assert!(
-            scene
-                .text
+            all_text
                 .iter()
                 .filter(|text| text.content == "\u{f04c3}")
                 .count()
@@ -6921,8 +7143,7 @@ mod tests {
             layout.device(&controls, device_row, 1).y - first.y - first.height,
             6.0
         );
-        let glyph = scene
-            .text
+        let glyph = all_text
             .iter()
             .find(|text| text.content == "\u{f04c3}" && text.style.size == AUDIO_DEVICE_GLYPH_SIZE)
             .expect("audio entry glyph");
@@ -7670,15 +7891,15 @@ mod tests {
             layout.target_at(mute.x + mute.width * 0.5, mute.y + mute.height * 0.5, &rows),
             Some(ControlTarget::Mute(0))
         );
-        // And it is what the walk offers, after the track it stands at the end of.
-        assert_eq!(
-            layout.targets(&rows),
-            vec![
-                ControlTarget::Settings,
-                ControlTarget::Track(0),
-                ControlTarget::Mute(0)
-            ]
-        );
+        // And it is what the walk offers, after the sidebar tabs, settings button, and track.
+        let mut expected: Vec<ControlTarget> =
+            Tab::ALL.into_iter().map(ControlTarget::Sidebar).collect();
+        expected.extend([
+            ControlTarget::Settings,
+            ControlTarget::Track(0),
+            ControlTarget::Mute(0),
+        ]);
+        assert_eq!(layout.targets(&rows), expected);
         // The leading slot is the program's picture now and answers nothing at all.
         let icon = layout.glyph_for(&rows, 0);
         assert_ne!(
@@ -7816,7 +8037,7 @@ mod tests {
         let mut v = view(&rows);
         v.name = Some("Active");
         v.uptime = Some("up 0 days, 3 hours, 12 minutes");
-        let scene = compose_in(v, Language::Es);
+        let scene = compose_in(v, Language::Es, None);
         let texts: Vec<&str> = scene
             .text
             .iter()

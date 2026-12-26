@@ -1183,16 +1183,24 @@ impl<F: OverlayFeature> OverlaySession<F> {
             .iter()
             .map(|icon| icon.clip.map(|clip| scale_rect(clip, scale)))
             .collect();
-        let mut icons: Vec<_> = icon_keys
+        let mut icons: Vec<_> = scene
+            .icons
             .iter()
+            .zip(icon_keys.iter())
             .zip(icon_bounds.iter())
             .zip(icon_fallbacks.iter())
             .zip(icon_clips.iter())
-            .map(|(((bitmap, bounds), fallback), clip)| RenderIcon {
-                bitmap: bitmap.as_ref(),
-                pixels: bitmap
-                    .as_ref()
-                    .and_then(|bitmap| self.icon_cache.pixels(bitmap)),
+            .map(|((((icon, bitmap), bounds), fallback), clip)| RenderIcon {
+                bitmap: if icon.pixels.is_some() {
+                    None
+                } else {
+                    bitmap.as_ref()
+                },
+                pixels: icon.pixels.as_deref().or_else(|| {
+                    bitmap
+                        .as_ref()
+                        .and_then(|bitmap| self.icon_cache.pixels(bitmap))
+                }),
                 bounds: *bounds,
                 // Scaled with the bounds it cuts, or the two would disagree about where the fold
                 // is on any display that is not one-to-one.
@@ -1766,7 +1774,6 @@ pub(crate) fn physical_text(entries: &[OverlayText], scale: f32) -> Vec<Text<'_>
             style.size *= scale;
             let constraint = entry.constraint.map(|constraint| TextConstraint {
                 maximum_width: constraint.maximum_width * scale,
-                maximum_lines: 1,
                 ..constraint
             });
             Text {
@@ -2836,6 +2843,29 @@ mod tests {
     };
     use std::ptr;
     use std::time::Duration;
+
+    #[test]
+    fn physical_text_preserves_multiline_constraints() {
+        use crate::shared::ui::{TextAlignment, TextConstraint, TextOverflow};
+
+        let entries = [OverlayText {
+            content: "line one\nline two\nline three".into(),
+            baseline: (10.0, 20.0),
+            style: TextStyle::new(FontStack::UI, 14.0, Color::TRANSPARENT),
+            constraint: Some(TextConstraint {
+                maximum_width: 200.0,
+                maximum_lines: 12,
+                alignment: TextAlignment::Start,
+                overflow: TextOverflow::EndEllipsis,
+            }),
+            tints: Vec::new(),
+        }];
+        let physical = physical_text(&entries, 2.0);
+        let constraint = physical[0].constraint.expect("constraint preserved");
+        assert_eq!(constraint.maximum_width, 400.0);
+        assert_eq!(constraint.maximum_lines, 12);
+        assert_eq!(physical[0].style.size, 28.0);
+    }
 
     #[test]
     fn physical_rotated_icon_glyph_scaling_preserves_turns() {

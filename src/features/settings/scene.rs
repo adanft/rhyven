@@ -112,6 +112,7 @@ pub(crate) enum Target {
     ModuleMove(Slot, isize),
     ModuleGroup(Slot),
     ModulePlate(Slot),
+    MediaMode,
     ModuleLane(Slot, LaneView),
 }
 
@@ -367,6 +368,7 @@ pub(crate) struct Layout {
     font_query: String,
     lane_view: LaneView,
     lane_counts: [usize; 4],
+    media_mode: crate::features::bar::config::MediaMode,
     can_reset: bool,
     has_auto_plates_action: bool,
     has_default_bare_action: bool,
@@ -446,6 +448,7 @@ impl Layout {
             font_query: model.font_query().to_owned(),
             lane_view: model.lane_view,
             lane_counts,
+            media_mode: model.bar.media_mode,
             can_reset,
             has_auto_plates_action,
             has_default_bare_action,
@@ -859,6 +862,11 @@ impl Layout {
         }
     }
 
+    fn media_mode_button(&self, row: Rect) -> Rect {
+        let join = self.active_module_controls(row).join;
+        Rect::new(join.x - 88.0, join.y, 82.0, join.height)
+    }
+
     fn hidden_module_buttons(&self, row: Rect) -> [(LaneView, Rect); 3] {
         let y = row.y + (row.height - ACTION_PILL.height) * 0.5;
         let lbl_right = format!("+ {}", tr(self.lang, LaneView::Right.label()));
@@ -940,6 +948,9 @@ impl Layout {
                 | Target::ModulePlate(s)
                 | Target::ModuleLane(s, _),
             ) => entry.slot == s,
+            (Row::ActiveModule(entry), Target::MediaMode) => {
+                entry.slot == Slot::Fixed(ModuleId::Media)
+            }
             (Row::HiddenModule(slot), Target::ModuleLane(s, _)) => *slot == s,
             _ => false,
         })
@@ -988,6 +999,9 @@ impl Layout {
                 }
                 Row::FontOption { .. } => out.push(Target::FontOption(index)),
                 Row::ActiveModule(entry) => {
+                    if entry.slot == Slot::Fixed(ModuleId::Media) {
+                        out.push(Target::MediaMode);
+                    }
                     if entry.can_join_prev {
                         out.push(Target::ModuleGroup(entry.slot));
                     }
@@ -1122,6 +1136,11 @@ impl Layout {
                 Row::FontOption { .. } => return Some(Target::FontOption(index)),
                 Row::ActiveModule(entry) => {
                     let parts = self.active_module_controls(rect);
+                    if entry.slot == Slot::Fixed(ModuleId::Media)
+                        && self.media_mode_button(rect).contains(x, y)
+                    {
+                        return Some(Target::MediaMode);
+                    }
                     if entry.can_join_prev && parts.join.contains(x, y) {
                         return Some(Target::ModuleGroup(entry.slot));
                     }
@@ -2162,7 +2181,22 @@ fn draw_active_module_row(
 
     let parts = view.layout.active_module_controls(rect);
     let text_x = icon_bounds.x + icon_bounds.width + 10.0;
-    let controls_left = if entry.can_join_prev {
+    let controls_left = if entry.slot == Slot::Fixed(ModuleId::Media) {
+        let button = view.layout.media_mode_button(rect);
+        draw_pill_button(
+            scene,
+            button,
+            ACTION_PILL,
+            tr(lang, view.layout.media_mode.label()),
+            true,
+            view.hover == Some(Target::MediaMode),
+            view.focus == Some(Target::MediaMode),
+            colors.panel,
+            colors,
+            Some(viewport),
+        );
+        button.x
+    } else if entry.can_join_prev {
         parts.join.x
     } else {
         parts.plate.x

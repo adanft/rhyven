@@ -1290,6 +1290,10 @@ impl Spacing {
     fn module_width_within(self, module: &ModuleContent, room: f32, reserved: f32) -> f32 {
         match module.id {
             ModuleId::Workspaces => self.pill_span(&module.pills, room),
+            ModuleId::Media => self.intrinsic_width(module).min(220.0).min(
+                (room - reserved - SQUEEZE_SLACK)
+                    .max(glyph_slot_width(module) + 2.0 * MODULE_PADDING_X + self.reading + 32.0),
+            ),
             ModuleId::WindowTitle => self
                 .intrinsic_width(module)
                 .min((room - reserved - SQUEEZE_SLACK).max(self.min_title_width(module))),
@@ -1456,30 +1460,28 @@ fn label(
 
 #[cfg(test)]
 mod tests {
-    /// The bar and the control center draw a stance in the same hue.
-    ///
-    /// The two draw it differently — the bar tints a glyph, the panel fills a plate behind one —
-    /// so what they can share is the palette role underneath, and this is what stops a retune
-    /// from moving one without the other. The same arrangement holds their marks together.
+    /// Each power-profile stance resolves to its semantic palette hue on the bar.
     #[test]
-    fn a_stance_wears_one_hue_on_the_bar_and_on_the_panel() {
+    fn each_power_profile_resolves_to_its_palette_role_on_the_bar() {
         use super::{BarColors, tint_color};
         use crate::features::bar::modules::power_profile;
         use crate::platform::system_services::PowerProfile;
-        use crate::shared::ui::stance::power_profile_tone;
         use crate::theme::Theme;
 
         let palette = &Theme::DEFAULT.palette;
-        for profile in PowerProfile::ALL {
-            assert_eq!(
-                tint_color(
-                    power_profile(profile).tint,
-                    BarColors::resolve(palette, false)
-                ),
-                power_profile_tone(profile, palette),
-                "the two disagree about {profile:?}"
-            );
-        }
+        let colors = BarColors::resolve(palette, false);
+        assert_eq!(
+            tint_color(power_profile(PowerProfile::PowerSaver).tint, colors),
+            palette.secondary
+        );
+        assert_eq!(
+            tint_color(power_profile(PowerProfile::Balanced).tint, colors),
+            palette.info
+        );
+        assert_eq!(
+            tint_color(power_profile(PowerProfile::Performance).tint, colors),
+            palette.danger
+        );
     }
 
     /// A reading is measured in the face it is drawn in, or the measurement is of another string.
