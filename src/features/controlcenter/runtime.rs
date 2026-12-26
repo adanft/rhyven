@@ -393,6 +393,7 @@ pub(crate) struct ControlCenterFeature {
     worker: Option<RefreshWorker>,
     applied_generation: u64,
     pending_refresh: bool,
+    prefetch_pending: bool,
     /// A level whose write has been let go of and whose reading has not come back yet.
     ///
     /// Kept rather than read for, because the reading that answers it is the worker's. The panel
@@ -659,6 +660,7 @@ impl Default for ControlCenterFeature {
             worker: RefreshWorker::new(),
             applied_generation: 0,
             pending_refresh: false,
+            prefetch_pending: false,
             settled: None,
             pending_actions: VecDeque::new(),
             typed: TextInput::default(),
@@ -774,7 +776,10 @@ impl ControlCenterFeature {
         {
             self.rescan_wifi();
         }
-        self.pending_refresh = tab.section().is_some();
+        self.pending_refresh = self.prefetch_pending || tab.section().is_some();
+        if self.pending_refresh {
+            self.flush_pending_actions();
+        }
         self.rebuild();
     }
 
@@ -811,6 +816,7 @@ impl ControlCenterFeature {
         }
         if next.section().is_some() {
             self.pending_refresh = true;
+            self.flush_pending_actions();
         }
         self.arm_media_tick(Instant::now());
         self.rebuild();
@@ -1964,6 +1970,7 @@ impl ControlCenterFeature {
     fn snapshot_scope(&self) -> SnapshotScope {
         SnapshotScope {
             open: self.open_section(),
+            prefetch: self.prefetch_pending,
         }
     }
 
@@ -1979,6 +1986,7 @@ impl ControlCenterFeature {
             )
         {
             self.pending_refresh = false;
+            self.prefetch_pending = false;
         }
         if let Some(intent) = self.pending_actions.pop_front() {
             if matches!(
@@ -3483,6 +3491,7 @@ pub(crate) fn run(
     }
     feature.language = preferences::session_config().language();
     feature.opened_from_a_bar(anchor_x, bar_bottom);
+    feature.prefetch_pending = true;
     feature.open_tab(tab.unwrap_or(Tab::Home));
     OverlaySession::with_control(feature, control).run()
 }
@@ -3937,6 +3946,7 @@ mod tests {
             worker: None,
             applied_generation: 0,
             pending_refresh: false,
+            prefetch_pending: false,
             settled: None,
             pending_actions: VecDeque::new(),
             typed: TextInput::default(),

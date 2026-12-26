@@ -25,6 +25,9 @@ use std::thread::{self, JoinHandle};
 pub(crate) struct SnapshotScope {
     /// The section whose list is open, when one is.
     pub(crate) open: Option<Section>,
+    /// One-shot warm prefetch triggered right after startup so every detail tab already has its
+    /// device/network list in memory on first click without blocking panel open.
+    pub(crate) prefetch: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -148,7 +151,11 @@ fn admit(mailbox: &mut Mailbox, scope: SnapshotScope) -> RefreshAdmission {
     if mailbox.stopping {
         return RefreshAdmission::Busy;
     }
-    mailbox.scope = scope;
+    let keep_prefetch = mailbox.demand && mailbox.scope.prefetch;
+    mailbox.scope = SnapshotScope {
+        open: scope.open,
+        prefetch: scope.prefetch || keep_prefetch,
+    };
     if mailbox.demand {
         return RefreshAdmission::Coalesced;
     }
@@ -231,6 +238,7 @@ impl RefreshWorker {
                     // without a demand still needs it: the reading taken beside the action is
                     // what the action looks its own target up in.
                     let scope = mailbox.scope;
+                    mailbox.scope.prefetch = false;
                     let end = mailbox.actions.len().min(ACTION_BATCH);
                     let actions = mailbox.actions.drain(..end).collect::<Vec<_>>();
                     drop(mailbox);
@@ -720,36 +728,37 @@ fn set_wired(bus: &SystemBus, wired: &mut WiredMemory, path: String, up: bool) {
 /// drawing.
 fn read_snapshot(scope: SnapshotScope, helpers: &Helpers) -> ControlCenterSnapshot {
     let open = scope.open;
+    let all = scope.prefetch;
     let bus = SystemBus::connect();
     let (services, networks, wifi_last_scan, adapters, bluetooth_adapter, wired_profiles) =
         match bus.as_ref() {
             Some(bus) => (
                 system_services::read(bus),
-                (open == Some(Section::Wifi)).then(|| wifi::networks(bus, helpers)),
-                (open == Some(Section::Wifi))
+                (all || open == Some(Section::Wifi)).then(|| wifi::networks(bus, helpers)),
+                (all || open == Some(Section::Wifi))
                     .then(|| wifi::last_scan(bus))
                     .flatten(),
                 network_devices::devices(bus),
                 bluetooth::adapter(bus),
-                (open == Some(Section::Ethernet)).then(|| network_devices::profiles(bus)),
+                (all || open == Some(Section::Ethernet)).then(|| network_devices::profiles(bus)),
             ),
             None => (Default::default(), None, None, Vec::new(), None, None),
         };
     ControlCenterSnapshot {
         bus_available: bus.is_some(),
         audio: audio::query(helpers),
-        outputs: (open == Some(Section::Output))
+        outputs: (all || open == Some(Section::Output))
             .then(|| audio::devices(helpers, audio::Direction::Output)),
-        inputs: (open == Some(Section::Input))
+        inputs: (all || open == Some(Section::Input))
             .then(|| audio::devices(helpers, audio::Direction::Input)),
         // The output card hides the applications as well as the devices sound could go to.
-        streams: (open == Some(Section::Output)).then(|| audio::streams(helpers)),
+        streams: (all || open == Some(Section::Output)).then(|| audio::streams(helpers)),
         networks,
         wifi_last_scan,
         adapters,
         bluetooth_adapter,
         wired_profiles,
-        bluetooth_devices: (open == Some(Section::Bluetooth))
+        bluetooth_devices: (all || open == Some(Section::Bluetooth))
             .then(|| bluetooth::devices(bus.as_ref())),
         brightness: backlight::read(),
         services,
@@ -899,6 +908,7 @@ mod tests {
         let mut mailbox = Mailbox::default();
         let bluetooth = SnapshotScope {
             open: Some(Section::Bluetooth),
+            ..SnapshotScope::default()
         };
         mailbox.scope = bluetooth;
 
@@ -924,6 +934,7 @@ mod tests {
         let closed = SnapshotScope::default();
         let wifi = SnapshotScope {
             open: Some(Section::Wifi),
+            ..SnapshotScope::default()
         };
         assert_eq!(admit(&mut m, closed), RefreshAdmission::Accepted);
         assert_eq!(admit(&mut m, wifi), RefreshAdmission::Coalesced);
