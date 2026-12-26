@@ -508,9 +508,15 @@ impl<'a> CardRecord<'a> {
         rows
     }
 
+    /// How many rows of buttons this card draws at `card_width`, from none to [`ACTION_ROWS`].
+    fn action_rows_for(&self, card_width: f32) -> usize {
+        self.pack_actions(action_row_width_for(card_width), |_, _, _, _| {})
+    }
+
     /// How many rows of buttons this card draws, from none to [`ACTION_ROWS`].
+    #[cfg(test)]
     fn action_rows(&self) -> usize {
-        self.pack_actions(action_row_width(), |_, _, _, _| {})
+        self.action_rows_for(CARD_WIDTH)
     }
 
     fn has_default_action(&self) -> bool {
@@ -592,20 +598,25 @@ impl<'a> CardRecord<'a> {
         self.allows_expansion && self.body_lines > BODY_LINES
     }
 
-    /// The height this card needs. Every host asks before placing it, which is what lets a card
-    /// grow with its message instead of reserving room for the longest one it might hold.
-    pub(crate) fn height(&self) -> f32 {
+    /// The height this card needs at `card_width`.
+    pub(crate) fn height_for(&self, card_width: f32) -> f32 {
         let body = self.body_band_lines() * BODY_LINE_HEIGHT;
         // The bottom margin answers to whatever the last band is: a control matches the control
         // at the top, text matches the text at the top. The block is as deep as the buttons
         // actually wrapped onto, so only a card that genuinely wraps pays for a second row.
-        let rows = self.action_rows();
+        let rows = self.action_rows_for(card_width);
         let (actions, bottom) = if rows > 0 {
             (ROW_GAP + action_block_height(rows), BOTTOM_INSET)
         } else {
             (0.0, TEXT_BOTTOM_INSET)
         };
         BODY_TOP + body + actions + bottom
+    }
+
+    /// The height this card needs at `CARD_WIDTH`.
+    #[cfg(test)]
+    pub(crate) fn height(&self) -> f32 {
+        self.height_for(CARD_WIDTH)
     }
 }
 
@@ -731,12 +742,12 @@ pub(crate) struct CardLayout {
 }
 
 impl CardLayout {
-    pub(crate) fn new(x: f32, y: f32, record: &CardRecord<'_>) -> Self {
-        let height = record.height();
-        let bounds = Rect::new(x, y, CARD_WIDTH, height);
+    pub(crate) fn new_with_width(x: f32, y: f32, card_width: f32, record: &CardRecord<'_>) -> Self {
+        let height = record.height_for(card_width);
+        let bounds = Rect::new(x, y, card_width, height);
         let icon_column = Rect::new(x + LEFT_INSET, y + SUMMARY_TOP, ICON_SLOT, SUMMARY_HEIGHT);
         let close_column = Rect::new(
-            x + CARD_WIDTH - RIGHT_INSET - DISMISS_SIZE,
+            x + card_width - RIGHT_INSET - DISMISS_SIZE,
             y,
             DISMISS_SIZE,
             height,
@@ -748,12 +759,13 @@ impl CardLayout {
             (close_column.x - ROW_GAP - text_left).max(0.0),
             height,
         );
+        let body_w = body_width_for(card_width);
         let row = |top: f32, width: f32, height: f32| Rect::new(text_left, y + top, width, height);
         // The body band is as wide as the body draws, so the region that answers a press on a
         // hyperlink is the region the link was shaped into.
         let body_row = row(
             BODY_TOP,
-            body_width(),
+            body_w,
             record.body_band_lines() * BODY_LINE_HEIGHT,
         );
         Self {
@@ -762,10 +774,10 @@ impl CardLayout {
             text_column,
             close_column,
             header_row: row(HEADER_TOP, text_column.width, HEADER_HEIGHT),
-            summary_row: row(SUMMARY_TOP, body_width(), SUMMARY_HEIGHT),
+            summary_row: row(SUMMARY_TOP, body_w, SUMMARY_HEIGHT),
             body_row,
             action_row: {
-                let rows = record.action_rows();
+                let rows = record.action_rows_for(card_width);
                 (rows > 0).then(|| {
                     Rect::new(
                         text_left,
@@ -814,7 +826,11 @@ impl Card {
     /// colour to get an answer. The fills below are placeholders that [`Self::compose`] replaces
     /// with the frame's own palette — the shapes exist here to carry bounds and radii.
     pub(crate) fn new(x: f32, y: f32, record: &CardRecord<'_>) -> Self {
-        let layout = CardLayout::new(x, y, record);
+        Self::new_with_width(x, y, CARD_WIDTH, record)
+    }
+
+    pub(crate) fn new_with_width(x: f32, y: f32, card_width: f32, record: &CardRecord<'_>) -> Self {
+        let layout = CardLayout::new_with_width(x, y, card_width, record);
         let colors = CardColors::resolve(&crate::theme::Theme::DEFAULT.palette);
         let mut surface = RoundedRect::new(
             layout.bounds,
@@ -1027,7 +1043,9 @@ impl Card {
         // loudly are the same read. Its drawn width arrives with the record because a card cannot
         // shape text itself, and it is clamped so a long name can never push the age off the
         // card; past the clamp the name ellipsizes instead.
-        let header_width = header_width(record.can_expand());
+        let card_width = self.layout.bounds.width;
+        let header_width = header_width_for(card_width, record.can_expand());
+        let body_w = body_width_for(card_width);
         let name_slot = record
             .app_name_width
             .clamp(0.0, (header_width - SEPARATOR_SPAN - AGE_WIDTH).max(0.0));
@@ -1081,7 +1099,7 @@ impl Card {
             ),
             SUMMARY_SIZE,
             colors.summary_text,
-            body_width(),
+            body_w,
             TextAlignment::Start,
             factor,
             FontWeight::Semibold,
@@ -1098,7 +1116,7 @@ impl Card {
             ),
             BODY_SIZE,
             colors.text_primary,
-            body_width(),
+            body_w,
             TextAlignment::Start,
             factor,
             record.shaped_body_lines(),
@@ -1197,6 +1215,11 @@ fn control_glyph(content: &str, visual_bounds: Rect, color: Color, factor: f32) 
     )
 }
 
+/// The width the body line is constrained to for a card of `card_width`.
+pub(crate) const fn body_width_for(card_width: f32) -> f32 {
+    content_width_for(card_width)
+}
+
 /// The width the body line is constrained to. Measurement and drawing must agree on it, so the
 /// runtime reuses this exact value when it shapes the same line to hit-test a hyperlink.
 ///
@@ -1204,7 +1227,12 @@ fn control_glyph(content: &str, visual_bounds: Rect, color: Color, factor: f32) 
 /// those lines up a control column that exists only in the header row costs every line of every
 /// message a word it did not have to lose.
 pub(crate) const fn body_width() -> f32 {
-    content_width()
+    body_width_for(CARD_WIDTH)
+}
+
+/// The width the row of action buttons is laid out to for a card of `card_width`.
+const fn action_row_width_for(card_width: f32) -> f32 {
+    (content_width_for(card_width) - DISMISS_SIZE - ROW_GAP).max(0.0)
 }
 
 /// The width the row of action buttons is laid out to.
@@ -1213,7 +1241,17 @@ pub(crate) const fn body_width() -> f32 {
 /// the buttons stop at the same edge as the card's one persistent control rather than reaching
 /// past it into the margin beside it.
 const fn action_row_width() -> f32 {
-    content_width() - DISMISS_SIZE - ROW_GAP
+    action_row_width_for(CARD_WIDTH)
+}
+
+/// The width the header row's runs are laid out to for a card of `card_width`.
+const fn header_width_for(card_width: f32, can_expand: bool) -> f32 {
+    let controls = if can_expand {
+        EXPAND_SIZE + HEADER_CONTROL_GAP + DISMISS_SIZE
+    } else {
+        DISMISS_SIZE
+    };
+    (content_width_for(card_width) - controls - ROW_GAP).max(0.0)
 }
 
 /// The width the header row's runs are laid out to.
@@ -1222,19 +1260,16 @@ const fn action_row_width() -> f32 {
 /// controls sit in and an expandable card puts two of them there. A header sized for the close
 /// control alone leaves the sender and the age running under the chevron beside it — latent
 /// overlap that only a long name and a long age together would ever expose.
+#[cfg(test)]
 const fn header_width(can_expand: bool) -> f32 {
-    let controls = if can_expand {
-        EXPAND_SIZE + HEADER_CONTROL_GAP + DISMISS_SIZE
-    } else {
-        DISMISS_SIZE
-    };
-    content_width() - controls - ROW_GAP
+    header_width_for(CARD_WIDTH, can_expand)
 }
 
-/// The card's full inner width, before a row takes out whatever controls share it. Nothing is
-/// laid out to it directly; it exists so every such subtraction starts from one place.
-const fn content_width() -> f32 {
-    CARD_WIDTH - TEXT_INSET - RIGHT_INSET
+/// The card's full inner width for `card_width`, before a row takes out whatever controls share
+/// it. Nothing is laid out to it directly; it exists so every such subtraction starts from one
+/// place.
+const fn content_width_for(card_width: f32) -> f32 {
+    (card_width - TEXT_INSET - RIGHT_INSET).max(0.0)
 }
 
 /// Where one card's countdown bar draws at `fraction`.
@@ -3278,5 +3313,22 @@ mod tests {
             ),
             Some(CardIntent::Dismiss)
         );
+    }
+
+    #[test]
+    fn card_with_custom_width_scales_inner_columns_and_keeps_original_insets() {
+        let record = sized(BODY_LINES + 2);
+        let wide = 396.0;
+        let card = Card::new_with_width(12.0, 20.0, wide, &record);
+        assert_eq!(card.layout.bounds.width, wide);
+        assert_eq!(
+            card.dismiss.x + card.dismiss.width,
+            12.0 + wide - RIGHT_INSET
+        );
+        assert_eq!(card.layout.body_row.width, body_width_for(wide));
+        assert_eq!(card.layout.summary_row.width, body_width_for(wide));
+        // Standalone toast cards keep CARD_WIDTH unchanged.
+        let toast = Card::new(0.0, 0.0, &record);
+        assert_eq!(toast.layout.bounds.width, CARD_WIDTH);
     }
 }

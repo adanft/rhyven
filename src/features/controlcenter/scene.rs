@@ -6499,6 +6499,10 @@ mod tests {
         assert_eq!(layout.panel.height, PANEL_HEIGHT);
         let header = notifications::header_bounds(layout);
         assert_eq!(header, layout.tab_header());
+        let vp = notifications::viewport(layout);
+        assert_eq!(vp.x, header.x);
+        assert_eq!(vp.width, header.width);
+        assert_eq!(vp.width, notifications::card_width());
         let dnd_empty = notifications::dnd_bounds(layout, false);
         assert_eq!(dnd_empty.x + dnd_empty.width, header.x + header.width);
         let clear = notifications::clear_bounds(layout);

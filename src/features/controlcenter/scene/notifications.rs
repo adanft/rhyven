@@ -5,8 +5,8 @@
 
 use super::*;
 use crate::features::notifications::card::{
-    CARD_GAP, CARD_WIDTH, Card, CardColors, CardIntent, CardRecord, CardZone, UNDERLINE_HEIGHT,
-    UNDERLINE_OFFSET, body_tints,
+    CARD_GAP, Card, CardColors, CardIntent, CardRecord, CardZone, UNDERLINE_HEIGHT,
+    UNDERLINE_OFFSET, body_tints, body_width_for,
 };
 use crate::features::notifications::center::{CenterColors, CenterIntent, CenterPalette};
 use crate::features::notifications::markup::BodyLink;
@@ -90,19 +90,27 @@ pub(crate) fn dnd_bounds(layout: Layout, has_records: bool) -> Rect {
     )
 }
 
+/// Card width inside the Control Center's Notifications tab: fills the full inner content column
+/// while preserving `PANEL_PADDING` on both sides, aligned with the header and other tab cards.
+pub(crate) const fn card_width() -> f32 {
+    CONTENT_WIDTH - PANEL_PADDING * 2.0
+}
+
+pub(crate) const fn card_body_width() -> f32 {
+    body_width_for(card_width())
+}
+
 pub(crate) fn viewport(layout: Layout) -> Rect {
-    let content = layout.content_pane();
     let header = layout.tab_header();
     let top = header.y + header.height + DETAIL_HEADER_DIVIDER_GAP;
-    let width = CARD_WIDTH.min((content.width - PANEL_PADDING * 2.0).max(0.0));
-    let x = content.x + (content.width - width) * 0.5;
     let bottom = layout.panel.y + layout.panel.height - PANEL_PADDING;
-    Rect::new(x, top, width, (bottom - top).max(0.0))
+    Rect::new(header.x, top, header.width, (bottom - top).max(0.0))
 }
 
 pub(crate) fn clamp_scroll(layout: Layout, scroll_offset: f32, records: &[CardRecord<'_>]) -> f32 {
-    let extents: Vec<_> = records.iter().map(CardRecord::height).collect();
-    RowGeometry::new(&extents, viewport(layout).height, CARD_GAP).clamp_offset(scroll_offset)
+    let vp = viewport(layout);
+    let extents: Vec<_> = records.iter().map(|r| r.height_for(vp.width)).collect();
+    RowGeometry::new(&extents, vp.height, CARD_GAP).clamp_offset(scroll_offset)
 }
 
 pub(crate) fn scroll_by(
@@ -111,8 +119,9 @@ pub(crate) fn scroll_by(
     delta_rows: i32,
     records: &[CardRecord<'_>],
 ) -> f32 {
-    let extents: Vec<_> = records.iter().map(CardRecord::height).collect();
-    RowGeometry::new(&extents, viewport(layout).height, CARD_GAP).scroll_offset_by(
+    let vp = viewport(layout);
+    let extents: Vec<_> = records.iter().map(|r| r.height_for(vp.width)).collect();
+    RowGeometry::new(&extents, vp.height, CARD_GAP).scroll_offset_by(
         scroll_offset,
         delta_rows,
         SCROLL_STEP,
@@ -125,8 +134,9 @@ pub(crate) fn reveal(
     target: usize,
     records: &[CardRecord<'_>],
 ) -> f32 {
-    let extents: Vec<_> = records.iter().map(CardRecord::height).collect();
-    RowGeometry::new(&extents, viewport(layout).height, CARD_GAP).reveal_at(scroll_offset, target)
+    let vp = viewport(layout);
+    let extents: Vec<_> = records.iter().map(|r| r.height_for(vp.width)).collect();
+    RowGeometry::new(&extents, vp.height, CARD_GAP).reveal_at(scroll_offset, target)
 }
 
 pub(crate) fn offset_for_focus(
@@ -149,7 +159,7 @@ pub(crate) fn rows(
     scroll_offset: f32,
 ) -> Vec<PlacedNotification> {
     let vp = viewport(layout);
-    let extents: Vec<_> = records.iter().map(CardRecord::height).collect();
+    let extents: Vec<_> = records.iter().map(|r| r.height_for(vp.width)).collect();
     let geometry = RowGeometry::new(&extents, vp.height, CARD_GAP);
     let offset = geometry.clamp_offset(scroll_offset);
     geometry
@@ -158,7 +168,7 @@ pub(crate) fn rows(
         .map(|index| {
             let record = &records[index];
             let top = vp.y + geometry.item_offset_at(offset, index);
-            let card = Card::new(vp.x, top, record);
+            let card = Card::new_with_width(vp.x, top, vp.width, record);
             let bottom = card.layout.bounds.y + card.layout.bounds.height;
             PlacedNotification {
                 index,

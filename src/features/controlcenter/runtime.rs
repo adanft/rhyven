@@ -16,7 +16,7 @@ use super::worker::{JoinReport, RefreshAdmission, RefreshWorker, SnapshotScope, 
 use crate::features::media::{Button as MediaButton, NowPlaying};
 use crate::features::notifications::card::{
     BODY_LINES, BODY_SIZE, BodyActivation, CardRecord, CardZone, DEFAULT_ACTION,
-    EXPANDED_BODY_LINES, HEADER_SIZE, body_width, resolve_body_activation,
+    EXPANDED_BODY_LINES, HEADER_SIZE, resolve_body_activation,
 };
 use crate::features::notifications::center::CenterIntent;
 use crate::features::notifications::model::{FileAction, NotificationAction, NotificationId};
@@ -1003,6 +1003,7 @@ impl ControlCenterFeature {
                         }),
                 );
             }
+            let notif_body_width = scene::notifications::card_body_width().round() as i32;
             let (app_name_width, action_widths, body_lines, geometry) = if let Some(rasterizer) =
                 rasterizer.as_deref_mut()
             {
@@ -1022,7 +1023,9 @@ impl ControlCenterFeature {
                             color: Color::TRANSPARENT,
                             tints: &[],
                         })
-                        .unwrap_or(0.0)
+                        // Add 2px of slack (matching resident toast measurement) so scale rounding
+                        // never ellipsizes a short sender name like "discord" into "disco...".
+                        .map_or(0.0, |width| width.ceil() + 2.0)
                 };
                 let act_w: Vec<f32> = actions
                     .iter()
@@ -1055,7 +1058,7 @@ impl ControlCenterFeature {
                             content: &entry.body,
                             font_stack: FontStack::UI,
                             pixel_size: BODY_SIZE.round() as u32,
-                            maximum_width: Some(body_width().round() as i32),
+                            maximum_width: Some(notif_body_width),
                             maximum_lines: EXPANDED_BODY_LINES,
                             alignment: TextAlignment::Start,
                             overflow: TextOverflow::EndEllipsis,
@@ -1081,7 +1084,7 @@ impl ControlCenterFeature {
                                 content: &entry.body,
                                 font_stack: FontStack::UI,
                                 pixel_size: BODY_SIZE.round() as u32,
-                                maximum_width: Some(body_width().round() as i32),
+                                maximum_width: Some(notif_body_width),
                                 maximum_lines: shaped_lines,
                                 alignment: TextAlignment::Start,
                                 overflow: TextOverflow::EndEllipsis,
@@ -1408,7 +1411,9 @@ impl ControlCenterFeature {
                                 content: &entry.body,
                                 font_stack: FontStack::UI,
                                 pixel_size: BODY_SIZE.round() as u32,
-                                maximum_width: Some(body_width().round() as i32),
+                                maximum_width: Some(
+                                    scene::notifications::card_body_width().round() as i32,
+                                ),
                                 maximum_lines,
                                 alignment: TextAlignment::Start,
                                 overflow: TextOverflow::EndEllipsis,
