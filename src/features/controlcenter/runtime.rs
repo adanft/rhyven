@@ -2246,7 +2246,6 @@ impl ControlCenterFeature {
             wired_profiles: &self.wired_profiles,
             brightness: self.brightness,
             services: &self.services,
-            open_section: self.open_section(),
             wifi_scanning: self.scan.is_running(),
             joining_device: self
                 .pending_bluetooth_attempt

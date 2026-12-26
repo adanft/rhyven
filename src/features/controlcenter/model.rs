@@ -65,9 +65,8 @@ pub(crate) enum ControlId {
     Secret,
     /// A network asking for an account, which is a name and a secret rather than one field.
     Enterprise,
-    /// One adapter, reported rather than controlled. It carries which kind it is so the panel
-    /// can file it under the card that heads it — a wired reading belongs with the cable, a
-    /// wireless one with the radio, and nothing else about the row tells them apart.
+    /// One adapter, reported rather than controlled. Retained for legacy accordion unit tests.
+    #[cfg(test)]
     Adapter(Adapter),
     /// The wired link, as a card. Separate from [`Self::Adapter`], which reports any adapter as a
     /// line of diagnostics — this one is the tile beside Wi-Fi that says whether the cable is
@@ -1116,11 +1115,14 @@ fn is_wifi_detail(id: ControlId) -> bool {
     ) {
         return true;
     }
+    #[cfg(test)]
+    if matches!(id, ControlId::Adapter(Adapter::Wireless)) {
+        return true;
+    }
     matches!(
         id,
         ControlId::WifiNetworks
             | ControlId::WifiScan
-            | ControlId::Adapter(Adapter::Wireless)
             // An open question stands over the network list it was asked from, so it scrolls and
             // clips with that list. Counted here rather than folded away by `sectioned`, which
             // never sees these rows: they are inserted after it, and only while the section is
@@ -1132,11 +1134,13 @@ fn is_wifi_detail(id: ControlId) -> bool {
 
 /// What the Ethernet card hides: the saved profiles, and what the cable itself reports.
 fn is_ethernet_detail(id: ControlId) -> bool {
+    #[cfg(test)]
+    if matches!(id, ControlId::Adapter(Adapter::Wired)) {
+        return true;
+    }
     matches!(
         id,
-        ControlId::WiredProfiles
-            | ControlId::Adapter(Adapter::Wired)
-            | ControlId::Heading("Ethernet info" | "Connection profiles")
+        ControlId::WiredProfiles | ControlId::Heading("Ethernet info" | "Connection profiles")
     )
 }
 
@@ -1174,6 +1178,7 @@ pub(crate) fn card_is_lit(control: &Control) -> bool {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn sectioned(mut rows: Vec<Control>, open: Option<Section>) -> Vec<Control> {
     for (header, hidden, section) in SECTIONS {
         if !rows.iter().any(|row| hidden(row.id)) {
@@ -1273,6 +1278,7 @@ fn wired_card_state(device: &NetworkDevice) -> &'static str {
 
 /// The trailing word on the wired adapter's own report, which the reference spells differently
 /// from the card above it: the card judges the connection, this line reports the port.
+#[cfg(test)]
 fn wired_info_state(device: &NetworkDevice) -> &'static str {
     if device.state.is_connected() {
         "Connected"
@@ -1294,6 +1300,7 @@ pub(crate) fn heading_control(label: &'static str) -> Control {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn adapter_control(device: &NetworkDevice) -> Control {
     // A wired adapter with no cable is a distinct situation from one that has a cable and is not
     // connected, and it is the one the user can do something about.
@@ -1321,6 +1328,7 @@ pub(crate) fn adapter_control(device: &NetworkDevice) -> Control {
 }
 
 /// The Bluetooth adapter, reported.
+#[cfg(test)]
 pub(crate) fn bluetooth_adapter_control(adapter: &AdapterInfo) -> Control {
     Control {
         id: ControlId::BluetoothAdapter,
@@ -1416,6 +1424,7 @@ pub(crate) fn secret_control(name: &str, typed: &str, revealed: bool, busy: bool
 ///
 /// Grouped because they are one subject, and because passing them flat made this an
 /// eight-argument call where four of the arguments were the same thing seen four ways.
+#[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AudioInputs {
     pub state: AudioState,
@@ -1427,6 +1436,7 @@ pub(crate) struct AudioInputs {
 /// Everything the panel knows about Bluetooth: what the adapter can see, and whether it is
 /// looking. Grouped for the same reason [`AudioInputs`] is — they are one subject, and passing
 /// them flat is how an argument list becomes a place where two booleans get swapped.
+#[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BluetoothInputs {
     pub devices: Vec<BluetoothDevice>,
@@ -1454,6 +1464,89 @@ fn wireless_state(enabled: bool, wireless: Option<&WirelessConnection>) -> Strin
     }
 }
 
+fn wifi_network_groups(mut networks: Vec<Network>) -> (Vec<Network>, Vec<Network>) {
+    // Sorted by signal band rather than raw percent, then by name — a row that reshuffled every
+    // time a reading moved one point would slide out from under the pointer.
+    networks.sort_by(|left, right| {
+        wifi_band(right.strength)
+            .cmp(&wifi_band(left.strength))
+            .then_with(|| left.ssid.cmp(&right.ssid))
+    });
+    let (active, rest): (Vec<_>, Vec<_>) = networks.into_iter().partition(|network| network.active);
+    let (saved, available): (Vec<_>, Vec<_>) = rest.into_iter().partition(|network| network.known);
+    let mut known = active;
+    known.extend(saved);
+    (known, available)
+}
+
+fn wifi_network_list(networks: Vec<Network>, label: &str) -> Control {
+    Control {
+        id: ControlId::WifiNetworks,
+        section: None,
+        glyph: GLYPH_WIFI_ALERT,
+        label: label.to_owned(),
+        kind: ControlKind::Devices {
+            options: networks.into_iter().map(DeviceOption::from).collect(),
+        },
+    }
+}
+
+fn bluetooth_device_groups(
+    devices: Vec<BluetoothDevice>,
+) -> (Vec<BluetoothDevice>, Vec<BluetoothDevice>) {
+    let (connected, rest): (Vec<_>, Vec<_>) =
+        devices.into_iter().partition(|device| device.connected);
+    let (paired, available): (Vec<_>, Vec<_>) = rest.into_iter().partition(|device| device.paired);
+    let mut known = connected;
+    known.extend(paired);
+    (known, available)
+}
+
+fn bluetooth_device_list(devices: Vec<BluetoothDevice>, label: &str) -> Control {
+    Control {
+        id: ControlId::BluetoothDevices,
+        section: None,
+        glyph: BLUETOOTH_CONNECTED,
+        label: label.to_owned(),
+        kind: ControlKind::Devices {
+            options: devices.into_iter().map(DeviceOption::from).collect(),
+        },
+    }
+}
+
+fn stream_control(stream: Stream) -> Control {
+    let subtitle = stream
+        .media
+        .as_deref()
+        .map(str::trim)
+        .filter(|media| !media.is_empty() && !media.eq_ignore_ascii_case(&stream.name))
+        .map(str::to_owned);
+    Control {
+        id: ControlId::Stream(stream.id),
+        section: None,
+        glyph: GLYPH_STREAM,
+        label: stream.name,
+        kind: ControlKind::Slider {
+            value: stream.volume,
+            muted: stream.muted,
+            app: Some(AppStream {
+                subtitle,
+                icon: None,
+            }),
+        },
+    }
+}
+
+fn apply_held_slider(rows: &mut [Control], held: Option<(ControlId, u8)>) {
+    if let Some((held, percent)) = held
+        && let Some(row) = rows.iter_mut().find(|row| row.id == held)
+        && let ControlKind::Slider { value, .. } = &mut row.kind
+    {
+        *value = percent;
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn controls(
     audio: AudioInputs,
     brightness: Option<Brightness>,
@@ -1582,86 +1675,20 @@ pub(crate) fn controls(
     // the radio on it is always there, even empty — a user who just turned it on is owed the
     // difference between nothing in range and a panel that stopped working.
     if services.wireless_enabled == Some(true) {
-        // Two groups, and the line between them is what this machine already knows against what
-        // is merely in range. Sorted by signal band rather than raw percent, then by name — a row
-        // that reshuffled every time a reading moved one point would slide out from under the
-        // pointer.
-        let mut networks = networks;
-        networks.sort_by(|left, right| {
-            wifi_band(right.strength)
-                .cmp(&wifi_band(left.strength))
-                .then_with(|| left.ssid.cmp(&right.ssid))
-        });
-        let (active, rest): (Vec<_>, Vec<_>) =
-            networks.into_iter().partition(|network| network.active);
-        let (saved, available): (Vec<_>, Vec<_>) =
-            rest.into_iter().partition(|network| network.known);
-        let network_list = |networks: Vec<Network>, label: &str| Control {
-            id: ControlId::WifiNetworks,
-            section: None,
-            glyph: GLYPH_WIFI_ALERT,
-            label: label.to_owned(),
-            kind: ControlKind::Devices {
-                options: networks.into_iter().map(DeviceOption::from).collect(),
-            },
-        };
-        // The joined network is a known one, so it sits at the top of the known group rather than
-        // under a heading of its own — it is the same list, and it keeps the one action it owns.
-        // A third heading only asked the reader to hold one more distinction than the panel makes
-        // anything of.
-        //
-        // Named for what each group holds, and neither name is a string the Bluetooth section
-        // uses: that section owns the bare "Connected" and "Available", and `is_section_detail`
-        // tells the two apart by the literal label alone.
-        let mut known = active;
-        known.extend(saved);
-        // The heading appears only with a network under it — one over nothing says a group is
-        // missing rather than that there is none.
+        let (known, available) = wifi_network_groups(networks);
         if !known.is_empty() {
             controls.push(heading_control("Known networks"));
-            controls.push(network_list(known, "Known networks"));
+            controls.push(wifi_network_list(known, "Known networks"));
         }
-        // The available list stands even empty — it is what the scan the runtime heads it
-        // with fills, and an empty list of options takes no height at all.
-        controls.push(network_list(available, "Available networks"));
+        controls.push(wifi_network_list(available, "Available networks"));
     }
-    // Grouped the way the network list beside it is grouped: what this machine already knows,
-    // and what is merely in range. A device already connected is one it knows, so it sits at the
-    // top of that group rather than under a heading of its own — splitting it out asked the
-    // reader to hold one more distinction than the panel makes anything of, which is the same
-    // reason the joined network is not split out either.
     if services.bluetooth == Some(BluetoothState::Powered) {
-        let device_list = |devices: Vec<BluetoothDevice>, label: &str| Control {
-            id: ControlId::BluetoothDevices,
-            section: None,
-            glyph: BLUETOOTH_CONNECTED,
-            label: label.to_owned(),
-            kind: ControlKind::Devices {
-                options: devices.into_iter().map(DeviceOption::from).collect(),
-            },
-        };
-        let (connected, rest): (Vec<_>, Vec<_>) = bluetooth_devices
-            .into_iter()
-            .partition(|device| device.connected);
-        let (paired, available): (Vec<_>, Vec<_>) =
-            rest.into_iter().partition(|device| device.paired);
-        // Connected first inside the group it belongs to, so the one being used is the one read.
-        let mut known = connected;
-        known.extend(paired);
-        // The heading appears only with a device under it — one over nothing says a group is
-        // missing rather than that there is none.
+        let (known, available) = bluetooth_device_groups(bluetooth_devices);
         if !known.is_empty() {
             controls.push(heading_control("Known devices"));
-            controls.push(device_list(known, "Known devices"));
+            controls.push(bluetooth_device_list(known, "Known devices"));
         }
-        // The available list stands even empty: it is what the scan the runtime heads it with
-        // fills, and an empty list of options takes no height at all.
-        //
-        // And nothing stands under it. A card explaining that it is empty used to, which is a
-        // box saying what the empty space beside the scan control already says — the heading is
-        // that control, so a reader looking at a heading with nothing under it is looking at the
-        // button that fills it.
-        controls.push(device_list(available, "Available devices"));
+        controls.push(bluetooth_device_list(available, "Available devices"));
     }
     // Always, whatever the count, because this is a card's whole contents rather than a row in
     // a list of rows. A card that opened onto nothing is a control that does nothing, and a list
@@ -1708,31 +1735,7 @@ pub(crate) fn controls(
             },
         });
     }
-    for stream in streams {
-        // What the program is playing, unless that is only its own name again. The icon is
-        // filled in later by [`attach_stream_icons`], which is the one part of this row that
-        // needs something outside the sound server to answer.
-        let subtitle = stream
-            .media
-            .as_deref()
-            .map(str::trim)
-            .filter(|media| !media.is_empty() && !media.eq_ignore_ascii_case(&stream.name))
-            .map(str::to_owned);
-        controls.push(Control {
-            id: ControlId::Stream(stream.id),
-            section: None,
-            glyph: GLYPH_STREAM,
-            label: stream.name,
-            kind: ControlKind::Slider {
-                value: stream.volume,
-                muted: stream.muted,
-                app: Some(AppStream {
-                    subtitle,
-                    icon: None,
-                }),
-            },
-        });
-    }
+    controls.extend(streams.into_iter().map(stream_control));
     if audio.source.available {
         controls.push(heading_control("Input volume"));
         controls.push(Control {
@@ -4079,7 +4082,6 @@ pub(crate) struct Readings<'a> {
     pub(crate) wired_profiles: &'a [Profile],
     pub(crate) brightness: Option<Brightness>,
     pub(crate) services: &'a SystemServices,
-    pub(crate) open_section: Option<Section>,
     /// Whether a wireless sweep this panel asked for is still out.
     pub(crate) wifi_scanning: bool,
     /// The object path of a device being joined, so its row can say it is busy.
@@ -4090,15 +4092,10 @@ pub(crate) struct Readings<'a> {
     pub(crate) held_slider: Option<(ControlId, u8)>,
 }
 
-/// Assembles the panel's rows from one set of readings.
-///
-/// Every piece of this already lived here — the cards, the headings, the folding, the compacting.
-/// Only the order they go in was elsewhere, in a runtime that also owns a worker and a socket and
-/// a clock, where it could not be exercised without one.
-///
-/// Pure: nothing here reads a bus or writes a field. Given the same readings it builds the same
-/// list, which is what makes the arrangement testable at all.
-pub(crate) fn rows(readings: &Readings<'_>) -> Vec<Control> {
+/// Legacy single-list accordion assembler retained only for unit tests that cover historical
+/// section-folding invariants. Production builds assemble each tab directly via [`rows_for_tab`].
+#[cfg(test)]
+pub(crate) fn rows(readings: &Readings<'_>, open_section: Option<Section>) -> Vec<Control> {
     let mut rows = controls(
         AudioInputs {
             state: readings.audio,
@@ -4113,12 +4110,7 @@ pub(crate) fn rows(readings: &Readings<'_>) -> Vec<Control> {
             devices: readings.bluetooth_devices.to_vec(),
         },
     );
-    // The rows are what the sound server said; what a program's icon is called is what the
-    // desktop database says, and only the shell has read that.
     attach_stream_icons(&mut rows, readings.streams, readings.apps);
-    // The wired card sits with the radios rather than under the diagnostics: it answers the
-    // same question they do — is this way of reaching the network doing anything — and
-    // reading it means looking in one place instead of two.
     if let Some(wired) = readings
         .adapters
         .iter()
@@ -4130,10 +4122,6 @@ pub(crate) fn rows(readings: &Readings<'_>) -> Vec<Control> {
             .unwrap_or(rows.len());
         rows.insert(before_wireless, ethernet_control(wired));
     }
-    // The readings go in before the fold, not after, because each one belongs to a card:
-    // the wired diagnostics under the cable, the wireless under the radio, the adapter's own
-    // report under Bluetooth. Appended afterwards they could only ever hang loose at the
-    // bottom of the panel, three rows of detail with nothing saying what they were detail of.
     for device in readings.adapters {
         match device.adapter {
             Adapter::Wired => {
@@ -4141,10 +4129,6 @@ pub(crate) fn rows(readings: &Readings<'_>) -> Vec<Control> {
                 rows.push(adapter_control(device));
             }
             Adapter::Wireless => {
-                // The first row of the wireless stretch, whichever group opens it. The heading
-                // a group may carry has to be named here, not just its list: the report goes
-                // above the whole stretch, and matching only the lists would slide it in under
-                // a heading and leave that heading over the report.
                 let at = rows
                     .iter()
                     .position(|row| {
@@ -4155,17 +4139,11 @@ pub(crate) fn rows(readings: &Readings<'_>) -> Vec<Control> {
                 let radio_on = at < rows.len();
                 rows.insert(at, heading_control("Wi-Fi info"));
                 rows.insert(at + 1, adapter_control(device));
-                // Headed only while the radio is on: "Available networks" over a section
-                // that already says the radio is off would argue with it. The scan heads
-                // the LAST network list — the in-range group it fills — with the known
-                // group standing above it.
                 if radio_on {
                     let available = rows
                         .iter()
                         .rposition(|row| row.id == ControlId::WifiNetworks)
                         .unwrap_or(rows.len());
-                    // A burst that ends on its own: asking again while it runs would ask for
-                    // what is already happening.
                     rows.insert(
                         available,
                         scan_control(
@@ -4183,8 +4161,6 @@ pub(crate) fn rows(readings: &Readings<'_>) -> Vec<Control> {
         rows.push(profiles);
     }
     if let Some(adapter) = readings.bluetooth_adapter {
-        // The adapter's own report opens the section, as the reference's info card does —
-        // pushed to the back it could only hang under the lists it explains.
         let at = rows
             .iter()
             .position(|row| {
@@ -4196,13 +4172,10 @@ pub(crate) fn rows(readings: &Readings<'_>) -> Vec<Control> {
             .unwrap_or(rows.len());
         rows.insert(at, heading_control("Bluetooth info"));
         rows.insert(at + 1, bluetooth_adapter_control(adapter));
-        // And the scan heads the LAST device list — the in-range group it fills — exactly
-        // as the Wi-Fi scan heads the networks in range, with the known group above it.
         if let Some(available) = rows
             .iter()
             .rposition(|row| row.id == ControlId::BluetoothDevices)
         {
-            // This one runs until it is turned off, so pressing it again stops it.
             rows.insert(
                 available,
                 scan_control(
@@ -4213,184 +4186,337 @@ pub(crate) fn rows(readings: &Readings<'_>) -> Vec<Control> {
             );
         }
     }
-    let mut rows = sectioned(rows, readings.open_section);
-    // Every network list, not the first: the joined, saved and available buckets are each
-    // their own row now, and the attempt may name a network in any of them.
+    let mut rows = sectioned(rows, open_section);
     mark_busy(
         &mut rows,
         ControlId::BluetoothDevices,
         readings.joining_device,
     );
     mark_busy(&mut rows, ControlId::WifiNetworks, readings.joining_network);
-    // A value the user is holding outranks the last reading. This is also what keeps the
-    // three-second poll from overwriting a drag in progress with a level from before it
-    // started — a stale answer cannot reach the screen because it is not what is drawn.
-    if let Some((held, percent)) = readings.held_slider
-        && let Some(row) = rows.iter_mut().find(|row| row.id == held)
-        && let ControlKind::Slider { value, .. } = &mut row.kind
-    {
-        *value = percent;
-    }
+    apply_held_slider(&mut rows, readings.held_slider);
     rows
 }
 
-/// Builds the rows belonging to one tab of the unified Control Center.
-///
-/// `Home` keeps the exact overview rows (with chevrons pointing to each detail tab).
-/// Detail tabs render clean, repetition-free body controls directly under their pinned
-/// [`TabHeader`], without recycling `Home` overview cards or redundant `*_info` headings.
-/// `Notifications` renders through its dedicated view and carries no control rows.
-pub(crate) fn rows_for_tab(tab: Tab, readings: &Readings<'_>) -> Vec<Control> {
-    let empty_state = |glyph: &'static str, label: &'static str| {
-        vec![Control {
-            id: ControlId::Heading(label),
+fn empty_tab_state(glyph: &'static str, label: &'static str) -> Vec<Control> {
+    vec![Control {
+        id: ControlId::Heading(label),
+        section: None,
+        glyph,
+        label: label.to_owned(),
+        kind: ControlKind::Empty {
+            detail: String::new(),
+        },
+    }]
+}
+
+fn home_rows(readings: &Readings<'_>) -> Vec<Control> {
+    let mut rows = Vec::with_capacity(7);
+    if readings.audio.sink.available {
+        rows.push(Control {
+            id: ControlId::OutputVolume,
             section: None,
-            glyph,
-            label: label.to_owned(),
-            kind: ControlKind::Empty {
-                detail: String::new(),
+            glyph: volume_glyph(readings.audio.sink.volume, readings.audio.sink.muted),
+            label: "Volume".to_owned(),
+            kind: ControlKind::Slider {
+                value: readings.audio.sink.volume,
+                muted: readings.audio.sink.muted,
+                app: None,
             },
-        }]
-    };
-    match tab {
-        Tab::Home => {
-            let home_readings = Readings {
-                open_section: None,
-                ..*readings
-            };
-            rows(&home_readings)
-        }
-        Tab::Notifications => Vec::new(),
-        Tab::Wifi => {
-            if readings.services.wireless_enabled.is_none() {
-                let (label, _) = tab.empty_copy();
-                return empty_state(WIFI_OFF, label);
-            }
-            if readings.services.wireless_enabled == Some(false) {
-                return empty_state(WIFI_OFF, "Wi-Fi is off");
-            }
-            let tab_readings = Readings {
-                open_section: Some(Section::Wifi),
-                ..*readings
-            };
-            rows(&tab_readings)
-                .into_iter()
-                .filter(|row| {
-                    matches!(
-                        row.id,
-                        ControlId::WifiNetworks
-                            | ControlId::WifiScan
-                            | ControlId::Heading("Known networks" | "Available networks")
-                    )
-                })
-                .collect()
-        }
-        Tab::Bluetooth => {
-            if readings.services.bluetooth.is_none() {
-                let (label, _) = tab.empty_copy();
-                return empty_state(BLUETOOTH_OFF, label);
-            }
-            if readings.services.bluetooth != Some(BluetoothState::Powered) {
-                return empty_state(BLUETOOTH_OFF, "Bluetooth is off");
-            }
-            let tab_readings = Readings {
-                open_section: Some(Section::Bluetooth),
-                ..*readings
-            };
-            let mut result = Vec::new();
-            if let Some(adapter) = readings.bluetooth_adapter {
-                result.push(Control {
-                    id: ControlId::BluetoothAdapter,
-                    section: None,
-                    glyph: GLYPH_BLUETOOTH_ADAPTER,
-                    label: "Discoverable".to_owned(),
-                    kind: ControlKind::Switch {
-                        on: adapter.discoverable,
-                        state: if adapter.discoverable {
-                            "Visible to nearby devices".to_owned()
-                        } else {
-                            "Hidden from nearby devices".to_owned()
-                        },
-                    },
-                });
-            }
-            result.extend(rows(&tab_readings).into_iter().filter(|row| {
-                matches!(
-                    row.id,
-                    ControlId::BluetoothDevices
-                        | ControlId::BluetoothScan
-                        | ControlId::Heading("Known devices" | "Available devices")
-                )
-            }));
-            result
-        }
-        Tab::Ethernet => {
-            let Some(wired) = readings
+        });
+    }
+    rows.push(Control {
+        id: ControlId::Brightness,
+        section: None,
+        glyph: GLYPH_BRIGHTNESS,
+        label: "Brightness".to_owned(),
+        kind: ControlKind::Slider {
+            value: readings
+                .brightness
+                .as_ref()
+                .map_or(0, |brightness| brightness.percentage),
+            muted: readings.brightness.is_none(),
+            app: None,
+        },
+    });
+    if let Some(enabled) = readings.services.wireless_enabled {
+        let has_detail = enabled
+            || readings
                 .adapters
                 .iter()
-                .find(|device| device.adapter == Adapter::Wired)
-            else {
-                let (label, _) = tab.empty_copy();
-                return empty_state(tab.glyph(), label);
-            };
-            let tab_readings = Readings {
-                open_section: Some(Section::Ethernet),
-                ..*readings
-            };
-            let profiles: Vec<Control> = rows(&tab_readings)
-                .into_iter()
-                .filter(|row| {
-                    matches!(
-                        row.id,
-                        ControlId::WiredProfiles | ControlId::Heading("Connection profiles")
-                    )
-                })
-                .collect();
-            if !profiles.is_empty() {
-                return profiles;
-            }
-            if wired.state.is_connected() {
-                empty_state(tab.glyph(), "Connected")
-            } else if wired.carrier {
-                empty_state(tab.glyph(), "Ethernet is off")
+                .any(|device| device.adapter == Adapter::Wireless);
+        rows.push(Control {
+            id: ControlId::Wireless,
+            section: has_detail.then_some(Section::Wifi),
+            glyph: wifi_glyph(enabled, readings.services.wireless.as_ref()),
+            label: WIRELESS_LABEL.to_owned(),
+            kind: ControlKind::Switch {
+                on: enabled,
+                state: wireless_state(enabled, readings.services.wireless.as_ref()),
+            },
+        });
+    }
+    if readings.audio.sink.available {
+        rows.push(Control {
+            id: ControlId::Output,
+            section: Some(Section::Output),
+            glyph: volume_glyph(readings.audio.sink.volume, readings.audio.sink.muted),
+            label: "Output".to_owned(),
+            kind: ControlKind::Info {
+                detail: None,
+                state: level_state(readings.audio.sink.volume, readings.audio.sink.muted),
+                healthy: !readings.audio.sink.muted && readings.audio.sink.volume > 0,
+            },
+        });
+    }
+    if readings.audio.source.available {
+        rows.push(Control {
+            id: ControlId::Input,
+            section: Some(Section::Input),
+            glyph: if readings.audio.source.muted {
+                MICROPHONE_MUTED
             } else {
-                empty_state(tab.glyph(), "No cable connected")
-            }
-        }
-        Tab::Sound => {
-            if !readings.audio.sink.available {
-                let (label, _) = tab.empty_copy();
-                return empty_state(volume_glyph(0, true), label);
-            }
-            let tab_readings = Readings {
-                open_section: Some(Section::Output),
-                ..*readings
-            };
-            rows(&tab_readings)
-                .into_iter()
-                .filter(|row| {
-                    is_section_detail(row.id, Section::Output)
-                        && row.id != ControlId::Heading("Output volume")
-                })
-                .collect()
-        }
-        Tab::Microphone => {
-            if !readings.audio.source.available {
-                let (label, _) = tab.empty_copy();
-                return empty_state(MICROPHONE_MUTED, label);
-            }
-            let tab_readings = Readings {
-                open_section: Some(Section::Input),
-                ..*readings
-            };
-            rows(&tab_readings)
-                .into_iter()
-                .filter(|row| {
-                    is_section_detail(row.id, Section::Input)
-                        && row.id != ControlId::Heading("Input volume")
-                })
-                .collect()
-        }
+                MICROPHONE
+            },
+            label: "Input".to_owned(),
+            kind: ControlKind::Info {
+                detail: None,
+                state: level_state(readings.audio.source.volume, readings.audio.source.muted),
+                healthy: !readings.audio.source.muted && readings.audio.source.volume > 0,
+            },
+        });
+    }
+    if let Some(bluetooth) = readings.services.bluetooth {
+        let has_detail =
+            bluetooth == BluetoothState::Powered || readings.bluetooth_adapter.is_some();
+        rows.push(Control {
+            id: ControlId::Bluetooth,
+            section: has_detail.then_some(Section::Bluetooth),
+            glyph: if bluetooth == BluetoothState::Powered {
+                BLUETOOTH
+            } else {
+                BLUETOOTH_OFF
+            },
+            label: "Bluetooth".to_owned(),
+            kind: ControlKind::Switch {
+                on: bluetooth == BluetoothState::Powered,
+                state: match bluetooth {
+                    BluetoothState::Powered if readings.services.bluetooth_connected > 0 => {
+                        format!("{} connected", readings.services.bluetooth_connected)
+                    }
+                    BluetoothState::Powered => "Enabled".to_owned(),
+                    _ => "Off".to_owned(),
+                },
+            },
+        });
+    }
+    if let Some(wired) = readings
+        .adapters
+        .iter()
+        .find(|device| device.adapter == Adapter::Wired)
+    {
+        let mut card = ethernet_control(wired);
+        card.section = Some(Section::Ethernet);
+        let before_wireless = rows
+            .iter()
+            .position(|row| row.id == ControlId::Wireless)
+            .unwrap_or(rows.len());
+        rows.insert(before_wireless, card);
+    }
+    apply_held_slider(&mut rows, readings.held_slider);
+    rows
+}
+
+fn wifi_rows(readings: &Readings<'_>) -> Vec<Control> {
+    if readings.services.wireless_enabled.is_none() {
+        let (label, _) = Tab::Wifi.empty_copy();
+        return empty_tab_state(WIFI_OFF, label);
+    }
+    if readings.services.wireless_enabled == Some(false) {
+        return empty_tab_state(WIFI_OFF, "Wi-Fi is off");
+    }
+    let (known, available) = wifi_network_groups(readings.networks.to_vec());
+    let mut rows = Vec::with_capacity(4);
+    if !known.is_empty() {
+        rows.push(heading_control("Known networks"));
+        rows.push(wifi_network_list(known, "Known networks"));
+    }
+    if readings
+        .adapters
+        .iter()
+        .any(|device| device.adapter == Adapter::Wireless)
+    {
+        rows.push(scan_control(
+            ControlId::WifiScan,
+            "Available networks",
+            readings.wifi_scanning,
+        ));
+    }
+    rows.push(wifi_network_list(available, "Available networks"));
+    mark_busy(&mut rows, ControlId::WifiNetworks, readings.joining_network);
+    rows
+}
+
+fn bluetooth_rows(readings: &Readings<'_>) -> Vec<Control> {
+    if readings.services.bluetooth.is_none() {
+        let (label, _) = Tab::Bluetooth.empty_copy();
+        return empty_tab_state(BLUETOOTH_OFF, label);
+    }
+    if readings.services.bluetooth != Some(BluetoothState::Powered) {
+        return empty_tab_state(BLUETOOTH_OFF, "Bluetooth is off");
+    }
+    let mut rows = Vec::with_capacity(5);
+    if let Some(adapter) = readings.bluetooth_adapter {
+        rows.push(Control {
+            id: ControlId::BluetoothAdapter,
+            section: None,
+            glyph: GLYPH_BLUETOOTH_ADAPTER,
+            label: "Discoverable".to_owned(),
+            kind: ControlKind::Switch {
+                on: adapter.discoverable,
+                state: if adapter.discoverable {
+                    "Visible to nearby devices".to_owned()
+                } else {
+                    "Hidden from nearby devices".to_owned()
+                },
+            },
+        });
+    }
+    let (known, available) = bluetooth_device_groups(readings.bluetooth_devices.to_vec());
+    if !known.is_empty() {
+        rows.push(heading_control("Known devices"));
+        rows.push(bluetooth_device_list(known, "Known devices"));
+    }
+    if let Some(adapter) = readings.bluetooth_adapter {
+        rows.push(scan_control(
+            ControlId::BluetoothScan,
+            "Available devices",
+            adapter.discovering,
+        ));
+    }
+    rows.push(bluetooth_device_list(available, "Available devices"));
+    mark_busy(
+        &mut rows,
+        ControlId::BluetoothDevices,
+        readings.joining_device,
+    );
+    rows
+}
+
+fn ethernet_rows(readings: &Readings<'_>) -> Vec<Control> {
+    let Some(wired) = readings
+        .adapters
+        .iter()
+        .find(|device| device.adapter == Adapter::Wired)
+    else {
+        let (label, _) = Tab::Ethernet.empty_copy();
+        return empty_tab_state(Tab::Ethernet.glyph(), label);
+    };
+    if let Some(profiles) = wired_profiles_control(readings.wired_profiles) {
+        return vec![heading_control("Connection profiles"), profiles];
+    }
+    if wired.state.is_connected() {
+        empty_tab_state(Tab::Ethernet.glyph(), "Connected")
+    } else if wired.carrier {
+        empty_tab_state(Tab::Ethernet.glyph(), "Ethernet is off")
+    } else {
+        empty_tab_state(Tab::Ethernet.glyph(), "No cable connected")
+    }
+}
+
+fn sound_rows(readings: &Readings<'_>) -> Vec<Control> {
+    if !readings.audio.sink.available {
+        let (label, _) = Tab::Sound.empty_copy();
+        return empty_tab_state(volume_glyph(0, true), label);
+    }
+    let mut rows = Vec::with_capacity(4 + readings.streams.len());
+    rows.push(Control {
+        id: ControlId::OutputLevel,
+        section: None,
+        glyph: volume_glyph(readings.audio.sink.volume, readings.audio.sink.muted),
+        label: "Output volume".to_owned(),
+        kind: ControlKind::Slider {
+            value: readings.audio.sink.volume,
+            muted: readings.audio.sink.muted,
+            app: None,
+        },
+    });
+    rows.push(heading_control("Output devices"));
+    rows.push(device_list(
+        ControlId::OutputDevice,
+        GLYPH_OUTPUT_DEVICE,
+        "Output devices",
+        "No output device selected",
+        "Connect an output device to select it here",
+        readings.outputs.to_vec(),
+    ));
+    rows.push(heading_control("Application Volumes"));
+    if readings.streams.is_empty() {
+        rows.push(Control {
+            id: ControlId::Streams,
+            section: None,
+            glyph: GLYPH_STREAM,
+            label: "No application audio".to_owned(),
+            kind: ControlKind::Empty {
+                detail: "No application playback streams are currently available.".to_owned(),
+            },
+        });
+    } else {
+        rows.extend(readings.streams.iter().cloned().map(stream_control));
+        attach_stream_icons(&mut rows, readings.streams, readings.apps);
+    }
+    apply_held_slider(&mut rows, readings.held_slider);
+    rows
+}
+
+fn microphone_rows(readings: &Readings<'_>) -> Vec<Control> {
+    if !readings.audio.source.available {
+        let (label, _) = Tab::Microphone.empty_copy();
+        return empty_tab_state(MICROPHONE_MUTED, label);
+    }
+    let mut rows = vec![
+        Control {
+            id: ControlId::InputVolume,
+            section: None,
+            glyph: if readings.audio.source.muted {
+                MICROPHONE_MUTED
+            } else {
+                MICROPHONE
+            },
+            label: "Input volume".to_owned(),
+            kind: ControlKind::Slider {
+                value: readings.audio.source.volume,
+                muted: readings.audio.source.muted,
+                app: None,
+            },
+        },
+        heading_control("Input devices"),
+        device_list(
+            ControlId::InputDevice,
+            MICROPHONE,
+            "Input devices",
+            "No input device selected",
+            "The active microphone is already selected",
+            readings.inputs.to_vec(),
+        ),
+    ];
+    apply_held_slider(&mut rows, readings.held_slider);
+    rows
+}
+
+/// Builds the rows belonging to one tab of the unified Control Center directly, without
+/// constructing or filtering unrelated sections.
+///
+/// `Home` renders the overview sliders and cards; each detail tab renders only its own controls
+/// under its pinned [`TabHeader`]; `Notifications` renders through its dedicated view.
+pub(crate) fn rows_for_tab(tab: Tab, readings: &Readings<'_>) -> Vec<Control> {
+    match tab {
+        Tab::Home => home_rows(readings),
+        Tab::Notifications => Vec::new(),
+        Tab::Wifi => wifi_rows(readings),
+        Tab::Bluetooth => bluetooth_rows(readings),
+        Tab::Ethernet => ethernet_rows(readings),
+        Tab::Sound => sound_rows(readings),
+        Tab::Microphone => microphone_rows(readings),
     }
 }
 
@@ -4448,7 +4574,6 @@ mod row_tests {
             wired_profiles: &[],
             brightness: None,
             services,
-            open_section: None,
             wifi_scanning: false,
             joining_device: None,
             joining_network: None,
@@ -4472,9 +4597,8 @@ mod row_tests {
         let adapters = [wireless(true)];
         let services = wireless_services();
         // Folded, a section's details are hidden; the arrangement is what an open one shows.
-        let mut open = readings(&adapters, &[], &services);
-        open.open_section = Some(Section::Wifi);
-        let built = rows(&open);
+        let open = readings(&adapters, &[], &services);
+        let built = rows(&open, Some(Section::Wifi));
 
         let info = built
             .iter()
@@ -4504,19 +4628,23 @@ mod row_tests {
             ..SystemServices::default()
         };
         // Asked of an open section: folded, every detail is hidden and the absence proves nothing.
-        let mut open = readings(&adapters, &[], &dark);
-        open.open_section = Some(Section::Wifi);
+        let open = readings(&adapters, &[], &dark);
         assert!(
-            !rows(&open).iter().any(|row| row.id == ControlId::WifiScan),
+            !rows(&open, Some(Section::Wifi))
+                .iter()
+                .any(|row| row.id == ControlId::WifiScan),
             "a radio that is off has nothing to scan for"
         );
 
         // And one that is on is offered it, so the assertion above is refusing rather than
         // failing to look.
         let lit_services = wireless_services();
-        let mut lit = readings(&adapters, &[], &lit_services);
-        lit.open_section = Some(Section::Wifi);
-        assert!(rows(&lit).iter().any(|row| row.id == ControlId::WifiScan));
+        let lit = readings(&adapters, &[], &lit_services);
+        assert!(
+            rows(&lit, Some(Section::Wifi))
+                .iter()
+                .any(|row| row.id == ControlId::WifiScan)
+        );
     }
 
     /// A slider under a hand outranks the last reading.
@@ -4529,7 +4657,7 @@ mod row_tests {
         let mut base = readings(&[], &[], &services);
         base.brightness = Some(Brightness { percentage: 20 });
 
-        let unheld = rows(&base);
+        let unheld = rows(&base, None);
         let shown = |built: &[Control]| {
             built.iter().find_map(|row| match row.kind {
                 ControlKind::Slider { value, .. } if row.id == ControlId::Brightness => Some(value),
@@ -4540,9 +4668,14 @@ mod row_tests {
 
         base.held_slider = Some((ControlId::Brightness, 75));
         assert_eq!(
-            shown(&rows(&base)),
+            shown(&rows(&base, None)),
             Some(75),
             "and the held value once there is one"
+        );
+        assert_eq!(
+            shown(&rows_for_tab(Tab::Home, &base)),
+            Some(75),
+            "direct Home builder honors the held slider too"
         );
     }
 
@@ -4551,12 +4684,148 @@ mod row_tests {
     fn the_same_readings_build_the_same_rows() {
         let adapters = [wireless(true)];
         let services = wireless_services();
-        let first = rows(&readings(&adapters, &[], &services));
-        let again = rows(&readings(&adapters, &[], &services));
+        let first = rows(&readings(&adapters, &[], &services), None);
+        let again = rows(&readings(&adapters, &[], &services), None);
         assert_eq!(
             first.iter().map(|row| row.id).collect::<Vec<_>>(),
             again.iter().map(|row| row.id).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn direct_tab_builders_match_expected_controls_and_held_sliders() {
+        let adapters = [
+            wireless(true),
+            NetworkDevice {
+                adapter: Adapter::Wired,
+                interface: "enp3s0".into(),
+                address: Some("10.0.0.2".into()),
+                state: LinkState::Connected,
+                carrier: true,
+            },
+        ];
+        let networks = [Network {
+            ssid: "Studio".into(),
+            strength: 80,
+            secured: true,
+            known: true,
+            active: false,
+            enterprise: false,
+        }];
+        let outputs = [Device {
+            name: "sink.0".into(),
+            description: "Speakers".into(),
+            is_default: true,
+        }];
+        let inputs = [Device {
+            name: "src.0".into(),
+            description: "Desk Mic".into(),
+            is_default: true,
+        }];
+        let streams = [Stream {
+            id: 7,
+            name: "mpv".into(),
+            volume: 45,
+            muted: false,
+            ..Stream::default()
+        }];
+        let bt_adapter = AdapterInfo {
+            name: "hci0".into(),
+            powered: true,
+            discovering: false,
+            discoverable: true,
+        };
+        let services = SystemServices {
+            wireless_enabled: Some(true),
+            bluetooth: Some(BluetoothState::Powered),
+            bluetooth_connected: 0,
+            ..SystemServices::default()
+        };
+        let mut r = readings(&adapters, &networks, &services);
+        r.audio = AudioState {
+            sink: crate::platform::audio::Endpoint {
+                available: true,
+                volume: 50,
+                muted: false,
+            },
+            source: crate::platform::audio::Endpoint {
+                available: true,
+                volume: 70,
+                muted: false,
+            },
+        };
+        r.outputs = &outputs;
+        r.inputs = &inputs;
+        r.streams = &streams;
+        r.bluetooth_adapter = Some(&bt_adapter);
+        r.joining_network = Some("Studio");
+        r.held_slider = Some((ControlId::OutputLevel, 88));
+
+        let home_ids: Vec<_> = rows_for_tab(Tab::Home, &r)
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(
+            home_ids,
+            vec![
+                ControlId::OutputVolume,
+                ControlId::Brightness,
+                ControlId::Ethernet,
+                ControlId::Wireless,
+                ControlId::Output,
+                ControlId::Input,
+                ControlId::Bluetooth,
+            ]
+        );
+        let wifi = rows_for_tab(Tab::Wifi, &r);
+        assert_eq!(
+            wifi.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![
+                ControlId::Heading("Known networks"),
+                ControlId::WifiNetworks,
+                ControlId::WifiScan,
+                ControlId::WifiNetworks,
+            ]
+        );
+        if let ControlKind::Devices { options } = &wifi[1].kind {
+            assert_eq!(options[0].action, RowAction::Busy);
+        } else {
+            panic!("expected known network list");
+        }
+        let bt = rows_for_tab(Tab::Bluetooth, &r);
+        assert_eq!(
+            bt.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![
+                ControlId::BluetoothAdapter,
+                ControlId::BluetoothScan,
+                ControlId::BluetoothDevices,
+            ]
+        );
+        let sound = rows_for_tab(Tab::Sound, &r);
+        assert_eq!(
+            sound.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![
+                ControlId::OutputLevel,
+                ControlId::Heading("Output devices"),
+                ControlId::OutputDevice,
+                ControlId::Heading("Application Volumes"),
+                ControlId::Stream(7),
+            ]
+        );
+        assert!(matches!(
+            sound[0].kind,
+            ControlKind::Slider { value: 88, .. }
+        ));
+        let mic = rows_for_tab(Tab::Microphone, &r);
+        assert_eq!(
+            mic.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![
+                ControlId::InputVolume,
+                ControlId::Heading("Input devices"),
+                ControlId::InputDevice,
+            ]
+        );
+        assert!(rows_for_tab(Tab::Notifications, &r).is_empty());
     }
 
     /// Both radios draw the scan the same way, which is why there is one builder for it.
