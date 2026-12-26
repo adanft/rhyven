@@ -2,8 +2,8 @@
 
 use super::model;
 use super::model::{
-    Control, ControlId, ControlIntent, ControlKind, Readings, Section, Tab, enterprise_control,
-    secret_control,
+    Control, ControlId, ControlIntent, ControlKind, Readings, Section, Tab, TabHeader,
+    enterprise_control, secret_control,
 };
 use super::prompt::{self, EditingField, PromptLayout, PromptTarget, PromptView};
 #[cfg(test)]
@@ -483,6 +483,7 @@ pub(crate) struct ControlCenterFeature {
     /// against: whether an adapter is scanning is a fact about the machine, and how far round the
     /// dot has got is a fact about this frame.
     rows: Vec<Control>,
+    tab_header: Option<TabHeader>,
     pointer_hover: Option<ControlTarget>,
     /// Where the pointer is, while it is on this panel at all.
     ///
@@ -680,6 +681,7 @@ impl Default for ControlCenterFeature {
             pending_clipboard: None,
             tab: Tab::Home,
             rows: Vec::new(),
+            tab_header: None,
             pointer_hover: None,
             pointer: None,
             keyboard_focus: None,
@@ -752,6 +754,11 @@ impl ControlCenterFeature {
             self.tab,
             &self.rows,
             self.scroll,
+        )
+        .with_header_toggle(
+            self.tab_header
+                .as_ref()
+                .is_some_and(TabHeader::has_enabled_toggle),
         )
         .with_media(&self.rows, height, self.scroll, self.media.as_ref())
         .with_language(self.language)
@@ -1537,7 +1544,9 @@ impl ControlCenterFeature {
         if self.apps.is_none() && !self.streams.is_empty() {
             self.apps = Some(apps::discover());
         }
-        self.rows = self.rows_for_state();
+        let (rows, header) = self.content_for_state();
+        self.rows = rows;
+        self.tab_header = header;
         // The question is not one of them. It is asked on its own scrim in front of the whole
         // panel, so the rows behind it stay exactly the rows the panel had.
         // An attempt already out. Only the two questions that start one can be busy — the agent's
@@ -1611,11 +1620,12 @@ impl ControlCenterFeature {
     /// still picture every three seconds.
     fn rebuilt_changed(&mut self) -> bool {
         let rows = self.rows.clone();
+        let header = self.tab_header.clone();
         // The question too, now that it is not one of the rows: a change in what it asks is a
         // change to what the screen shows, and comparing only the rows behind it would miss it.
         let asked = self.prompt.clone();
         self.rebuild();
-        self.rows != rows || self.prompt != asked
+        self.rows != rows || self.tab_header != header || self.prompt != asked
     }
 
     fn settle_wifi_attempt(&mut self, now: Instant) -> bool {
@@ -2063,7 +2073,8 @@ impl ControlCenterFeature {
             return;
         };
         let actual = self
-            .rows_for_state()
+            .content_for_state()
+            .0
             .into_iter()
             .find(|row| row.id == id)
             .and_then(|row| match row.kind {
@@ -2178,35 +2189,47 @@ impl ControlCenterFeature {
     /// The arrangement itself lives in the model, beside every card it assembles. What the shell
     /// still owns is the gathering: which of its sixty fields are readings and which are its own
     /// machinery, and that a slider under a hand outranks the last thing the machine said.
-    fn rows_for_state(&self) -> Vec<Control> {
-        model::rows_for_tab(
-            self.tab,
-            &Readings {
-                audio: self.audio,
-                outputs: &self.outputs,
-                inputs: &self.inputs,
-                streams: &self.streams,
-                apps: self.apps.as_deref().unwrap_or_default(),
-                networks: &self.networks,
-                bluetooth_devices: &self.bluetooth_devices,
-                adapters: &self.adapters,
-                bluetooth_adapter: self.bluetooth_adapter.as_ref(),
-                wired_profiles: &self.wired_profiles,
-                brightness: self.brightness,
-                services: &self.services,
-                open_section: self.open_section(),
-                wifi_scanning: self.scan.is_running(),
-                joining_device: self
-                    .pending_bluetooth_attempt
-                    .as_ref()
-                    .map(|(path, _, _)| path.as_str()),
-                joining_network: self
-                    .pending_wifi_attempt
-                    .as_ref()
-                    .map(|(ssid, _, _)| ssid.as_str()),
-                held_slider: self.draft.map(|draft| (draft.id, draft.percent)),
-            },
+    fn content_for_state(&self) -> (Vec<Control>, Option<TabHeader>) {
+        let readings = Readings {
+            audio: self.audio,
+            outputs: &self.outputs,
+            inputs: &self.inputs,
+            streams: &self.streams,
+            apps: self.apps.as_deref().unwrap_or_default(),
+            networks: &self.networks,
+            bluetooth_devices: &self.bluetooth_devices,
+            adapters: &self.adapters,
+            bluetooth_adapter: self.bluetooth_adapter.as_ref(),
+            wired_profiles: &self.wired_profiles,
+            brightness: self.brightness,
+            services: &self.services,
+            open_section: self.open_section(),
+            wifi_scanning: self.scan.is_running(),
+            joining_device: self
+                .pending_bluetooth_attempt
+                .as_ref()
+                .map(|(path, _, _)| path.as_str()),
+            joining_network: self
+                .pending_wifi_attempt
+                .as_ref()
+                .map(|(ssid, _, _)| ssid.as_str()),
+            held_slider: self.draft.map(|draft| (draft.id, draft.percent)),
+        };
+        (
+            model::rows_for_tab(self.tab, &readings),
+            model::tab_header(self.tab, &readings),
         )
+    }
+
+    fn toggle_tab_header(&mut self) -> OverlayEffect {
+        let Some(intent) = self
+            .tab_header
+            .as_ref()
+            .and_then(|header| model::header_toggle_intent(self.tab, header))
+        else {
+            return OverlayEffect::None;
+        };
+        self.perform(intent)
     }
 
     /// Asks for a reading of whatever a write may have changed.
@@ -2381,6 +2404,7 @@ impl ControlCenterFeature {
         }
         match layout.target_at(x, y, &self.rows) {
             Some(ControlTarget::Sidebar(tab)) => self.switch_tab(tab),
+            Some(ControlTarget::TabToggle) => self.toggle_tab_header(),
             Some(ControlTarget::Media(MediaButton::Seek)) => {
                 self.media_drag = Some(layout.media_fraction(x));
                 OverlayEffect::Redraw
@@ -2430,6 +2454,7 @@ impl ControlCenterFeature {
     fn activate_highlight(&mut self) -> OverlayEffect {
         match self.keyboard_focus {
             Some(ControlTarget::Sidebar(tab)) => self.switch_tab(tab),
+            Some(ControlTarget::TabToggle) => self.toggle_tab_header(),
             Some(ControlTarget::Media(MediaButton::Seek)) => OverlayEffect::None,
             Some(ControlTarget::Media(button)) => self.media_action(button, 0.0),
             Some(ControlTarget::Settings) => self.open_settings(),
@@ -3167,6 +3192,7 @@ impl OverlayFeature for ControlCenterFeature {
         match self.pointer_hover {
             Some(
                 ControlTarget::Sidebar(_)
+                | ControlTarget::TabToggle
                 | ControlTarget::Settings
                 | ControlTarget::Media(_)
                 | ControlTarget::Glyph(_)
@@ -3454,6 +3480,7 @@ impl OverlayFeature for ControlCenterFeature {
             },
             self.tab,
             self.language,
+            self.tab_header.as_ref(),
             (self.tab == Tab::Home)
                 .then(|| {
                     self.media.as_ref().map(|state| scene::MediaView {
@@ -3989,6 +4016,7 @@ mod tests {
             wired_profiles: Vec::new(),
             tab: Tab::Home,
             rows: Vec::new(),
+            tab_header: None,
             pointer_hover: None,
             pointer: None,
             keyboard_focus: None,
@@ -4607,9 +4635,15 @@ mod tests {
         assert_eq!(feature.tab, Tab::Wifi);
         assert_eq!(feature.open_section(), Some(Section::Wifi));
         let ids: Vec<_> = feature.rows.iter().map(|row| row.id).collect();
-        assert!(ids.contains(&ControlId::Wireless), "{ids:?}");
+        assert!(!ids.contains(&ControlId::Wireless), "{ids:?}");
         assert!(ids.contains(&ControlId::WifiNetworks), "{ids:?}");
         assert!(!ids.contains(&ControlId::Brightness), "{ids:?}");
+        assert!(
+            feature
+                .tab_header
+                .as_ref()
+                .is_some_and(|header| header.title == "Wi-Fi" && header.has_enabled_toggle())
+        );
 
         // Clicking the Home sidebar icon brings back the full Home dashboard.
         let home_btn = feature.layout().sidebar_button(Tab::Home);
@@ -4713,6 +4747,134 @@ mod tests {
         drop(feature);
         drop(host);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detail_tabs_wire_header_toggle_discoverable_switch_and_audio_mute_card() {
+        use crate::features::controlcenter::model::HeaderAccessory;
+        use crate::platform::bluetooth::AdapterInfo;
+        use crate::platform::network_devices::{LinkState, NetworkDevice};
+
+        let mut feature = fixture();
+        feature.resized(1920, 1080);
+        feature.services.wireless_enabled = Some(false);
+        feature.services.bluetooth = Some(BluetoothState::Powered);
+        feature.services.bluetooth_connected = 1;
+        feature.bluetooth_adapter = Some(AdapterInfo {
+            name: "hci0".into(),
+            powered: true,
+            discovering: false,
+            discoverable: false,
+        });
+        feature.adapters = vec![
+            NetworkDevice {
+                adapter: Adapter::Wireless,
+                interface: "wlan0".into(),
+                address: None,
+                state: LinkState::Disconnected,
+                carrier: false,
+            },
+            NetworkDevice {
+                adapter: Adapter::Wired,
+                interface: "enp3s0".into(),
+                address: None,
+                state: LinkState::Disconnected,
+                carrier: false,
+            },
+        ];
+
+        // Wi-Fi off shows a clean off-state message and an enabled header switch (no Home card).
+        feature.open_tab(Tab::Wifi);
+        assert_eq!(feature.rows.len(), 1);
+        assert_eq!(feature.rows[0].label, "Wi-Fi is off");
+        let header = feature.tab_header.as_ref().expect("wifi header");
+        assert_eq!(header.subtitle.as_deref(), Some("wlan0 · Off"));
+        assert_eq!(
+            header.accessory,
+            HeaderAccessory::Toggle {
+                on: false,
+                enabled: true,
+            }
+        );
+        let toggle = feature.layout().header_toggle();
+        feature.handle_input(SessionInputEvent::PointerMoved {
+            x: (toggle.x + toggle.width * 0.5) as i32,
+            y: (toggle.y + toggle.height * 0.5) as i32,
+        });
+        assert_eq!(feature.pointer_hover, Some(ControlTarget::TabToggle));
+        assert_eq!(feature.hovered_cursor(), Some(PointerCursor::Pointer));
+
+        // Ethernet unplugged disables the header toggle and shows a clear status message.
+        feature.open_tab(Tab::Ethernet);
+        assert_eq!(feature.rows.len(), 1);
+        assert_eq!(feature.rows[0].label, "No cable connected");
+        assert_eq!(
+            feature.tab_header.as_ref().map(|h| &h.accessory),
+            Some(&HeaderAccessory::Toggle {
+                on: false,
+                enabled: false,
+            })
+        );
+        assert!(matches!(feature.toggle_tab_header(), OverlayEffect::None));
+
+        // Bluetooth powered shows explicit Discoverable ToggleSwitch row (no Home card or info heading).
+        feature.open_tab(Tab::Bluetooth);
+        assert_eq!(
+            feature
+                .tab_header
+                .as_ref()
+                .and_then(|h| h.subtitle.as_deref()),
+            Some("hci0 · 1 connected")
+        );
+        assert_eq!(feature.rows[0].id, ControlId::BluetoothAdapter);
+        assert_eq!(feature.rows[0].label, "Discoverable");
+        assert_eq!(
+            feature.rows[0].press_intent(None),
+            Some(ControlIntent::SetBluetoothDiscoverable(true))
+        );
+
+        // Sound tab puts active device + live percentage in header and skips redundant volume heading.
+        feature.audio.sink = Endpoint {
+            available: true,
+            volume: 65,
+            muted: false,
+        };
+        feature.outputs = vec![Device {
+            name: "sink.0".into(),
+            description: "Built-in Speakers".into(),
+            is_default: true,
+        }];
+        feature.open_tab(Tab::Sound);
+        assert_eq!(
+            feature
+                .tab_header
+                .as_ref()
+                .and_then(|h| h.subtitle.as_deref()),
+            Some("Built-in Speakers")
+        );
+        assert_eq!(
+            feature.tab_header.as_ref().map(|h| &h.accessory),
+            Some(&HeaderAccessory::Reading {
+                text: "65%".into(),
+                active: true,
+            })
+        );
+        assert_eq!(feature.rows[0].id, ControlId::OutputLevel);
+        assert!(
+            !feature
+                .rows
+                .iter()
+                .any(|row| row.id == ControlId::Heading("Output volume"))
+        );
+        let mute_btn = feature.layout().glyph_for(&feature.rows, 0);
+        assert_eq!(
+            feature.layout().target_at(
+                mute_btn.x + mute_btn.width * 0.5,
+                mute_btn.y + mute_btn.height * 0.5,
+                &feature.rows,
+            ),
+            Some(ControlTarget::Glyph(0))
+        );
     }
 
     #[test]
@@ -6061,24 +6223,24 @@ mod tests {
         feature.tab = Tab::Wifi;
         feature.rebuild();
 
-        // The report the radio makes still opens the stretch — it heads the adapter, not a list —
-        // and the two groups after it are the only headings the networks get.
-        let stretch: Vec<_> = feature
-            .rows
-            .iter()
-            .map(|row| row.id)
-            .skip_while(|id| *id != ControlId::Heading("Wi-Fi info"))
-            .collect();
+        // The Wi-Fi tab puts adapter/IP status in its pinned header and lists only the two
+        // network groups in the body, with no repeated Wi-Fi card or Wi-Fi info block.
+        let stretch: Vec<_> = feature.rows.iter().map(|row| row.id).collect();
         assert_eq!(
             stretch,
             vec![
-                ControlId::Heading("Wi-Fi info"),
-                ControlId::Adapter(Adapter::Wireless),
                 ControlId::Heading("Known networks"),
                 ControlId::WifiNetworks,
                 ControlId::WifiScan,
                 ControlId::WifiNetworks,
             ]
+        );
+        assert_eq!(
+            feature
+                .tab_header
+                .as_ref()
+                .and_then(|header| header.subtitle.as_deref()),
+            Some("wlo1 · Not connected")
         );
         // What each list is headed by, in order: the scan row is the in-range group's heading, as
         // it is the control that fills it.
@@ -6271,7 +6433,12 @@ mod tests {
         assert!(matches!(effect, OverlayEffect::Redraw));
         assert!(feature.pending_wifi_password.is_none());
         assert!(feature.typed.text().is_empty());
-        assert!(feature.rows.iter().any(|row| row.id == ControlId::Wireless));
+        assert!(
+            feature
+                .rows
+                .iter()
+                .any(|row| row.id == ControlId::WifiNetworks)
+        );
     }
 
     #[test]
@@ -6493,7 +6660,12 @@ mod tests {
         // The key goes with the question, as it does at every other exit.
         assert!(feature.typed.text().is_empty());
         // The panel behind is still open: closing a question is not closing the control center.
-        assert!(feature.rows.iter().any(|row| row.id == ControlId::Wireless));
+        assert!(
+            feature
+                .rows
+                .iter()
+                .any(|row| row.id == ControlId::WifiNetworks)
+        );
     }
 
     #[test]
@@ -6592,7 +6764,10 @@ mod tests {
             assert!(feature.prompt_attempt.is_none(), "exit={exit}");
             assert!(feature.typed.text().is_empty(), "exit={exit}");
             assert!(
-                feature.rows.iter().any(|row| row.id == ControlId::Wireless),
+                feature
+                    .rows
+                    .iter()
+                    .any(|row| row.id == ControlId::WifiNetworks),
                 "exit={exit}"
             );
         }
@@ -6830,7 +7005,12 @@ mod tests {
         assert!(feature.typed.text().is_empty());
         assert!(feature.prompt.is_none());
         // The panel is still open: abandoning a question is not abandoning the control center.
-        assert!(feature.rows.iter().any(|row| row.id == ControlId::Wireless));
+        assert!(
+            feature
+                .rows
+                .iter()
+                .any(|row| row.id == ControlId::WifiNetworks)
+        );
 
         // And a press inside the dialog that is on nothing in particular changes nothing at all.
         feature.perform(ControlIntent::JoinNetwork {

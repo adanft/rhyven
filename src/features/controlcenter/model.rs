@@ -825,6 +825,220 @@ impl Tab {
     }
 }
 
+/// Right-side accessory shown inside a dedicated detail tab's pinned header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HeaderAccessory {
+    /// Primary on/off switch for a radio or wired link.
+    Toggle { on: bool, enabled: bool },
+    /// Live level or mute readout (e.g. `"65%"` or `"Muted"`).
+    Reading { text: String, active: bool },
+    /// No interactive control when hardware is unavailable.
+    None,
+}
+
+/// Pinned header metadata for a detail tab (`Ethernet`, `Wi-Fi`, `Bluetooth`, `Microphone`, `Sound`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TabHeader {
+    pub title: &'static str,
+    pub subtitle: Option<String>,
+    pub accessory: HeaderAccessory,
+}
+
+impl TabHeader {
+    pub(crate) const fn has_enabled_toggle(&self) -> bool {
+        matches!(
+            self.accessory,
+            HeaderAccessory::Toggle { enabled: true, .. }
+        )
+    }
+}
+
+/// Builds the pinned header for a detail tab, or `None` for `Home` and `Notifications`
+/// which render their own specialized headers.
+pub(crate) fn tab_header(tab: Tab, readings: &Readings<'_>) -> Option<TabHeader> {
+    match tab {
+        Tab::Home | Tab::Notifications => None,
+        Tab::Wifi => {
+            let adapter = readings
+                .adapters
+                .iter()
+                .find(|device| device.adapter == Adapter::Wireless);
+            let (subtitle, accessory) = match readings.services.wireless_enabled {
+                None => (Some("Unavailable".to_owned()), HeaderAccessory::None),
+                Some(false) => {
+                    let sub = match adapter {
+                        Some(dev) => format!("{} · Off", dev.interface),
+                        None => "Off".to_owned(),
+                    };
+                    (
+                        Some(sub),
+                        HeaderAccessory::Toggle {
+                            on: false,
+                            enabled: true,
+                        },
+                    )
+                }
+                Some(true) => {
+                    let sub = match adapter {
+                        Some(dev) if dev.state.is_connected() => {
+                            if let Some(ip) = &dev.address {
+                                format!("{} · {ip}", dev.interface)
+                            } else {
+                                format!(
+                                    "{} · {}",
+                                    dev.interface,
+                                    wireless_state(true, readings.services.wireless.as_ref())
+                                )
+                            }
+                        }
+                        Some(dev) => format!("{} · {}", dev.interface, dev.state.label()),
+                        None => wireless_state(true, readings.services.wireless.as_ref()),
+                    };
+                    (
+                        Some(sub),
+                        HeaderAccessory::Toggle {
+                            on: true,
+                            enabled: true,
+                        },
+                    )
+                }
+            };
+            Some(TabHeader {
+                title: tab.label(),
+                subtitle,
+                accessory,
+            })
+        }
+        Tab::Bluetooth => {
+            let prefix = readings
+                .bluetooth_adapter
+                .map(|adapter| adapter.name.as_str())
+                .filter(|name| !name.is_empty());
+            let (subtitle, accessory) = match readings.services.bluetooth {
+                None => (Some("Unavailable".to_owned()), HeaderAccessory::None),
+                Some(state) => {
+                    let on = state == BluetoothState::Powered;
+                    let status = match state {
+                        BluetoothState::Powered if readings.services.bluetooth_connected > 0 => {
+                            format!("{} connected", readings.services.bluetooth_connected)
+                        }
+                        BluetoothState::Powered => "Enabled".to_owned(),
+                        _ => "Off".to_owned(),
+                    };
+                    let sub = match prefix {
+                        Some(name) => format!("{name} · {status}"),
+                        None => status,
+                    };
+                    (Some(sub), HeaderAccessory::Toggle { on, enabled: true })
+                }
+            };
+            Some(TabHeader {
+                title: tab.label(),
+                subtitle,
+                accessory,
+            })
+        }
+        Tab::Ethernet => {
+            let wired = readings
+                .adapters
+                .iter()
+                .find(|device| device.adapter == Adapter::Wired);
+            let (subtitle, accessory) = match wired {
+                None => (Some("Unavailable".to_owned()), HeaderAccessory::None),
+                Some(dev) => {
+                    let connected = dev.state.is_connected();
+                    let status = if connected {
+                        dev.address.as_deref().unwrap_or("Connected")
+                    } else if dev.carrier {
+                        "Not connected"
+                    } else {
+                        "Cable unplugged"
+                    };
+                    (
+                        Some(format!("{} · {status}", dev.interface)),
+                        HeaderAccessory::Toggle {
+                            on: connected,
+                            enabled: dev.carrier || connected,
+                        },
+                    )
+                }
+            };
+            Some(TabHeader {
+                title: tab.label(),
+                subtitle,
+                accessory,
+            })
+        }
+        Tab::Sound => {
+            if !readings.audio.sink.available {
+                return Some(TabHeader {
+                    title: tab.label(),
+                    subtitle: Some("Unavailable".to_owned()),
+                    accessory: HeaderAccessory::None,
+                });
+            }
+            let vol = match readings.held_slider {
+                Some((ControlId::OutputLevel | ControlId::OutputVolume, value)) => value,
+                _ => readings.audio.sink.volume,
+            };
+            let muted = readings.audio.sink.muted;
+            let subtitle = readings
+                .outputs
+                .iter()
+                .find(|device| device.is_default)
+                .map(|device| device.description.clone());
+            Some(TabHeader {
+                title: tab.label(),
+                subtitle,
+                accessory: HeaderAccessory::Reading {
+                    text: level_state(vol, muted),
+                    active: !muted && vol > 0,
+                },
+            })
+        }
+        Tab::Microphone => {
+            if !readings.audio.source.available {
+                return Some(TabHeader {
+                    title: tab.label(),
+                    subtitle: Some("Unavailable".to_owned()),
+                    accessory: HeaderAccessory::None,
+                });
+            }
+            let vol = match readings.held_slider {
+                Some((ControlId::InputVolume, value)) => value,
+                _ => readings.audio.source.volume,
+            };
+            let muted = readings.audio.source.muted;
+            let subtitle = readings
+                .inputs
+                .iter()
+                .find(|device| device.is_default)
+                .map(|device| device.description.clone());
+            Some(TabHeader {
+                title: tab.label(),
+                subtitle,
+                accessory: HeaderAccessory::Reading {
+                    text: level_state(vol, muted),
+                    active: !muted && vol > 0,
+                },
+            })
+        }
+    }
+}
+
+/// Resolves pressing the right-aligned header toggle on a detail tab.
+pub(crate) fn header_toggle_intent(tab: Tab, header: &TabHeader) -> Option<ControlIntent> {
+    let HeaderAccessory::Toggle { on, enabled: true } = header.accessory else {
+        return None;
+    };
+    match tab {
+        Tab::Wifi => Some(ControlIntent::SetWireless(!on)),
+        Tab::Bluetooth => Some(ControlIntent::SetBluetooth(!on)),
+        Tab::Ethernet => Some(ControlIntent::SetEthernet(!on)),
+        _ => None,
+    }
+}
+
 /// Which row heads which rows.
 ///
 /// A section hides a list, and Bluetooth's also hides the scan switch that fills it — a control
@@ -1725,6 +1939,9 @@ impl Control {
             // the panel keeps it.
             (ControlId::BluetoothAdapter, ControlKind::Info { state, .. }) => {
                 Some(ControlIntent::SetBluetoothDiscoverable(state != "Visible"))
+            }
+            (ControlId::BluetoothAdapter, ControlKind::Switch { on, .. }) => {
+                Some(ControlIntent::SetBluetoothDiscoverable(!on))
             }
             (ControlId::BluetoothDevices, ControlKind::Devices { options }) => {
                 let device = options.get(option?)?;
@@ -4002,10 +4219,21 @@ pub(crate) fn rows(readings: &Readings<'_>) -> Vec<Control> {
 /// Builds the rows belonging to one tab of the unified Control Center.
 ///
 /// `Home` keeps the exact overview rows (with chevrons pointing to each detail tab).
-/// Section tabs keep only their pinned primary switch (for Ethernet/Wi-Fi/Bluetooth) and
-/// their section details, or an explicit unavailable card when hardware is absent.
+/// Detail tabs render clean, repetition-free body controls directly under their pinned
+/// [`TabHeader`], without recycling `Home` overview cards or redundant `*_info` headings.
 /// `Notifications` renders through its dedicated view and carries no control rows.
 pub(crate) fn rows_for_tab(tab: Tab, readings: &Readings<'_>) -> Vec<Control> {
+    let empty_state = |glyph: &'static str, label: &'static str| {
+        vec![Control {
+            id: ControlId::Heading(label),
+            section: None,
+            glyph,
+            label: label.to_owned(),
+            kind: ControlKind::Empty {
+                detail: String::new(),
+            },
+        }]
+    };
     match tab {
         Tab::Home => {
             let home_readings = Readings {
@@ -4015,43 +4243,135 @@ pub(crate) fn rows_for_tab(tab: Tab, readings: &Readings<'_>) -> Vec<Control> {
             rows(&home_readings)
         }
         Tab::Notifications => Vec::new(),
-        Tab::Ethernet | Tab::Wifi | Tab::Bluetooth | Tab::Microphone | Tab::Sound => {
-            let Some(section) = tab.section() else {
-                return Vec::new();
-            };
+        Tab::Wifi => {
+            if readings.services.wireless_enabled.is_none() {
+                let (label, _) = tab.empty_copy();
+                return empty_state(WIFI_OFF, label);
+            }
+            if readings.services.wireless_enabled == Some(false) {
+                return empty_state(WIFI_OFF, "Wi-Fi is off");
+            }
             let tab_readings = Readings {
-                open_section: Some(section),
+                open_section: Some(Section::Wifi),
                 ..*readings
             };
-            let header_id = match tab {
-                Tab::Ethernet => Some(ControlId::Ethernet),
-                Tab::Wifi => Some(ControlId::Wireless),
-                Tab::Bluetooth => Some(ControlId::Bluetooth),
-                _ => None,
-            };
-            let mut filtered: Vec<Control> = rows(&tab_readings)
+            rows(&tab_readings)
                 .into_iter()
-                .filter_map(|mut row| {
-                    if header_id == Some(row.id) {
-                        row.section = None;
-                        return Some(row);
-                    }
-                    is_section_detail(row.id, section).then_some(row)
+                .filter(|row| {
+                    matches!(
+                        row.id,
+                        ControlId::WifiNetworks
+                            | ControlId::WifiScan
+                            | ControlId::Heading("Known networks" | "Available networks")
+                    )
                 })
-                .collect();
-            if filtered.is_empty() {
-                let (label, detail) = tab.empty_copy();
-                filtered.push(Control {
-                    id: ControlId::Heading(label),
+                .collect()
+        }
+        Tab::Bluetooth => {
+            if readings.services.bluetooth.is_none() {
+                let (label, _) = tab.empty_copy();
+                return empty_state(BLUETOOTH_OFF, label);
+            }
+            if readings.services.bluetooth != Some(BluetoothState::Powered) {
+                return empty_state(BLUETOOTH_OFF, "Bluetooth is off");
+            }
+            let tab_readings = Readings {
+                open_section: Some(Section::Bluetooth),
+                ..*readings
+            };
+            let mut result = Vec::new();
+            if let Some(adapter) = readings.bluetooth_adapter {
+                result.push(Control {
+                    id: ControlId::BluetoothAdapter,
                     section: None,
-                    glyph: tab.glyph(),
-                    label: label.to_owned(),
-                    kind: ControlKind::Empty {
-                        detail: detail.to_owned(),
+                    glyph: GLYPH_BLUETOOTH_ADAPTER,
+                    label: "Discoverable".to_owned(),
+                    kind: ControlKind::Switch {
+                        on: adapter.discoverable,
+                        state: if adapter.discoverable {
+                            "Visible to nearby devices".to_owned()
+                        } else {
+                            "Hidden from nearby devices".to_owned()
+                        },
                     },
                 });
             }
-            filtered
+            result.extend(rows(&tab_readings).into_iter().filter(|row| {
+                matches!(
+                    row.id,
+                    ControlId::BluetoothDevices
+                        | ControlId::BluetoothScan
+                        | ControlId::Heading("Known devices" | "Available devices")
+                )
+            }));
+            result
+        }
+        Tab::Ethernet => {
+            let Some(wired) = readings
+                .adapters
+                .iter()
+                .find(|device| device.adapter == Adapter::Wired)
+            else {
+                let (label, _) = tab.empty_copy();
+                return empty_state(tab.glyph(), label);
+            };
+            let tab_readings = Readings {
+                open_section: Some(Section::Ethernet),
+                ..*readings
+            };
+            let profiles: Vec<Control> = rows(&tab_readings)
+                .into_iter()
+                .filter(|row| {
+                    matches!(
+                        row.id,
+                        ControlId::WiredProfiles | ControlId::Heading("Connection profiles")
+                    )
+                })
+                .collect();
+            if !profiles.is_empty() {
+                return profiles;
+            }
+            if wired.state.is_connected() {
+                empty_state(tab.glyph(), "Connected")
+            } else if wired.carrier {
+                empty_state(tab.glyph(), "Ethernet is off")
+            } else {
+                empty_state(tab.glyph(), "No cable connected")
+            }
+        }
+        Tab::Sound => {
+            if !readings.audio.sink.available {
+                let (label, _) = tab.empty_copy();
+                return empty_state(volume_glyph(0, true), label);
+            }
+            let tab_readings = Readings {
+                open_section: Some(Section::Output),
+                ..*readings
+            };
+            rows(&tab_readings)
+                .into_iter()
+                .filter(|row| {
+                    is_section_detail(row.id, Section::Output)
+                        && row.id != ControlId::Heading("Output volume")
+                })
+                .collect()
+        }
+        Tab::Microphone => {
+            if !readings.audio.source.available {
+                let (label, _) = tab.empty_copy();
+                return empty_state(MICROPHONE_MUTED, label);
+            }
+            let tab_readings = Readings {
+                open_section: Some(Section::Input),
+                ..*readings
+            };
+            rows(&tab_readings)
+                .into_iter()
+                .filter(|row| {
+                    is_section_detail(row.id, Section::Input)
+                        && row.id != ControlId::Heading("Input volume")
+                })
+                .collect()
         }
     }
 }

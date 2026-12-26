@@ -1,6 +1,9 @@
 //! Pure geometry and drawing for the control center.
 
-use super::model::{self, Control, ControlId, ControlKind, DeviceOption, RowAction, Section, Tab};
+use super::model::{
+    self, Control, ControlId, ControlKind, DeviceOption, HeaderAccessory, RowAction, Section, Tab,
+    TabHeader,
+};
 use super::prompt::{self, PromptView};
 use crate::features::media::{
     Button as MediaButton, Controls as MediaControls, NowPlaying, Repeat,
@@ -30,9 +33,18 @@ const SIDEBAR_ICON_SIZE: f32 = 18.0;
 const SIDEBAR_RADIUS: f32 = 10.0;
 const SIDEBAR_BADGE_SIZE: f32 = 7.0;
 const SIDEBAR_MIN_HEIGHT: f32 = PANEL_PADDING * 2.0 + SIDEBAR_BUTTON * 7.0 + SIDEBAR_GAP * 6.0;
-const TAB_HEADER_HEIGHT: f32 = 30.0;
+const DETAIL_HEADER_HEIGHT: f32 = 46.0;
+const DETAIL_HEADER_DIVIDER_GAP: f32 = 13.0;
+const HEADER_READING_WIDTH: f32 = 84.0;
 const TAB_TITLE_SIZE: f32 = 16.0;
 const CONTENT_WIDTH: f32 = 420.0;
+
+const fn is_detail_tab(tab: Tab) -> bool {
+    matches!(
+        tab,
+        Tab::Ethernet | Tab::Wifi | Tab::Bluetooth | Tab::Microphone | Tab::Sound
+    )
+}
 
 /// How wide the panel is drawn. Shared with the question this panel opens, which is asked at the
 /// same measure so it does not read as a second program's window opening over the first.
@@ -80,6 +92,11 @@ const INFO_HEIGHT: f32 = 64.0;
 /// A card standing in for a list with nothing in it. Two lines and no control, so it needs less
 /// room than an info row and more than one line of text.
 const EMPTY_HEIGHT: f32 = 58.0;
+const DETAIL_EMPTY_HEIGHT: f32 = 34.0;
+const EMPTY_STATE_ICON_BOX: f32 = 36.0;
+const EMPTY_STATE_ICON_SIZE: f32 = 28.0;
+const EMPTY_STATE_TITLE_SIZE: f32 = 14.0;
+const EMPTY_STATE_INSET: f32 = 24.0;
 const ROW_GAP: f32 = 6.0;
 const ROW_RADIUS: f32 = 12.0;
 /// The card across the top: who is logged in, and how long the machine has been up.
@@ -311,6 +328,8 @@ impl Colors {
 pub(crate) enum ControlTarget {
     /// One tab icon in the left vertical navigation rail.
     Sidebar(Tab),
+    /// Primary right-aligned toggle switch inside a detail tab's pinned header.
+    TabToggle,
     Media(MediaButton),
     /// The gear button in the top-right corner of the user profile card.
     Settings,
@@ -359,6 +378,7 @@ pub(crate) struct Layout {
     scroll: usize,
     pub(crate) tab: Tab,
     open: Option<Section>,
+    header_toggle_enabled: bool,
     language: Language,
 }
 
@@ -462,6 +482,7 @@ impl Layout {
             scroll: 0,
             tab,
             open,
+            header_toggle_enabled: false,
             language: Language::En,
         };
         let max_scroll = unscrolled.detail_max_scroll(controls, open);
@@ -472,6 +493,7 @@ impl Layout {
             scroll: scroll.min(max_scroll),
             tab,
             open,
+            header_toggle_enabled: false,
             language: Language::En,
         }
     }
@@ -508,8 +530,24 @@ impl Layout {
             content.x + PANEL_PADDING,
             self.panel.y + PANEL_PADDING,
             (content.width - PANEL_PADDING * 2.0).max(0.0),
-            TAB_HEADER_HEIGHT,
+            DETAIL_HEADER_HEIGHT,
         )
+    }
+
+    /// Right-aligned primary toggle switch inside a detail tab's pinned header.
+    pub(crate) fn header_toggle(self) -> Rect {
+        let header = self.tab_header();
+        Rect::new(
+            header.x + header.width - SWITCH_WIDTH,
+            header.y + (header.height - SWITCH_HEIGHT) * 0.5,
+            SWITCH_WIDTH,
+            SWITCH_HEIGHT,
+        )
+    }
+
+    pub(crate) const fn with_header_toggle(mut self, enabled: bool) -> Self {
+        self.header_toggle_enabled = enabled;
+        self
     }
 
     pub(crate) const fn with_language(mut self, language: Language) -> Self {
@@ -546,6 +584,7 @@ impl Layout {
             Some(ControlKind::Info { .. }) => INFO_HEIGHT,
             Some(ControlKind::Scan { .. }) => SCAN_HEIGHT,
             Some(ControlKind::Heading) => HEADING_HEIGHT,
+            Some(ControlKind::Empty { .. }) if is_detail_tab(self.tab) => DETAIL_EMPTY_HEIGHT,
             Some(ControlKind::Empty { .. }) => EMPTY_HEIGHT,
             _ => ROW_HEIGHT,
         }
@@ -680,7 +719,7 @@ impl Layout {
         if self.tab == Tab::Home {
             (HEADER_HEIGHT + ROW_GAP) * if self.media.is_some() { 2.0 } else { 1.0 }
         } else {
-            TAB_HEADER_HEIGHT + ROW_GAP
+            DETAIL_HEADER_HEIGHT + DETAIL_HEADER_DIVIDER_GAP
         }
     }
 
@@ -760,21 +799,34 @@ impl Layout {
         heights
     }
 
+    fn detail_first_row(self, controls: &[Control]) -> Option<usize> {
+        if is_detail_tab(self.tab) {
+            return (!controls.is_empty()).then_some(0);
+        }
+        let open = self.open?;
+        controls
+            .iter()
+            .position(|control| model::is_section_detail(control.id, open))
+    }
+
+    fn row_in_detail_viewport(self, control: &Control) -> bool {
+        is_detail_tab(self.tab)
+            || self
+                .open
+                .is_some_and(|open| model::is_section_detail(control.id, open))
+    }
+
     /// How far down the content the visible part starts.
     fn scroll_offset(self, controls: &[Control], index: usize) -> f32 {
-        if self.open.is_none() {
+        if !is_detail_tab(self.tab) && self.open.is_none() {
             let lines = self.line_heights(controls);
             let room = self.panel.height - self.above_body() - PANEL_PADDING * 2.0;
             return RowGeometry::new(&lines, room, ROW_GAP).offset(self.scroll);
         }
-        let Some(open) = self.open else { return 0.0 };
-        if !model::is_section_detail(controls[index].id, open) {
+        if !self.row_in_detail_viewport(&controls[index]) {
             return 0.0;
         }
-        let detail = controls
-            .iter()
-            .position(|control| model::is_section_detail(control.id, open));
-        let Some(detail) = detail else {
+        let Some(detail) = self.detail_first_row(controls) else {
             return 0.0;
         };
         let first_line = Self::line_of(controls, detail).unwrap_or(0);
@@ -790,10 +842,7 @@ impl Layout {
     }
 
     pub(crate) fn detail_viewport(self, controls: &[Control]) -> Option<Rect> {
-        let open = self.open?;
-        let first = controls
-            .iter()
-            .position(|control| model::is_section_detail(control.id, open))?;
+        let first = self.detail_first_row(controls)?;
         let first_line = Self::line_of(controls, first).unwrap_or(0);
         let top = self.panel.y
             + PANEL_PADDING
@@ -850,6 +899,7 @@ impl Layout {
             scroll: 0,
             tab: Tab::Home,
             open: None,
+            header_toggle_enabled: false,
             language: Language::En,
         };
         let room = PANEL_HEIGHT - probe.above_body() - PANEL_PADDING * 2.0;
@@ -862,15 +912,12 @@ impl Layout {
     }
 
     fn detail_max_scroll(self, controls: &[Control], open: Option<Section>) -> usize {
-        let Some(open) = open else {
+        if !is_detail_tab(self.tab) && open.is_none() {
             let lines = self.line_heights(controls);
             let room = self.panel.height - self.above_body() - PANEL_PADDING * 2.0;
             return RowGeometry::new(&lines, room, ROW_GAP).last_page_first();
-        };
-        let Some(first) = controls
-            .iter()
-            .position(|control| model::is_section_detail(control.id, open))
-        else {
+        }
+        let Some(first) = self.detail_first_row(controls) else {
             return 0;
         };
         let first_line = Self::line_of(controls, first).unwrap_or(0);
@@ -889,7 +936,7 @@ impl Layout {
     }
 
     pub(crate) fn max_scroll_for(self, controls: &[Control]) -> usize {
-        if self.open.is_none() {
+        if !is_detail_tab(self.tab) && self.open.is_none() {
             let lines = self.line_heights(controls);
             let room = self.panel.height - self.above_body() - PANEL_PADDING * 2.0;
             return RowGeometry::new(&lines, room, ROW_GAP).last_page_first();
@@ -906,6 +953,7 @@ impl Layout {
             scroll: 0,
             tab: Tab::Home,
             open: None,
+            header_toggle_enabled: false,
             language: Language::En,
         };
         let lines = probe.line_heights(controls);
@@ -920,15 +968,12 @@ impl Layout {
     }
 
     pub(crate) fn scroll_by(self, controls: &[Control], delta: i32) -> usize {
-        let Some(open) = self.open else {
+        if !is_detail_tab(self.tab) && self.open.is_none() {
             let lines = self.line_heights(controls);
             let room = self.panel.height - self.above_body() - PANEL_PADDING * 2.0;
             return RowGeometry::new(&lines, room, ROW_GAP).scroll_by(self.scroll, delta);
-        };
-        let Some(first) = controls
-            .iter()
-            .position(|control| model::is_section_detail(control.id, open))
-        else {
+        }
+        let Some(first) = self.detail_first_row(controls) else {
             return 0;
         };
         let first_line = Self::line_of(controls, first).unwrap_or(0);
@@ -946,6 +991,7 @@ impl Layout {
         if matches!(
             target,
             ControlTarget::Sidebar(_)
+                | ControlTarget::TabToggle
                 | ControlTarget::Settings
                 | ControlTarget::Media(_)
                 | ControlTarget::Notification(_)
@@ -954,14 +1000,11 @@ impl Layout {
         }
         let target_line = Self::target_line(controls, target);
         let lines = self.line_heights(controls);
-        let Some(open) = self.open else {
+        if !is_detail_tab(self.tab) && self.open.is_none() {
             let room = self.panel.height - self.above_body() - PANEL_PADDING * 2.0;
             return RowGeometry::new(&lines, room, ROW_GAP).reveal(self.scroll, target_line);
-        };
-        let Some(first) = controls
-            .iter()
-            .position(|control| model::is_section_detail(control.id, open))
-        else {
+        }
+        let Some(first) = self.detail_first_row(controls) else {
             return 0;
         };
         let first_line = Self::line_of(controls, first).unwrap_or(0);
@@ -983,7 +1026,7 @@ impl Layout {
         let Some(line) = Self::line_of(controls, index) else {
             return false;
         };
-        let Some(open) = self.open else {
+        if !is_detail_tab(self.tab) && self.open.is_none() {
             let count = match &controls[index].kind {
                 ControlKind::Devices { options } => options.len(),
                 _ => 1,
@@ -997,9 +1040,9 @@ impl Layout {
                 window.fully_visible
             };
             return line < range.end && line.saturating_add(count) > range.start;
-        };
+        }
         let row = self.row_for(controls, index);
-        if model::is_section_detail(controls[index].id, open) {
+        if self.row_in_detail_viewport(&controls[index]) {
             return self.detail_viewport(controls).is_some_and(|viewport| {
                 if let ControlKind::Devices { options } = &controls[index].kind {
                     options.iter().enumerate().any(|(option, _)| {
@@ -1020,6 +1063,22 @@ impl Layout {
     /// A glyph box that accounts for taller rows above it.
     pub(crate) fn glyph_for(self, controls: &[Control], index: usize) -> Rect {
         let row = self.row_for(controls, index);
+        if is_detail_slider(self.tab, controls.get(index)) {
+            return Rect::new(
+                row.x + TRACK_INSET,
+                row.y + (row.height - MUTE_SIZE) * 0.5,
+                MUTE_SIZE,
+                MUTE_SIZE,
+            );
+        }
+        if is_detail_switch(self.tab, controls.get(index)) {
+            return Rect::new(
+                row.x + TRACK_INSET,
+                row.y + (self.band(controls, index) - GLYPH_BOX) * 0.5,
+                QUICK_ICON_WIDTH,
+                GLYPH_BOX,
+            );
+        }
         if is_quick(controls.get(index)) {
             // No badge behind it, so the mark is only as wide as the mark — and with no plate
             // under the row either, [`REPORT_INSET`] is the only thing holding the mark off the
@@ -1111,6 +1170,16 @@ impl Layout {
     pub(crate) fn track(self, controls: &[Control], index: usize) -> Rect {
         let row = self.row_for(controls, index);
         let left = self.glyph_for(controls, index);
+        if is_detail_slider(self.tab, controls.get(index)) {
+            let start = left.x + left.width + APP_CONTROL_GAP;
+            let width = (row.x + row.width - TRACK_INSET - start).max(0.0);
+            return Rect::new(
+                start,
+                row.y + (row.height - TRACK_HEIGHT) * 0.5,
+                width,
+                TRACK_HEIGHT,
+            );
+        }
         // Measured from the mark rather than from the row, so whatever inset put the mark where
         // it is carries the track's start with it and the two can never overlap.
         let start = left.x + left.width + TRACK_INSET * 0.5;
@@ -1330,6 +1399,8 @@ impl Layout {
                         .map(ControlTarget::Media),
                 );
             }
+        } else if is_detail_tab(self.tab) && self.header_toggle_enabled {
+            targets.push(ControlTarget::TabToggle);
         }
         if self.tab == Tab::Notifications {
             return targets;
@@ -1341,10 +1412,10 @@ impl Layout {
             if self.chevron(controls, index).is_some() {
                 targets.push(ControlTarget::Chevron(index));
             }
-            // A slider's mark is decoration, exactly as the reference draws it: no hover, no
-            // press, nothing but the level beside it. That now goes for a per-application level
-            // too — its leading slot is the program's picture, and what silences it is the
-            // control at the row's other end. A switch's glyph is the switch.
+            if is_detail_slider(self.tab, Some(control)) && control.can_act() {
+                targets.push(ControlTarget::Glyph(index));
+            }
+            // A slider's mark is decoration on Home; a switch's glyph is the switch.
             if matches!(control.kind, ControlKind::Switch { .. }) {
                 targets.push(ControlTarget::Glyph(index));
             }
@@ -1411,6 +1482,7 @@ impl Layout {
     pub(crate) const fn target_row(target: ControlTarget) -> usize {
         match target {
             ControlTarget::Sidebar(_)
+            | ControlTarget::TabToggle
             | ControlTarget::Settings
             | ControlTarget::Media(_)
             | ControlTarget::Notification(_) => 0,
@@ -1483,6 +1555,11 @@ impl Layout {
                     .find(|&b| media.controls.allows(b) && self.media_button(b).contains(x, y))
                     .map(ControlTarget::Media);
             }
+        } else if is_detail_tab(self.tab)
+            && self.header_toggle_enabled
+            && self.header_toggle().contains(x, y)
+        {
+            return Some(ControlTarget::TabToggle);
         }
         if self.tab == Tab::Notifications {
             return None;
@@ -1491,6 +1568,14 @@ impl Layout {
             // A row off the panel answers nothing. One that did would act on something the
             // person pressing could not see.
             if !self.is_visible(controls, index) {
+                continue;
+            }
+            // Detail rows live inside the clipped detail viewport; ignore clicks above the divider.
+            if self.row_in_detail_viewport(control)
+                && !self
+                    .detail_viewport(controls)
+                    .is_none_or(|viewport| viewport.contains(x, y))
+            {
                 continue;
             }
             // An info row's glyph is decoration. Letting it resolve would light it up on hover
@@ -1508,16 +1593,14 @@ impl Layout {
             {
                 return Some(ControlTarget::Chevron(index));
             }
-            // Only a switch's glyph means anything now — toggling. On a list or a set of chips it
-            // is decoration, and it sits over the left edge of the first entry: letting it win
-            // there made that entry's leading inches inert. On a per-application level it is the
-            // program's picture, and what silences that program is checked below.
+            let detail_mute = is_detail_slider(self.tab, Some(control)) && control.can_act();
             let pressable = matches!(control.kind, ControlKind::Switch { .. });
             let mutes = matches!(
                 control.id,
                 ControlId::Output | ControlId::Input | ControlId::Ethernet
             ) && matches!(control.kind, ControlKind::Info { .. });
-            if (pressable || mutes) && self.glyph_for(controls, index).contains(x, y) {
+            if (pressable || mutes || detail_mute) && self.glyph_for(controls, index).contains(x, y)
+            {
                 return Some(ControlTarget::Glyph(index));
             }
             match &control.kind {
@@ -1549,7 +1632,7 @@ impl Layout {
                         {
                             return Some(ControlTarget::Chevron(index));
                         }
-                    } else if self.switch(controls, index).contains(x, y) {
+                    } else if self.row_for(controls, index).contains(x, y) {
                         return Some(ControlTarget::Glyph(index));
                     }
                 }
@@ -1696,16 +1779,19 @@ pub(crate) fn compose_in(
         view,
         Tab::Home,
         language,
+        None,
         media,
         None,
         SidebarIndicators::default(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compose_tab(
     view: View<'_>,
     tab: Tab,
     language: Language,
+    tab_header: Option<&TabHeader>,
     media: Option<MediaView<'_>>,
     notifications: Option<NotificationsView<'_>>,
     sidebar: SidebarIndicators,
@@ -1740,6 +1826,7 @@ pub(crate) fn compose_tab(
         controls,
         view.scroll,
     )
+    .with_header_toggle(tab_header.is_some_and(TabHeader::has_enabled_toggle))
     .with_media(
         controls,
         height,
@@ -1906,72 +1993,76 @@ pub(crate) fn compose_tab(
         }
         name.is_some()
     } else {
-        let header = layout.tab_header();
-        let mut title = text(
-            tab.label(),
-            header,
-            header.y + 20.0,
-            TAB_TITLE_SIZE,
-            colors.text,
-            TextAlignment::Start,
+        let fallback_header = TabHeader {
+            title: tab.label(),
+            subtitle: None,
+            accessory: HeaderAccessory::None,
+        };
+        let header_model = tab_header.unwrap_or(&fallback_header);
+        draw_detail_header(
+            &mut scene,
+            layout,
+            header_model,
+            colors,
+            pointer_hover,
+            keyboard_focus,
         );
-        title.style = title
-            .style
-            .with_weight(crate::shared::ui::FontWeight::Semibold);
-        scene.text.push(title);
         false
     };
 
-    for index in 0..controls.len() {
-        // Nothing off the panel is drawn. Overlay text carries no clip, so a row that started
-        // above the fold would paint its name straight across the card at the top.
-        if layout.is_visible(controls, index) {
-            let shapes_before = scene.shapes.len();
-            let text_before = scene.text.len();
-            let rotated_before = scene.rotated_icon_glyphs.len();
-            let icons_before = scene.icons.len();
-            draw_row(
-                &mut scene,
-                layout,
-                index,
-                controls,
-                RowPaint {
-                    open: effective_open,
-                    pointer_hover,
-                    keyboard_focus,
-                    colors,
-                    spin,
-                },
-            );
-            if let Some(viewport) = layout.detail_viewport(controls)
-                && effective_open
-                    .is_some_and(|section| model::is_section_detail(controls[index].id, section))
-            {
-                // Everything a row draws is confined by one rect, so a card is never partly
-                // present and partly missing. Surfaces, words and glyphs alike are cut per pixel
-                // at the same edge: a card the fold crosses shows its top strip — part of its
-                // plate, part of its mark, part of its name, part of its action pill and part of
-                // the word inside it — which is what says there is more below.
-                for shape in &mut scene.shapes[shapes_before..] {
-                    shape.clip = Some(Clip {
-                        bounds: viewport,
-                        radii: CornerRadii::all(0.0),
-                    });
-                }
-                let confined = scene.text.split_off(text_before);
-                scene
-                    .confined_text
-                    .extend(confined.into_iter().map(|item| (viewport, item)));
-                let rotated = scene.rotated_icon_glyphs.split_off(rotated_before);
-                scene
-                    .clipped_icon_glyphs
-                    .extend(rotated.into_iter().map(|glyph| (viewport, glyph)));
-                // A row's picture is cut at the same edge as everything else in it. Left whole it
-                // was drawn wherever its bounds landed — which for the last row of the list is
-                // past the bottom of the panel, an application's logo floating on the desktop
-                // under a card that had already been cut off.
-                for icon in &mut scene.icons[icons_before..] {
-                    icon.clip = Some(viewport);
+    if is_detail_empty_state(tab, controls) {
+        draw_detail_empty_state(&mut scene, layout, controls, colors);
+    } else {
+        for index in 0..controls.len() {
+            // Nothing off the panel is drawn. Overlay text carries no clip, so a row that started
+            // above the fold would paint its name straight across the card at the top.
+            if layout.is_visible(controls, index) {
+                let shapes_before = scene.shapes.len();
+                let text_before = scene.text.len();
+                let rotated_before = scene.rotated_icon_glyphs.len();
+                let icons_before = scene.icons.len();
+                draw_row(
+                    &mut scene,
+                    layout,
+                    index,
+                    controls,
+                    RowPaint {
+                        open: effective_open,
+                        pointer_hover,
+                        keyboard_focus,
+                        colors,
+                        spin,
+                    },
+                );
+                if let Some(viewport) = layout.detail_viewport(controls)
+                    && layout.row_in_detail_viewport(&controls[index])
+                {
+                    // Everything a row draws is confined by one rect, so a card is never partly
+                    // present and partly missing. Surfaces, words and glyphs alike are cut per pixel
+                    // at the same edge: a card the fold crosses shows its top strip — part of its
+                    // plate, part of its mark, part of its name, part of its action pill and part of
+                    // the word inside it — which is what says there is more below.
+                    for shape in &mut scene.shapes[shapes_before..] {
+                        shape.clip = Some(Clip {
+                            bounds: viewport,
+                            radii: CornerRadii::all(0.0),
+                        });
+                    }
+                    let confined = scene.text.split_off(text_before);
+                    scene
+                        .confined_text
+                        .extend(confined.into_iter().map(|item| (viewport, item)));
+                    let rotated = scene.rotated_icon_glyphs.split_off(rotated_before);
+                    scene
+                        .clipped_icon_glyphs
+                        .extend(rotated.into_iter().map(|glyph| (viewport, glyph)));
+                    // A row's picture is cut at the same edge as everything else in it. Left whole it
+                    // was drawn wherever its bounds landed — which for the last row of the list is
+                    // past the bottom of the panel, an application's logo floating on the desktop
+                    // under a card that had already been cut off.
+                    for icon in &mut scene.icons[icons_before..] {
+                        icon.clip = Some(viewport);
+                    }
                 }
             }
         }
@@ -1991,6 +2082,197 @@ pub(crate) fn compose_tab(
     }
     draw_prompt(&mut scene, width, height, prompt, language);
     scene
+}
+
+/// Whole-tab off/disconnected/unavailable state inside a detail tab: drawn cleanly centered
+/// in the viewport without a card box, matching the Notifications tab's empty state.
+fn is_detail_empty_state(tab: Tab, controls: &[Control]) -> bool {
+    is_detail_tab(tab)
+        && controls.len() == 1
+        && matches!(controls[0].kind, ControlKind::Empty { .. })
+}
+
+fn draw_detail_empty_state(
+    scene: &mut OverlayScene,
+    layout: Layout,
+    controls: &[Control],
+    colors: Colors,
+) {
+    let Some(control) = controls.first() else {
+        return;
+    };
+    if !matches!(control.kind, ControlKind::Empty { .. }) {
+        return;
+    }
+    let vp = layout.scroll_viewport(controls);
+    let mid_y = vp.y + vp.height * 0.48;
+    let col_x = vp.x + EMPTY_STATE_INSET;
+    let col_width = (vp.width - EMPTY_STATE_INSET * 2.0).max(0.0);
+    let connected = control.label == "Connected";
+
+    if !control.glyph.is_empty() {
+        let icon_box = Rect::new(
+            vp.x + (vp.width - EMPTY_STATE_ICON_BOX) * 0.5,
+            mid_y - 38.0,
+            EMPTY_STATE_ICON_BOX,
+            EMPTY_STATE_ICON_BOX,
+        );
+        let icon_color = if connected {
+            colors.accent
+        } else {
+            colors.text_muted
+        };
+        scene.clipped_icon_glyphs.push((
+            vp,
+            OverlayRotatedIconGlyph::new(
+                OverlayIconGlyph {
+                    content: control.glyph.to_owned(),
+                    visual_bounds: icon_box,
+                    style: TextStyle::new(FontStack::SYMBOLS, EMPTY_STATE_ICON_SIZE, icon_color),
+                },
+                0.0,
+            ),
+        ));
+    }
+
+    let mut title = text(
+        &control.label,
+        Rect::new(col_x, vp.y, col_width, vp.height),
+        mid_y + 18.0,
+        EMPTY_STATE_TITLE_SIZE,
+        if connected {
+            colors.text
+        } else {
+            colors.text_muted
+        },
+        TextAlignment::Center,
+    );
+    if connected {
+        title.style = title
+            .style
+            .with_weight(crate::shared::ui::FontWeight::Semibold);
+    }
+    scene.confined_text.push((vp, title));
+}
+
+fn draw_detail_header(
+    scene: &mut OverlayScene,
+    layout: Layout,
+    header_model: &TabHeader,
+    colors: Colors,
+    pointer_hover: Option<ControlTarget>,
+    keyboard_focus: Option<ControlTarget>,
+) {
+    let header = layout.tab_header();
+    let right_slot = match &header_model.accessory {
+        HeaderAccessory::Toggle { .. } => SWITCH_WIDTH + 12.0,
+        HeaderAccessory::Reading { .. } => HEADER_READING_WIDTH + 8.0,
+        HeaderAccessory::None => 0.0,
+    };
+    let text_col = Rect::new(
+        header.x,
+        header.y,
+        (header.width - right_slot).max(0.0),
+        header.height,
+    );
+    // Keep the title baseline pinned to one fixed position across every detail tab — matching
+    // Notifications' `header.y + 20.0` — so the title never jumps vertically when a subtitle
+    // loads asynchronously or is absent.
+    let title_baseline = header.y + 20.0;
+    let subtitle_baseline = header.y + 36.0;
+    let mut title = text(
+        header_model.title,
+        text_col,
+        title_baseline,
+        TAB_TITLE_SIZE,
+        colors.text,
+        TextAlignment::Start,
+    );
+    title.style = title
+        .style
+        .with_weight(crate::shared::ui::FontWeight::Semibold);
+    scene.text.push(title);
+    if let Some(subtitle) = header_model.subtitle.as_deref() {
+        scene.text.push(text(
+            subtitle,
+            text_col,
+            subtitle_baseline,
+            SUBTITLE_SIZE,
+            colors.text_muted,
+            TextAlignment::Start,
+        ));
+    }
+    match &header_model.accessory {
+        HeaderAccessory::Toggle { on, enabled } => {
+            let bounds = layout.header_toggle();
+            let hovered = *enabled && pointer_hover == Some(ControlTarget::TabToggle);
+            let focused = *enabled && keyboard_focus == Some(ControlTarget::TabToggle);
+            let on_track = if *enabled {
+                colors.accent
+            } else {
+                colors.slider_track
+            };
+            let on_thumb = if *enabled {
+                colors.on_accent
+            } else {
+                colors.text_muted
+            };
+            let mut switch = ToggleSwitch::new(
+                bounds,
+                *on,
+                on_track,
+                colors.slider_track,
+                on_thumb,
+                colors.text_muted,
+            );
+            if focused {
+                switch.track.border = Some(Border {
+                    width: 2.0,
+                    color: colors.accent,
+                });
+            } else if hovered {
+                switch.track.border = Some(Border {
+                    width: 1.5,
+                    color: colors.control.hover,
+                });
+            }
+            scene.shapes.push(switch.track);
+            scene.shapes.push(switch.thumb);
+        }
+        HeaderAccessory::Reading {
+            text: reading,
+            active,
+        } => {
+            let box_rect = Rect::new(
+                header.x + header.width - HEADER_READING_WIDTH,
+                header.y,
+                HEADER_READING_WIDTH,
+                header.height,
+            );
+            let mut run = text(
+                reading,
+                box_rect,
+                box_rect.text_baseline(LABEL_SIZE),
+                LABEL_SIZE,
+                if *active {
+                    colors.accent
+                } else {
+                    colors.text_muted
+                },
+                TextAlignment::End,
+            );
+            run.style = run
+                .style
+                .with_weight(crate::shared::ui::FontWeight::Semibold);
+            scene.text.push(run);
+        }
+        HeaderAccessory::None => {}
+    }
+    scene.shapes.push(RoundedRect::new(
+        Rect::new(header.x, header.y + header.height + 6.0, header.width, 1.0),
+        CornerRadii::all(0.0),
+        colors.panel_border,
+    ));
 }
 
 fn draw_sidebar(
@@ -2120,6 +2402,23 @@ fn is_quick(control: Option<&Control>) -> bool {
                 | ControlId::InputVolume
         ) && matches!(control.kind, ControlKind::Slider { .. })
     })
+}
+
+/// Master level slider displayed inside its own card on the `Sound` or `Microphone` tab.
+fn is_detail_slider(tab: Tab, control: Option<&Control>) -> bool {
+    is_detail_tab(tab)
+        && control.is_some_and(|control| {
+            matches!(control.id, ControlId::OutputLevel | ControlId::InputVolume)
+                && matches!(control.kind, ControlKind::Slider { .. })
+        })
+}
+
+/// Full-width non-compact toggle switch card inside a detail tab (e.g. Bluetooth `Discoverable`).
+fn is_detail_switch(tab: Tab, control: Option<&Control>) -> bool {
+    is_detail_tab(tab)
+        && control.is_some_and(|control| {
+            matches!(control.kind, ControlKind::Switch { .. }) && card_state(control).is_none()
+        })
 }
 
 /// The program behind a level, when the level belongs to one.
@@ -2530,23 +2829,24 @@ fn draw_row(
     // only part of the target it covers would be telling the user the press lands somewhere
     // smaller than it does.
     let card = card_state(control).is_some();
+    let detail_slider = is_detail_slider(layout.tab, Some(control));
+    let detail_switch = is_detail_switch(layout.tab, Some(control));
+    let detail_empty =
+        is_detail_tab(layout.tab) && matches!(control.kind, ControlKind::Empty { .. });
     // What the row's own marks center in, which is the whole row except where it grows with a
     // list underneath them.
     let band = layout.band(all, index);
     let body_hovered = card && highlighted(ControlTarget::Chevron(index));
-    // A quick slider sits on the panel with nothing behind it, the way the reference draws the
-    // two at the top. A plate under a track is a surface with no edge of its own to justify it:
-    // the track already says where the control is, and the panel is the only thing the eye has
-    // to separate the row from.
-    //
-    // An expanded section's info report loses its plate too: it is a fact, not a control, and a
-    // card promises a press a report does not take. The facts read straight off the panel.
+    // A quick slider on Home sits plateless; on the Sound/Microphone detail tabs it sits in a
+    // clean rounded card with a clickable mute circle on the left. Empty states inside detail
+    // tabs stay plateless and centered instead of boxing an absence.
     let plateless_report = !card && matches!(control.kind, ControlKind::Info { .. });
-    if !is_quick(Some(control))
+    if (!is_quick(Some(control)) || detail_slider)
         && !plateless_report
+        && !detail_empty
         && !matches!(control.kind, ControlKind::Devices { .. })
     {
-        scene.shapes.push(RoundedRect::new(
+        let mut plate = RoundedRect::new(
             bounds,
             CornerRadii::all(ROW_RADIUS),
             if body_hovered {
@@ -2554,7 +2854,14 @@ fn draw_row(
             } else {
                 colors.row
             },
-        ));
+        );
+        if detail_switch && highlighted(ControlTarget::Glyph(index)) {
+            plate.border = Some(Border {
+                width: 1.0,
+                color: colors.control.hover,
+            });
+        }
+        scene.shapes.push(plate);
     }
 
     // A per-application level is a card of its own shape — a picture, two lines of words over a
@@ -2605,78 +2912,112 @@ fn draw_row(
     // while it is off — and never from what pressing it would do. A muted endpoint is off, and a
     // live link is on.
     let lit = model::card_is_lit(control);
-    if glyph_hovered || card {
-        scene.shapes.push(RoundedRect::new(
+    let muted = matches!(control.kind, ControlKind::Slider { muted: true, .. });
+    if detail_slider {
+        scene.shapes.push(control::circle(
             glyph_bounds,
-            CornerRadii::all(ROW_RADIUS),
-            if glyph_hovered {
-                colors.row_hover
-            } else if lit {
+            if muted && !glyph_hovered {
                 colors.accent
+            } else if glyph_hovered {
+                colors.control.hover
             } else {
-                // The panel's own floor, as the comment above promises and the reference draws:
-                // an off badge is a hole in the card, darker than it, never a raised chip.
                 colors.panel
             },
         ));
-    }
-    // A muted slider dims its own glyph, which is the one place the state is unambiguous: the
-    // level beside it keeps the value the user gets back on unmute.
-    let muted = matches!(control.kind, ControlKind::Slider { muted: true, .. });
-    // An empty card carries no mark. The reference draws none either: a badge beside a sentence
-    // saying nothing was found would be labelling an absence.
-    if !matches!(
-        control.kind,
-        ControlKind::Empty { .. } | ControlKind::Devices { .. }
-    ) {
-        // An info report wears the reference's tone: the accent while the thing is working,
-        // the muted ink while it is not — the glyph and the trailing word say it together.
-        let info_tone = matches!(control.kind, ControlKind::Info { .. }).then(|| {
+        scene.text.push(glyph_text(
+            control.glyph,
+            glyph_bounds,
+            glyph_bounds.glyph_baseline(MUTE_GLYPH_SIZE),
+            MUTE_GLYPH_SIZE,
+            if muted && !glyph_hovered {
+                colors.on_accent
+            } else {
+                colors.control.mark(glyph_hovered)
+            },
+        ));
+    } else if detail_switch {
+        scene.text.push(glyph_text(
+            control.glyph,
+            glyph_bounds,
+            glyph_bounds.glyph_baseline(BADGE_GLYPH_SIZE),
+            BADGE_GLYPH_SIZE,
             if lit {
                 colors.accent
             } else {
                 colors.text_muted
-            }
-        });
-        let glyph_color = if glyph_hovered || (card && lit) {
-            // Every filled badge writes in the fill's own foreground — accent and hover fills
-            // alike drown ordinary ink.
-            colors.on_accent
-        } else if muted && !is_quick(Some(control)) {
-            // A mute the user pressed is a toggle that is on, which is how the reference draws
-            // it — its mute buttons light with the accent while the stream is silenced. The
-            // quick sliders' marks are decoration and merely dim: brightness borrows `muted`
-            // for "no backlight", which is nothing anyone switched on.
-            colors.accent
-        } else if muted {
-            colors.text_muted
-        } else if let Some(tone) = info_tone.filter(|_| !card) {
-            tone
-        } else {
-            colors.text
-        };
-        let bluetooth_scanning = control.id == ControlId::BluetoothScan
-            && matches!(control.kind, ControlKind::Switch { on: true, .. });
-        if bluetooth_scanning {
-            // The same spoked mark the Wi-Fi scan turns: a discovering adapter's badge is the
-            // busy scan glyph, so it takes the same stepped phase for the same reason. This is
-            // the one other glyph in the panel that turns, and it turns the same way on purpose.
-            scene.rotated_icon_glyphs.push(OverlayRotatedIconGlyph::new(
-                OverlayIconGlyph {
-                    content: control.glyph.to_owned(),
-                    visual_bounds: glyph_bounds,
-                    style: TextStyle::new(FontStack::SYMBOLS, BADGE_GLYPH_SIZE, glyph_color),
-                },
-                spin,
-            ));
-        } else {
-            scene.text.push(glyph_text(
-                control.glyph,
+            },
+        ));
+    } else {
+        if glyph_hovered || card {
+            scene.shapes.push(RoundedRect::new(
                 glyph_bounds,
-                glyph_bounds.glyph_baseline(BADGE_GLYPH_SIZE),
-                BADGE_GLYPH_SIZE,
-                glyph_color,
+                CornerRadii::all(ROW_RADIUS),
+                if glyph_hovered {
+                    colors.row_hover
+                } else if lit {
+                    colors.accent
+                } else {
+                    // The panel's own floor, as the comment above promises and the reference draws:
+                    // an off badge is a hole in the card, darker than it, never a raised chip.
+                    colors.panel
+                },
             ));
+        }
+        // An empty card carries no mark. The reference draws none either: a badge beside a sentence
+        // saying nothing was found would be labelling an absence.
+        if !matches!(
+            control.kind,
+            ControlKind::Empty { .. } | ControlKind::Devices { .. }
+        ) {
+            // An info report wears the reference's tone: the accent while the thing is working,
+            // the muted ink while it is not — the glyph and the trailing word say it together.
+            let info_tone = matches!(control.kind, ControlKind::Info { .. }).then(|| {
+                if lit {
+                    colors.accent
+                } else {
+                    colors.text_muted
+                }
+            });
+            let glyph_color = if glyph_hovered || (card && lit) {
+                // Every filled badge writes in the fill's own foreground — accent and hover fills
+                // alike drown ordinary ink.
+                colors.on_accent
+            } else if muted && !is_quick(Some(control)) {
+                // A mute the user pressed is a toggle that is on, which is how the reference draws
+                // it — its mute buttons light with the accent while the stream is silenced. The
+                // quick sliders' marks are decoration and merely dim: brightness borrows `muted`
+                // for "no backlight", which is nothing anyone switched on.
+                colors.accent
+            } else if muted {
+                colors.text_muted
+            } else if let Some(tone) = info_tone.filter(|_| !card) {
+                tone
+            } else {
+                colors.text
+            };
+            let bluetooth_scanning = control.id == ControlId::BluetoothScan
+                && matches!(control.kind, ControlKind::Switch { on: true, .. });
+            if bluetooth_scanning {
+                // The same spoked mark the Wi-Fi scan turns: a discovering adapter's badge is the
+                // busy scan glyph, so it takes the same stepped phase for the same reason. This is
+                // the one other glyph in the panel that turns, and it turns the same way on purpose.
+                scene.rotated_icon_glyphs.push(OverlayRotatedIconGlyph::new(
+                    OverlayIconGlyph {
+                        content: control.glyph.to_owned(),
+                        visual_bounds: glyph_bounds,
+                        style: TextStyle::new(FontStack::SYMBOLS, BADGE_GLYPH_SIZE, glyph_color),
+                    },
+                    spin,
+                ));
+            } else {
+                scene.text.push(glyph_text(
+                    control.glyph,
+                    glyph_bounds,
+                    glyph_bounds.glyph_baseline(BADGE_GLYPH_SIZE),
+                    BADGE_GLYPH_SIZE,
+                    glyph_color,
+                ));
+            }
         }
     }
 
@@ -2684,17 +3025,58 @@ fn draw_row(
     // are the same text drawn at two heights, so a card that lost its subtitle would still read
     // as a labelled row rather than as a hole.
     let text_x = glyph_bounds.x + glyph_bounds.width + TRACK_INSET * 0.5;
-    let text_width = (bounds.x + bounds.width - TRACK_INSET - text_x).max(0.0);
+    let right_limit = if detail_switch {
+        layout.switch(all, index).x - TRACK_INSET * 0.5
+    } else {
+        bounds.x + bounds.width - TRACK_INSET
+    };
+    let text_width = (right_limit - text_x).max(0.0);
     // What every stack in this row centers in, and what one lone line centers in too.
     let band_bounds = Rect::new(text_x, bounds.y, text_width, band);
     if is_quick(Some(control)) || matches!(control.kind, ControlKind::Devices { .. }) {
         // Quick controls carry their meaning in the mark and track. Device lists are only their
         // entry cards: the section heading already names the list, and the reference adds no
         // parent card, glyph, or label around those entries.
+    } else if let ControlKind::Switch { on, state } = &control.kind
+        && detail_switch
+    {
+        let subtitle = (!state.is_empty()).then_some(state.as_str());
+        let (title_baseline, state_baseline) = stacked_baselines(
+            band_bounds,
+            CARD_TITLE_SIZE,
+            subtitle.map(|_| SUBTITLE_SIZE),
+        );
+        let mut title = text(
+            &control.label,
+            band_bounds,
+            title_baseline,
+            CARD_TITLE_SIZE,
+            colors.text,
+            TextAlignment::Start,
+        );
+        title.style = title
+            .style
+            .with_weight(crate::shared::ui::FontWeight::Semibold);
+        scene.text.push(title);
+        if let Some((state, baseline)) = subtitle.zip(state_baseline) {
+            scene.text.push(text(
+                state,
+                band_bounds,
+                baseline,
+                SUBTITLE_SIZE,
+                if *on {
+                    colors.accent
+                } else {
+                    colors.text_muted
+                },
+                TextAlignment::Start,
+            ));
+        }
     } else if let ControlKind::Empty { detail } = &control.kind {
         // Its own stack, across the whole row: with no mark and no control there is nothing for
         // it to line up beside, and a sentence indented to a badge that is not there reads as a
-        // row missing its icon.
+        // row missing its icon. On detail tabs, empty list states stay plateless and centered
+        // like the Notifications tab instead of boxing an absence.
         let column = Rect::new(
             bounds.x + TRACK_INSET,
             bounds.y,
@@ -2703,22 +3085,33 @@ fn draw_row(
         );
         let (label_baseline, detail_baseline) =
             stacked_baselines(column, LABEL_SIZE, Some(VALUE_SIZE));
-        scene.text.push(text(
-            &control.label,
-            column,
-            label_baseline,
-            LABEL_SIZE,
-            colors.text,
-            TextAlignment::Start,
-        ));
-        scene.text.push(text(
-            detail,
-            column,
-            detail_baseline.unwrap_or(label_baseline),
-            VALUE_SIZE,
-            colors.text_muted,
-            TextAlignment::Start,
-        ));
+        if detail_empty {
+            scene.text.push(text(
+                &control.label,
+                column,
+                column.text_baseline(LABEL_SIZE),
+                LABEL_SIZE,
+                colors.text_muted,
+                TextAlignment::Center,
+            ));
+        } else {
+            scene.text.push(text(
+                &control.label,
+                column,
+                label_baseline,
+                LABEL_SIZE,
+                colors.text,
+                TextAlignment::Start,
+            ));
+            scene.text.push(text(
+                detail,
+                column,
+                detail_baseline.unwrap_or(label_baseline),
+                VALUE_SIZE,
+                colors.text_muted,
+                TextAlignment::Start,
+            ));
+        }
     } else if let Some(state) = card_state(control) {
         let (title_baseline, state_baseline) =
             stacked_baselines(band_bounds, CARD_TITLE_SIZE, Some(SUBTITLE_SIZE));
@@ -2871,7 +3264,7 @@ fn draw_row(
             // those would be a third mark for one fact, and the first thing to disagree with the
             // other two the moment any of them is wrong.
             if card_state(control).is_none() {
-                let switch = ToggleSwitch::new(
+                let mut switch = ToggleSwitch::new(
                     layout.switch(all, index),
                     *on,
                     colors.accent,
@@ -2879,6 +3272,17 @@ fn draw_row(
                     colors.on_accent,
                     colors.text_muted,
                 );
+                if keyboard_focus == Some(ControlTarget::Glyph(index)) {
+                    switch.track.border = Some(Border {
+                        width: 2.0,
+                        color: colors.accent,
+                    });
+                } else if pointer_hover == Some(ControlTarget::Glyph(index)) {
+                    switch.track.border = Some(Border {
+                        width: 1.5,
+                        color: colors.control.hover,
+                    });
+                }
                 scene.shapes.push(switch.track);
                 scene.shapes.push(switch.thumb);
             }
@@ -3464,6 +3868,7 @@ mod tests {
     fn center_of(layout: Layout, controls: &[Control], target: ControlTarget) -> Option<Rect> {
         Some(match target {
             ControlTarget::Sidebar(tab) => layout.sidebar_button(tab),
+            ControlTarget::TabToggle => layout.header_toggle(),
             ControlTarget::Settings => layout.settings_button(),
             ControlTarget::Media(button) => layout.media_button(button),
             ControlTarget::Notification(_) => return None,
@@ -6066,6 +6471,7 @@ mod tests {
             Language::En,
             None,
             None,
+            None,
             SidebarIndicators::default(),
         );
         assert!(scene.text.iter().any(|run| run.content == "Wi-Fi"));
@@ -6091,6 +6497,7 @@ mod tests {
             view(&[]),
             Tab::Notifications,
             Language::Es,
+            None,
             None,
             Some(NotificationsView {
                 available: true,
@@ -6182,6 +6589,7 @@ mod tests {
             Tab::Notifications,
             Language::En,
             None,
+            None,
             Some(NotificationsView {
                 available: true,
                 dnd_enabled: false,
@@ -6201,6 +6609,79 @@ mod tests {
         assert_eq!(
             card_shape.border.map(|b| b.color),
             Some(card_colors.focus_ring)
+        );
+    }
+
+    #[test]
+    fn detail_tab_headers_render_toggle_or_reading_and_hit_test_cleanly() {
+        let wifi_header = TabHeader {
+            title: "Wi-Fi",
+            subtitle: Some("wlan0 · 192.168.1.42".into()),
+            accessory: HeaderAccessory::Toggle {
+                on: true,
+                enabled: true,
+            },
+        };
+        let layout =
+            Layout::anchored_tab(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, Tab::Wifi, &[], 0)
+                .with_header_toggle(true);
+        let toggle = layout.header_toggle();
+        assert_eq!(
+            layout.target_at(
+                toggle.x + toggle.width * 0.5,
+                toggle.y + toggle.height * 0.5,
+                &[],
+            ),
+            Some(ControlTarget::TabToggle)
+        );
+        assert!(layout.targets(&[]).contains(&ControlTarget::TabToggle));
+
+        let scene = compose_tab(
+            view(&[]),
+            Tab::Wifi,
+            Language::Es,
+            Some(&wifi_header),
+            None,
+            None,
+            SidebarIndicators::default(),
+        );
+        assert!(scene.text.iter().any(|run| run.content == "Wi-Fi"));
+        assert!(
+            scene
+                .text
+                .iter()
+                .any(|run| run.content == "wlan0 · 192.168.1.42")
+        );
+
+        let sound_header = TabHeader {
+            title: "Sound",
+            subtitle: Some("Built-in Speakers".into()),
+            accessory: HeaderAccessory::Reading {
+                text: "Muted".into(),
+                active: false,
+            },
+        };
+        let sound_scene = compose_tab(
+            view(&[]),
+            Tab::Sound,
+            Language::Es,
+            Some(&sound_header),
+            None,
+            None,
+            SidebarIndicators::default(),
+        );
+        assert!(sound_scene.text.iter().any(|run| run.content == "Sonido"));
+        assert!(
+            sound_scene
+                .text
+                .iter()
+                .any(|run| run.content == "Built-in Speakers")
+        );
+        assert!(
+            sound_scene
+                .text
+                .iter()
+                .any(|run| run.content == "Silenciado")
         );
     }
 
@@ -7116,6 +7597,7 @@ mod tests {
             },
             Tab::Sound,
             Language::En,
+            None,
             None,
             None,
             SidebarIndicators::default(),
@@ -8051,5 +8533,192 @@ mod tests {
         assert!(texts.contains(&"85% · Conectado"));
         assert!(texts.contains(&"Desconectar"));
         assert!(texts.contains(&"Olvidar"));
+    }
+
+    #[test]
+    fn detail_tab_empty_states_center_without_boxes_and_inline_empties_stay_plateless() {
+        let colors = Colors::resolve(&Theme::DEFAULT.palette);
+        let bt_off = [Control {
+            id: ControlId::Heading("Bluetooth is off"),
+            section: None,
+            glyph: "\u{f00b2}",
+            label: "Bluetooth is off".into(),
+            kind: ControlKind::Empty {
+                detail: String::new(),
+            },
+        }];
+        let header = TabHeader {
+            title: "Bluetooth",
+            subtitle: Some("hci0 · Off".into()),
+            accessory: HeaderAccessory::Toggle {
+                on: false,
+                enabled: true,
+            },
+        };
+        let layout = Layout::anchored_tab(
+            1920,
+            1080,
+            960.0,
+            BAR_BOTTOM_FALLBACK,
+            Tab::Bluetooth,
+            &bt_off,
+            0,
+        )
+        .with_header_toggle(true);
+        let vp = layout.scroll_viewport(&bt_off);
+        let scene = compose_tab(
+            view(&bt_off),
+            Tab::Bluetooth,
+            Language::Es,
+            Some(&header),
+            None,
+            None,
+            SidebarIndicators::default(),
+        );
+        // Zero row plates drawn for the centered empty state.
+        assert!(
+            !scene.shapes.iter().any(|shape| shape.fill == colors.row),
+            "whole-tab empty state must not draw a card box"
+        );
+        // Centered icon glyph sits inside the viewport in muted ink.
+        assert_eq!(scene.clipped_icon_glyphs.len(), 1);
+        assert_eq!(
+            scene.clipped_icon_glyphs[0].1.glyph.style.color,
+            colors.text_muted
+        );
+        // Single crisp translated line centered inside the middle of the viewport.
+        assert_eq!(scene.confined_text.len(), 1);
+        let title = &scene.confined_text[0].1;
+        assert_eq!(title.content, "Bluetooth apagado");
+        assert_eq!(
+            title.constraint.map(|c| c.alignment),
+            Some(TextAlignment::Center)
+        );
+        assert!(
+            title.baseline.1 > vp.y + vp.height * 0.35
+                && title.baseline.1 < vp.y + vp.height * 0.65,
+            "empty state title should sit vertically centered in viewport: {} vs {:?}",
+            title.baseline.1,
+            vp
+        );
+
+        // Header title baseline stays fixed whether a subtitle is present or absent (no jump).
+        let header_no_sub = TabHeader {
+            title: "Sound",
+            subtitle: None,
+            accessory: HeaderAccessory::Reading {
+                text: "60%".into(),
+                active: true,
+            },
+        };
+        let header_with_sub = TabHeader {
+            title: "Sound",
+            subtitle: Some("Built-in Speakers".into()),
+            accessory: HeaderAccessory::Reading {
+                text: "60%".into(),
+                active: true,
+            },
+        };
+        // Inline empty list inside a populated detail tab (e.g. Sound with no app streams)
+        // stays plateless, compact, and single-line centered.
+        let sound_rows = [
+            Control {
+                id: ControlId::OutputLevel,
+                section: None,
+                glyph: "\u{f057e}",
+                label: "Output volume".into(),
+                kind: ControlKind::Slider {
+                    value: 60,
+                    muted: false,
+                    app: None,
+                },
+            },
+            Control {
+                id: ControlId::Heading("Application Volumes"),
+                section: None,
+                glyph: "",
+                label: "Application Volumes".into(),
+                kind: ControlKind::Heading,
+            },
+            Control {
+                id: ControlId::Streams,
+                section: None,
+                glyph: "",
+                label: "No application audio".into(),
+                kind: ControlKind::Empty {
+                    detail: "No application playback streams are currently available.".into(),
+                },
+            },
+        ];
+        let sound_layout = Layout::anchored_tab(
+            1920,
+            1080,
+            960.0,
+            BAR_BOTTOM_FALLBACK,
+            Tab::Sound,
+            &sound_rows,
+            0,
+        );
+        let scene_no_sub = compose_tab(
+            view(&sound_rows),
+            Tab::Sound,
+            Language::En,
+            Some(&header_no_sub),
+            None,
+            None,
+            SidebarIndicators::default(),
+        );
+        let scene_with_sub = compose_tab(
+            view(&sound_rows),
+            Tab::Sound,
+            Language::En,
+            Some(&header_with_sub),
+            None,
+            None,
+            SidebarIndicators::default(),
+        );
+        let y_no_sub = scene_no_sub
+            .text
+            .iter()
+            .find(|run| run.content == "Sound")
+            .unwrap()
+            .baseline
+            .1;
+        let y_with_sub = scene_with_sub
+            .text
+            .iter()
+            .find(|run| run.content == "Sound")
+            .unwrap()
+            .baseline
+            .1;
+        assert_eq!(y_no_sub, y_with_sub);
+        assert_eq!(y_no_sub, sound_layout.tab_header().y + 20.0);
+
+        let empty_row_bounds = sound_layout.row_for(&sound_rows, 2);
+        assert_eq!(empty_row_bounds.height, DETAIL_EMPTY_HEIGHT);
+        assert!(
+            !scene_with_sub
+                .shapes
+                .iter()
+                .any(|shape| shape.bounds == empty_row_bounds && shape.fill == colors.row),
+            "inline empty row in a detail tab must not draw a card box"
+        );
+        let inline_title = scene_with_sub
+            .confined_text
+            .iter()
+            .find(|(_, run)| run.content == "No application audio")
+            .map(|(_, run)| run)
+            .expect("inline empty title");
+        assert_eq!(
+            inline_title.constraint.map(|c| c.alignment),
+            Some(TextAlignment::Center)
+        );
+        assert_eq!(inline_title.style.color, colors.text_muted);
+        assert!(
+            !scene_with_sub.confined_text.iter().any(|(_, run)| {
+                run.content == "No application playback streams are currently available."
+            }),
+            "verbose inline detail sentence should not clutter detail tabs"
+        );
     }
 }

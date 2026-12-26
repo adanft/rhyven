@@ -168,6 +168,13 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
         "The notification service is not running." => {
             "El servicio de notificaciones no está en ejecución."
         }
+        "Discoverable" => "Visible",
+        "Visible to nearby devices" => "Visible para dispositivos cercanos",
+        "Hidden from nearby devices" => "Oculto para dispositivos cercanos",
+        "Wi-Fi is off" => "Wi-Fi apagado",
+        "Bluetooth is off" => "Bluetooth apagado",
+        "Ethernet is off" => "Ethernet apagado",
+        "No cable connected" => "Sin cable conectado",
         "Logged in" => "Sesión iniciada",
         "Nothing to control here" => "Nada que controlar aquí",
         "Volume" => "Volumen",
