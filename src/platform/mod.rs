@@ -33,6 +33,7 @@ pub(crate) mod mpris;
 pub mod network;
 pub mod network_devices;
 pub mod notification_ipc;
+pub(crate) mod notification_panel_ipc;
 pub mod notification_store;
 pub mod pam;
 pub(crate) mod polkit;

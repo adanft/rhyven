@@ -45,7 +45,7 @@ impl BodyLink {
         Self::new(body, self.range.clone(), self.target.clone()).is_some()
     }
 
-    fn target_is_valid(target: &str) -> bool {
+    pub(crate) fn target_is_valid(target: &str) -> bool {
         let lowered = target.to_ascii_lowercase();
         !target.is_empty()
             && target.len() <= MAX_TARGET_BYTES
