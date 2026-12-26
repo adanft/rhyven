@@ -189,7 +189,7 @@ apart.
 
 Owns one Wayland display and registry, one GLib main context, one `SystemBus`,
 the Hyprland IPC event stream and snapshot worker, `NotificationState` and its
-store worker, the toast column, the notification center, the pairing surface
+store worker, the toast column, the notification-panel IPC host, the pairing surface
 and BlueZ agent, one `LayerSurface` per output for the bar, wallpaper surfaces,
 the tray watcher and host, an `IconWorker` and `IconCache`, the audio /
 backlight / services workers, three `PacedTimer`s, logind and the idle
@@ -630,8 +630,8 @@ wakeups. Real `done` restores normal pacing, allowing the accumulated current st
 and geometry to be drawn. Configure, scale changes and repeated invalidations do
 not replenish the allowance. Surface teardown retains its normal cleanup.
 
-This applies to existing layer-surface recovery users (bar, notification center,
-wallpaper); overlay and lock pacing, sampling cadences, pixel format and UI layout
+This applies to existing layer-surface recovery users (bar, wallpaper); overlay
+and lock pacing, sampling cadences, pixel format and UI layout
 are unchanged. If a broken compositor **never** supplies `done`, the extra commit
 is the end of this workaround, not a promise of continued rendering. Any stronger
 Hyprland-specific recovery needs evidence rather than another repeating timeout.

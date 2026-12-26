@@ -120,10 +120,10 @@ bare `rhyven`.
 | `rhyven --help`, `-h` | Print usage information and exit |
 | `rhyven --version`, `-V` | Print version information and exit |
 | `rhyven launcher` | Application launcher |
-| `rhyven controlcenter [X] [CARD]` | Quick controls, optionally centered at screen x-coordinate `X` |
+| `rhyven controlcenter [X [Y]] [TAB]` | Unified control center, optionally anchored at screen coordinates `X` / `Y` on `TAB` |
 | `rhyven settings` | Live configuration panel for `bar.toml` and `rhyven.toml` |
 | `rhyven calendar [X Y]` | Calendar panel, optionally anchored at screen coordinates `X Y` |
-| `rhyven notifications` | Open or focus the resident notification center |
+| `rhyven notifications` | Open the unified control center on the Notifications tab |
 | `rhyven wallpaper` | Wallpaper gallery |
 | `rhyven screenshot` | Screenshot options |
 | `rhyven powermenu` | Lock, suspend, log out, reboot or power off |
@@ -134,14 +134,15 @@ bare `rhyven`.
 | `rhyven theme NAME` | Select a theme key |
 | `rhyven traymenu SVC PATH [X Y]` | Open a tray item's D-Bus menu; normally invoked by the bar |
 
-`CARD` is `sound`, `microphone`, `wifi`, `ethernet`, `bluetooth` or `brightness`.
-You can omit the coordinate: `rhyven controlcenter wifi` opens just the Wi-Fi card.
+`TAB` is `home`, `ethernet`, `wifi`, `bluetooth`, `microphone`, `sound` or
+`notifications`. You can omit the coordinates: `rhyven controlcenter wifi` opens
+the unified control center directly on the Wi-Fi tab.
 
-Launcher, control center, settings, calendar, wallpaper, screenshot options, power menu and theme
-chooser are toggles: repeat the same command to dismiss its open overlay. Escape
-or an outside click also closes these panels. A tray menu toggles for the same
-item and switches when another item is requested. Notification-center requests
-open/focus rather than toggle. A second lock command does not unlock an existing
+Launcher, control center (including `rhyven notifications`), settings, calendar,
+wallpaper, screenshot options, power menu and theme chooser are toggles: repeat
+the same command to dismiss its open overlay. Escape or an outside click also
+closes these panels. A tray menu toggles for the same item and switches when
+another item is requested. A second lock command does not unlock an existing
 lock; the polkit command is not a toggle.
 
 Diagnostic utility flags are listed under [Troubleshooting](#when-something-is-missing),
@@ -216,25 +217,45 @@ dropped or shortened; the last module in each lane is its positional anchor.
 | `ram` | Memory use | — |
 | `temperature` | CPU temperature | — |
 | `throughput` | Network receive/send rate | — |
-| `wifi` | Wi-Fi link and signal | Wi-Fi card |
-| `bluetooth` | Radio and connection status | Bluetooth card |
-| `sound` | Output volume | Output card |
-| `microphone` | Input volume | Input card |
-| `backlight` | Screen brightness | Brightness card |
+| `wifi` | Wi-Fi link and signal | Control center (Wi-Fi tab) |
+| `bluetooth` | Radio and connection status | Control center (Bluetooth tab) |
+| `sound` | Output volume | Control center (Sound tab) |
+| `microphone` | Input volume | Control center (Microphone tab) |
+| `backlight` | Screen brightness | Control center (Home tab) |
 | `battery` | Charge and charging state | — |
 | `clock` | Time | — |
 | `date` | Localized date | — |
 | `workspaces` | Hyprland workspace pills | Activate the clicked workspace |
 | `window-title` | Focused Hyprland window title | — |
-| `notifications` | Notification and do-not-disturb indicator | Notification center |
+| `media` | Active MPRIS player | Control center (Home tab) |
+| `notifications` | Notification and do-not-disturb indicator | Control center (Notifications tab) |
 | `tray` | Application StatusNotifier icons | Application-defined action/menu |
-| `control-center` | Control-center button | Full control center |
+| `control-center` | Control-center button | Control center (Home tab) |
 | `power-profile` | Current power profile | Cycle profile |
 
 Workspace pills keep their own plate and show fewer pills when space is tight.
 The window title disappears with no focused window, follows title changes, and
 is ellipsized to available width. Title text is bounded to 120 characters plus
 an ellipsis for longer titles, rather than a fixed 60-character display.
+
+### Media
+
+Add **Media** from Settings → Modules → Hidden and click its mode button in the
+destination lane to cycle through Compact (cover only), Normal (cover and title,
+the default) and Full (cover, title and artist). Alternatively add `"media"` to
+an existing lane in `bar.toml` and set the mode in a separate table:
+
+```toml
+[bar.media]
+mode = "full" # "compact", "normal" or "full"
+```
+
+Left-click opens the control center. Right-click toggles playback. Scroll up for
+the previous track or down for the next. The module disappears when no player
+is playing or paused. Rhyven uses local artwork supplied over MPRIS, including
+Firefox's cached PNG previews. It center-crops the image once for both views.
+If a player only supplies a remote URL or no usable image, Rhyven shows a music
+symbol instead of making a network request.
 
 ### Plates and groups
 
@@ -338,28 +359,45 @@ Right-click `sound` or `microphone` to mute/unmute, `wifi` or `bluetooth` to
 toggle the radio, and `notifications` to toggle do-not-disturb. Scroll over
 `sound`, `microphone` or `backlight` to change the level.
 
-Control-center panels, tray menus and the notification center open below the
-bar. Clicking the bell anchors the center near that module; the
-`rhyven notifications` command opens it in the corner.
+Control-center panels and tray menus open below the bar. Clicking a control-center
+bar module or the notification bell anchors the unified control center near that
+module on the matching tab; `rhyven notifications` opens it on the Notifications
+tab.
 
 ## Control center
 
-Open the full panel from `control-center` or use `rhyven controlcenter`.
-Clicking a related bar module opens only its card. Available hardware and
-services determine which controls appear.
+Open the unified panel from `control-center` or use `rhyven controlcenter`.
+Clicking a related bar module (Wi-Fi, Bluetooth, Sound, Microphone, or the
+notification bell) opens the exact same unified panel pre-selected on that
+module's tab. A vertical icon sidebar on the left switches between **Home**,
+**Ethernet**, **Wi-Fi**, **Bluetooth**, **Microphone**, **Sound**, and
+**Notifications**. Available hardware and services determine which controls
+appear.
 
-| Card | Controls |
+On **Home**, the profile card sits at the top, followed by the player card
+while a player is active, output volume and brightness sliders, and overview
+cards (clicking an overview card jumps directly to its tab). Both the bar
+media module and the Home player card follow the most recently started player.
+Click the source name to cycle through players and pin the selection until
+that player stops or exits. Only supported controls are interactive. Click or
+drag the timeline to seek, or use Left/Right while it has keyboard focus.
+
+| Tab | Controls |
 | --- | --- |
-| Sound / microphone | Volume, mute, default output/input device; application stream levels and mute |
-| Wi-Fi | Radio, scan, join/disconnect, saved network removal, passphrase prompts |
+| Home | Profile card, active MPRIS media player, volume and brightness sliders, overview cards |
 | Ethernet | Link information, enable/disable connection and select wired profiles |
+| Wi-Fi | Radio, scan, join/disconnect, saved network removal, passphrase prompts |
 | Bluetooth | Radio, discovery, discoverability, pair/connect/disconnect and remove pairing |
-| Brightness | Backlight level |
-| Power profile | Cycle power-saver, balanced and performance when the service exposes a profile |
+| Microphone | Input volume, mute and default input device |
+| Sound | Output volume, mute, default output device, and per-application stream levels and mute |
+| Notifications | Do-not-disturb toggle, Clear All, expandable history cards, links, actions and attachments |
 
 Use sliders or the wheel for levels. Up/Down or Tab/Shift+Tab move through
 controls, Home/End move to the ends, Enter activates, and Left/Right adjust
-supported controls. Escape or an outside click closes the panel.
+sliders or expand/collapse focused notification cards (Delete/Backspace dismisses
+a focused notification). Escape or an outside click closes the panel. The panel
+keeps fixed width and height across tabs so switching views or receiving updates
+never resizes the window.
 
 Wi-Fi prompts use Enter to connect and Escape to cancel; the reveal button
 shows/hides the passphrase. Enterprise joining offers identity and password
@@ -391,23 +429,25 @@ resident service; it is separate from `rhyven polkit` and the lock screen.
 
 ## Notifications
 
-Rhyven serves `org.freedesktop.Notifications`: toasts on every monitor, a
-notification center, body markup and links, application actions and history.
+Rhyven serves `org.freedesktop.Notifications`: independent toasts on every
+monitor, integrated notification history inside the Control Center's
+**Notifications** tab, body markup and links, application actions and history.
 Hovering a toast pauses expiry; queued toasts start counting down only when shown.
 Default timeouts are 5 seconds for low urgency and 10 for normal urgency;
 critical notifications have no default expiry. Senders can supply a timeout.
 
-Open the center from the bell or `rhyven notifications`. Expand cards to read
-more, use available action/link buttons, dismiss individual records or clear
-history. Actions are available only while the notification can still invoke them;
+Open the Notifications tab from the bar bell, `rhyven notifications`, or the
+bell icon in the Control Center sidebar. Expand cards to read more, use
+available action/link buttons, dismiss individual records or clear history.
+Actions are available only while the notification can still invoke them;
 restored history does not replay old actions or toasts. Inline replies are not
 implemented.
 
 Do-not-disturb suppresses noncritical toasts, not critical ones. It does not replay
 suppressed toasts when disabled. History and DND state persist in the bounded
-notification store. While the center is open, notifications appear there rather
-than in a duplicate toast column. There are no user-configurable timeout,
-history-size or per-application notification rules.
+notification store. While the Notifications tab is open, incoming notifications
+appear there rather than in a duplicate toast column. There are no user-configurable
+timeout, history-size or per-application notification rules.
 
 ## Screenshots
 
