@@ -822,11 +822,14 @@ impl ControlCenterFeature {
         ) {
             self.rescan_wifi();
         }
-        if next.section().is_some() {
+        let now = Instant::now();
+        if next.section().is_some()
+            || (before == Tab::Notifications && next == Tab::Home && now >= self.next_network)
+        {
             self.pending_refresh = true;
             self.flush_pending_actions();
         }
-        self.arm_media_tick(Instant::now());
+        self.arm_media_tick(now);
         self.rebuild();
         self.reconcile_pointer_hover();
         OverlayEffect::Redraw
@@ -1729,20 +1732,29 @@ impl ControlCenterFeature {
         let mut due = self.flush_draft(now, false);
         due |= self.settle_draft(now);
         let mut notif_ages_changed = false;
+        let network_due = self.tab != Tab::Notifications && now >= self.next_network;
+        let uptime_due = now >= self.next_uptime;
         // The slider's own deadlines first: what the user is holding is more urgent than
         // anything on a three-second clock, and settling one changes what the rows say.
-        if now >= self.next_network || now >= self.next_uptime {
-            let refresh_ages = now >= self.next_uptime;
-            self.next_network = now + self.network_poll();
-            self.next_uptime = now + UPTIME_POLL;
-            self.pending_refresh = true;
-            if refresh_ages
-                && self.tab == Tab::Notifications
-                && !self.notifications.records.is_empty()
-            {
-                let before_ages = self.notif_cache.ages.clone();
-                self.rebuild_notification_cache();
-                notif_ages_changed = self.notif_cache.ages != before_ages;
+        // Skip the 3s device/network poll while sitting on Notifications, keeping only the
+        // 60s clock to advance relative notification timestamps.
+        if network_due || uptime_due {
+            if network_due {
+                self.next_network = now + self.network_poll();
+                self.pending_refresh = true;
+            }
+            if uptime_due {
+                self.next_uptime = now + UPTIME_POLL;
+                if self.tab == Tab::Notifications {
+                    if !self.notifications.records.is_empty() {
+                        let before_ages = self.notif_cache.ages.clone();
+                        self.rebuild_notification_cache();
+                        notif_ages_changed = self.notif_cache.ages != before_ages;
+                    }
+                } else {
+                    self.next_network = now + self.network_poll();
+                    self.pending_refresh = true;
+                }
             }
             due = true;
         }
@@ -2163,7 +2175,11 @@ impl ControlCenterFeature {
 
     /// How long this cycle may wait before something the panel polls falls due.
     fn until_due(&self, now: Instant) -> Duration {
-        let mut due = self.next_network.min(self.next_uptime);
+        let mut due = if self.tab == Tab::Notifications {
+            self.next_uptime
+        } else {
+            self.next_network.min(self.next_uptime)
+        };
         if let Some(tick) = self.media_tick {
             due = due.min(tick);
         }
@@ -5164,6 +5180,32 @@ mod tests {
         drop(feature);
         drop(host);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notifications_tab_pauses_network_poll_and_keeps_uptime_age_refresh() {
+        let mut feature = fixture();
+        let now = Instant::now();
+        feature.next_network = now + Duration::from_secs(3);
+        feature.next_uptime = now + Duration::from_secs(60);
+
+        // On Home, the 3s network poll governs the next wakeup.
+        assert_eq!(feature.until_due(now), Duration::from_secs(3));
+
+        // On Notifications, the 3s device poll is paused so only the 60s age clock wakes.
+        feature.switch_tab(Tab::Notifications);
+        assert_eq!(feature.until_due(now), Duration::from_secs(60));
+        feature.next_network = now - Duration::from_secs(1);
+        feature.pending_refresh = false;
+        let _ = feature.reconcile();
+        assert!(
+            !feature.pending_refresh,
+            "expired network deadline must not submit a device poll while on Notifications"
+        );
+
+        // Returning to Home after the network deadline elapsed requests a fresh read immediately.
+        feature.switch_tab(Tab::Home);
+        assert!(feature.pending_refresh);
     }
 
     /// The header card is not the list, and a wheel on it is not aimed at the list.

@@ -499,24 +499,36 @@ impl Control {
 /// Yields `(index, column, of)` — where a control sits and how many share its line — so the
 /// layout, the hit test and the scene all derive a position from one pass instead of three that
 /// could disagree about which line something is on.
-pub(crate) fn lines(controls: &[Control]) -> Vec<(usize, usize, usize)> {
-    let mut placed = Vec::with_capacity(controls.len());
-    let mut index = 0;
-    while index < controls.len() {
-        if !controls[index].is_compact() {
-            placed.push((index, 0, 1));
-            index += 1;
-            continue;
+/// Zero-allocation iterator yielding `(control_index, column, columns_in_line)` for `controls`.
+pub(crate) struct LineIter<'a> {
+    controls: &'a [Control],
+    index: usize,
+    pending_second: Option<usize>,
+}
+
+impl Iterator for LineIter<'_> {
+    type Item = (usize, usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(second) = self.pending_second.take() {
+            return Some((second, 1, 2));
+        }
+        let index = self.index;
+        let control = self.controls.get(index)?;
+        if !control.is_compact() {
+            self.index += 1;
+            return Some((index, 0, 1));
         }
         // Paired by shape alone. It used to also demand the same `section`, which meant "both
         // outside a section" back when only a level ever headed one; now every card heads its
         // own, and that test could never be true of two of them again.
-        let paired = controls
+        let paired = self
+            .controls
             .get(index + 1)
-            .is_some_and(|next| next.is_compact() && next.is_level() == controls[index].is_level());
+            .is_some_and(|next| next.is_compact() && next.is_level() == control.is_level());
         if paired {
-            placed.push((index, 0, 2));
-            placed.push((index + 1, 1, 2));
+            self.pending_second = Some(index + 1);
+            self.index += 2;
         } else {
             // The odd one out keeps its half and leaves the other empty. It used to stretch, on
             // the belief that the reference spans its last tile — it does not: every card there
@@ -524,11 +536,18 @@ pub(crate) fn lines(controls: &[Control]) -> Vec<(usize, usize, usize)> {
             // widens for want of a neighbour is a card that changes size for a reason that has
             // nothing to do with it: plug in a cable, a wired card appears, and the last card on
             // the panel silently becomes a different shape.
-            placed.push((index, 0, 2));
+            self.index += 1;
         }
-        index += if paired { 2 } else { 1 };
+        Some((index, 0, 2))
     }
-    placed
+}
+
+pub(crate) fn lines(controls: &[Control]) -> LineIter<'_> {
+    LineIter {
+        controls,
+        index: 0,
+        pending_second: None,
+    }
 }
 
 /// What a press resolved to. The runtime turns these into daemon calls.
@@ -3540,7 +3559,6 @@ mod tests {
         );
 
         let packed: Vec<_> = lines(&rows)
-            .into_iter()
             .map(|(at, column, of)| (rows[at].id, column, of))
             .collect();
         assert_eq!(

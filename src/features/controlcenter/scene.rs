@@ -733,18 +733,17 @@ impl Layout {
         let content = self.content_pane();
         let content_width = (content.width - PANEL_PADDING * 2.0).max(0.0);
         let line = Self::line_of(controls, index).unwrap_or(0);
+        let lines = self.line_heights(controls);
         let base_y = self.panel.y
             + PANEL_PADDING
             + self.above_body()
-            + self
-                .line_heights(controls)
-                .into_iter()
+            + lines
+                .iter()
                 .take(line)
-                .map(|height| height + ROW_GAP)
+                .map(|height| *height + ROW_GAP)
                 .sum::<f32>();
-        let y = base_y - self.scroll_offset(controls, index);
+        let y = base_y - self.scroll_offset_with(controls, index, &lines);
         let (column, of) = model::lines(controls)
-            .into_iter()
             .find_map(|(at, column, of)| (at == index).then_some((column, of)))
             .unwrap_or((0, 1));
         let width = if of > 1 && self.tab == Tab::Home {
@@ -762,7 +761,7 @@ impl Layout {
 
     /// Each line's height, in order.
     fn line_heights(self, controls: &[Control]) -> Vec<f32> {
-        let mut heights = Vec::new();
+        let mut heights = Vec::with_capacity(controls.len());
         let mut line_height = 0.0_f32;
         for (at, column, _) in model::lines(controls) {
             if column == 0 && line_height > 0.0 {
@@ -816,12 +815,14 @@ impl Layout {
                 .is_some_and(|open| model::is_section_detail(control.id, open))
     }
 
-    /// How far down the content the visible part starts.
-    fn scroll_offset(self, controls: &[Control], index: usize) -> f32 {
+    /// How far down the content the visible part starts, reusing precomputed `lines`.
+    fn scroll_offset_with(self, controls: &[Control], index: usize, lines: &[f32]) -> f32 {
+        if self.scroll == 0 {
+            return 0.0;
+        }
         if !is_detail_tab(self.tab) && self.open.is_none() {
-            let lines = self.line_heights(controls);
             let room = self.panel.height - self.above_body() - PANEL_PADDING * 2.0;
-            return RowGeometry::new(&lines, room, ROW_GAP).offset(self.scroll);
+            return RowGeometry::new(lines, room, ROW_GAP).offset(self.scroll);
         }
         if !self.row_in_detail_viewport(&controls[index]) {
             return 0.0;
@@ -830,29 +831,32 @@ impl Layout {
             return 0.0;
         };
         let first_line = Self::line_of(controls, detail).unwrap_or(0);
-        let lines = self.line_heights(controls);
         let extents = &lines[first_line.min(lines.len())..];
-        RowGeometry::new(
-            extents,
-            self.detail_viewport(controls)
-                .map_or(0.0, |rect| rect.height),
-            ROW_GAP,
-        )
-        .offset(self.scroll)
+        let viewport_height = self
+            .detail_viewport_with(controls, Some(lines))
+            .map_or(0.0, |rect| rect.height);
+        RowGeometry::new(extents, viewport_height, ROW_GAP).offset(self.scroll)
     }
 
-    pub(crate) fn detail_viewport(self, controls: &[Control]) -> Option<Rect> {
+    fn detail_viewport_with(self, controls: &[Control], lines: Option<&[f32]>) -> Option<Rect> {
         let first = self.detail_first_row(controls)?;
         let first_line = Self::line_of(controls, first).unwrap_or(0);
-        let top = self.panel.y
-            + PANEL_PADDING
-            + self.above_body()
-            + self
-                .line_heights(controls)
+        let prefix = if first_line == 0 {
+            0.0
+        } else if let Some(lines) = lines {
+            lines
+                .iter()
+                .take(first_line)
+                .map(|height| *height + ROW_GAP)
+                .sum::<f32>()
+        } else {
+            self.line_heights(controls)
                 .into_iter()
                 .take(first_line)
                 .map(|height| height + ROW_GAP)
-                .sum::<f32>();
+                .sum::<f32>()
+        };
+        let top = self.panel.y + PANEL_PADDING + self.above_body() + prefix;
         let content = self.content_pane();
         Some(Rect::new(
             content.x + PANEL_PADDING,
@@ -860,6 +864,10 @@ impl Layout {
             (content.width - PANEL_PADDING * 2.0).max(0.0),
             (self.panel.y + self.panel.height - PANEL_PADDING - top).max(0.0),
         ))
+    }
+
+    pub(crate) fn detail_viewport(self, controls: &[Control]) -> Option<Rect> {
+        self.detail_viewport_with(controls, None)
     }
 
     /// The part of the panel that moves: the open section's own viewport when a section is open,
