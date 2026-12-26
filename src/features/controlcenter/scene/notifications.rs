@@ -17,9 +17,9 @@ use std::sync::Arc;
 
 pub(crate) const SCROLL_STEP: f32 = crate::features::notifications::center::SCROLL_STEP;
 
-const HEADER_GAP: f32 = 12.0;
-const CLEAR_WIDTH: f32 = 72.0;
-const HEADER_CONTROL: f32 = 26.0;
+const HEADER_GAP: f32 = 8.0;
+const CLEAR_WIDTH: f32 = 48.0;
+const HEADER_CONTROL: f32 = 28.0;
 const TITLE_SIZE: f32 = 16.0;
 const EMPTY_SIZE: f32 = 14.0;
 const CLEAR_LABEL: &str = "\u{f48e} \u{f036}";
@@ -60,11 +60,9 @@ pub(crate) struct PlacedNotification {
     pub clip: Option<Rect>,
 }
 
-/// Header bar aligned horizontally with the notification card column.
+/// Header bar aligned with every other non-Home tab's pinned header.
 pub(crate) fn header_bounds(layout: Layout) -> Rect {
-    let vp = viewport(layout);
-    let header = layout.tab_header();
-    Rect::new(vp.x, header.y, vp.width, header.height)
+    layout.tab_header()
 }
 
 pub(crate) fn clear_bounds(layout: Layout) -> Rect {
@@ -77,11 +75,16 @@ pub(crate) fn clear_bounds(layout: Layout) -> Rect {
     )
 }
 
-pub(crate) fn dnd_bounds(layout: Layout) -> Rect {
-    let clear = clear_bounds(layout);
+pub(crate) fn dnd_bounds(layout: Layout, has_records: bool) -> Rect {
+    let header = header_bounds(layout);
+    let x = if has_records {
+        clear_bounds(layout).x - HEADER_GAP - HEADER_CONTROL
+    } else {
+        header.x + header.width - HEADER_CONTROL
+    };
     Rect::new(
-        clear.x - HEADER_GAP - HEADER_CONTROL,
-        clear.y,
+        x,
+        header.y + (header.height - HEADER_CONTROL) * 0.5,
         HEADER_CONTROL,
         HEADER_CONTROL,
     )
@@ -90,7 +93,7 @@ pub(crate) fn dnd_bounds(layout: Layout) -> Rect {
 pub(crate) fn viewport(layout: Layout) -> Rect {
     let content = layout.content_pane();
     let header = layout.tab_header();
-    let top = header.y + header.height + HEADER_GAP;
+    let top = header.y + header.height + DETAIL_HEADER_DIVIDER_GAP;
     let width = CARD_WIDTH.min((content.width - PANEL_PADDING * 2.0).max(0.0));
     let x = content.x + (content.width - width) * 0.5;
     let bottom = layout.panel.y + layout.panel.height - PANEL_PADDING;
@@ -178,10 +181,11 @@ pub(crate) fn target_at(
     if !available {
         return None;
     }
-    if !records.is_empty() && clear_bounds(layout).contains(x, y) {
+    let has_records = !records.is_empty();
+    if has_records && clear_bounds(layout).contains(x, y) {
         return Some(NotificationTarget::Clear);
     }
-    if dnd_bounds(layout).contains(x, y) {
+    if dnd_bounds(layout, has_records).contains(x, y) {
         return Some(NotificationTarget::Dnd);
     }
     let vp = viewport(layout);
@@ -207,10 +211,11 @@ pub(crate) fn hit(
     if !available {
         return None;
     }
-    if !records.is_empty() && clear_bounds(layout).contains(x, y) {
+    let has_records = !records.is_empty();
+    if has_records && clear_bounds(layout).contains(x, y) {
         return Some(CenterIntent::ClearHistory);
     }
-    if dnd_bounds(layout).contains(x, y) {
+    if dnd_bounds(layout, has_records).contains(x, y) {
         return Some(CenterIntent::ToggleDoNotDisturb);
     }
     if !viewport(layout).contains(x, y) {
@@ -297,24 +302,19 @@ pub(super) fn draw(
         dnd_active_ink,
         ..
     } = chrome;
+    let has_records = !view.records.is_empty();
     let header = header_bounds(layout);
     let clear = clear_bounds(layout);
-    let dnd = dnd_bounds(layout);
+    let dnd = dnd_bounds(layout, has_records);
     let vp = viewport(layout);
 
-    let title_base = tr(language, "Notifications");
-    let title_text = if view.available && !view.records.is_empty() {
-        format!("{title_base} ({})", view.records.len())
-    } else {
-        title_base.to_owned()
-    };
     let title_width = if view.available {
         (dnd.x - HEADER_GAP - header.x).max(0.0)
     } else {
         header.width
     };
     scene.text.push(OverlayText {
-        content: title_text,
+        content: tr(language, "Notifications").to_owned(),
         baseline: (header.x, header.y + 20.0),
         style: TextStyle::new(FontStack::UI, TITLE_SIZE, card_colors.text_primary)
             .with_weight(FontWeight::Semibold),
@@ -326,29 +326,79 @@ pub(super) fn draw(
         }),
         tints: Vec::new(),
     });
-
-    if !view.available {
-        let (title, detail) = Tab::Notifications.empty_copy();
+    let subtitle = if !view.available {
+        Some(tr(language, "Unavailable").to_owned())
+    } else if view.dnd_enabled {
+        if has_records {
+            Some(format!(
+                "{} · {}",
+                tr(language, "Do Not Disturb"),
+                view.records.len()
+            ))
+        } else {
+            Some(tr(language, "Do Not Disturb").to_owned())
+        }
+    } else if view.records.len() == 1 {
+        Some(tr(language, "1 notification").to_owned())
+    } else if has_records {
+        Some(format!(
+            "{} {}",
+            view.records.len(),
+            tr(language, "notifications")
+        ))
+    } else {
+        None
+    };
+    if let Some(subtitle) = subtitle {
         scene.text.push(OverlayText {
-            content: tr(language, title).to_owned(),
-            baseline: (vp.x, vp.y + vp.height * 0.5 - 6.0),
-            style: TextStyle::new(FontStack::UI, EMPTY_SIZE, card_colors.text_primary)
-                .with_weight(FontWeight::Semibold),
+            content: subtitle,
+            baseline: (header.x, header.y + 36.0),
+            style: TextStyle::new(FontStack::UI, SUBTITLE_SIZE, card_colors.text_muted),
             constraint: Some(TextConstraint {
-                maximum_width: vp.width,
+                maximum_width: title_width,
                 maximum_lines: 1,
-                alignment: TextAlignment::Center,
+                alignment: TextAlignment::Start,
                 overflow: TextOverflow::EndEllipsis,
             }),
             tints: Vec::new(),
         });
+    }
+    scene.shapes.push(RoundedRect::new(
+        Rect::new(header.x, header.y + header.height + 6.0, header.width, 1.0),
+        CornerRadii::all(0.0),
+        theme.palette.border,
+    ));
+
+    if !view.available {
+        let (title, _) = Tab::Notifications.empty_copy();
+        let mid_y = vp.y + vp.height * 0.48;
+        scene.clipped_icon_glyphs.push((
+            vp,
+            OverlayRotatedIconGlyph::new(
+                OverlayIconGlyph {
+                    content: DND_GLYPH.to_owned(),
+                    visual_bounds: Rect::new(
+                        vp.x + (vp.width - EMPTY_STATE_ICON_BOX) * 0.5,
+                        mid_y - 38.0,
+                        EMPTY_STATE_ICON_BOX,
+                        EMPTY_STATE_ICON_BOX,
+                    ),
+                    style: TextStyle::new(
+                        FontStack::SYMBOLS,
+                        EMPTY_STATE_ICON_SIZE,
+                        card_colors.text_muted,
+                    ),
+                },
+                0.0,
+            ),
+        ));
         scene.text.push(OverlayText {
-            content: tr(language, detail).to_owned(),
-            baseline: (vp.x, vp.y + vp.height * 0.5 + 16.0),
-            style: TextStyle::new(FontStack::UI, 12.0, card_colors.text_muted),
+            content: tr(language, title).to_owned(),
+            baseline: (vp.x, mid_y + 18.0),
+            style: TextStyle::new(FontStack::UI, EMPTY_SIZE, card_colors.text_muted),
             constraint: Some(TextConstraint {
                 maximum_width: vp.width,
-                maximum_lines: 2,
+                maximum_lines: 1,
                 alignment: TextAlignment::Center,
                 overflow: TextOverflow::EndEllipsis,
             }),
@@ -435,9 +485,34 @@ pub(super) fn draw(
     }
 
     if placed.is_empty() {
+        let mid_y = vp.y + vp.height * 0.48;
+        scene.clipped_icon_glyphs.push((
+            vp,
+            OverlayRotatedIconGlyph::new(
+                OverlayIconGlyph {
+                    content: if view.dnd_enabled {
+                        DND_GLYPH.to_owned()
+                    } else {
+                        ICON_FALLBACK.to_owned()
+                    },
+                    visual_bounds: Rect::new(
+                        vp.x + (vp.width - EMPTY_STATE_ICON_BOX) * 0.5,
+                        mid_y - 38.0,
+                        EMPTY_STATE_ICON_BOX,
+                        EMPTY_STATE_ICON_BOX,
+                    ),
+                    style: TextStyle::new(
+                        FontStack::SYMBOLS,
+                        EMPTY_STATE_ICON_SIZE,
+                        card_colors.text_muted,
+                    ),
+                },
+                0.0,
+            ),
+        ));
         scene.text.push(OverlayText {
             content: tr(language, "No Notifications").to_owned(),
-            baseline: (vp.x, vp.y + vp.height * 0.5 + EMPTY_SIZE * 0.35),
+            baseline: (vp.x, mid_y + 18.0),
             style: TextStyle::new(FontStack::UI, EMPTY_SIZE, card_colors.text_muted),
             constraint: Some(TextConstraint {
                 maximum_width: vp.width,

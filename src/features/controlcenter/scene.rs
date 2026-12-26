@@ -6490,9 +6490,13 @@ mod tests {
         );
         assert_eq!(layout.panel.height, PANEL_HEIGHT);
         let header = notifications::header_bounds(layout);
-        let vp = notifications::viewport(layout);
-        assert_eq!(header.x, vp.x);
-        assert_eq!(header.width, vp.width);
+        assert_eq!(header, layout.tab_header());
+        let dnd_empty = notifications::dnd_bounds(layout, false);
+        assert_eq!(dnd_empty.x + dnd_empty.width, header.x + header.width);
+        let clear = notifications::clear_bounds(layout);
+        let dnd_populated = notifications::dnd_bounds(layout, true);
+        assert_eq!(clear.x + clear.width, header.x + header.width);
+        assert!(dnd_populated.x + dnd_populated.width < clear.x);
         let scene = compose_tab(
             view(&[]),
             Tab::Notifications,
@@ -6513,6 +6517,14 @@ mod tests {
             },
         );
         assert!(scene.text.iter().any(|run| run.content == "Notificaciones"));
+        assert!(scene.text.iter().any(|run| run.content == "No molestar"));
+        assert!(
+            scene.shapes.iter().any(|shape| {
+                shape.bounds
+                    == Rect::new(header.x, header.y + header.height + 6.0, header.width, 1.0)
+            }),
+            "notifications header must draw the same 1px divider as every other tab"
+        );
         assert!(
             scene
                 .text

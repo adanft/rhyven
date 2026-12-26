@@ -165,6 +165,9 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
         "Sound unavailable" => "Sonido no disponible",
         "No audio output device was detected." => "No se detectó ningún dispositivo de salida.",
         "Notifications unavailable" => "Notificaciones no disponibles",
+        "Do Not Disturb" => "No molestar",
+        "1 notification" => "1 notificación",
+        "notifications" => "notificaciones",
         "The notification service is not running." => {
             "El servicio de notificaciones no está en ejecución."
         }

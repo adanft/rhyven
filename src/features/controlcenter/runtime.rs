@@ -4722,7 +4722,7 @@ mod tests {
         assert!(scene.text.iter().any(|t| t.content == "New message"));
 
         // Pressing DND sends ToggleDnd over IPC.
-        let dnd = scene::notifications::dnd_bounds(feature.layout());
+        let dnd = scene::notifications::dnd_bounds(feature.layout(), true);
         feature.press(dnd.x + dnd.width * 0.5, dnd.y + dnd.height * 0.5);
         assert_eq!(
             host.poll_events(false, true),
