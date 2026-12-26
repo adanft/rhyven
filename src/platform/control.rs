@@ -70,7 +70,7 @@ impl Command {
     /// Whether this command frames an optional identity beside its command byte.
     ///
     /// Tray menus share one slot across every icon, and the control center shares its menu slot
-    /// between the full panel (`None`) and each compact quick-card (`Some("wifi")`, etc.).
+    /// across its tabs (`Some("home")`, `Some("wifi")`, `Some("notifications")`, etc.).
     const fn carries_identity(self) -> bool {
         matches!(self, Self::TrayMenu | Self::ControlCenter)
     }

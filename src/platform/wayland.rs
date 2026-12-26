@@ -953,6 +953,7 @@ pub const LAYER_BACKGROUND: u32 = 0;
 /// `zwlr_layer_shell_v1.layer.bottom`.
 pub const LAYER_BOTTOM: u32 = 1;
 /// `zwlr_layer_shell_v1.layer.top`.
+#[cfg(test)]
 pub const LAYER_TOP: u32 = 2;
 /// `zwlr_layer_shell_v1.layer.overlay`, one level above [`LAYER_TOP`].
 ///
@@ -971,6 +972,7 @@ pub const ANCHOR_LEFT: u32 = 4;
 pub const ANCHOR_RIGHT: u32 = 8;
 
 /// `zwlr_layer_surface_v1.keyboard_interactivity.none`.
+#[cfg(test)]
 pub const KEYBOARD_NONE: u32 = 0;
 /// `zwlr_layer_surface_v1.keyboard_interactivity.exclusive`, which takes the seat outright.
 ///
@@ -979,6 +981,7 @@ pub const KEYBOARD_NONE: u32 = 0;
 pub const KEYBOARD_EXCLUSIVE: u32 = 1;
 /// `zwlr_layer_surface_v1.keyboard_interactivity.on_demand`. Needs interface version 4; below that
 /// the only alternative is exclusive focus, which a non-modal panel must not take.
+#[cfg(test)]
 pub const KEYBOARD_ON_DEMAND: u32 = 2;
 
 /// `BTN_LEFT` from `linux/input-event-codes.h`, which is what `wl_pointer.button` carries.

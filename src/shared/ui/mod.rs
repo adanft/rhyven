@@ -12,7 +12,6 @@ mod rounded_rect;
 mod scroll;
 pub(crate) mod seam;
 pub(crate) mod slider;
-pub(crate) mod stance;
 mod text;
 mod toggle;
 pub(crate) mod volume;

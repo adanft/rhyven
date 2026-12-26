@@ -1,6 +1,6 @@
 //! One layer-shell surface with its renderer, configure gate, and frame pacing.
 //!
-//! Every Rhyven layer surface — the toast column, the notification center, and each status bar
+//! Every Rhyven layer surface — the toast column, pairing prompts, wallpapers, and each status bar
 //! — is one of these. Listener callbacks match them by proxy identity rather than by holding a
 //! distinct listener per surface.
 
