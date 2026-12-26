@@ -773,6 +773,7 @@ impl ControlCenterFeature {
         self.scroll = 0;
         self.notif_scroll = 0.0;
         if tab == Tab::Notifications {
+            self.rebuild_notification_cache();
             let _ = self.send_notification_command(NotificationCommand::SetVisible(true));
         } else if tab == Tab::Wifi
             && wifi_scan_available(
@@ -839,14 +840,23 @@ impl ControlCenterFeature {
         if !sent && client.is_closed() {
             self.notification_client = None;
             if self.notifications.available {
+                let badge_before = (
+                    self.notifications.dnd_enabled,
+                    self.notifications.unread_count > 0,
+                );
                 self.notifications = NotificationSnapshot::default();
                 self.notif_expanded.clear();
                 self.notif_openings.clear();
                 self.notif_dismiss_successor = None;
                 self.notif_scroll = 0.0;
-                self.rebuild_notification_cache();
-                self.reconcile_pointer_hover();
-                return OverlayEffect::Redraw;
+                self.notif_cache = NotificationCache::default();
+                if self.tab == Tab::Notifications {
+                    self.reconcile_pointer_hover();
+                    return OverlayEffect::Redraw;
+                }
+                if badge_before.0 || badge_before.1 {
+                    return OverlayEffect::Redraw;
+                }
             }
         }
         OverlayEffect::None
@@ -860,6 +870,10 @@ impl ControlCenterFeature {
             return false;
         };
         let snapshot = client.poll_ready();
+        let badge_before = (
+            self.notifications.dnd_enabled,
+            self.notifications.unread_count > 0,
+        );
         if client.is_closed() {
             self.notification_client = None;
             if self.notifications.available {
@@ -868,9 +882,12 @@ impl ControlCenterFeature {
                 self.notif_openings.clear();
                 self.notif_dismiss_successor = None;
                 self.notif_scroll = 0.0;
-                self.rebuild_notification_cache();
-                self.reconcile_pointer_hover();
-                return true;
+                self.notif_cache = NotificationCache::default();
+                if self.tab == Tab::Notifications {
+                    self.reconcile_pointer_hover();
+                    return true;
+                }
+                return badge_before.0 || badge_before.1;
             }
             return false;
         }
@@ -881,6 +898,16 @@ impl ControlCenterFeature {
             .retain(|id| snapshot.records.iter().any(|entry| entry.id == *id));
         self.notif_openings
             .retain(|id, _| snapshot.records.iter().any(|entry| entry.id == *id));
+        if self.tab != Tab::Notifications {
+            self.notif_dismiss_successor = None;
+            self.notifications = snapshot;
+            self.notif_cache = NotificationCache::default();
+            let badge_after = (
+                self.notifications.dnd_enabled,
+                self.notifications.unread_count > 0,
+            );
+            return badge_after != badge_before;
+        }
         let mut focus_replaced = false;
         if let Some(focused_id) = self.focused_notification_id()
             && !snapshot.records.iter().any(|entry| entry.id == focused_id)
@@ -5070,6 +5097,69 @@ mod tests {
         });
         assert!(feature.notifications_ready(true));
         assert_eq!(feature.focused_notification_id(), Some(id2));
+
+        drop(feature);
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notifications_cache_defers_shaping_until_notifications_tab_opens() {
+        use crate::features::notifications::model::{NotificationId, Urgency};
+        use crate::platform::notification_panel_ipc::PanelNotification;
+
+        let dir = std::env::temp_dir().join(format!("rhyven-cc-notif-lazy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let root: std::os::fd::OwnedFd = std::fs::File::open(&dir).unwrap().into();
+        let (mut host, client) = notification_panel_ipc::test_pair(&root);
+
+        let mut feature = fixture();
+        feature.resized(1920, 1080);
+        feature.notification_client = Some(client);
+
+        let entry = |id: u32, unread: bool| PanelNotification {
+            id: NotificationId::new(id).unwrap(),
+            app_name: "Chat".into(),
+            app_icon: String::new(),
+            desktop_entry: String::new(),
+            summary: format!("Message {id}"),
+            body: "Hello from background".into(),
+            actions: Vec::new(),
+            body_links: Vec::new(),
+            urgency: Urgency::Normal,
+            unread,
+            received_unix: 1_700_000_000,
+            actionable: false,
+            file: None,
+            image: None,
+        };
+
+        // First unread snapshot on Home repaints the sidebar badge, but defers Pango shaping.
+        host.publish(&NotificationSnapshot {
+            available: true,
+            dnd_enabled: false,
+            unread_count: 1,
+            records: vec![entry(1, true)],
+        });
+        assert!(feature.notifications_ready(true));
+        assert!(feature.notif_rasterizer.is_none());
+        assert!(feature.notif_cache.ages.is_empty());
+
+        // A second snapshot that keeps the exact same sidebar badge state avoids a redundant redraw.
+        host.publish(&NotificationSnapshot {
+            available: true,
+            dnd_enabled: false,
+            unread_count: 2,
+            records: vec![entry(2, true), entry(1, true)],
+        });
+        assert!(!feature.notifications_ready(true));
+        assert!(feature.notif_rasterizer.is_none());
+        assert!(feature.notif_cache.ages.is_empty());
+
+        // Switching to the Notifications tab builds the shaped cache lazily on demand.
+        feature.switch_tab(Tab::Notifications);
+        assert_eq!(feature.notif_cache.ages.len(), 2);
 
         drop(feature);
         drop(host);
