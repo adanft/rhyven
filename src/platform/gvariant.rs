@@ -32,6 +32,7 @@ unsafe extern "C" {
     fn g_variant_get_uint64(value: *mut c_void) -> u64;
     fn g_variant_get_int32(value: *mut c_void) -> i32;
     fn g_variant_get_int64(value: *mut c_void) -> i64;
+    fn g_variant_get_double(value: *mut c_void) -> f64;
     fn g_variant_n_children(value: *mut c_void) -> usize;
     fn g_variant_get_fixed_array(
         value: *mut c_void,
@@ -201,6 +202,12 @@ impl Variant {
     pub(crate) fn as_u8(&self) -> Option<u8> {
         // SAFETY: as above.
         self.is("y").then(|| unsafe { g_variant_get_byte(self.0) })
+    }
+
+    pub(crate) fn as_double(&self) -> Option<f64> {
+        // SAFETY: the live variant has the double type before its getter runs.
+        self.is("d")
+            .then(|| unsafe { g_variant_get_double(self.0) })
     }
 
     pub(crate) fn as_i64(&self) -> Option<i64> {

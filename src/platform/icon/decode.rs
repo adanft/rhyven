@@ -589,7 +589,7 @@ fn decode_wallpaper_at(
     decode_local_image_bytes(path, &bytes, requested_width, requested_height)
 }
 
-fn decode_wallpaper_at_bytes(
+pub(super) fn decode_wallpaper_at_bytes(
     bytes: &[u8],
     requested_width: u32,
     requested_height: u32,

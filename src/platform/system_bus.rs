@@ -61,6 +61,16 @@ struct GError {
 
 pub(crate) use super::gvariant::Variant;
 
+pub(super) type SignalCallback = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *mut c_void,
+    *mut c_void,
+);
+
 unsafe extern "C" {
     fn g_bus_get_sync(
         bus_type: c_int,
@@ -103,17 +113,7 @@ unsafe extern "C" {
         object_path: *const c_char,
         arg0: *const c_char,
         flags: c_int,
-        callback: Option<
-            unsafe extern "C" fn(
-                *mut c_void,
-                *const c_char,
-                *const c_char,
-                *const c_char,
-                *const c_char,
-                *mut c_void,
-                *mut c_void,
-            ),
-        >,
+        callback: Option<SignalCallback>,
         user_data: *mut c_void,
         user_data_free: Option<unsafe extern "C" fn(*mut c_void)>,
     ) -> c_uint;
@@ -1301,6 +1301,14 @@ impl SystemBus {
         }
     }
 
+    /// Builds the object path and signed microsecond offset for MPRIS SetPosition.
+    pub(crate) fn position_argument(path: &str, micros: i64) -> Option<*mut c_void> {
+        // Only object paths read from a typed D-Bus `o` are passed here.
+        let path = CString::new(path).ok()?;
+        // SAFETY: `(ox)` takes a valid NUL-terminated object path and a signed 64-bit value.
+        Some(unsafe { g_variant_new(c"(ox)".as_ptr(), path.as_ptr(), micros) })
+    }
+
     /// Builds a single signed-integer argument tuple.
     pub(crate) fn int_argument(value: i32) -> *mut c_void {
         let Ok(format) = CString::new("(i)") else {
@@ -1565,11 +1573,24 @@ impl SystemBus {
         path: Option<&str>,
         flag: *mut c_void,
     ) -> Option<()> {
+        // SAFETY: the owner keeps the boxed flag alive until the bus unsubscribes.
+        unsafe { self.watch_interface_with(interface, path, on_properties_changed, flag) }
+    }
+
+    /// Like `watch_interface`, for consumers that need to distinguish senders.
+    ///
+    /// # Safety
+    /// `data` must stay valid for `callback` until unsubscribe on this same thread.
+    pub(super) unsafe fn watch_interface_with(
+        &mut self,
+        interface: &str,
+        path: Option<&str>,
+        callback: SignalCallback,
+        data: *mut c_void,
+    ) -> Option<()> {
         let interface = CString::new(interface).ok()?;
         let path = path.map(CString::new).transpose().ok()?;
-        // SAFETY: every pointer is live for the duration of the call, and a null sender, path or
-        // member means "any" to GDBus. `flag` outlives this connection, which the caller
-        // guarantees by owning both.
+        // SAFETY: GDBus copies the filters. The caller owns the callback data.
         let id = unsafe {
             g_dbus_connection_signal_subscribe(
                 self.connection,
@@ -1579,8 +1600,43 @@ impl SystemBus {
                 path.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
                 ptr::null(),
                 SIGNAL_FLAGS_NONE,
-                Some(on_properties_changed),
-                flag,
+                Some(callback),
+                data,
+                None,
+            )
+        };
+        if id == 0 {
+            return None;
+        }
+        self.subscriptions.push(id);
+        Some(())
+    }
+
+    /// Limit NameOwnerChanged at the broker: unrelated clients opening and closing
+    /// connections must not each cause a player discovery round trip.
+    ///
+    /// # Safety
+    /// `data` must stay valid for `callback` until unsubscribe on this same thread.
+    pub(super) unsafe fn watch_names_with(
+        &mut self,
+        namespace: &CStr,
+        callback: SignalCallback,
+        data: *mut c_void,
+    ) -> Option<()> {
+        const MATCH_ARG0_NAMESPACE: c_int = 1 << 1;
+        // SAFETY: all names live through subscribe. As with watch_interface_with,
+        // the owning loop keeps `data` alive until the bus unsubscribes.
+        let id = unsafe {
+            g_dbus_connection_signal_subscribe(
+                self.connection,
+                c"org.freedesktop.DBus".as_ptr(),
+                c"org.freedesktop.DBus".as_ptr(),
+                c"NameOwnerChanged".as_ptr(),
+                c"/org/freedesktop/DBus".as_ptr(),
+                namespace.as_ptr(),
+                MATCH_ARG0_NAMESPACE,
+                Some(callback),
+                data,
                 None,
             )
         };

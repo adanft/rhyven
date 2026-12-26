@@ -20,6 +20,7 @@ pub(crate) mod calendar;
 pub(crate) mod controlcenter;
 pub(crate) mod launcher;
 pub(crate) mod lockscreen;
+pub(crate) mod media;
 pub(crate) mod powermenu;
 pub(crate) mod screenshot;
 pub(crate) mod settings;
