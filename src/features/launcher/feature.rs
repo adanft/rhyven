@@ -6,12 +6,13 @@ use crate::platform::preferences;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{
-    OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
-    OverlayScene, PointerButton, PointerCursor, SessionInputEvent, TextCursorMapFeedback,
-    TextLineMetricsFeedback,
+    OverlayClipboardCompletion, OverlayEffect, OverlayFeature, OverlayScene, PointerButton,
+    PointerCursor, SessionInputEvent,
 };
-use crate::shared::ui::{EditAction, InputViewport, LineMetrics, Rect, TextCursorMap, TextInput};
+use crate::shared::ui::{LineMetrics, Rect, TextCursorMap, TextInput};
 use crate::theme::Theme;
+#[cfg(test)]
+use crate::{runtime::overlay::OverlayClipboardIntent, shared::ui::InputViewport};
 
 #[derive(Debug)]
 pub(super) enum LauncherInput {
@@ -33,38 +34,14 @@ pub(super) enum LauncherInput {
         rows: i32,
     },
     Key(KeyInput),
-    ShapedQuery(ShapedQueryFact),
-    PasteCompleted(Option<String>),
-    ClipboardWriteCompleted {
-        cut: bool,
-        succeeded: bool,
-    },
+    Clipboard(OverlayClipboardCompletion),
     LaunchCompleted {
         succeeded: bool,
     },
 }
 
-#[derive(Debug)]
-pub(super) struct ShapedQueryFact {
-    cursor_map: TextCursorMap,
-}
-
-impl ShapedQueryFact {
-    pub(super) fn from_session(feedback: TextCursorMapFeedback) -> Self {
-        Self {
-            cursor_map: feedback.into_cursor_map(),
-        }
-    }
-    #[cfg(test)]
-    pub(super) fn from_cursor_map(cursor_map: TextCursorMap) -> Self {
-        Self { cursor_map }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(super) enum LauncherIntent {
-    WriteClipboard { text: String, cut: bool },
-    ReadClipboard,
     LaunchDesktopEntry(AppEntry),
 }
 
@@ -105,7 +82,7 @@ pub(super) struct LauncherView<'a> {
     pub(super) height: i32,
     pub(super) field_focused: bool,
     pub(super) language: crate::shared::i18n::Language,
-    search_line_metrics: Option<LineMetrics>,
+    pub(super) search_line_metrics: Option<LineMetrics>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +103,7 @@ impl LauncherView<'_> {
             .collect()
     }
 
+    #[cfg(test)]
     pub(super) fn search_viewport(&self) -> Option<InputViewport> {
         self.search_line_metrics.map(|metrics| {
             Panel::launcher()
@@ -142,17 +120,14 @@ pub(super) struct LauncherFeature {
     language: crate::shared::i18n::Language,
     apps: Vec<AppEntry>,
     query: TextInput,
-    cursor_map: Option<TextCursorMap>,
+    editor: editor::Interaction,
     selected_app: usize,
     hovered_app: Option<usize>,
     app_scroll_rows: usize,
     width: i32,
     height: i32,
-    search_line_metrics: Option<LineMetrics>,
     pointer_x: i32,
     pointer_y: i32,
-    pointer: editor::EditorPointer,
-    pending_clipboard: Option<OverlayClipboardIntent>,
     focus: FocusArea,
 }
 
@@ -163,17 +138,14 @@ impl LauncherFeature {
             language: crate::shared::i18n::Language::En,
             apps,
             query: TextInput::default(),
-            cursor_map: None,
+            editor: editor::Interaction::default(),
             selected_app: 0,
             hovered_app: None,
             app_scroll_rows: 0,
             width: 0,
             height: 0,
-            search_line_metrics: None,
             pointer_x: -1,
             pointer_y: -1,
-            pointer: editor::EditorPointer::default(),
-            pending_clipboard: None,
             focus: FocusArea::Field,
         }
     }
@@ -187,7 +159,7 @@ impl LauncherFeature {
         LauncherView {
             theme: &self.theme,
             query: &self.query,
-            cursor_map: self.cursor_map.as_ref(),
+            cursor_map: self.query.measured(self.editor.map.as_ref()),
             apps: &self.apps,
             selected_app: self.selected_app,
             hovered_app: self.hovered_app,
@@ -196,12 +168,12 @@ impl LauncherFeature {
             height: self.height,
             field_focused: self.focus == FocusArea::Field,
             language: self.language,
-            search_line_metrics: self.search_line_metrics,
+            search_line_metrics: self.editor.metrics,
         }
     }
 
     pub(super) fn clear_pointer_interaction(&mut self) -> bool {
-        self.pointer.cancel();
+        self.editor.cancel();
         self.hovered_app.take().is_some()
     }
 
@@ -210,7 +182,7 @@ impl LauncherFeature {
             LauncherInput::Resized { width, height } => {
                 self.width = width;
                 self.height = height;
-                self.cursor_map = None;
+                self.editor.map = None;
                 let count = self.visible_apps().len();
                 self.reveal_selected_app(count);
                 self.update_hovered_app();
@@ -224,7 +196,7 @@ impl LauncherFeature {
                 self.pointer_x = x;
                 self.pointer_y = y;
                 let hovered_changed = self.update_hovered_app();
-                let changed = self.pointer.moved(&mut self.query, text_boundary);
+                let changed = self.editor.pointer.moved(&mut self.query, text_boundary);
                 if changed || hovered_changed {
                     LauncherOutput::redraw()
                 } else {
@@ -236,7 +208,7 @@ impl LauncherFeature {
                 text_boundary,
             } => self.pointer_pressed(time_millis, text_boundary),
             LauncherInput::PointerReleased => {
-                self.pointer.released();
+                self.editor.pointer.released();
                 LauncherOutput::none()
             }
             LauncherInput::PointerScroll { rows } => {
@@ -255,23 +227,8 @@ impl LauncherFeature {
                 }
             }
             LauncherInput::Key(input) => self.key(input),
-            LauncherInput::ShapedQuery(fact) => {
-                if self.query.measures(&fact.cursor_map) {
-                    self.cursor_map = Some(fact.cursor_map);
-                }
-                LauncherOutput::none()
-            }
-            LauncherInput::PasteCompleted(text) => {
-                if text.is_some_and(|text| self.query.insert(&text)) {
-                    self.reset_app_selection();
-                    self.update_hovered_app();
-                    LauncherOutput::redraw()
-                } else {
-                    LauncherOutput::none()
-                }
-            }
-            LauncherInput::ClipboardWriteCompleted { cut, succeeded } => {
-                if cut && succeeded && self.query.apply(EditAction::Delete { by_word: false }) {
+            LauncherInput::Clipboard(completion) => {
+                if editor::complete(&mut self.query, completion) {
                     self.reset_app_selection();
                     self.update_hovered_app();
                     LauncherOutput::redraw()
@@ -300,7 +257,7 @@ impl LauncherFeature {
         let panel = Panel::launcher();
         let input = panel.search_input(self.width, self.height);
         if !panel.contains(self.width, self.height, self.pointer_x, self.pointer_y) {
-            self.pointer.cancel();
+            self.editor.cancel();
             return LauncherOutput {
                 effect: OverlayEffect::Dismiss,
                 intent: None,
@@ -317,7 +274,7 @@ impl LauncherFeature {
                 self.pointer_y as f32,
                 self.visible_apps().len(),
             );
-            self.pointer.cancel();
+            self.editor.cancel();
             return selected.map_or_else(
                 || {
                     if focus_changed {
@@ -341,9 +298,8 @@ impl LauncherFeature {
         };
         let focus_changed = self.focus != FocusArea::Field;
         self.focus = FocusArea::Field;
-        let changed = self.pointer.pressed(
+        let changed = self.editor.press(
             &mut self.query,
-            self.cursor_map.as_ref(),
             boundary,
             time_millis,
             self.pointer_x,
@@ -364,49 +320,23 @@ impl LauncherFeature {
             KeyInput::Text(_) | KeyInput::ComposedText(_) if self.focus == FocusArea::Grid => {
                 LauncherOutput::none()
             }
-            KeyInput::Text(text) | KeyInput::ComposedText(text) => {
-                if self.query.insert(&text) {
-                    self.reset_app_selection();
-                    self.update_hovered_app();
-                    LauncherOutput::redraw()
-                } else {
-                    LauncherOutput::none()
-                }
-            }
+            KeyInput::Text(_) | KeyInput::ComposedText(_) => self.edit_with_key(&input),
             KeyInput::Action(action) => self.key_action(action),
         }
     }
 
     /// One key, given to the field first and to the grid when the field had no use for it.
     fn edit_with_key(&mut self, input: &KeyInput) -> LauncherOutput {
-        let revision = self.query.revision();
-        let outcome = editor::edit(
-            &mut self.query,
-            self.cursor_map.as_ref(),
-            input,
-            editor::EditPolicy::FULL,
-        );
-        match outcome {
-            editor::EditOutcome::Edited => {
-                // What was typed narrows the grid, so the selection cannot stay where it was
-                // pointing — there may be nothing there any more.
-                if self.query.revision() != revision {
-                    self.reset_app_selection();
-                }
+        match self.editor.handle_key(&mut self.query, input) {
+            editor::Change::Value => {
+                self.reset_app_selection();
                 self.update_hovered_app();
                 LauncherOutput::redraw()
             }
-            editor::EditOutcome::Took => LauncherOutput::none(),
-            editor::EditOutcome::Copy { text, cut } => LauncherOutput {
-                effect: OverlayEffect::None,
-                intent: Some(LauncherIntent::WriteClipboard { text, cut }),
-            },
-            editor::EditOutcome::Paste => LauncherOutput {
-                effect: OverlayEffect::None,
-                intent: Some(LauncherIntent::ReadClipboard),
-            },
+            editor::Change::None => LauncherOutput::none(),
+            editor::Change::Selection => LauncherOutput::redraw(),
             // The field had nothing to do with it, so the grid may.
-            editor::EditOutcome::Passed => {
+            editor::Change::Passed => {
                 let moved = match input {
                     KeyInput::Action(KeyAction::Left { .. }) => {
                         self.move_selected(GridDirection::Left)
@@ -434,6 +364,7 @@ impl LauncherFeature {
                 };
             }
             KeyAction::Tab | KeyAction::Backtab => {
+                self.editor.cancel();
                 self.focus = match self.focus {
                     FocusArea::Field => FocusArea::Grid,
                     FocusArea::Grid => FocusArea::Field,
@@ -441,11 +372,13 @@ impl LauncherFeature {
                 return LauncherOutput::redraw();
             }
             KeyAction::Up => {
+                self.editor.cancel();
                 let focus_changed = self.focus != FocusArea::Grid;
                 self.focus = FocusArea::Grid;
                 self.move_selected(GridDirection::Up) | focus_changed
             }
             KeyAction::Down => {
+                self.editor.cancel();
                 let focus_changed = self.focus != FocusArea::Grid;
                 self.focus = FocusArea::Grid;
                 self.move_selected(GridDirection::Down) | focus_changed
@@ -464,12 +397,6 @@ impl LauncherFeature {
             _ => false,
         };
         if changed {
-            if matches!(
-                action,
-                KeyAction::Backspace { .. } | KeyAction::Delete { .. }
-            ) {
-                self.reset_app_selection();
-            }
             self.update_hovered_app();
             LauncherOutput::redraw()
         } else {
@@ -547,33 +474,23 @@ impl LauncherFeature {
 
     fn apply_output(&mut self, output: LauncherOutput) -> OverlayEffect {
         let effect = output.effect;
-        if let Some(intent) = output.intent {
-            match intent {
-                LauncherIntent::WriteClipboard { text, cut } => {
-                    self.pending_clipboard = Some(OverlayClipboardIntent::Write { text, cut });
-                }
-                LauncherIntent::ReadClipboard => {
-                    self.pending_clipboard = Some(OverlayClipboardIntent::Read)
-                }
-                LauncherIntent::LaunchDesktopEntry(entry) => {
-                    let language = self.language;
-                    let launch_effect = self.launch_with(
-                        entry,
-                        crate::features::launcher::desktop_activation::launch,
-                        |error| {
-                            crate::platform::error_notification::notify(
-                                crate::shared::i18n::tr(language, "Launcher"),
-                                error,
-                            )
-                        },
-                    );
-                    return if launch_effect == OverlayEffect::None {
-                        effect
-                    } else {
-                        launch_effect
-                    };
-                }
-            }
+        if let Some(LauncherIntent::LaunchDesktopEntry(entry)) = output.intent {
+            let language = self.language;
+            let launch_effect = self.launch_with(
+                entry,
+                crate::features::launcher::desktop_activation::launch,
+                |error| {
+                    crate::platform::error_notification::notify(
+                        crate::shared::i18n::tr(language, "Launcher"),
+                        error,
+                    )
+                },
+            );
+            return if launch_effect == OverlayEffect::None {
+                effect
+            } else {
+                launch_effect
+            };
         }
         effect
     }
@@ -595,30 +512,10 @@ impl LauncherFeature {
         self.apply_output(output)
     }
 
-    fn pointer_text_boundary(&self, pointer_x: i32) -> Option<usize> {
+    fn pointer_text_boundary(&self, pointer_x: i32, pointer_y: i32) -> Option<usize> {
         let input = Panel::launcher().search_input(self.width, self.height);
-        if !input
-            .bounds
-            .contains(pointer_x as f32, self.pointer_y as f32)
-        {
-            return None;
-        }
-        if self.query.text().is_empty() {
-            return Some(0);
-        }
-        // Measured over what the field draws, so both the caret asked for and the stop answered
-        // with are in that string's coordinates. This field is never masked, and the two spaces
-        // coincide while it is not — which is exactly why the mismatch has to be spelled out.
-        self.query
-            .measured(self.cursor_map.as_ref())
-            .and_then(|map| {
-                let viewport = self.view().search_viewport()?;
-                let scroll = (map.caret_x(self.query.display_cursor()).unwrap_or(0.0) + 1.5
-                    - viewport.clip_bounds.width)
-                    .max(0.0);
-                map.pointer_stop(pointer_x as f32 - viewport.clip_bounds.x + scroll)
-                    .and_then(|at| self.query.plain_offset(at))
-            })
+        self.editor
+            .boundary(&self.query, input, pointer_x, pointer_y)
     }
 }
 
@@ -647,7 +544,7 @@ impl OverlayFeature for LauncherFeature {
             SessionInputEvent::PointerMoved { x, y } => self.handle(LauncherInput::PointerMoved {
                 x,
                 y,
-                text_boundary: self.pointer_text_boundary(x),
+                text_boundary: self.pointer_text_boundary(x, y),
             }),
             SessionInputEvent::PointerLeft => {
                 self.clear_pointer_interaction();
@@ -656,12 +553,17 @@ impl OverlayFeature for LauncherFeature {
             SessionInputEvent::PointerPressed {
                 time_millis,
                 x,
+                y,
                 button: PointerButton::Left,
                 ..
-            } => self.handle(LauncherInput::PointerPressed {
-                time_millis,
-                text_boundary: self.pointer_text_boundary(x),
-            }),
+            } => {
+                self.pointer_x = x;
+                self.pointer_y = y;
+                self.handle(LauncherInput::PointerPressed {
+                    time_millis,
+                    text_boundary: self.pointer_text_boundary(x, y),
+                })
+            }
             SessionInputEvent::PointerReleased {
                 button: PointerButton::Left,
                 ..
@@ -670,9 +572,9 @@ impl OverlayFeature for LauncherFeature {
                 self.handle(LauncherInput::PointerScroll { rows })
             }
             SessionInputEvent::Key { input, .. } => self.handle(LauncherInput::Key(input)),
-            SessionInputEvent::CaretVisibilityChanged
-            | SessionInputEvent::KeyboardFocused { .. }
-            | SessionInputEvent::KeyboardUnfocused => LauncherOutput::redraw(),
+            SessionInputEvent::KeyboardUnfocused
+            | SessionInputEvent::CaretVisibilityChanged
+            | SessionInputEvent::KeyboardFocused { .. } => LauncherOutput::redraw(),
             // A press with any other button chooses nothing here.
             SessionInputEvent::PointerPressed { .. }
             | SessionInputEvent::PointerReleased { .. } => LauncherOutput::none(),
@@ -680,33 +582,16 @@ impl OverlayFeature for LauncherFeature {
         self.apply_output(output)
     }
 
-    fn text_cursor_map_feedback(&mut self, feedback: TextCursorMapFeedback) {
-        let _ = self.handle(LauncherInput::ShapedQuery(ShapedQueryFact::from_session(
-            feedback,
-        )));
-    }
-
-    fn text_line_metrics_feedback(&mut self, feedback: TextLineMetricsFeedback) {
-        self.search_line_metrics = feedback.metrics.is_valid().then_some(feedback.metrics);
+    fn editor(&mut self) -> Option<&mut editor::Interaction> {
+        Some(&mut self.editor)
     }
 
     fn scene(&self, _: i32, _: i32, caret_visible: bool) -> OverlayScene {
         super::scene::scene(self.view(), caret_visible)
     }
 
-    fn take_clipboard_intent(&mut self) -> Option<OverlayClipboardIntent> {
-        self.pending_clipboard.take()
-    }
-
     fn clipboard_completed(&mut self, completion: OverlayClipboardCompletion) -> OverlayEffect {
-        let output = match completion {
-            OverlayClipboardCompletion::Write { cut, succeeded } => {
-                self.handle(LauncherInput::ClipboardWriteCompleted { cut, succeeded })
-            }
-            OverlayClipboardCompletion::Read(text) => {
-                self.handle(LauncherInput::PasteCompleted(text))
-            }
-        };
+        let output = self.handle(LauncherInput::Clipboard(completion));
         self.apply_output(output)
     }
 }
@@ -772,7 +657,9 @@ mod tests {
     #[test]
     fn paste_completion_filters_and_redraws() {
         let mut feature = LauncherFeature::new(Vec::new());
-        let output = feature.handle(LauncherInput::PasteCompleted(Some("terminal".into())));
+        let output = feature.handle(LauncherInput::Clipboard(OverlayClipboardCompletion::Read(
+            Some("terminal".into()),
+        )));
         assert_eq!(output.effect, OverlayEffect::Redraw);
         assert_eq!(feature.view().query.text(), "terminal");
     }
@@ -782,16 +669,20 @@ mod tests {
         let mut feature = LauncherFeature::new(Vec::new());
         feature.handle(LauncherInput::Key(KeyInput::Text("term".into())));
         feature.handle(LauncherInput::Key(KeyInput::Action(KeyAction::SelectAll)));
-        let output = feature.handle(LauncherInput::ClipboardWriteCompleted {
-            cut: true,
-            succeeded: false,
-        });
+        let output = feature.handle(LauncherInput::Clipboard(
+            OverlayClipboardCompletion::Write {
+                cut: true,
+                succeeded: false,
+            },
+        ));
         assert_eq!(output.effect, OverlayEffect::None);
         assert_eq!(feature.view().query.text(), "term");
-        let output = feature.handle(LauncherInput::ClipboardWriteCompleted {
-            cut: true,
-            succeeded: true,
-        });
+        let output = feature.handle(LauncherInput::Clipboard(
+            OverlayClipboardCompletion::Write {
+                cut: true,
+                succeeded: true,
+            },
+        ));
         assert_eq!(output.effect, OverlayEffect::Redraw);
         assert!(feature.view().query.text().is_empty());
     }
@@ -1099,12 +990,10 @@ mod tests {
     }
 
     fn supply_search_line_metrics(feature: &mut LauncherFeature) {
-        feature.text_line_metrics_feedback(TextLineMetricsFeedback {
-            metrics: LineMetrics {
-                ascender: 15.0,
-                descender: -4.0,
-                line_height: 19.0,
-            },
+        feature.editor.metrics = Some(LineMetrics {
+            ascender: 15.0,
+            descender: -4.0,
+            line_height: 19.0,
         });
     }
 
@@ -1114,9 +1003,7 @@ mod tests {
         feature.handle(LauncherInput::Key(KeyInput::Text("term".into())));
         let stale = map(&feature, vec![]);
         feature.handle(LauncherInput::Key(KeyInput::Text("inal".into())));
-        feature.handle(LauncherInput::ShapedQuery(ShapedQueryFact {
-            cursor_map: stale,
-        }));
+        feature.editor.map = Some(stale);
         assert!(feature.view().cursor_map.is_none());
     }
 
@@ -1129,42 +1016,40 @@ mod tests {
         });
         supply_search_line_metrics(&mut feature);
         feature.handle(LauncherInput::Key(KeyInput::Text("abc".into())));
-        feature.handle(LauncherInput::ShapedQuery(ShapedQueryFact {
-            cursor_map: map(
-                &feature,
-                vec![
-                    CursorStop {
-                        byte: 0,
-                        strong_x: 0.0,
-                        visual_left: 0,
-                        visual_right: 1,
-                    },
-                    CursorStop {
-                        byte: 1,
-                        strong_x: 80.0,
-                        visual_left: 0,
-                        visual_right: 2,
-                    },
-                    CursorStop {
-                        byte: 2,
-                        strong_x: 100.0,
-                        visual_left: 1,
-                        visual_right: 3,
-                    },
-                    CursorStop {
-                        byte: 3,
-                        strong_x: 120.0,
-                        visual_left: 2,
-                        visual_right: 3,
-                    },
-                ],
-            ),
-        }));
+        feature.editor.map = Some(map(
+            &feature,
+            vec![
+                CursorStop {
+                    byte: 0,
+                    strong_x: 0.0,
+                    visual_left: 0,
+                    visual_right: 1,
+                },
+                CursorStop {
+                    byte: 1,
+                    strong_x: 80.0,
+                    visual_left: 0,
+                    visual_right: 2,
+                },
+                CursorStop {
+                    byte: 2,
+                    strong_x: 100.0,
+                    visual_left: 1,
+                    visual_right: 3,
+                },
+                CursorStop {
+                    byte: 3,
+                    strong_x: 120.0,
+                    visual_left: 2,
+                    visual_right: 3,
+                },
+            ],
+        ));
         let input = Panel::launcher().search_input(1280, 720);
         let viewport = feature.view().search_viewport().unwrap();
         feature.pointer_y = input.bounds.y as i32 + 1;
         assert_eq!(
-            feature.pointer_text_boundary(viewport.clip_bounds.x as i32 + 95),
+            feature.pointer_text_boundary(viewport.clip_bounds.x as i32 + 95, feature.pointer_y),
             Some(2)
         );
     }

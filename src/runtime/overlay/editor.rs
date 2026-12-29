@@ -1,66 +1,231 @@
 //! One single-line text field, drawn the same way wherever it appears.
 //!
-//! Four panels offer one: the launcher, the theme and wallpaper pickers, and the control
-//! center's two prompts. Each had drawn its own, and a field that is a separate drawing on
-//! every panel is a field that behaves differently on every panel — which is how one of them
-//! ended up marking its caret with a character wedged into the text and showing no selection at
-//! all, while the others measured the glyphs and drew both.
-//!
-//! What differs between them is a colour, a size and a placeholder. Those are arguments.
+//! The host owns the field's position, focus and actions. Editing, measurement and
+//! presentation do not depend on what the host does with the resulting value.
 
+use super::{OverlayClipboardCompletion, OverlayClipboardIntent, OverlayIconGlyph, OverlayText};
 use crate::platform::xkb::{KeyAction, KeyInput};
-use crate::runtime::overlay::scene::OverlayText;
 use crate::runtime::overlay::scene::{OverlayScene, TextCursorMapRequest};
 use crate::shared::ui::{
     Color, CornerRadii, EditAction, FontStack, InputViewport, Rect, RoundedRect, TextAlignment,
     TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
 };
+use crate::shared::ui::{Field, LineMetrics, field, role};
+use crate::theme::Palette;
 
 pub(crate) use crate::shared::ui::field::CARET_WIDTH;
+
+/// Runtime state for one line. The value stays with the model; the host supplies
+/// only its field placement, focus, and what to do when the value changes.
+#[derive(Default)]
+pub(crate) struct Interaction {
+    pub metrics: Option<LineMetrics>,
+    pub map: Option<TextCursorMap>,
+    pub pointer: EditorPointer,
+    pending: Option<OverlayClipboardIntent>,
+}
+
+impl Interaction {
+    pub(crate) fn line<'a>(&'a self, query: &'a TextInput, caret_visible: bool) -> Line<'a> {
+        Line {
+            query,
+            cursor_map: query.measured(self.map.as_ref()),
+            metrics: self.metrics,
+            caret_visible,
+        }
+    }
+
+    pub(crate) fn boundary(
+        &self,
+        query: &TextInput,
+        field: Field,
+        x: i32,
+        y: i32,
+    ) -> Option<usize> {
+        text_boundary(
+            field.bounds,
+            field.viewport(self.metrics?),
+            query,
+            self.map.as_ref(),
+            (x, y),
+        )
+    }
+
+    pub(crate) fn press(
+        &mut self,
+        query: &mut TextInput,
+        at: usize,
+        time: u32,
+        x: i32,
+        y: i32,
+    ) -> bool {
+        self.pointer
+            .pressed(query, self.map.as_ref(), at, time, x, y)
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.pointer.cancel();
+        self.pending = None;
+    }
+
+    pub(super) fn take_clipboard(&mut self) -> Option<OverlayClipboardIntent> {
+        self.pending.take()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Line<'a> {
+    pub query: &'a TextInput,
+    pub cursor_map: Option<&'a TextCursorMap>,
+    pub metrics: Option<LineMetrics>,
+    pub caret_visible: bool,
+}
+
+impl Line<'_> {
+    pub(crate) fn draw(
+        self,
+        scene: &mut OverlayScene,
+        field: Field,
+        palette: &Palette,
+        placeholder: &str,
+    ) {
+        let Some(metrics) = self.metrics else { return };
+        compose(scene, self, field.viewport(metrics), palette, placeholder);
+    }
+
+    pub(crate) fn search(
+        self,
+        scene: &mut OverlayScene,
+        field: Field,
+        palette: &Palette,
+        placeholder: &str,
+        clearable: bool,
+    ) {
+        scene.shapes.push(field.rounded_rect(palette));
+        if let Some(visual_bounds) = field.icon_bounds() {
+            scene.icon_glyphs.push(OverlayIconGlyph {
+                content: "\u{f002}".into(),
+                visual_bounds,
+                style: TextStyle::new(FontStack::SYMBOLS, field::ICON_SIZE, palette.text_muted),
+            });
+        }
+        self.draw(
+            scene,
+            field.text_area(clearable && !self.query.text().is_empty()),
+            palette,
+            placeholder,
+        );
+    }
+}
+
+/// Only a value change invalidates the filtered results. Moving the caret only repaints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Change {
+    Value,
+    Selection,
+    None,
+    Passed,
+}
+
+impl Interaction {
+    pub(crate) fn handle_key(&mut self, query: &mut TextInput, input: &KeyInput) -> Change {
+        let action = match input {
+            KeyInput::Text(text) | KeyInput::ComposedText(text) => {
+                return if query.insert(text) {
+                    Change::Value
+                } else {
+                    Change::None
+                };
+            }
+            KeyInput::Action(action) => *action,
+        };
+        let edit = match action {
+            KeyAction::Backspace { by_word } => EditAction::Backspace { by_word },
+            KeyAction::Delete { by_word } => EditAction::Delete { by_word },
+            KeyAction::Left { extend, by_word } => EditAction::MoveLeft { extend, by_word },
+            KeyAction::Right { extend, by_word } => EditAction::MoveRight { extend, by_word },
+            KeyAction::Home { extend } => EditAction::Home { extend },
+            KeyAction::End { extend } => EditAction::End { extend },
+            KeyAction::SelectAll => EditAction::SelectAll,
+            KeyAction::Undo => EditAction::Undo,
+            KeyAction::Redo => EditAction::Redo,
+            KeyAction::Copy | KeyAction::Cut => {
+                if query.can_copy()
+                    && let Some(text) = query.selected_text()
+                {
+                    self.pending = Some(OverlayClipboardIntent::Write {
+                        text: text.to_owned(),
+                        cut: action == KeyAction::Cut,
+                    });
+                }
+                return Change::None;
+            }
+            KeyAction::Paste => {
+                self.pending = Some(OverlayClipboardIntent::Read);
+                return Change::None;
+            }
+            _ => return Change::Passed,
+        };
+        let revision = query.revision();
+        if query.apply_with_cursor_map(edit, self.map.as_ref()) {
+            return if revision != query.revision() {
+                Change::Value
+            } else {
+                Change::Selection
+            };
+        }
+        // Only unmodified arrows at a boundary can continue into a panel's grid.
+        match action {
+            KeyAction::Left {
+                extend: false,
+                by_word: false,
+            }
+            | KeyAction::Right {
+                extend: false,
+                by_word: false,
+            } => Change::Passed,
+            _ => Change::None,
+        }
+    }
+}
+
+pub(crate) fn complete(query: &mut TextInput, completion: OverlayClipboardCompletion) -> bool {
+    match completion {
+        OverlayClipboardCompletion::Read(Some(text)) => query.insert(&text),
+        OverlayClipboardCompletion::Write {
+            cut: true,
+            succeeded: true,
+        } if query.can_copy() && query.selection().is_some() => {
+            query.apply(EditAction::Delete { by_word: false })
+        }
+        _ => false,
+    }
+}
 /// The selection's corners. Barely rounded: it is a highlight behind text, and a square end
 /// against a round one reads as two different selections meeting.
 const SELECTION_RADIUS: f32 = 2.0;
 
-/// What a field's parts are painted in.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct EditorColors {
-    pub text: Color,
-    /// The prompt shown when nothing has been typed.
-    pub placeholder: Color,
-    pub selection: Color,
-    /// The ink of the glyphs inside the selection. The highlight is the accent, so the text on
-    /// it takes the accent's own foreground rather than the field's — the same pairing every
-    /// selected card and chip already wears.
-    pub selected_text: Color,
-    pub caret: Color,
-}
-
-/// One field, and everything needed to draw it.
-pub(crate) struct Editor<'a> {
-    pub viewport: InputViewport,
-    pub query: &'a TextInput,
-    /// Last frame's measurement of this same text. Absent until one arrives, and ignored once it
-    /// no longer describes what the field holds — a caret placed from a stale map would sit at a
-    /// position in a string nobody is editing any more.
-    pub cursor_map: Option<&'a TextCursorMap>,
-    pub caret_visible: bool,
-    pub placeholder: &'a str,
-    pub size: f32,
-    pub colors: EditorColors,
+/// Both the caret and the pointer must use the same origin on a long, clipped line.
+fn scroll_for(caret_x: f32, viewport: InputViewport) -> f32 {
+    (caret_x + CARET_WIDTH - viewport.clip_bounds.width).max(0.0)
 }
 
 /// Draws the field: the selection under the text, the text, and the caret over it — plus the
 /// measurement request the next frame positions both from.
-pub(crate) fn compose(scene: &mut OverlayScene, editor: Editor<'_>) {
-    let Editor {
-        viewport,
+fn compose(
+    scene: &mut OverlayScene,
+    line: Line<'_>,
+    viewport: InputViewport,
+    palette: &Palette,
+    placeholder: &str,
+) {
+    let Line {
         query,
         cursor_map,
         caret_visible,
-        placeholder,
-        size,
-        colors,
-    } = editor;
+        ..
+    } = line;
+    let size = field::TEXT_SIZE;
     // What the field shows, which is not always what it holds: a password shows dots.
     let shown = query.display_text();
     let empty = query.text().is_empty();
@@ -73,25 +238,21 @@ pub(crate) fn compose(scene: &mut OverlayScene, editor: Editor<'_>) {
     let selection = query.display_selection();
     // Scrolled just far enough to keep the caret in view, and no further: a field that recentered
     // on every keystroke would move the text the user is reading to keep the caret still.
-    let scroll = (caret_x + CARET_WIDTH - viewport.clip_bounds.width).max(0.0);
+    let scroll = scroll_for(caret_x, viewport);
 
     let text = OverlayText {
-        content: if empty {
-            placeholder.to_owned()
-        } else {
-            shown.clone()
-        },
+        content: if empty { placeholder.to_owned() } else { shown },
         baseline: (viewport.clip_bounds.x - scroll, viewport.baseline_y),
         style: TextStyle::new(
             FontStack::UI,
             size,
             if empty {
-                colors.placeholder
+                palette.text_muted
             } else {
-                colors.text
+                palette.text
             },
         ),
-        constraint: Some(TextConstraint {
+        constraint: empty.then_some(TextConstraint {
             maximum_width: viewport.clip_bounds.width,
             maximum_lines: 1,
             alignment: TextAlignment::Start,
@@ -103,10 +264,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, editor: Editor<'_>) {
         // Only what was typed is measured. Asking for a map of the placeholder would return
         // caret positions inside a string nobody is editing.
         scene.text_cursor_map = Some(TextCursorMapRequest {
-            text: OverlayText {
-                baseline: (viewport.clip_bounds.x, viewport.baseline_y),
-                ..text.clone()
-            },
+            run: scene.clipped_text.len(),
             revision: query.revision(),
             selection: selection.clone(),
         });
@@ -125,7 +283,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, editor: Editor<'_>) {
                 viewport.clip_bounds.x - scroll + interval.start,
                 interval.end - interval.start,
                 SELECTION_RADIUS,
-                colors.selection,
+                palette.primary,
             );
             // Clamped to the field, so a run the scroll pushed past the edge cannot paint
             // selected glyphs outside it.
@@ -134,7 +292,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, editor: Editor<'_>) {
             scene.scissored_text.push((
                 clip,
                 OverlayText {
-                    style: TextStyle::new(FontStack::UI, size, colors.selected_text),
+                    style: TextStyle::new(FontStack::UI, size, role::on_accent_fill(palette)),
                     ..text.clone()
                 },
             ));
@@ -148,7 +306,7 @@ pub(crate) fn compose(scene: &mut OverlayScene, editor: Editor<'_>) {
             viewport.clip_bounds.x - scroll + caret_x,
             CARET_WIDTH,
             0.0,
-            colors.caret,
+            palette.text,
         ));
     }
 }
@@ -207,6 +365,10 @@ pub(crate) struct EditorPointer {
 }
 
 impl EditorPointer {
+    pub(crate) fn dragging(&self) -> bool {
+        self.dragging
+    }
+
     /// A press that landed in the field, at the offset the text under it starts at.
     ///
     /// One press places the caret, two take the word, three take the line. Only the first starts
@@ -270,7 +432,7 @@ impl EditorPointer {
 ///
 /// Nothing when the pointer is outside the field. Zero for an empty one, because a press in a
 /// field with nothing in it still means "type here".
-pub(crate) fn text_boundary(
+fn text_boundary(
     bounds: Rect,
     viewport: InputViewport,
     query: &TextInput,
@@ -286,9 +448,7 @@ pub(crate) fn text_boundary(
     let map = query.measured(cursor_map)?;
     // The same scroll the field is drawn at, so a press lands on the glyph under it rather than
     // on the one that would be there if the text had never moved.
-    let scroll = (map.caret_x(query.display_cursor()).unwrap_or(0.0) + CARET_WIDTH
-        - viewport.clip_bounds.width)
-        .max(0.0);
+    let scroll = scroll_for(map.caret_x(query.display_cursor()).unwrap_or(0.0), viewport);
     // The stop the map answers with is a position in the string it measured, and the caller
     // places a caret in the text: a masked field's two coordinate spaces are not the same one.
     map.pointer_stop(pointer.0 as f32 - viewport.clip_bounds.x + scroll)
@@ -340,61 +500,39 @@ mod tests {
     }
 
     /// Where the field drew its caret, measured from the field's own leading edge.
-    fn caret_offset(query: &TextInput) -> f32 {
+    fn drawn_scene(query: &TextInput) -> OverlayScene {
         let shown = query.display_text();
         let map = measured(&shown, query.revision());
         let viewport = field_viewport();
         let mut scene = OverlayScene::default();
         compose(
             &mut scene,
-            Editor {
-                viewport,
+            Line {
+                metrics: None,
                 query,
                 cursor_map: Some(&map),
                 caret_visible: true,
-                placeholder: "Password",
-                size: 13.0,
-                colors: EditorColors {
-                    text: Color::TRANSPARENT,
-                    placeholder: Color::TRANSPARENT,
-                    selection: Color::TRANSPARENT,
-                    selected_text: Color::TRANSPARENT,
-                    caret: Color::TRANSPARENT,
-                },
             },
+            viewport,
+            &crate::theme::Theme::DEFAULT.palette,
+            "Password",
         );
         scene
+    }
+
+    fn caret_offset(query: &TextInput) -> f32 {
+        drawn_scene(query)
             .editor_overlays
             .last()
             .expect("a visible field draws its caret")
             .bounds
             .x
-            - viewport.clip_bounds.x
+            - field_viewport().clip_bounds.x
     }
 
     /// The one line of text a field drew, whichever string it was showing.
     fn drawn_line(query: &TextInput) -> OverlayText {
-        let map = measured(&query.display_text(), query.revision());
-        let mut scene = OverlayScene::default();
-        compose(
-            &mut scene,
-            Editor {
-                viewport: field_viewport(),
-                query,
-                cursor_map: Some(&map),
-                caret_visible: true,
-                placeholder: "Password",
-                size: 13.0,
-                colors: EditorColors {
-                    text: Color::TRANSPARENT,
-                    placeholder: Color::TRANSPARENT,
-                    selection: Color::TRANSPARENT,
-                    selected_text: Color::TRANSPARENT,
-                    caret: Color::TRANSPARENT,
-                },
-            },
-        );
-        scene
+        drawn_scene(query)
             .clipped_text
             .into_iter()
             .next()
@@ -467,17 +605,15 @@ mod tests {
         let mut query = typed("ab");
         query.apply(EditAction::Home { extend: false });
 
-        let outcome = edit(
+        let outcome = Interaction::default().handle_key(
             &mut query,
-            None,
             &key(KeyAction::Left {
                 extend: false,
                 by_word: false,
             }),
-            EditPolicy::FULL,
         );
 
-        assert_eq!(outcome, EditOutcome::Passed);
+        assert_eq!(outcome, Change::Passed);
     }
 
     #[test]
@@ -489,17 +625,15 @@ mod tests {
             let mut query = typed("ab");
             query.apply(EditAction::Home { extend: false });
 
-            let outcome = edit(
+            let outcome = Interaction::default().handle_key(
                 &mut query,
-                None,
                 &key(KeyAction::Left {
                     extend: modifier.0,
                     by_word: modifier.1,
                 }),
-                EditPolicy::FULL,
             );
 
-            assert_eq!(outcome, EditOutcome::Took, "{modifier:?}");
+            assert_eq!(outcome, Change::None, "{modifier:?}");
         }
     }
 
@@ -508,24 +642,21 @@ mod tests {
         // Handed back, the panel behind could answer for it — and a panel that copied out a
         // password because the field declined to would be worse than one that never asked.
         let mut query = typed("hunter2");
+        query.set_password(true);
+        query.set_password(false);
         query.apply(EditAction::SelectAll);
-        let guarded = EditPolicy {
-            text_may_leave: false,
-        };
-
-        assert_eq!(
-            edit(&mut query, None, &key(KeyAction::Copy), guarded),
-            EditOutcome::Took
-        );
-        assert_eq!(
-            edit(&mut query, None, &key(KeyAction::Cut), guarded),
-            EditOutcome::Took
-        );
+        let mut editor = Interaction::default();
+        for action in [KeyAction::Copy, KeyAction::Cut, KeyAction::Undo] {
+            assert_eq!(editor.handle_key(&mut query, &key(action)), Change::None);
+            assert!(editor.take_clipboard().is_none());
+            assert_eq!(query.selected_text(), Some("hunter2"));
+        }
         // Filling it is the other direction, and stays allowed everywhere.
-        assert_eq!(
-            edit(&mut query, None, &key(KeyAction::Paste), guarded),
-            EditOutcome::Paste
-        );
+        editor.handle_key(&mut query, &key(KeyAction::Paste));
+        assert!(matches!(
+            editor.take_clipboard(),
+            Some(OverlayClipboardIntent::Read)
+        ));
     }
 
     #[test]
@@ -536,13 +667,8 @@ mod tests {
         query.apply(EditAction::Home { extend: false });
 
         assert_eq!(
-            edit(
-                &mut query,
-                None,
-                &key(KeyAction::End { extend: false }),
-                EditPolicy::FULL
-            ),
-            EditOutcome::Edited
+            Interaction::default().handle_key(&mut query, &key(KeyAction::End { extend: false })),
+            Change::Selection
         );
     }
 
@@ -616,114 +742,5 @@ mod tests {
         // A pointer crossing the field with no button down is not selecting anything.
         assert!(!pointer.moved(&mut query, Some(9)));
         assert!(query.selection().is_none());
-    }
-}
-
-/// Whether an arrow that could not move the caret is the panel's to act on.
-fn handed_back(outcome: EditOutcome, modified: bool) -> EditOutcome {
-    match outcome {
-        EditOutcome::Edited => EditOutcome::Edited,
-        _ if modified => EditOutcome::Took,
-        _ => EditOutcome::Passed,
-    }
-}
-
-/// What a key did to a field, and what is left over for whatever is behind it.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum EditOutcome {
-    /// The field changed.
-    Edited,
-    /// The field took the key, and nothing changed by it. Nobody else should act on it either:
-    /// pressing left at the start of a word is still a caret key, not a spare one.
-    Took,
-    /// The field had no use for it. The panel behind may act on it.
-    Passed,
-    /// The field wants its selection on the clipboard. Only a caller with one can answer.
-    Copy { text: String, cut: bool },
-    /// The field wants whatever is on the clipboard.
-    Paste,
-}
-
-/// The two things a field is allowed to differ about, both of them because of what is behind it.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct EditPolicy {
-    /// Whether this field's text may leave it — copy and cut.
-    ///
-    /// A passkey somebody is comparing and a password about to be sent may not. Pasting in is
-    /// the other direction and stays allowed everywhere: what is guarded is the secret getting
-    /// out, not the field being filled.
-    pub text_may_leave: bool,
-}
-
-impl EditPolicy {
-    /// A field that owns everything typed at it.
-    pub(crate) const FULL: Self = Self {
-        text_may_leave: true,
-    };
-}
-
-/// Applies one key to a field, the same way in every panel that has one.
-///
-/// Arrow keys report `Passed` when the caret could not move, so a panel with a grid behind its
-/// field can carry on to it — walking off the end of the text is how you reach the list, and it
-/// is one rule rather than four slightly different ones.
-pub(crate) fn edit(
-    query: &mut TextInput,
-    cursor_map: Option<&TextCursorMap>,
-    input: &KeyInput,
-    policy: EditPolicy,
-) -> EditOutcome {
-    let action = match input {
-        KeyInput::Text(text) | KeyInput::ComposedText(text) => {
-            return if query.insert(text) {
-                EditOutcome::Edited
-            } else {
-                EditOutcome::Took
-            };
-        }
-        KeyInput::Action(action) => *action,
-    };
-    let applied = |query: &mut TextInput, action| {
-        if query.apply_with_cursor_map(action, cursor_map) {
-            EditOutcome::Edited
-        } else {
-            EditOutcome::Took
-        }
-    };
-    match action {
-        KeyAction::Backspace { by_word } => applied(query, EditAction::Backspace { by_word }),
-        KeyAction::Delete { by_word } => applied(query, EditAction::Delete { by_word }),
-        // Given back when the caret had nowhere to go, so a panel with a list behind its field
-        // can move that instead: walking off the end of the text is how the list is reached.
-        //
-        // A modified arrow never gives itself back. Shift+Left means "extend the selection" and
-        // Ctrl+Left means "back a word"; at the start of the text there is simply nothing to
-        // extend and no word to reach, and moving a list because of it answers a question the
-        // user did not ask.
-        KeyAction::Left { extend, by_word } => {
-            let moved = applied(query, EditAction::MoveLeft { extend, by_word });
-            handed_back(moved, extend || by_word)
-        }
-        KeyAction::Right { extend, by_word } => {
-            let moved = applied(query, EditAction::MoveRight { extend, by_word });
-            handed_back(moved, extend || by_word)
-        }
-        KeyAction::Home { extend } => applied(query, EditAction::Home { extend }),
-        KeyAction::End { extend } => applied(query, EditAction::End { extend }),
-        KeyAction::SelectAll => applied(query, EditAction::SelectAll),
-        KeyAction::Undo => applied(query, EditAction::Undo),
-        KeyAction::Redo => applied(query, EditAction::Redo),
-        KeyAction::Copy | KeyAction::Cut if policy.text_may_leave && query.can_copy() => {
-            let cut = matches!(action, KeyAction::Cut);
-            query
-                .selected_text()
-                .map(str::to_owned)
-                .map_or(EditOutcome::Took, |text| EditOutcome::Copy { text, cut })
-        }
-        // Refused rather than passed on: a field that will not let its text out must not let the
-        // panel behind it answer for it either.
-        KeyAction::Copy | KeyAction::Cut => EditOutcome::Took,
-        KeyAction::Paste => EditOutcome::Paste,
-        _ => EditOutcome::Passed,
     }
 }

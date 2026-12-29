@@ -9,7 +9,6 @@ use crate::runtime::overlay::{
 };
 use crate::shared::ui::{
     FontStack, LineMetrics, Modal, Rect, TextAlignment, TextConstraint, TextOverflow, TextStyle,
-    field,
 };
 use std::collections::HashSet;
 
@@ -40,7 +39,6 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
             &view.theme.palette,
         ),
         panel_shape,
-        search_input.rounded_rect(&view.theme.palette),
     ];
     let mut text = Vec::new();
     let mut icons = Vec::new();
@@ -132,47 +130,23 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
     let mut scene = OverlayScene {
         shapes,
         text,
-        icon_glyphs: vec![OverlayIconGlyph {
-            content: "\u{f002}".into(),
-            visual_bounds: search_input
-                .icon_bounds()
-                .expect("the launcher's field keeps a slot for its magnifier"),
-            // The same tone the placeholder wears. The magnifier is a label for the field, not a
-            // control in it, and an accent would make it the loudest thing on a panel whose
-            // subject is the grid below.
-            style: TextStyle::new(
-                FontStack::SYMBOLS,
-                field::ICON_SIZE,
-                colors.input_placeholder,
-            ),
-        }],
         icons,
         icon_requests,
         ..OverlayScene::default()
     };
-    // Drawn into the scene rather than assembled beside it, because the field is the one part of
-    // this panel that four other panels also have — and one drawing of it is what keeps them from
-    // behaving differently.
-    if let Some(viewport) = view.search_viewport() {
-        editor::compose(
-            &mut scene,
-            editor::Editor {
-                viewport,
-                query: view.query,
-                cursor_map: view.cursor_map,
-                caret_visible,
-                placeholder: crate::shared::i18n::tr(view.language, "Search..."),
-                size: field::TEXT_SIZE,
-                colors: editor::EditorColors {
-                    text: colors.input_text,
-                    placeholder: colors.input_placeholder,
-                    selection: colors.input_selection,
-                    selected_text: colors.input_selected_text,
-                    caret: colors.input_caret,
-                },
-            },
-        );
+    editor::Line {
+        query: view.query,
+        cursor_map: view.cursor_map,
+        metrics: view.search_line_metrics,
+        caret_visible: caret_visible && view.field_focused,
     }
+    .search(
+        &mut scene,
+        search_input,
+        &view.theme.palette,
+        crate::shared::i18n::tr(view.language, "Search..."),
+        false,
+    );
     scene
 }
 
@@ -181,7 +155,8 @@ mod tests {
     use super::*;
     use crate::features::launcher::feature::LauncherFeature;
     use crate::platform::apps::AppEntry;
-    use crate::runtime::overlay::{OverlayFeature, TextLineMetricsFeedback};
+    use crate::runtime::overlay::OverlayFeature;
+    use crate::shared::ui::field;
     use crate::shared::ui::{CornerRadii, CursorStop, FontWeight, TextCursorMap};
     use std::path::PathBuf;
 
@@ -202,12 +177,10 @@ mod tests {
     }
 
     fn supply_search_line_metrics(feature: &mut LauncherFeature) {
-        feature.text_line_metrics_feedback(TextLineMetricsFeedback {
-            metrics: crate::shared::ui::LineMetrics {
-                ascender: 15.0,
-                descender: -4.0,
-                line_height: 19.0,
-            },
+        feature.editor().unwrap().metrics = Some(crate::shared::ui::LineMetrics {
+            ascender: 15.0,
+            descender: -4.0,
+            line_height: 19.0,
         });
     }
 
@@ -301,28 +274,26 @@ mod tests {
         feature.handle(super::super::feature::LauncherInput::Key(
             crate::platform::xkb::KeyInput::Action(crate::platform::xkb::KeyAction::SelectAll),
         ));
-        feature.handle(super::super::feature::LauncherInput::ShapedQuery(
-            super::super::feature::ShapedQueryFact::from_cursor_map(TextCursorMap::from_shaped(
-                feature.view().query.revision(),
-                6,
-                vec![
-                    CursorStop {
-                        byte: 0,
-                        strong_x: 0.0,
-                        visual_left: 0,
-                        visual_right: 1,
-                    },
-                    CursorStop {
-                        byte: 6,
-                        strong_x: 900.0,
-                        visual_left: 0,
-                        visual_right: 6,
-                    },
-                ],
-                vec![0, 6],
-                Some(0..6),
-                vec![100.0..900.0],
-            )),
+        feature.editor().unwrap().map = Some(TextCursorMap::from_shaped(
+            feature.view().query.revision(),
+            6,
+            vec![
+                CursorStop {
+                    byte: 0,
+                    strong_x: 0.0,
+                    visual_left: 0,
+                    visual_right: 1,
+                },
+                CursorStop {
+                    byte: 6,
+                    strong_x: 900.0,
+                    visual_left: 0,
+                    visual_right: 6,
+                },
+            ],
+            vec![0, 6],
+            Some(0..6),
+            vec![100.0..900.0],
         ));
         let scene = scene(feature.view(), true);
         assert_eq!(scene.underlays.len(), 1);

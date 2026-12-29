@@ -23,6 +23,5 @@ pub(crate) use scene::{
 };
 pub(crate) use session::{
     FeatureSources, OverlayBackgroundStart, OverlayClipboardCompletion, OverlayClipboardIntent,
-    OverlayEffect, OverlayFeature, OverlaySession, PointerCursor, TextCursorMapFeedback,
-    TextLineMetricsFeedback, physical_images, physical_text,
+    OverlayEffect, OverlayFeature, OverlaySession, PointerCursor, physical_images, physical_text,
 };

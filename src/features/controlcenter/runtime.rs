@@ -38,16 +38,17 @@ use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::platform::{media_ipc, mpris};
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{
-    FeatureSources, OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect,
-    OverlayFeature, OverlayScene, OverlaySession, PointerButton, PointerCursor, SessionInputEvent,
-    TextCursorMapFeedback, TextLineMetricsFeedback,
+    FeatureSources, OverlayClipboardCompletion, OverlayEffect, OverlayFeature, OverlayScene,
+    OverlaySession, PointerButton, PointerCursor, SessionInputEvent,
 };
 use crate::shared::i18n::Language;
 use crate::shared::ui::{
-    Color, ConstrainedTextGeometry, EditAction, FontStack, FontWeight, LineMetrics, Motion, Rect,
-    TextAlignment, TextCursorMap, TextInput, TextOverflow, motion,
+    Color, ConstrainedTextGeometry, EditAction, FontStack, FontWeight, Motion, Rect, TextAlignment,
+    TextCursorMap, TextInput, TextOverflow, motion,
 };
 use crate::theme::Theme;
+#[cfg(test)]
+use crate::{runtime::overlay::OverlayClipboardIntent, shared::ui::LineMetrics};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -283,11 +284,7 @@ struct SliderDraft {
     settles_at: Option<Instant>,
 }
 
-/// What a field looks like on screen: its own text or its marks, with the caret in it.
-///
-/// The caret is drawn at the character the cursor is on rather than always at the end, which is
-/// the only thing that makes moving it visible in a masked field — every mark looks the same, so
-/// without it a user pressing left would see nothing happen at all.
+/// Static labels for the inactive band never include an editor caret.
 fn shown(field: &TextInput) -> String {
     field.display_text()
 }
@@ -452,13 +449,9 @@ pub(crate) struct ControlCenterFeature {
     scroll: usize,
     /// How long the machine has been up.
     uptime: Option<String>,
-    /// Last frame's measurement of the field being typed into, and the font's own line metrics.
-    /// A caret and a selection are drawn from where the glyphs actually landed, so both arrive
-    /// from the renderer rather than being assumed here.
-    field_cursor_map: Option<TextCursorMap>,
-    field_metrics: Option<LineMetrics>,
-    /// What the pointer is doing to a prompt's field, when one is up.
-    pointer_edit: editor::EditorPointer,
+    editor: editor::Interaction,
+    /// Keep the other account field's stops so the first click can place its caret.
+    inactive_map: Option<TextCursorMap>,
     /// The audio subscription, so a level changed by anything else reaches the panel without it
     /// having to ask. Absent where there is no PulseAudio client to subscribe with.
     ///
@@ -559,8 +552,7 @@ pub(crate) struct ControlCenterFeature {
     /// network list showing the network active. That is the panel catching up; this is a person
     /// standing at a dialog waiting to be told.
     prompt_attempt: Option<Instant>,
-    /// Clipboard work the session has not collected yet.
-    pending_clipboard: Option<OverlayClipboardIntent>,
+    paste_generation: u64,
     theme: Theme,
     language: Language,
     width: i32,
@@ -615,9 +607,8 @@ impl Default for ControlCenterFeature {
             notif_openings: HashMap::new(),
             notif_dismiss_successor: None,
             notif_rasterizer: None,
-            field_cursor_map: None,
-            field_metrics: None,
-            pointer_edit: editor::EditorPointer::default(),
+            editor: editor::Interaction::default(),
+            inactive_map: None,
             audio: audio::query(&audio_helpers),
             outputs: Vec::new(),
             inputs: Vec::new(),
@@ -678,7 +669,7 @@ impl Default for ControlCenterFeature {
             prompt_hover: None,
             prompt_error: None,
             prompt_attempt: None,
-            pending_clipboard: None,
+            paste_generation: 0,
             tab: Tab::Home,
             rows: Vec::new(),
             tab_header: None,
@@ -2330,7 +2321,6 @@ impl ControlCenterFeature {
                     self.joining = Some(ssid);
                     self.identity.clear();
                     self.reset_prompt_field();
-                    self.typing_password = false;
                     self.rebuild();
                     return OverlayEffect::Redraw;
                 }
@@ -2665,19 +2655,13 @@ impl ControlCenterFeature {
 }
 
 impl ControlCenterFeature {
-    fn insert_capped(&mut self, text: &str, cap: usize) -> OverlayEffect {
-        let field = self.typed_field();
-        let addition = if cap == 0 {
-            text.to_owned()
-        } else {
-            let room = cap.saturating_sub(field.text().chars().count());
-            text.chars().take(room).collect()
-        };
-        if addition.is_empty() {
-            return OverlayEffect::None;
+    fn focus_prompt_field(&mut self, password: bool) {
+        self.paste_generation = self.paste_generation.wrapping_add(1);
+        if self.typing_password != password && self.joining.is_some() {
+            std::mem::swap(&mut self.editor.map, &mut self.inactive_map);
         }
-        let changed = field.insert(&addition);
-        self.redraw_if(changed)
+        self.typing_password = password;
+        self.editor.cancel();
     }
 
     /// Puts the answer field back to how a question has to find it: empty, masked, and holding
@@ -2691,15 +2675,12 @@ impl ControlCenterFeature {
     /// Closing, the text leaves the process the moment it stops being asked for, and the mask
     /// goes back down so the next question cannot open revealed because this one was.
     fn reset_prompt_field(&mut self) {
+        self.focus_prompt_field(false);
+        self.inactive_map = None;
+        self.editor.map = None;
         self.typed.clear();
         self.revealed = false;
         self.keyboard_focus = None;
-    }
-
-    /// Asks the session for the clipboard, to be inserted when it arrives.
-    fn request_paste(&mut self) -> OverlayEffect {
-        self.pending_clipboard = Some(OverlayClipboardIntent::Read);
-        OverlayEffect::None
     }
 
     /// Rebuilds and redraws only when something actually changed.
@@ -2720,7 +2701,6 @@ impl ControlCenterFeature {
         match input {
             KeyInput::Action(KeyAction::Dismiss) => self.answer_secret(false),
             KeyInput::Action(KeyAction::Activate) => self.answer_secret(true),
-            KeyInput::Text(text) | KeyInput::ComposedText(text) => self.insert_capped(text, 0),
             input => self.edit_prompt(input),
         }
     }
@@ -2832,7 +2812,6 @@ impl ControlCenterFeature {
         self.prompt_attempt = None;
         self.prompt_error = None;
         self.identity.clear();
-        self.typing_password = false;
         self.reset_prompt_field();
     }
 
@@ -2854,7 +2833,7 @@ impl ControlCenterFeature {
         self.prompt_error = Some(join_reason(reported.outcome).to_owned());
         // And the caret goes back into the secret with what is there selected, so the retry
         // replaces the key the network refused instead of appending to it.
-        self.typing_password = true;
+        self.focus_prompt_field(true);
         self.typed.apply(EditAction::SelectAll);
         true
     }
@@ -2865,12 +2844,11 @@ impl ControlCenterFeature {
             KeyInput::Action(KeyAction::Dismiss) => self.answer_enterprise(false),
             KeyInput::Action(KeyAction::Activate) => self.answer_enterprise(true),
             // Tab moves between the two, which is what it does in every other form.
-            KeyInput::Action(KeyAction::Tab) => {
-                self.typing_password = !self.typing_password;
+            KeyInput::Action(KeyAction::Tab | KeyAction::Backtab) => {
+                self.focus_prompt_field(!self.typing_password);
                 self.rebuild();
                 OverlayEffect::Redraw
             }
-            KeyInput::Text(text) | KeyInput::ComposedText(text) => self.insert_capped(text, 0),
             input => self.edit_prompt(input),
         }
     }
@@ -2881,26 +2859,11 @@ impl ControlCenterFeature {
     /// may not leave. A passkey somebody is comparing and a password about to be sent do not
     /// belong on a clipboard. Pasting in is the other direction and stays allowed.
     fn edit_prompt(&mut self, input: &KeyInput) -> OverlayEffect {
-        let cursor_map = self.field_cursor_map.take();
-        let outcome = editor::edit(
-            self.typed_field(),
-            cursor_map.as_ref(),
-            input,
-            editor::EditPolicy {
-                text_may_leave: false,
-            },
-        );
-        self.field_cursor_map = cursor_map;
-        match outcome {
-            editor::EditOutcome::Edited => {
-                self.rebuild();
-                OverlayEffect::Redraw
-            }
-            editor::EditOutcome::Paste => self.request_paste(),
-            // Nothing behind an open question may answer a key meant for it.
-            editor::EditOutcome::Took
-            | editor::EditOutcome::Passed
-            | editor::EditOutcome::Copy { .. } => OverlayEffect::None,
+        let (field, editor) = self.edit_parts();
+        match editor.handle_key(field, input) {
+            editor::Change::Value => self.redraw_if(true),
+            editor::Change::Selection => OverlayEffect::Redraw,
+            editor::Change::None | editor::Change::Passed => OverlayEffect::None,
         }
     }
 
@@ -2915,27 +2878,12 @@ impl ControlCenterFeature {
         )
     }
 
-    /// The field the keys are going into, exactly as it was drawn.
-    ///
-    /// Whatever the reveal mark took is taken here too: a pointer that measured the band the field
-    /// sits in rather than the field itself would put the caret under the eye.
-    fn typed_band(&self) -> Option<Rect> {
-        let editing = self.editing_field(false)?;
-        Some(self.prompt_layout()?.text_band(editing.band))
-    }
-
     /// Which offset in the typed field a pointer here lands on, or nothing when it is elsewhere.
     fn field_boundary(&self, x: i32, y: i32) -> Option<usize> {
         let editing = self.editing_field(false)?;
-        let metrics = editing.metrics?;
-        let band = self.typed_band()?;
-        editor::text_boundary(
-            band,
-            prompt::field_layout(band).viewport(metrics),
-            editing.query,
-            self.field_cursor_map.as_ref(),
-            (x, y),
-        )
+        let band = self.prompt_layout()?.text_band(editing.band);
+        self.editor
+            .boundary(editing.line.query, prompt::prompt_field(band), x, y)
     }
 
     /// Resolves a press inside the open question, so nothing behind the scrim can answer one.
@@ -2979,37 +2927,43 @@ impl ControlCenterFeature {
     /// Nothing when no question is up. A secret asks for one thing and puts it in the first
     /// band; an account asks for two and the answer moves between them, so which band is being
     /// edited is a fact the panel has to state rather than assume.
-    fn editing_field(&self, caret_visible: bool) -> Option<EditingField<'_>> {
-        // Both single-field questions, not just the agent's. The one that was missing here drew
-        // no caret, never looked focused, and could not be clicked into — `field_boundary` gives
-        // up on the same answer this returns.
-        let (band, query) = if self.pending_secret.is_some() || self.pending_wifi_password.is_some()
-        {
-            (0, &self.typed)
-        } else if self.joining.is_some() {
-            if self.typing_password {
-                (1, &self.typed)
-            } else {
-                (0, &self.identity)
-            }
+    fn active_band(&self) -> Option<usize> {
+        if self.pending_secret.is_some() || self.pending_wifi_password.is_some() {
+            Some(0)
         } else {
-            return None;
+            self.joining
+                .as_ref()
+                .map(|_| usize::from(self.typing_password))
+        }
+    }
+
+    fn editing_identity(&self) -> bool {
+        self.joining.is_some()
+            && self.pending_secret.is_none()
+            && self.pending_wifi_password.is_none()
+            && !self.typing_password
+    }
+
+    fn editing_field(&self, caret_visible: bool) -> Option<EditingField<'_>> {
+        let band = self.active_band()?;
+        let query = if self.editing_identity() {
+            &self.identity
+        } else {
+            &self.typed
         };
         Some(EditingField {
             band,
-            query,
-            cursor_map: self.field_cursor_map.as_ref(),
-            caret_visible,
-            metrics: self.field_metrics,
+            line: self.editor.line(query, caret_visible),
         })
     }
 
-    fn typed_field(&mut self) -> &mut TextInput {
-        if self.joining.is_some() && !self.typing_password {
+    fn edit_parts(&mut self) -> (&mut TextInput, &mut editor::Interaction) {
+        let field = if self.editing_identity() {
             &mut self.identity
         } else {
             &mut self.typed
-        }
+        };
+        (field, &mut self.editor)
     }
 
     /// Takes whatever the secret agent collected while this cycle was dispatching.
@@ -3094,8 +3048,12 @@ impl ControlCenterFeature {
 }
 
 impl OverlayFeature for ControlCenterFeature {
-    fn take_clipboard_intent(&mut self) -> Option<OverlayClipboardIntent> {
-        self.pending_clipboard.take()
+    fn editor(&mut self) -> Option<&mut editor::Interaction> {
+        self.active_band().map(|_| &mut self.editor)
+    }
+
+    fn paste_generation(&self) -> u64 {
+        self.paste_generation
     }
 
     /// Inserts whatever the clipboard held into the field in front.
@@ -3109,13 +3067,14 @@ impl OverlayFeature for ControlCenterFeature {
         };
         // A clipboard can hold a whole file. Only the first line is a credential, and the
         // newline that follows one copied out of a document is not part of it.
-        let line = text.lines().next().unwrap_or_default().to_owned();
-        if line.is_empty() {
+        if self.editing_field(false).is_none() {
             return OverlayEffect::None;
         }
-        // No cap: a passphrase is up to sixty-three characters and nothing here should be
-        // deciding which of them the user is allowed to have.
-        self.insert_capped(&line, 0)
+        let changed = self
+            .edit_parts()
+            .0
+            .insert(text.lines().next().unwrap_or_default());
+        self.redraw_if(changed)
     }
 
     fn prepare_sources(&mut self) -> FeatureSources {
@@ -3221,8 +3180,7 @@ impl OverlayFeature for ControlCenterFeature {
     /// Every pressable thing shows the pointer, and the field a question is typed into shows the
     /// beam — the same rule the launcher, the chooser and the gallery already keep for theirs.
     ///
-    /// Only the field actually taking keys, because only that one answers a press by moving the
-    /// caret. A beam over a band that would swallow the click promises an edit that never happens.
+    /// Both bands take focus on press, but the reveal button has its own hit target.
     fn hovered_cursor(&self) -> Option<PointerCursor> {
         // While a question is up the panel behind it is not a thing the pointer can address at
         // all, so only what the dialog offers may claim a cursor.
@@ -3231,9 +3189,9 @@ impl OverlayFeature for ControlCenterFeature {
                 return Some(PointerCursor::Pointer);
             }
             let (x, y) = self.pointer?;
-            return self
-                .typed_band()
-                .is_some_and(|band| band.contains(x, y))
+            let layout = self.prompt_layout()?;
+            return (0..=layout.secret_band())
+                .any(|index| layout.text_band(index).contains(x, y))
                 .then_some(PointerCursor::Text);
         }
         match self.pointer_hover {
@@ -3324,28 +3282,28 @@ impl OverlayFeature for ControlCenterFeature {
             } => {
                 // A press in an open question's field edits it and does nothing else. Checked
                 // first, so a press there can never also reach a control behind the prompt.
+                let switched = self.prompt_layout().is_some_and(|layout| {
+                    layout.secret_band() == 1
+                        && layout
+                            .text_band(usize::from(!self.typing_password))
+                            .contains(x as f32, y as f32)
+                });
+                if switched {
+                    self.focus_prompt_field(!self.typing_password);
+                }
                 if let Some(at) = self.field_boundary(x, y) {
-                    // Lifted out and put back so the gesture and the field it edits are not two
-                    // borrows of the same value at once.
-                    let mut gesture = std::mem::take(&mut self.pointer_edit);
-                    let cursor_map = self.field_cursor_map.take();
-                    let changed = gesture.pressed(
-                        self.typed_field(),
-                        cursor_map.as_ref(),
-                        at,
-                        time_millis,
-                        x,
-                        y,
-                    );
-                    self.field_cursor_map = cursor_map;
-                    self.pointer_edit = gesture;
-                    return if changed {
+                    let (field, editor) = self.edit_parts();
+                    let changed = editor.press(field, at, time_millis, x, y);
+                    return if changed || switched {
                         OverlayEffect::Redraw
                     } else {
                         OverlayEffect::None
                     };
                 }
-                self.pointer_edit.cancel();
+                self.editor.cancel();
+                if switched {
+                    return OverlayEffect::Redraw;
+                }
                 // An open question owns every press on the surface: its dialog answers what lands
                 // on it, its scrim abandons it, and nothing behind either of them is reachable.
                 if self.prompt.is_some() {
@@ -3359,6 +3317,13 @@ impl OverlayFeature for ControlCenterFeature {
                 // under a modal would be promising presses it no longer takes.
                 if let Some(layout) = self.prompt_layout() {
                     self.pointer_hover = None;
+                    if self.editor.pointer.dragging() {
+                        let at = self.field_boundary(x, y);
+                        let (field, editor) = self.edit_parts();
+                        if editor.pointer.moved(field, at) {
+                            return OverlayEffect::Redraw;
+                        }
+                    }
                     let hovered = layout.target_at(x as f32, y as f32);
                     if std::mem::replace(&mut self.prompt_hover, hovered) == hovered {
                         return OverlayEffect::None;
@@ -3385,6 +3350,7 @@ impl OverlayFeature for ControlCenterFeature {
                 button: PointerButton::Left,
                 ..
             } => {
+                self.editor.pointer.released();
                 if let Some(fraction) = self.media_drag.take() {
                     if self.prompt.is_none() {
                         self.media_action(MediaButton::Seek, fraction);
@@ -3451,6 +3417,7 @@ impl OverlayFeature for ControlCenterFeature {
                 OverlayEffect::Redraw
             }
             SessionInputEvent::PointerLeft => {
+                self.editor.cancel();
                 // Forgotten with the hover, so the beam reverts the moment the pointer is off the
                 // field rather than staying on whatever it was last over.
                 self.pointer = None;
@@ -3471,20 +3438,6 @@ impl OverlayFeature for ControlCenterFeature {
             }
             _ => OverlayEffect::None,
         }
-    }
-
-    /// The shell's field size, like every other surface that takes typing. This panel used to set
-    /// its bands in its own reading size, which is what made its question a different control.
-    fn field_text_size(&self) -> f32 {
-        prompt::FIELD_TEXT_SIZE
-    }
-
-    fn text_line_metrics_feedback(&mut self, feedback: TextLineMetricsFeedback) {
-        self.field_metrics = Some(feedback.metrics);
-    }
-
-    fn text_cursor_map_feedback(&mut self, feedback: TextCursorMapFeedback) {
-        self.field_cursor_map = Some(feedback.into_cursor_map());
     }
 
     fn scene(&self, width: i32, height: i32, caret_visible: bool) -> OverlayScene {
@@ -3989,9 +3942,8 @@ mod tests {
             bar_bottom: super::scene::BAR_BOTTOM_FALLBACK,
             language: Language::En,
             settings_requested: false,
-            field_cursor_map: None,
-            field_metrics: None,
-            pointer_edit: editor::EditorPointer::default(),
+            editor: editor::Interaction::default(),
+            inactive_map: None,
             // Never the machine's own: a unit test must not read the desktop database, and every
             // test that wants an icon hands its own entries to `attach_stream_icons`.
             apps: Some(Vec::new()),
@@ -4013,7 +3965,7 @@ mod tests {
             prompt_hover: None,
             prompt_error: None,
             prompt_attempt: None,
-            pending_clipboard: None,
+            paste_generation: 0,
             bus: None,
             context: None,
             plan: None,
@@ -7067,7 +7019,7 @@ mod tests {
         // the question's is the later one.
         let mut feature = open_on_the_network_list();
         feature.resized(1920, 1080);
-        feature.field_metrics = Some(field_metrics());
+        feature.editor.metrics = Some(field_metrics());
         feature.perform(ControlIntent::JoinNetwork {
             ssid: "Home".into(),
         });
@@ -7196,6 +7148,62 @@ mod tests {
     }
 
     #[test]
+    fn pressing_an_inactive_account_field_places_the_caret_and_drags_only_that_field() {
+        use crate::shared::ui::CursorStop;
+        let mut feature = fixture();
+        feature.resized(1920, 1080);
+        feature.joining = Some("Campus".into());
+        feature.editor.metrics = Some(field_metrics());
+        type_text(&mut feature, "abcd");
+        let stops = (0..=4)
+            .map(|byte| CursorStop {
+                byte,
+                strong_x: byte as f32 * 10.0,
+                visual_left: byte,
+                visual_right: byte,
+            })
+            .collect();
+        feature.editor.map = Some(TextCursorMap::from_shaped(
+            feature.identity.revision(),
+            4,
+            stops,
+            vec![],
+            None,
+            vec![],
+        ));
+        press_key(&mut feature, KeyAction::Backtab);
+        type_text(&mut feature, "1234");
+        let generation = feature.paste_generation();
+        press_key(&mut feature, KeyAction::Paste);
+        let bounds = prompt::field_layout(modal(&feature).text_band(0)).text_bounds();
+        let x = bounds.x as i32;
+        let y = (bounds.y + bounds.height * 0.5) as i32;
+        feature.handle_input(SessionInputEvent::PointerPressed {
+            serial: 1,
+            time_millis: 1,
+            button: PointerButton::Left,
+            x: x + 10,
+            y,
+        });
+        assert_ne!(feature.paste_generation(), generation);
+        assert!(feature.take_clipboard_intent().is_none());
+        assert_eq!(feature.identity.cursor(), 1);
+        feature.handle_input(SessionInputEvent::PointerMoved { x: x + 30, y });
+        assert_eq!(feature.identity.selected_text(), Some("bc"));
+        feature.handle_input(SessionInputEvent::PointerReleased {
+            serial: 2,
+            time_millis: 3,
+            button: PointerButton::Left,
+            x: x + 30,
+            y,
+        });
+        feature.handle_input(SessionInputEvent::PointerMoved { x, y });
+        type_text(&mut feature, "X");
+        assert_eq!(feature.identity.text(), "aXd");
+        assert_eq!(feature.typed.text(), "1234");
+    }
+
+    #[test]
     fn the_field_is_measured_at_the_size_it_is_drawn_in() {
         // Line metrics describe exactly one size. Asked for at the shell's 16 while a prompt band
         // is set at the panel's own reading size, the baseline they center positions ink nobody
@@ -7203,7 +7211,7 @@ mod tests {
         // the two ascenders.
         let mut feature = open_on_the_network_list();
         feature.resized(1920, 1080);
-        feature.field_metrics = Some(field_metrics());
+        feature.editor.metrics = Some(field_metrics());
         feature.perform(ControlIntent::JoinNetwork {
             ssid: "Home".into(),
         });
@@ -7216,8 +7224,7 @@ mod tests {
             .next()
             .expect("the field taking keys");
 
-        assert_eq!(feature.field_text_size(), prompt::FIELD_TEXT_SIZE);
-        assert_eq!(drawn.style.size, feature.field_text_size());
+        assert_eq!(drawn.style.size, crate::shared::ui::field::TEXT_SIZE);
     }
 
     #[test]
@@ -7227,7 +7234,7 @@ mod tests {
         // keep for their own fields. Until now this panel was the one that never claimed a beam.
         let mut feature = open_on_the_network_list();
         feature.resized(1920, 1080);
-        feature.field_metrics = Some(field_metrics());
+        feature.editor.metrics = Some(field_metrics());
         feature.perform(ControlIntent::JoinNetwork {
             ssid: "Home".into(),
         });
@@ -7275,7 +7282,7 @@ mod tests {
         let mut feature = open_on_the_network_list();
         feature.resized(1920, 1080);
         // Measured, or the field answers nothing anywhere and this proves only that.
-        feature.field_metrics = Some(field_metrics());
+        feature.editor.metrics = Some(field_metrics());
         feature.perform(ControlIntent::JoinNetwork {
             ssid: "Home".into(),
         });

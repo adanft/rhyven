@@ -5,7 +5,6 @@
 
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{OverlayScene, OverlayText};
-use crate::shared::ui::role;
 use crate::shared::ui::{
     Border, Color, CornerRadii, Field, FieldLead, FontStack, GridWindow, LineMetrics, Modal, Rect,
     RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
@@ -65,7 +64,6 @@ const CHIP_GLYPH_SIZE: f32 = Theme::DEFAULT.metrics.typography.glyph.md;
 
 /// A filled circle from the icon font.
 const DOT_GLYPH: &str = "\u{F111}";
-const MAGNIFIER_GLYPH: &str = "\u{F002}";
 
 /// Which themes the chooser is showing.
 ///
@@ -417,37 +415,19 @@ fn draw_card(
 /// fed back from the last frame. Before that arrives the field still draws — with no caret —
 /// rather than leaving a hole where the control should be.
 fn append_search_field(scene: &mut OverlayScene, layout: Layout, view: &View<'_>) {
-    let palette = &view.current.palette;
     let input = layout.search_input(view.field_focused);
-    scene.shapes.push(input.rounded_rect(palette));
-    scene.text.push(OverlayText::new(
-        MAGNIFIER_GLYPH,
-        input
-            .icon_origin()
-            .expect("the chooser's field keeps a slot for its magnifier"),
-        TextStyle::new(FontStack::SYMBOLS, field::ICON_SIZE, palette.text_muted),
-    ));
-
-    let Some(metrics) = view.line_metrics else {
-        return;
-    };
-    editor::compose(
+    editor::Line {
+        query: view.query,
+        cursor_map: view.cursor_map,
+        metrics: view.line_metrics,
+        caret_visible: view.caret_visible && view.field_focused,
+    }
+    .search(
         scene,
-        editor::Editor {
-            viewport: input.viewport(metrics),
-            query: view.query,
-            cursor_map: view.cursor_map,
-            caret_visible: view.caret_visible,
-            placeholder: crate::shared::i18n::tr(view.language, "Search..."),
-            size: field::TEXT_SIZE,
-            colors: editor::EditorColors {
-                text: palette.text,
-                placeholder: palette.text_muted,
-                selection: palette.primary,
-                selected_text: role::on_accent_fill(palette),
-                caret: palette.text,
-            },
-        },
+        input,
+        &view.current.palette,
+        crate::shared::i18n::tr(view.language, "Search..."),
+        false,
     );
 }
 

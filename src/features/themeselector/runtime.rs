@@ -5,12 +5,13 @@ use crate::platform::preferences;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{
-    OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect, OverlayFeature,
-    OverlayScene, OverlaySession, PointerButton, PointerCursor, SessionInputEvent,
-    TextCursorMapFeedback, TextLineMetricsFeedback,
+    OverlayClipboardCompletion, OverlayEffect, OverlayFeature, OverlayScene, OverlaySession,
+    PointerButton, PointerCursor, SessionInputEvent,
 };
-use crate::shared::ui::{LineMetrics, Rect, TextCursorMap, TextInput};
+use crate::shared::ui::{Rect, TextInput};
 use crate::theme::{Catalogue, CatalogueTheme, Theme};
+#[cfg(test)]
+use crate::{runtime::overlay::OverlayClipboardIntent, shared::ui::LineMetrics};
 
 pub(crate) struct ThemeSelectorFeature {
     /// Every theme, in declaration order. The filter narrows what is shown without losing what
@@ -22,12 +23,7 @@ pub(crate) struct ThemeSelectorFeature {
     variants: Vec<Variant>,
     /// What has been typed. Narrows by name alongside the chips rather than instead of them.
     query: TextInput,
-    search_line_metrics: Option<LineMetrics>,
-    /// What the pointer is doing to the search field: placing a caret, taking a word, dragging
-    /// across a phrase. The same gestures the launcher's field answers, because it is the same
-    /// field.
-    pointer_edit: editor::EditorPointer,
-    search_cursor_map: Option<TextCursorMap>,
+    editor: editor::Interaction,
     /// The theme in force when the chooser opened, marked so you can see where you started even
     /// after arrowing away from it.
     applied: CatalogueTheme,
@@ -46,7 +42,6 @@ pub(crate) struct ThemeSelectorFeature {
     /// Where the pointer last was, kept for the cursor shape: the search field is not a hover
     /// state anything else tracks, and the beam has to know whether the pointer sits in it.
     pointer: (f32, f32),
-    pending_clipboard: Option<OverlayClipboardIntent>,
     focus: FocusArea,
     language: crate::shared::i18n::Language,
 }
@@ -89,16 +84,13 @@ impl ThemeSelectorFeature {
             themes,
             variants: Vec::new(),
             query: TextInput::default(),
-            search_line_metrics: None,
-            pointer_edit: editor::EditorPointer::default(),
-            search_cursor_map: None,
+            editor: editor::Interaction::default(),
             hovered: None,
             hovered_chip: None,
             scroll: 0,
             width: 0,
             height: 0,
             pointer: (-1.0, -1.0),
-            pending_clipboard: None,
             focus: FocusArea::Field,
             language: crate::shared::i18n::Language::En,
         }
@@ -151,44 +143,20 @@ impl ThemeSelectorFeature {
         self.hovered = None;
     }
 
-    fn type_into_query(&mut self, text: &str) -> OverlayEffect {
-        if !self.query.insert(text) {
-            return OverlayEffect::None;
-        }
-        self.refilter();
-        OverlayEffect::Redraw
-    }
-
     /// One key, given to the field first and to the grid when the field had no use for it.
     ///
     /// Walking off the end of the text is how the arrows reach the grid — one rule, rather than
     /// a condition each panel spells out slightly differently.
     fn edit_with_key(&mut self, input: &KeyInput) -> OverlayEffect {
-        let revision = self.query.revision();
-        let outcome = editor::edit(
-            &mut self.query,
-            self.search_cursor_map.as_ref(),
-            input,
-            editor::EditPolicy::FULL,
-        );
-        match outcome {
-            editor::EditOutcome::Edited => {
-                if self.query.revision() != revision {
-                    self.refilter();
-                }
+        match self.editor.handle_key(&mut self.query, input) {
+            editor::Change::Value => {
+                self.refilter();
                 OverlayEffect::Redraw
             }
-            editor::EditOutcome::Took => OverlayEffect::None,
-            editor::EditOutcome::Copy { text, cut } => {
-                self.pending_clipboard = Some(OverlayClipboardIntent::Write { text, cut });
-                OverlayEffect::None
-            }
-            editor::EditOutcome::Paste => {
-                self.pending_clipboard = Some(OverlayClipboardIntent::Read);
-                OverlayEffect::None
-            }
+            editor::Change::Selection => OverlayEffect::Redraw,
+            editor::Change::None => OverlayEffect::None,
             // The field had nothing to do with it, so the grid may.
-            editor::EditOutcome::Passed => match input {
+            editor::Change::Passed => match input {
                 KeyInput::Action(KeyAction::Left { .. }) => self.move_selection(-1),
                 KeyInput::Action(KeyAction::Right { .. }) => self.move_selection(1),
                 _ => OverlayEffect::None,
@@ -198,7 +166,7 @@ impl ThemeSelectorFeature {
 
     fn close(&mut self) -> OverlayEffect {
         self.query.clear();
-        self.pending_clipboard = None;
+        self.editor.cancel();
         OverlayEffect::Dismiss
     }
 
@@ -240,7 +208,7 @@ impl ThemeSelectorFeature {
         };
         persist(&theme);
         self.query.clear();
-        self.pending_clipboard = None;
+        self.editor.cancel();
         // Applying is the chooser's whole job, so doing it also finishes it — staying open
         // would ask the user to say "yes, that one" twice.
         OverlayEffect::Dismiss
@@ -260,6 +228,7 @@ impl ThemeSelectorFeature {
     }
 
     fn move_vertical_selection(&mut self, delta: i32) -> OverlayEffect {
+        self.editor.cancel();
         let focus_changed = self.focus != FocusArea::Grid;
         self.focus = FocusArea::Grid;
         match self.move_selection(delta) {
@@ -289,32 +258,26 @@ impl ThemeSelectorFeature {
     /// Which offset in the query a pointer here lands on, or nothing when it is not in the field.
     fn text_boundary(&self, x: i32, y: i32) -> Option<usize> {
         let layout = self.layout();
-        let metrics = self.search_line_metrics?;
-        editor::text_boundary(
-            layout.search_field(),
-            layout
-                .search_input(self.focus == FocusArea::Field)
-                .viewport(metrics),
+        self.editor.boundary(
             &self.query,
-            self.search_cursor_map.as_ref(),
-            (x, y),
+            layout.search_input(self.focus == FocusArea::Field),
+            x,
+            y,
         )
     }
 }
 
 impl OverlayFeature for ThemeSelectorFeature {
-    fn take_clipboard_intent(&mut self) -> Option<OverlayClipboardIntent> {
-        self.pending_clipboard.take()
+    fn editor(&mut self) -> Option<&mut editor::Interaction> {
+        Some(&mut self.editor)
     }
 
     fn clipboard_completed(&mut self, completion: OverlayClipboardCompletion) -> OverlayEffect {
-        match completion {
-            OverlayClipboardCompletion::Write {
-                cut: true,
-                succeeded: true,
-            } => self.edit_with_key(&KeyInput::Action(KeyAction::Delete { by_word: false })),
-            OverlayClipboardCompletion::Read(Some(text)) => self.type_into_query(&text),
-            _ => OverlayEffect::None,
+        if editor::complete(&mut self.query, completion) {
+            self.refilter();
+            OverlayEffect::Redraw
+        } else {
+            OverlayEffect::None
         }
     }
 
@@ -351,6 +314,7 @@ impl OverlayFeature for ThemeSelectorFeature {
             SessionInputEvent::Key { input, .. } => match input {
                 KeyInput::Action(KeyAction::Dismiss) => self.close(),
                 KeyInput::Action(KeyAction::Tab | KeyAction::Backtab) => {
+                    self.editor.cancel();
                     self.focus = match self.focus {
                         FocusArea::Field => FocusArea::Grid,
                         FocusArea::Grid => FocusArea::Field,
@@ -384,7 +348,7 @@ impl OverlayFeature for ThemeSelectorFeature {
             SessionInputEvent::PointerMoved { x, y } => {
                 self.pointer = (x as f32, y as f32);
                 let boundary = self.text_boundary(x, y);
-                if self.pointer_edit.moved(&mut self.query, boundary) {
+                if self.editor.pointer.moved(&mut self.query, boundary) {
                     return OverlayEffect::Redraw;
                 }
                 let layout = self.layout();
@@ -416,16 +380,7 @@ impl OverlayFeature for ThemeSelectorFeature {
                 Some(at) => {
                     let focus_changed = self.focus != FocusArea::Field;
                     self.focus = FocusArea::Field;
-                    let cursor_map = self.search_cursor_map.take();
-                    let changed = self.pointer_edit.pressed(
-                        &mut self.query,
-                        cursor_map.as_ref(),
-                        at,
-                        time_millis,
-                        x,
-                        y,
-                    );
-                    self.search_cursor_map = cursor_map;
+                    let changed = self.editor.press(&mut self.query, at, time_millis, x, y);
                     if changed || focus_changed {
                         OverlayEffect::Redraw
                     } else {
@@ -433,7 +388,7 @@ impl OverlayFeature for ThemeSelectorFeature {
                     }
                 }
                 None => {
-                    self.pointer_edit.cancel();
+                    self.editor.cancel();
                     OverlayEffect::None
                 }
             },
@@ -443,7 +398,11 @@ impl OverlayFeature for ThemeSelectorFeature {
                 button: PointerButton::Left,
                 ..
             } => {
-                self.pointer_edit.released();
+                let dragging = self.editor.pointer.dragging();
+                self.editor.pointer.released();
+                if dragging {
+                    return OverlayEffect::None;
+                }
                 let layout = self.layout();
                 // Chips are checked first. They sit in the header, where no card ever does, so
                 // the order only starts to matter if the header ever grows into the grid.
@@ -462,6 +421,7 @@ impl OverlayFeature for ThemeSelectorFeature {
                 self.set_scroll(self.scroll.saturating_add_signed(rows as isize))
             }
             SessionInputEvent::PointerLeft => {
+                self.editor.cancel();
                 self.pointer = (-1.0, -1.0);
                 if self.hovered.take().is_none() && self.hovered_chip.take().is_none() {
                     return OverlayEffect::None;
@@ -471,14 +431,6 @@ impl OverlayFeature for ThemeSelectorFeature {
             }
             _ => OverlayEffect::None,
         }
-    }
-
-    fn text_line_metrics_feedback(&mut self, feedback: TextLineMetricsFeedback) {
-        self.search_line_metrics = Some(feedback.metrics);
-    }
-
-    fn text_cursor_map_feedback(&mut self, feedback: TextCursorMapFeedback) {
-        self.search_cursor_map = Some(feedback.into_cursor_map());
     }
 
     fn scene(&self, width: i32, height: i32, caret_visible: bool) -> OverlayScene {
@@ -491,8 +443,8 @@ impl OverlayFeature for ThemeSelectorFeature {
             variants: &self.variants,
             applied: &self.applied,
             query: &self.query,
-            line_metrics: self.search_line_metrics,
-            cursor_map: self.search_cursor_map.as_ref(),
+            line_metrics: self.editor.metrics,
+            cursor_map: self.editor.map.as_ref(),
             caret_visible,
             current: &self.current,
             language: self.language,
@@ -663,7 +615,7 @@ mod tests {
             descender: -4.0,
             line_height: 19.0,
         };
-        feature.search_line_metrics = Some(metrics);
+        feature.editor.metrics = Some(metrics);
         let viewport = feature.layout().search_input(false).viewport(metrics);
 
         let effect = feature.handle_input(SessionInputEvent::PointerPressed {
@@ -992,7 +944,7 @@ mod tests {
     fn typing_narrows_the_chooser_and_combines_with_a_chip() {
         let mut feature = sized();
 
-        feature.type_into_query("kanagawa");
+        feature.edit_with_key(&KeyInput::Text("kanagawa".into()));
         assert!(!feature.themes.is_empty());
         assert!(
             feature

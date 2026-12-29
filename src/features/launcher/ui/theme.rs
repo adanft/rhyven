@@ -35,23 +35,6 @@ pub const APP_CARD_ICON_LABEL_GAP: f32 = METRICS.space.sm;
 pub const APP_CARD_LABEL_SIZE: f32 = METRICS.typography.title;
 pub const APP_CARD_CONTENT_PADDING: f32 = METRICS.space.md;
 
-#[cfg(test)]
-mod tests {
-    use crate::theme::Theme;
-
-    /// The default palette, resolved once for every test that asserts against a colour.
-    const COLORS: super::Colors = super::Colors::resolve(&Theme::DEFAULT.palette);
-
-    #[test]
-    fn a_picked_card_and_a_hovered_one_are_told_apart_by_hue() {
-        // Hovering the card that is already picked has to change something, so the two fills
-        // cannot be the same tone at different strengths.
-        assert_ne!(COLORS.app_grid_selected_fill, COLORS.app_grid_hover_fill);
-        // Both are strong enough that the resting label tone would vanish into them.
-        assert_ne!(COLORS.app_grid_label_on_fill, COLORS.input_text);
-    }
-}
-
 /// Every colour the launcher draws, resolved from one palette.
 ///
 /// A struct rather than module constants because the palette is chosen at run time now. Each
@@ -63,10 +46,6 @@ pub struct Colors {
     pub panel_background: Color,
     pub input_placeholder: Color,
     pub input_text: Color,
-    pub input_selection: Color,
-    /// The ink of the glyphs inside the selection, sitting on the accent highlight.
-    pub input_selected_text: Color,
-    pub input_caret: Color,
     /// The picked card, filled solid rather than outlined. A border would put the mark on the
     /// edge of the tile, where it competes with the three neighbours' edges; a fill puts it on
     /// the whole tile, which is the thing being picked.
@@ -85,12 +64,26 @@ impl Colors {
             panel_background: role::panel_plate(palette),
             input_placeholder: palette.text_muted,
             input_text: palette.text,
-            input_selection: palette.primary,
-            input_selected_text: role::on_accent_fill(palette),
-            input_caret: palette.text,
             app_grid_selected_fill: palette.primary,
             app_grid_hover_fill: role::under_pointer(palette),
             app_grid_label_on_fill: role::on_accent_fill(palette),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::theme::Theme;
+
+    /// The default palette, resolved once for every test that asserts against a colour.
+    const COLORS: super::Colors = super::Colors::resolve(&Theme::DEFAULT.palette);
+
+    #[test]
+    fn a_picked_card_and_a_hovered_one_are_told_apart_by_hue() {
+        // Hovering the card that is already picked has to change something, so the two fills
+        // cannot be the same tone at different strengths.
+        assert_ne!(COLORS.app_grid_selected_fill, COLORS.app_grid_hover_fill);
+        // Both are strong enough that the resting label tone would vanish into them.
+        assert_ne!(COLORS.app_grid_label_on_fill, COLORS.input_text);
     }
 }

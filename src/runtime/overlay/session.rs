@@ -2,13 +2,13 @@ use super::clipboard_state::{
     CLIPBOARD_LIMIT, ClipboardSerialTransition, ClipboardState, bounded_clipboard_text,
     can_replace_clipboard_source, can_start_clipboard_write,
 };
+use super::editor::Interaction;
 use super::input::{PointerButton, SessionInput};
 use super::pacing::RenderPacing;
 use super::pump::{PumpSource, SessionPump};
 use super::registry::Bound;
 use super::scene::{
     OverlayIconGlyph, OverlayImage, OverlayRotatedIconGlyph, OverlayScene, OverlayText,
-    TextCursorMapRequest,
 };
 use crate::platform::clipboard::{ClipboardRead, ClipboardWrite, ReadProgress};
 use crate::platform::control::{Response as ControlResponse, Server as ControlServer};
@@ -22,10 +22,10 @@ use crate::runtime::icon_cache::IconCache;
 use crate::runtime::overlay::SessionInputEvent;
 use crate::runtime::scroll::{AxisSource, AxisStepAccumulator};
 use crate::runtime::surface_scale::{SurfaceScale, select_surface_scale};
+use crate::shared::ui::field;
 use crate::shared::ui::{
     FontStack, IconGlyph, LineMetrics, Rect, Text, TextConstraint, TextCursorMap, TextStyle,
 };
-use crate::theme::Theme;
 use std::ffi::{CStr, c_char, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
@@ -59,24 +59,6 @@ pub(crate) enum OverlayClipboardIntent {
 pub(crate) enum OverlayClipboardCompletion {
     Write { cut: bool, succeeded: bool },
     Read(Option<String>),
-}
-
-/// Immutable renderer feedback for a revision-bound shaped editor line.
-#[derive(Debug)]
-pub(crate) struct TextCursorMapFeedback {
-    cursor_map: TextCursorMap,
-}
-
-/// Immutable renderer-derived line measurements returned to an overlay feature.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TextLineMetricsFeedback {
-    pub(crate) metrics: LineMetrics,
-}
-
-impl TextCursorMapFeedback {
-    pub(crate) fn into_cursor_map(self) -> TextCursorMap {
-        self.cursor_map
-    }
 }
 
 /// What a feature reports being under the pointer, mapped to a protocol shape only at the one
@@ -127,23 +109,17 @@ pub(crate) trait OverlayFeature: 'static {
         None
     }
 
-    fn text_cursor_map_feedback(&mut self, _: TextCursorMapFeedback) {}
-
-    /// The type size this feature sets its editable field in.
-    ///
-    /// Line metrics describe exactly one size, and the baseline derived from them positions the
-    /// ink of that size alone: measured at one size and drawn at another, a field's text sits off
-    /// the middle of its own band by the difference between the two ascenders. Defaulted to the
-    /// shell's field size, which is what every panel that has not said otherwise sets its field
-    /// in.
-    fn field_text_size(&self) -> f32 {
-        Theme::DEFAULT.metrics.typography.title
+    fn editor(&mut self) -> Option<&mut Interaction> {
+        None
     }
 
-    fn text_line_metrics_feedback(&mut self, _: TextLineMetricsFeedback) {}
-
     fn take_clipboard_intent(&mut self) -> Option<OverlayClipboardIntent> {
-        None
+        self.editor()?.take_clipboard()
+    }
+
+    /// A clipboard transfer can outlive the field that requested it.
+    fn paste_generation(&self) -> u64 {
+        0
     }
 
     /// Optional live UI font family change to apply immediately on this overlay's EGL session
@@ -327,7 +303,7 @@ pub(crate) struct OverlaySession<F> {
     clipboard_offers: Vec<ClipboardOffer>,
     selection_offer: *mut wl_data_offer,
     drag_offer: *mut wl_data_offer,
-    clipboard_read: Option<ClipboardRead>,
+    clipboard_read: Option<(u64, ClipboardRead)>,
     clipboard_writes: Vec<ClipboardWrite>,
     viewporter: Bound<wp_viewporter>,
     fractional_scale_manager: Bound<wp_fractional_scale_manager_v1>,
@@ -598,6 +574,13 @@ impl<F: OverlayFeature> OverlaySession<F> {
     }
 
     fn apply_effect(&mut self, effect: OverlayEffect) {
+        if self
+            .clipboard_read
+            .as_ref()
+            .is_some_and(|(target, _)| *target != self.feature.paste_generation())
+        {
+            self.clipboard_read = None;
+        }
         match effect {
             OverlayEffect::None => {}
             OverlayEffect::Redraw => {
@@ -629,6 +612,12 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     .transition_serial(ClipboardSerialTransition::Authorized(*serial))
             }
             SessionInputEvent::PointerLeft | SessionInputEvent::KeyboardUnfocused => {
+                if matches!(event, SessionInputEvent::KeyboardUnfocused) {
+                    self.clipboard_read = None;
+                    if let Some(editor) = self.feature.editor() {
+                        editor.cancel();
+                    }
+                }
                 self.clipboard
                     .transition_serial(ClipboardSerialTransition::FocusLost);
             }
@@ -836,7 +825,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 });
                 index
             });
-            let clipboard_read_index = self.clipboard_read.as_ref().map(|read| {
+            let clipboard_read_index = self.clipboard_read.as_ref().map(|(_, read)| {
                 let index = sources.len();
                 sources.push(PumpSource {
                     fd: read.fd(),
@@ -1003,16 +992,28 @@ impl<F: OverlayFeature> OverlaySession<F> {
         }
         self.frame_callback = callback;
         self.pacing.mark_frame_submitted();
-        if let Some(feedback) = self.text_line_metrics() {
-            self.feature.text_line_metrics_feedback(feedback);
+        let scale = self.surface_scale.factor();
+        if let Some(editor) = self.feature.editor()
+            && let Some(renderer) = self.renderer.as_mut()
+        {
+            editor.metrics = field_metrics(renderer, scale);
         }
         let mut scene = self
             .feature
             .scene(self.width, self.height, self.input.caret_is_visible());
         if let Some(request) = scene.text_cursor_map.as_ref()
-            && let Some(feedback) = self.text_cursor_map(request)
+            && let Some(run) = scene.clipped_text.get(request.run)
+            && let Some(editor) = self.feature.editor()
+            && let Some(renderer) = self.renderer.as_mut()
+            && let Some(cursor_map) = field_map(
+                renderer,
+                scale,
+                &run.content,
+                request.revision,
+                request.selection.clone(),
+            )
         {
-            self.feature.text_cursor_map_feedback(feedback);
+            editor.map = Some(cursor_map);
             scene = self
                 .feature
                 .scene(self.width, self.height, self.input.caret_is_visible());
@@ -1066,53 +1067,6 @@ impl<F: OverlayFeature> OverlaySession<F> {
             surface_set_input_region(self.surface, handle);
             region_destroy(handle);
         }
-    }
-
-    fn text_cursor_map(&mut self, request: &TextCursorMapRequest) -> Option<TextCursorMapFeedback> {
-        let scale = self.surface_scale.factor();
-        let mut style = request.text.style;
-        style.size *= scale;
-        let renderer = self.renderer.as_mut()?;
-        renderer
-            .text_cursor_map(
-                Text {
-                    content: &request.text.content,
-                    baseline: (
-                        request.text.baseline.0 * scale,
-                        request.text.baseline.1 * scale,
-                    ),
-                    style,
-                    constraint: None,
-                    // No tints on a measurement: they carry no metrics, so a caret lands in the
-                    // same place whatever the words are coloured, and asking for them here would
-                    // shape a second texture to learn nothing new.
-                    tints: &[],
-                },
-                request.revision,
-                request.selection.clone(),
-            )
-            .ok()
-            .map(|cursor_map| TextCursorMapFeedback {
-                cursor_map: cursor_map.scaled(scale.recip()),
-            })
-    }
-
-    fn text_line_metrics(&mut self) -> Option<TextLineMetricsFeedback> {
-        let scale = self.surface_scale.factor();
-        // Asked for at the size the feature draws its field in, not at one size for all of them:
-        // the metrics are what its baseline is centered from, and metrics of another size center
-        // ink nobody is drawing.
-        let size = self.feature.field_text_size();
-        let renderer = self.renderer.as_mut()?;
-        renderer
-            .line_metrics(TextStyle::new(
-                FontStack::UI,
-                size * scale,
-                crate::shared::ui::Color::TRANSPARENT,
-            ))
-            .ok()
-            .and_then(|metrics| metrics.scaled(scale.recip()))
-            .map(|metrics| TextLineMetricsFeedback { metrics })
     }
 
     /// Materializes a value-only feature scene at the session's active buffer scale.
@@ -1215,28 +1169,8 @@ impl<F: OverlayFeature> OverlaySession<F> {
             scale,
         ));
         let images = physical_images(&scene.images, scale);
-        let confined_runs = paired_runs(&scene.confined_text);
-        let confined_text: Vec<_> = physical_clips(&scene.confined_text, scale)
-            .into_iter()
-            .zip(physical_text(&confined_runs, scale))
-            .collect();
-        let editor_clip = scene.editor_clip.map(|clip| scale_rect(clip, scale));
-        let underlays: Vec<_> = scene
-            .underlays
-            .iter()
-            .map(|shape| shape.scaled(scale))
-            .collect();
-        let clipped_text = physical_text(&scene.clipped_text, scale);
-        let scissored_runs = paired_runs(&scene.scissored_text);
-        let scissored_text: Vec<_> = physical_clips(&scene.scissored_text, scale)
-            .into_iter()
-            .zip(physical_text(&scissored_runs, scale))
-            .collect();
-        let editor_overlays: Vec<_> = scene
-            .editor_overlays
-            .iter()
-            .map(|shape| shape.scaled(scale))
-            .collect();
+        let confined_text = physical_pairs(&scene.confined_text, scale);
+        let editor = physical_editor(&scene, scale);
         let overlays: Vec<_> = scene
             .overlays
             .iter()
@@ -1260,11 +1194,11 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     icons: &icons,
                     images: &images,
                     overlays: &overlays,
-                    editor_clip,
-                    underlays: &underlays,
-                    clipped_text: &clipped_text,
-                    scissored_text: &scissored_text,
-                    editor_overlays: &editor_overlays,
+                    editor_clip: editor.clip,
+                    underlays: &editor.underlays,
+                    clipped_text: &editor.text,
+                    scissored_text: &editor.selected,
+                    editor_overlays: &editor.overlays,
                 },
             )
         }
@@ -1352,7 +1286,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
         // SAFETY: Wayland duplicates the descriptor; dropping our copy closes it locally.
         unsafe { data_offer_receive(self.selection_offer, mime.as_ptr(), write.as_raw_fd()) };
         drop(write);
-        self.clipboard_read = Some(read);
+        self.clipboard_read = Some((self.feature.paste_generation(), read));
     }
 
     fn handle_clipboard_read_ready(&mut self, events: i16) {
@@ -1365,9 +1299,13 @@ impl<F: OverlayFeature> OverlaySession<F> {
         {
             return;
         }
-        let Some(read) = self.clipboard_read.as_mut() else {
+        let Some((target, read)) = self.clipboard_read.as_mut() else {
             return;
         };
+        if *target != self.feature.paste_generation() {
+            self.clipboard_read = None;
+            return;
+        }
         match read.consume() {
             ReadProgress::Pending => {}
             ReadProgress::Complete(bytes) => {
@@ -1769,37 +1707,95 @@ fn icon_bitmap_key(desktop_entry: &str, icon_name: &str, width: f32, height: f32
 pub(crate) fn physical_text(entries: &[OverlayText], scale: f32) -> Vec<Text<'_>> {
     entries
         .iter()
-        .map(|entry| {
-            let mut style = entry.style;
-            style.size *= scale;
-            let constraint = entry.constraint.map(|constraint| TextConstraint {
-                maximum_width: constraint.maximum_width * scale,
-                ..constraint
-            });
-            Text {
-                content: &entry.content,
-                baseline: (entry.baseline.0 * scale, entry.baseline.1 * scale),
-                style,
-                constraint,
-                // Byte ranges into the content, so they carry over to the physical run unscaled:
-                // scaling moves where a run is drawn and how large, never where its bytes are.
-                tints: &entry.tints,
-            }
-        })
+        .map(|entry| physical_run(entry, scale))
         .collect()
 }
 
-/// The rectangles that cut a layer of paired runs, in buffer pixels.
-fn physical_clips(entries: &[(Rect, OverlayText)], scale: f32) -> Vec<Rect> {
+fn physical_run(entry: &OverlayText, scale: f32) -> Text<'_> {
+    let mut style = entry.style;
+    style.size *= scale;
+    let constraint = entry.constraint.map(|constraint| TextConstraint {
+        maximum_width: constraint.maximum_width * scale,
+        ..constraint
+    });
+    Text {
+        content: &entry.content,
+        baseline: (entry.baseline.0 * scale, entry.baseline.1 * scale),
+        style,
+        constraint,
+        // Byte ranges into the content, so they carry over to the physical run unscaled:
+        // scaling moves where a run is drawn and how large, never where its bytes are.
+        tints: &entry.tints,
+    }
+}
+
+/// Borrow each run in place; the clip does not need a second copy of the text.
+fn physical_pairs(entries: &[(Rect, OverlayText)], scale: f32) -> Vec<(Rect, Text<'_>)> {
     entries
         .iter()
-        .map(|(clip, _)| scale_rect(*clip, scale))
+        .map(|(clip, run)| (scale_rect(*clip, scale), physical_run(run, scale)))
         .collect()
 }
 
-/// The runs of such a layer, lifted out so the shaped text has something of its own to borrow.
-fn paired_runs(entries: &[(Rect, OverlayText)]) -> Vec<OverlayText> {
-    entries.iter().map(|(_, text)| text.clone()).collect()
+fn field_style(scale: f32) -> TextStyle {
+    TextStyle::new(
+        FontStack::UI,
+        field::TEXT_SIZE * scale,
+        crate::shared::ui::Color::TRANSPARENT,
+    )
+}
+
+pub(crate) fn field_metrics(renderer: &mut Renderer, scale: f32) -> Option<LineMetrics> {
+    renderer
+        .line_metrics(field_style(scale))
+        .ok()?
+        .scaled(scale.recip())
+}
+
+/// Measure the displayed string, never the underlying value of a masked field.
+pub(crate) fn field_map(
+    renderer: &mut Renderer,
+    scale: f32,
+    content: &str,
+    revision: u64,
+    selection: Option<std::ops::Range<usize>>,
+) -> Option<TextCursorMap> {
+    renderer
+        .text_cursor_map(
+            Text {
+                content,
+                baseline: (0.0, 0.0),
+                style: field_style(scale),
+                constraint: None,
+                tints: &[],
+            },
+            revision,
+            selection,
+        )
+        .ok()
+        .map(|map| map.scaled(scale.recip()))
+}
+
+pub(crate) struct PhysicalEditor<'a> {
+    pub clip: Option<Rect>,
+    pub underlays: Vec<crate::shared::ui::RoundedRect>,
+    pub text: Vec<Text<'a>>,
+    pub selected: Vec<(Rect, Text<'a>)>,
+    pub overlays: Vec<crate::shared::ui::RoundedRect>,
+}
+
+pub(crate) fn physical_editor(scene: &OverlayScene, scale: f32) -> PhysicalEditor<'_> {
+    PhysicalEditor {
+        clip: scene.editor_clip.map(|clip| scale_rect(clip, scale)),
+        underlays: scene.underlays.iter().map(|s| s.scaled(scale)).collect(),
+        text: physical_text(&scene.clipped_text, scale),
+        selected: physical_pairs(&scene.scissored_text, scale),
+        overlays: scene
+            .editor_overlays
+            .iter()
+            .map(|s| s.scaled(scale))
+            .collect(),
+    }
 }
 
 fn physical_icon_glyphs(entries: &[OverlayIconGlyph], scale: f32) -> Vec<IconGlyph<'_>> {
@@ -2832,10 +2828,10 @@ mod tests {
 
     use super::super::registry::Bound;
     use super::{
-        ClipboardOffer, ClipboardSerialTransition, ClipboardSource, OverlayEffect, OverlayFeature,
-        OverlayIconGlyph, OverlayRotatedIconGlyph, OverlayScene, OverlaySession, OverlayText,
-        SurfaceMapping, bounded_deadline, icon_dimension, physical_images,
-        physical_rotated_icon_glyphs, physical_text, registry_remove,
+        CLIPBOARD_LIMIT, ClipboardOffer, ClipboardRead, ClipboardSerialTransition, ClipboardSource,
+        OverlayEffect, OverlayFeature, OverlayIconGlyph, OverlayRotatedIconGlyph, OverlayScene,
+        OverlaySession, OverlayText, SurfaceMapping, bounded_deadline, icon_dimension,
+        physical_images, physical_rotated_icon_glyphs, physical_text, registry_remove,
     };
     use crate::{
         runtime::overlay::{OverlayImage, PointerButton, SessionInputEvent},
@@ -2914,6 +2910,7 @@ mod tests {
 
     #[derive(Default)]
     struct Feature {
+        paste_generation: u64,
         size: (i32, i32),
         unmap_completions: usize,
         scrolls: Vec<i32>,
@@ -2924,6 +2921,10 @@ mod tests {
     }
 
     impl OverlayFeature for Feature {
+        fn paste_generation(&self) -> u64 {
+            self.paste_generation
+        }
+
         fn resized(&mut self, width: i32, height: i32) {
             self.size = (width, height);
         }
@@ -3316,8 +3317,23 @@ mod tests {
         session.handle_input(SessionInputEvent::KeyboardFocused { serial: 17 });
         assert_eq!(session.clipboard.selection_serial(), Some(17));
 
+        let (read, _write) = ClipboardRead::new(CLIPBOARD_LIMIT).unwrap();
+        session.clipboard_read = Some((session.feature.paste_generation(), read));
         session.handle_input(SessionInputEvent::KeyboardUnfocused);
         assert_eq!(session.clipboard.selection_serial(), None);
+        assert!(session.clipboard_read.is_none());
+    }
+
+    #[test]
+    fn changing_fields_cancels_an_unfinished_paste_even_before_the_writer_responds() {
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+        let (read, _write) = ClipboardRead::new(CLIPBOARD_LIMIT).unwrap();
+        session.clipboard_read = Some((session.feature.paste_generation(), read));
+        session.apply_effect(OverlayEffect::None);
+        assert!(session.clipboard_read.is_some());
+        session.feature.paste_generation += 1;
+        session.apply_effect(OverlayEffect::None);
+        assert!(session.clipboard_read.is_none());
     }
 
     #[test]

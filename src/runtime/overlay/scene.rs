@@ -28,12 +28,14 @@ pub(crate) struct OverlayText {
 /// A revision-bound shaped-text request consumed only by the overlay session.
 #[derive(Debug, Clone)]
 pub(crate) struct TextCursorMapRequest {
-    pub(crate) text: OverlayText,
+    /// Index in `OverlayScene::clipped_text`; no second copy of the displayed value.
+    pub(crate) run: usize,
     pub(crate) revision: u64,
     pub(crate) selection: Option<Range<usize>>,
 }
 
 impl OverlayText {
+    #[cfg(test)]
     pub(crate) fn new(content: impl Into<String>, baseline: (f32, f32), style: TextStyle) -> Self {
         Self {
             content: content.into(),

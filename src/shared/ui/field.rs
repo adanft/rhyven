@@ -145,12 +145,22 @@ impl Field {
         }
     }
 
-    /// Where a leading mark's own baseline run starts, for a surface that draws it as text rather
-    /// than as a measured box. The same slot [`Self::icon_bounds`] reports, on the line that
-    /// centers a mark of [`ICON_SIZE`] in the whole field.
-    pub(crate) fn icon_origin(self) -> Option<(f32, f32)> {
-        self.icon_bounds()
-            .map(|icon| (icon.x, self.bounds.text_baseline(ICON_SIZE)))
+    /// The clear and reveal buttons occupy the same square at the trailing end.
+    pub(crate) fn action_bounds(self) -> Rect {
+        let inset = (self.bounds.height - super::control::SIZE) * 0.5;
+        Rect::new(
+            self.bounds.x + self.bounds.width - inset - super::control::SIZE,
+            self.bounds.y + inset,
+            super::control::SIZE,
+            super::control::SIZE,
+        )
+    }
+
+    pub(crate) fn text_area(mut self, has_action: bool) -> Self {
+        if has_action {
+            self.bounds.width = (self.bounds.width - self.bounds.height).max(0.0);
+        }
+        self
     }
 }
 
@@ -170,7 +180,7 @@ mod tests {
         assert_eq!(searchable.insets(), InputInsets::new(40.0, 0.0, 16.0, 0.0));
         assert_eq!(plain.insets(), InputInsets::new(16.0, 0.0, 16.0, 0.0));
         assert_eq!(plain.icon_bounds(), None);
-        assert_eq!(plain.icon_origin(), None);
+        assert!(plain.text_area(true).bounds.width < plain.bounds.width);
         // The text clears the slot, not the glyph, so the gap after the mark is whatever the glyph
         // left unused inside it.
         assert_eq!(

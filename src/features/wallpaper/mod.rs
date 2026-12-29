@@ -9,15 +9,18 @@ use crate::platform::wallpaper::{
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{
-    FeatureSources, OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect,
-    OverlayFeature, OverlayImage, OverlayScene, OverlaySession, OverlayText, PointerButton,
-    PointerCursor, SessionInputEvent, TextCursorMapFeedback, TextLineMetricsFeedback,
+    FeatureSources, OverlayClipboardCompletion, OverlayEffect, OverlayFeature, OverlayImage,
+    OverlayScene, OverlaySession, OverlayText, PointerButton, PointerCursor, SessionInputEvent,
 };
 use crate::shared::ui::role;
 use crate::shared::ui::{
-    Border, Color, CornerRadii, EditAction, Field, FieldLead, FontStack, GridWindow, LineMetrics,
-    Modal, Rect, RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput,
-    TextOverflow, TextStyle, field,
+    Border, Color, CornerRadii, Field, FieldLead, FontStack, GridWindow, Modal, Rect, RoundedRect,
+    TextAlignment, TextConstraint, TextInput, TextOverflow, TextStyle, field,
+};
+#[cfg(test)]
+use crate::{
+    runtime::overlay::OverlayClipboardIntent,
+    shared::ui::{LineMetrics, TextCursorMap},
 };
 use std::collections::HashMap;
 use std::os::fd::RawFd;
@@ -148,14 +151,7 @@ struct WallpaperFeature {
     /// format chips rather than instead of them — the two are different questions about the same
     /// set, and answering one should not discard the other.
     query: TextInput,
-    /// Renderer-derived measurements for the field's own line, and the map from caret position to
-    /// an x offset within it. Both arrive as feedback after a frame is shaped, so both are absent
-    /// until the panel has been drawn once.
-    search_line_metrics: Option<LineMetrics>,
-    /// What the pointer is doing to the search field. The panel already shows a beam over it,
-    /// which is a promise that a press there edits text; this is what keeps it.
-    pointer_edit: editor::EditorPointer,
-    search_cursor_map: Option<TextCursorMap>,
+    editor: editor::Interaction,
     selected: usize,
     hovered: Option<usize>,
     /// Which chip the pointer is over. Separate from `hovered`, because a chip and a card are
@@ -184,7 +180,6 @@ struct WallpaperFeature {
     /// Where the pointer last was, kept for the cursor shape: the search field is not a hover
     /// state anything else tracks, and the beam has to know whether the pointer sits in it.
     pointer: (f32, f32),
-    pending_clipboard: Option<OverlayClipboardIntent>,
     focus: FocusArea,
 }
 
@@ -217,9 +212,7 @@ impl WallpaperFeature {
             formats: Vec::new(),
             applied: applied(),
             query: TextInput::default(),
-            search_line_metrics: None,
-            pointer_edit: editor::EditorPointer::default(),
-            search_cursor_map: None,
+            editor: editor::Interaction::default(),
             selected: 0,
             hovered: None,
             hovered_chip: None,
@@ -238,7 +231,6 @@ impl WallpaperFeature {
             discovery_pending: true,
             selection_started: false,
             pointer: (-1.0, -1.0),
-            pending_clipboard: None,
             focus: FocusArea::Field,
         })
     }
@@ -337,14 +329,8 @@ impl WallpaperFeature {
     /// Which offset in the query a pointer here lands on, or nothing when it is not in the field.
     fn text_boundary(&self, x: i32, y: i32) -> Option<usize> {
         let layout = self.layout();
-        let metrics = self.search_line_metrics?;
-        editor::text_boundary(
-            layout.search_field(self.chips().len()),
-            self.search_layout(&layout).viewport(metrics),
-            &self.query,
-            self.search_cursor_map.as_ref(),
-            (x, y),
-        )
+        self.editor
+            .boundary(&self.query, self.search_layout(&layout), x, y)
     }
 
     /// Draws the search field: its well, its magnifier, and either the prompt or what was typed.
@@ -357,78 +343,32 @@ impl WallpaperFeature {
         scene: &mut OverlayScene,
         layout: &GalleryLayout,
         caret_visible: bool,
-        colors: Colors,
     ) {
         let input = self.search_layout(layout);
-        scene.shapes.push(input.rounded_rect(&self.theme.palette));
-        scene.text.push(OverlayText::new(
-            "\u{f002}",
-            input
-                .icon_origin()
-                .expect("the gallery's field keeps a slot for its magnifier"),
-            TextStyle::new(FontStack::SYMBOLS, field::ICON_SIZE, colors.placeholder),
-        ));
-
-        let Some(metrics) = self.search_line_metrics else {
-            return;
-        };
-        editor::compose(
-            scene,
-            editor::Editor {
-                viewport: input.viewport(metrics),
-                query: &self.query,
-                cursor_map: self.search_cursor_map.as_ref(),
-                caret_visible,
-                placeholder: crate::shared::i18n::tr(self.language, "Search..."),
-                size: field::TEXT_SIZE,
-                colors: editor::EditorColors {
-                    text: colors.text,
-                    placeholder: colors.placeholder,
-                    selection: colors.accent,
-                    selected_text: colors.on_accent,
-                    caret: colors.text,
-                },
-            },
-        );
+        self.editor
+            .line(&self.query, caret_visible && self.focus == FocusArea::Field)
+            .search(
+                scene,
+                input,
+                &self.theme.palette,
+                crate::shared::i18n::tr(self.language, "Search..."),
+                false,
+            );
     }
 
-    /// Appends what was typed and narrows the gallery to match.
+    #[cfg(test)]
     fn type_into_query(&mut self, text: &str) -> OverlayEffect {
-        if !self.query.insert(text) {
-            return OverlayEffect::None;
-        }
-        self.requery()
+        self.edit_with_key(&KeyInput::Text(text.into()))
     }
 
-    /// Applies one edit to the query and narrows the gallery to match.
     /// One key, given to the field first and to the gallery when the field had no use for it.
     fn edit_with_key(&mut self, input: &KeyInput) -> OverlayEffect {
-        let revision = self.query.revision();
-        let outcome = editor::edit(
-            &mut self.query,
-            self.search_cursor_map.as_ref(),
-            input,
-            editor::EditPolicy::FULL,
-        );
-        match outcome {
-            editor::EditOutcome::Edited => {
-                if self.query.revision() == revision {
-                    OverlayEffect::Redraw
-                } else {
-                    self.requery()
-                }
-            }
-            editor::EditOutcome::Took => OverlayEffect::None,
-            editor::EditOutcome::Copy { text, cut } => {
-                self.pending_clipboard = Some(OverlayClipboardIntent::Write { text, cut });
-                OverlayEffect::None
-            }
-            editor::EditOutcome::Paste => {
-                self.pending_clipboard = Some(OverlayClipboardIntent::Read);
-                OverlayEffect::None
-            }
+        match self.editor.handle_key(&mut self.query, input) {
+            editor::Change::Value => self.requery(),
+            editor::Change::Selection => OverlayEffect::Redraw,
+            editor::Change::None => OverlayEffect::None,
             // The field had nothing to do with it, so the gallery may.
-            editor::EditOutcome::Passed => match input {
+            editor::Change::Passed => match input {
                 KeyInput::Action(KeyAction::Left { .. }) => self.move_selection(Direction::Left),
                 KeyInput::Action(KeyAction::Right { .. }) => self.move_selection(Direction::Right),
                 _ => OverlayEffect::None,
@@ -436,24 +376,9 @@ impl WallpaperFeature {
         }
     }
 
-    fn edit_query(&mut self, action: EditAction) -> OverlayEffect {
-        let revision = self.query.revision();
-        if !self
-            .query
-            .apply_with_cursor_map(action, self.search_cursor_map.as_ref())
-        {
-            return OverlayEffect::None;
-        }
-        if self.query.revision() == revision {
-            OverlayEffect::Redraw
-        } else {
-            self.requery()
-        }
-    }
-
     fn close(&mut self) -> OverlayEffect {
         self.query.clear();
-        self.pending_clipboard = None;
+        self.editor.cancel();
         OverlayEffect::Dismiss
     }
 
@@ -530,7 +455,7 @@ impl WallpaperFeature {
         self.selection_started = true;
         report_selection_result(launch(path, &name), report);
         self.query.clear();
-        self.pending_clipboard = None;
+        self.editor.cancel();
         OverlayEffect::Dismiss
     }
 
@@ -554,6 +479,7 @@ impl WallpaperFeature {
     }
 
     fn move_vertical_selection(&mut self, direction: Direction) -> OverlayEffect {
+        self.editor.cancel();
         let focus_changed = self.focus != FocusArea::Grid;
         self.focus = FocusArea::Grid;
         match self.move_selection(direction) {
@@ -712,18 +638,15 @@ impl OverlayFeature for WallpaperFeature {
         OverlayEffect::None
     }
 
-    fn take_clipboard_intent(&mut self) -> Option<OverlayClipboardIntent> {
-        self.pending_clipboard.take()
+    fn editor(&mut self) -> Option<&mut editor::Interaction> {
+        Some(&mut self.editor)
     }
 
     fn clipboard_completed(&mut self, completion: OverlayClipboardCompletion) -> OverlayEffect {
-        match completion {
-            OverlayClipboardCompletion::Write {
-                cut: true,
-                succeeded: true,
-            } => self.edit_query(EditAction::Delete { by_word: false }),
-            OverlayClipboardCompletion::Read(Some(text)) => self.type_into_query(&text),
-            _ => OverlayEffect::None,
+        if editor::complete(&mut self.query, completion) {
+            self.requery()
+        } else {
+            OverlayEffect::None
         }
     }
 
@@ -768,12 +691,13 @@ impl OverlayFeature for WallpaperFeature {
         match event {
             SessionInputEvent::PointerMoved { x, y } => {
                 let boundary = self.text_boundary(x, y);
-                if self.pointer_edit.moved(&mut self.query, boundary) {
+                if self.editor.pointer.moved(&mut self.query, boundary) {
                     return OverlayEffect::Redraw;
                 }
                 self.update_hover(x, y)
             }
             SessionInputEvent::PointerLeft => {
+                self.editor.cancel();
                 self.pointer = (-1.0, -1.0);
                 if self.hovered.take().is_some() | self.hovered_chip.take().is_some() {
                     OverlayEffect::Redraw
@@ -793,23 +717,14 @@ impl OverlayFeature for WallpaperFeature {
                 if let Some(at) = self.text_boundary(x, y) {
                     let focus_changed = self.focus != FocusArea::Field;
                     self.focus = FocusArea::Field;
-                    let cursor_map = self.search_cursor_map.take();
-                    let changed = self.pointer_edit.pressed(
-                        &mut self.query,
-                        cursor_map.as_ref(),
-                        at,
-                        time_millis,
-                        x,
-                        y,
-                    );
-                    self.search_cursor_map = cursor_map;
+                    let changed = self.editor.press(&mut self.query, at, time_millis, x, y);
                     return if changed || focus_changed {
                         OverlayEffect::Redraw
                     } else {
                         OverlayEffect::None
                     };
                 }
-                self.pointer_edit.cancel();
+                self.editor.cancel();
                 let layout = self.layout();
                 if !layout.panel.contains(x as f32, y as f32) {
                     return OverlayEffect::Dismiss;
@@ -834,7 +749,7 @@ impl OverlayFeature for WallpaperFeature {
                 button: PointerButton::Left,
                 ..
             } => {
-                self.pointer_edit.released();
+                self.editor.pointer.released();
                 OverlayEffect::None
             }
             SessionInputEvent::PointerScrolled { rows } if rows != 0 => {
@@ -843,6 +758,7 @@ impl OverlayFeature for WallpaperFeature {
             SessionInputEvent::Key { input, .. } => match input {
                 KeyInput::Action(KeyAction::Dismiss) => self.close(),
                 KeyInput::Action(KeyAction::Tab | KeyAction::Backtab) => {
+                    self.editor.cancel();
                     self.focus = match self.focus {
                         FocusArea::Field => FocusArea::Grid,
                         FocusArea::Grid => FocusArea::Field,
@@ -871,14 +787,6 @@ impl OverlayFeature for WallpaperFeature {
             },
             _ => OverlayEffect::None,
         }
-    }
-
-    fn text_line_metrics_feedback(&mut self, feedback: TextLineMetricsFeedback) {
-        self.search_line_metrics = Some(feedback.metrics);
-    }
-
-    fn text_cursor_map_feedback(&mut self, feedback: TextCursorMapFeedback) {
-        self.search_cursor_map = Some(feedback.into_cursor_map());
     }
 
     fn scene(&self, width: i32, height: i32, caret_visible: bool) -> OverlayScene {
@@ -996,7 +904,7 @@ impl OverlayFeature for WallpaperFeature {
                 }
             }
         }
-        self.append_search_field(&mut scene, &layout, caret_visible, colors);
+        self.append_search_field(&mut scene, &layout, caret_visible);
         // The chips last, so they draw over anything a full page of cards reached into.
         let chips = self.chips();
         for (index, format) in chips.iter().copied().enumerate() {
@@ -1799,7 +1707,7 @@ mod tests {
         // cannot drift away from the other three without failing here.
         let mut feature = feature();
         feature.resized(1920, 1080);
-        feature.search_line_metrics = Some(LineMetrics {
+        feature.editor.metrics = Some(LineMetrics {
             ascender: 16.0,
             descender: -4.0,
             line_height: 20.0,
@@ -2039,7 +1947,7 @@ mod tests {
             descender: -4.0,
             line_height: 19.0,
         };
-        feature.search_line_metrics = Some(metrics);
+        feature.editor.metrics = Some(metrics);
         let layout = feature.layout();
         let viewport = feature.search_layout(&layout).viewport(metrics);
 
@@ -2212,14 +2120,14 @@ mod tests {
     fn shaped_search_draws_selection_and_caret_in_the_editor_layers() {
         let mut feature = gallery_of(&["wall.png"]);
         feature.resized(1920, 1080);
-        feature.search_line_metrics = Some(LineMetrics {
+        feature.editor.metrics = Some(LineMetrics {
             ascender: 15.0,
             descender: -4.0,
             line_height: 19.0,
         });
         feature.handle_input(text("wall"));
         feature.handle_input(key(KeyAction::SelectAll));
-        feature.search_cursor_map = Some(TextCursorMap::from_shaped(
+        feature.editor.map = Some(TextCursorMap::from_shaped(
             feature.query.revision(),
             feature.query.text().len(),
             vec![
@@ -2415,13 +2323,13 @@ mod tests {
         // movement over the text keeps extending the selection with no button held.
         let mut feature = gallery_of(&["wall.png"]);
         feature.resized(1920, 1080);
-        feature.search_line_metrics = Some(LineMetrics {
+        feature.editor.metrics = Some(LineMetrics {
             ascender: 15.0,
             descender: -4.0,
             line_height: 19.0,
         });
         feature.handle_input(text("wall"));
-        feature.search_cursor_map = Some(TextCursorMap::from_shaped(
+        feature.editor.map = Some(TextCursorMap::from_shaped(
             feature.query.revision(),
             feature.query.text().len(),
             vec![
@@ -2860,9 +2768,9 @@ mod tests {
             vec!["forest.png", "Forest-night.png"]
         );
 
-        feature.edit_query(EditAction::Backspace { by_word: false });
-        feature.edit_query(EditAction::Backspace { by_word: false });
-        feature.edit_query(EditAction::Backspace { by_word: false });
+        for _ in 0..3 {
+            feature.handle_input(key(KeyAction::Backspace { by_word: false }));
+        }
         assert_eq!(feature.entries().len(), 3);
     }
 

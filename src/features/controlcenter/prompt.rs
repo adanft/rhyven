@@ -15,11 +15,9 @@ use super::scene;
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{OverlayScene, OverlayText};
 use crate::shared::i18n::{Language, tr, tr_str, translate_control_text};
-use crate::shared::ui::role;
 use crate::shared::ui::{
-    Color, ControlColors, Field, FieldLead, FontStack, FontWeight, InputLayout, LineMetrics, Modal,
-    Pill, Rect, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
-    control, field, modal, pill,
+    Color, ControlColors, Field, FieldLead, FontStack, FontWeight, InputLayout, Modal, Pill, Rect,
+    TextAlignment, TextConstraint, TextOverflow, TextStyle, control, field, modal, pill,
 };
 use crate::theme::{Metrics, Palette, Theme};
 
@@ -37,10 +35,6 @@ const TITLE: &str = "Connect to Wi-Fi";
 /// What went wrong last time, said between the field and the answers. Supporting detail's size, in
 /// the palette's error tone.
 const ERROR_SIZE: f32 = METRICS.typography.caption;
-
-/// How much air the reveal mark keeps at the field's trailing end: whatever centering it vertically
-/// already costs, so it sits the same distance from the end as from the top and bottom.
-const REVEAL_INSET: f32 = (field::HEIGHT - control::SIZE) * 0.5;
 
 /// What an answer measures, and the word on it: the shell's, shared with the pairing question so
 /// the two dialogs cannot drift into two shapes for the same answer.
@@ -83,10 +77,7 @@ pub(crate) struct EditingField<'a> {
     /// Which band it is: the first, or the one under it. An account asks for two things and the
     /// answer moves between them, so which one takes the keys is a fact the caller states.
     pub band: usize,
-    pub query: &'a TextInput,
-    pub cursor_map: Option<&'a TextCursorMap>,
-    pub caret_visible: bool,
-    pub metrics: Option<LineMetrics>,
+    pub line: editor::Line<'a>,
 }
 
 /// The modal's geometry for one surface size and one question.
@@ -202,16 +193,9 @@ impl PromptLayout {
     /// the hit test, because a field the pointer measures differently from the one drawn puts the
     /// caret where the user did not click.
     pub(crate) fn text_band(self, offset: usize) -> Rect {
-        let band = self.band(offset);
-        if !self.reveal || offset != self.secret_band() {
-            return band;
-        }
-        Rect::new(
-            band.x,
-            band.y,
-            (band.width - control::SIZE - REVEAL_INSET * 2.0).max(0.0),
-            band.height,
-        )
+        prompt_field(self.band(offset))
+            .text_area(self.reveal && offset == self.secret_band())
+            .bounds
     }
 
     /// The eye that lifts the mask, inside the secret field's trailing end.
@@ -219,13 +203,7 @@ impl PromptLayout {
         if !self.reveal {
             return None;
         }
-        let band = self.band(self.secret_band());
-        Some(Rect::new(
-            band.x + band.width - control::SIZE - REVEAL_INSET,
-            band.y + (band.height - control::SIZE) * 0.5,
-            control::SIZE,
-            control::SIZE,
-        ))
+        Some(prompt_field(self.band(self.secret_band())).action_bounds())
     }
 
     /// Where the error line goes, when there is one to say.
@@ -432,28 +410,15 @@ pub(crate) fn compose_in(
         // branches lay out from the same inset bounds: measured out of one and centered in the
         // other, the same string would shift the moment focus arrived.
         let text_bounds = field_layout(text_band).text_bounds();
-        let typed = editing
+        if let Some(editing) = editing
             .as_ref()
-            .and_then(|editing| editing.metrics.map(|metrics| (editing, metrics)))
-            .filter(|(editing, _)| editing.band == offset);
-        if let Some((editing, metrics)) = typed {
-            editor::compose(
+            .filter(|e| e.band == offset && e.line.metrics.is_some())
+        {
+            editing.line.draw(
                 scene,
-                editor::Editor {
-                    viewport: field_layout(text_band).viewport(metrics),
-                    query: editing.query,
-                    cursor_map: editing.cursor_map,
-                    caret_visible: editing.caret_visible,
-                    placeholder: tr(language, if secret { "Password" } else { "Username" }),
-                    size: FIELD_TEXT_SIZE,
-                    colors: editor::EditorColors {
-                        text: palette.text,
-                        placeholder: palette.text_muted,
-                        selection: palette.primary,
-                        selected_text: role::on_accent_fill(palette),
-                        caret: palette.text,
-                    },
-                },
+                prompt_field(text_band),
+                palette,
+                tr(language, if secret { "Password" } else { "Username" }),
             );
         } else {
             confine(
@@ -664,7 +629,7 @@ mod tests {
     use super::*;
     use crate::features::controlcenter::model::{enterprise_control, secret_control};
     use crate::features::notifications::card::CardColors;
-    use crate::shared::ui::{CornerRadii, RoundedRect};
+    use crate::shared::ui::{CornerRadii, LineMetrics, RoundedRect, TextInput};
 
     const PALETTE: Palette = Theme::DEFAULT.palette;
     const CONTROL: ControlColors = ControlColors::resolve(&PALETTE);
@@ -872,10 +837,12 @@ mod tests {
         let mut typing = view(&control);
         typing.editing = Some(EditingField {
             band: 0,
-            query: &query,
-            cursor_map: None,
-            caret_visible: true,
-            metrics: Some(FIELD_METRICS),
+            line: editor::Line {
+                query: &query,
+                cursor_map: None,
+                caret_visible: true,
+                metrics: Some(FIELD_METRICS),
+            },
         });
         let scene = drawn(typing);
         let band = layout.band(0);
@@ -1199,10 +1166,12 @@ mod tests {
             let mut view = view(&control);
             view.editing = Some(EditingField {
                 band: focus,
-                query: &query,
-                cursor_map: None,
-                caret_visible: true,
-                metrics: Some(FIELD_METRICS),
+                line: editor::Line {
+                    query: &query,
+                    cursor_map: None,
+                    caret_visible: true,
+                    metrics: Some(FIELD_METRICS),
+                },
             });
             shape_at(&drawn(view), layout.band(offset)).expect("the band's own well")
         };
@@ -1444,13 +1413,17 @@ mod tests {
             assert!(BUTTON_TEXT_SIZE == METRICS.typography.caption);
             assert!(ANSWER_PILL.padding == METRICS.space.lg * 2.0);
             assert!(FIELD_TEXT_SIZE == field::TEXT_SIZE);
-            assert!(REVEAL_INSET == (field::HEIGHT - control::SIZE) * 0.5);
         }
 
         let control = secret("hunter2", false);
         let layout = layout_of(&control);
         let scene = drawn(view(&control));
         let eye = layout.reveal().expect("the secret band carries the eye");
+        let band = layout.band(layout.secret_band());
+        assert_eq!(
+            band.x + band.width - eye.x - eye.width,
+            (field::HEIGHT - control::SIZE) * 0.5
+        );
 
         // And what is drawn agrees with what was declared, at the two sizes a mark is set in: a
         // control's mark on the circle that closes, and a field's mark inside the field.
