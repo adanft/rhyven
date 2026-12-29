@@ -8,7 +8,7 @@ use crate::features::notifications::card::{
     CARD_GAP, Card, CardColors, CardIntent, CardRecord, CardZone, UNDERLINE_HEIGHT,
     UNDERLINE_OFFSET, body_tints, body_width_for,
 };
-use crate::features::notifications::center::{CenterColors, CenterIntent, CenterPalette};
+use crate::features::notifications::center::{CenterIntent, CenterPalette};
 use crate::features::notifications::markup::BodyLink;
 use crate::features::notifications::model::NotificationId;
 use crate::platform::icon::IconPixels;
@@ -307,11 +307,6 @@ pub(super) fn draw(
         chrome,
         cards: card_colors,
     } = CenterPalette::resolve(&theme.palette);
-    let CenterColors {
-        dnd_active,
-        dnd_active_ink,
-        ..
-    } = chrome;
     let has_records = !view.records.is_empty();
     let header = header_bounds(layout);
     let clear = clear_bounds(layout);
@@ -417,73 +412,38 @@ pub(super) fn draw(
         return;
     }
 
-    let dnd_hovered = pointer_hover == Some(ControlTarget::Notification(NotificationTarget::Dnd));
-    let dnd_focused = keyboard_focus == Some(ControlTarget::Notification(NotificationTarget::Dnd));
-    let dnd_lit = dnd_hovered || dnd_focused;
-    if view.dnd_enabled || dnd_lit {
-        let mut shape = RoundedRect::new(
-            dnd,
-            CornerRadii::all(HEADER_CONTROL * 0.5),
-            if view.dnd_enabled {
-                dnd_active
-            } else {
-                card_colors.control.hover
-            },
-        );
-        if dnd_focused {
-            shape.border = Some(Border {
-                width: 2.0,
-                color: theme.palette.primary,
-            });
+    let mut header_action = |bounds, action, active| {
+        let target = Some(ControlTarget::Notification(action));
+        let hovered = pointer_hover == target;
+        let focused = keyboard_focus == target;
+        let (fill, ink) =
+            chrome.paint(active, hovered, Color::TRANSPARENT, card_colors.control.ink);
+        if active || hovered || focused {
+            scene.shapes.push(control::focused(
+                RoundedRect::new(bounds, CornerRadii::all(HEADER_CONTROL * 0.5), fill),
+                focused,
+                chrome.focus_color(active, hovered),
+            ));
         }
-        scene.shapes.push(shape);
-    }
+        ink
+    };
+    let dnd_ink = header_action(dnd, NotificationTarget::Dnd, view.dnd_enabled);
     scene.icon_glyphs.push(OverlayIconGlyph {
         content: DND_GLYPH.to_owned(),
         visual_bounds: dnd,
-        style: TextStyle::new(
-            FontStack::SYMBOLS,
-            CLEAR_GLYPH_SIZE,
-            if view.dnd_enabled {
-                dnd_active_ink
-            } else {
-                card_colors.control.mark(dnd_lit)
-            },
-        ),
+        style: TextStyle::new(FontStack::SYMBOLS, CLEAR_GLYPH_SIZE, dnd_ink),
     });
 
     let placed = rows(layout, view.records, view.scroll_offset);
     if !view.records.is_empty() {
-        let clear_hovered =
-            pointer_hover == Some(ControlTarget::Notification(NotificationTarget::Clear));
-        let clear_focused =
-            keyboard_focus == Some(ControlTarget::Notification(NotificationTarget::Clear));
-        let clear_lit = clear_hovered || clear_focused;
-        if clear_lit {
-            let mut shape = RoundedRect::new(
-                clear,
-                CornerRadii::all(HEADER_CONTROL * 0.5),
-                card_colors.control.hover,
-            );
-            if clear_focused {
-                shape.border = Some(Border {
-                    width: 2.0,
-                    color: theme.palette.primary,
-                });
-            }
-            scene.shapes.push(shape);
-        }
+        let clear_ink = header_action(clear, NotificationTarget::Clear, false);
         scene.text.push(OverlayText {
             content: CLEAR_LABEL.to_owned(),
             baseline: (
                 clear.x,
                 clear.y + HEADER_CONTROL * 0.5 + CLEAR_GLYPH_SIZE * 0.35,
             ),
-            style: TextStyle::new(
-                FontStack::UI,
-                CLEAR_GLYPH_SIZE,
-                card_colors.control.mark(clear_lit),
-            ),
+            style: TextStyle::new(FontStack::UI, CLEAR_GLYPH_SIZE, clear_ink),
             constraint: Some(TextConstraint {
                 maximum_width: clear.width,
                 maximum_lines: 1,

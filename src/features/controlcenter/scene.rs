@@ -6442,6 +6442,62 @@ mod tests {
     }
 
     #[test]
+    fn active_sidebar_and_dnd_keep_focus_but_yield_the_fill_to_hover() {
+        let tab = Tab::Notifications;
+        let layout = Layout::anchored_tab(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, tab, &[], 0);
+        for (target, bounds) in [
+            (ControlTarget::Sidebar(tab), layout.sidebar_button(tab)),
+            (
+                ControlTarget::Notification(NotificationTarget::Dnd),
+                notifications::dnd_bounds(layout, false),
+            ),
+        ] {
+            for focus in [None, Some(target)] {
+                for hover in [None, Some(target)] {
+                    let scene = compose_tab(
+                        View {
+                            pointer_hover: hover,
+                            keyboard_focus: focus,
+                            ..view(&[])
+                        },
+                        tab,
+                        Language::En,
+                        None,
+                        None,
+                        Some(NotificationsView {
+                            available: true,
+                            dnd_enabled: true,
+                            records: &[],
+                            images: &[],
+                            geometries: &[],
+                            scroll_offset: 0.0,
+                        }),
+                        SidebarIndicators {
+                            dnd_enabled: true,
+                            unread_count: 1,
+                        },
+                    );
+                    let shape = scene.shapes.iter().find(|s| s.bounds == bounds).unwrap();
+                    let expected = if hover.is_some() {
+                        COLORS.control.hover
+                    } else {
+                        COLORS.accent
+                    };
+                    assert_eq!(shape.fill, expected, "{target:?}");
+                    assert_eq!(shape.border.is_some(), focus.is_some());
+                    assert!(shape.border.is_none_or(|b| b.color != shape.fill));
+                    let icon = scene
+                        .icon_glyphs
+                        .iter()
+                        .find(|g| g.visual_bounds == bounds)
+                        .unwrap();
+                    assert_eq!(icon.style.color, COLORS.on_accent);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn notifications_tab_draws_dnd_clear_and_sidebar_unread_badge() {
         let layout = Layout::anchored_tab(
             1920,

@@ -5,39 +5,22 @@
 
 use super::card::CardColors;
 use super::model::NotificationId;
-use crate::shared::ui::Color;
+use crate::shared::ui::role::ChoiceColors;
 use crate::theme::Palette;
-
-/// Colours used by the notification center header controls (do-not-disturb switch).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct CenterColors {
-    /// The header's do-not-disturb circle while it is in force, and the ink on it.
-    pub dnd_active: Color,
-    pub dnd_active_ink: Color,
-}
 
 /// Both colour sets the notification center needs: its own chrome, and the cards it hosts.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CenterPalette {
-    pub chrome: CenterColors,
+    pub chrome: ChoiceColors,
     pub cards: CardColors,
 }
 
 impl CenterPalette {
     pub(crate) const fn resolve(palette: &Palette) -> Self {
         Self {
-            chrome: CenterColors::resolve(palette),
+            chrome: ChoiceColors::resolve(palette),
             // History entries sit on the center's own surface, a rung above the popups' floor.
             cards: CardColors::resolve_for(palette, true),
-        }
-    }
-}
-
-impl CenterColors {
-    pub(crate) const fn resolve(palette: &Palette) -> Self {
-        Self {
-            dnd_active: palette.primary,
-            dnd_active_ink: palette.on_accent,
         }
     }
 }
@@ -78,7 +61,7 @@ mod tests {
         let palette = &Theme::DEFAULT.palette;
         let resolved = CenterPalette::resolve(palette);
         assert_eq!(resolved.cards.card_background, palette.surface);
-        assert_eq!(resolved.chrome.dnd_active, palette.primary);
-        assert_eq!(resolved.chrome.dnd_active_ink, palette.on_accent);
+        assert_eq!(resolved.chrome.selected, palette.primary);
+        assert_eq!(resolved.chrome.ink, palette.on_accent);
     }
 }
