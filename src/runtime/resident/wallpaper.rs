@@ -239,6 +239,554 @@ impl DecodeRetry {
     }
 }
 
+/// One background, bound to the output it belongs to.
+pub(super) struct Wallpaper {
+    pub(super) output_global: u32,
+    pub(super) surface: LayerSurface,
+}
+
+#[derive(Default)]
+pub(super) struct Wallpapers {
+    wallpapers: Vec<Wallpaper>,
+}
+
+impl Wallpapers {
+    /// Every surface's size, for deciding what one image has to cover.
+    pub(super) fn sizes(&self) -> Vec<(i32, i32)> {
+        self.wallpapers
+            .iter()
+            .map(|wallpaper| (wallpaper.surface.width, wallpaper.surface.height))
+            .filter(|(width, height)| *width > 0 && *height > 0)
+            .collect()
+    }
+
+    /// Whether a decoded image was sized for exactly the surfaces standing now.
+    ///
+    /// Answered by walking rather than by building a list to compare against: this is asked once
+    /// per surface per frame, and the answer is almost always yes.
+    pub(super) fn cover_the_same(&self, sized_for: &[(i32, i32)]) -> bool {
+        let mut live = self
+            .wallpapers
+            .iter()
+            .map(|wallpaper| (wallpaper.surface.width, wallpaper.surface.height))
+            .filter(|(width, height)| *width > 0 && *height > 0);
+        sized_for.iter().all(|size| live.next() == Some(*size)) && live.next().is_none()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.wallpapers.len()
+    }
+
+    pub(super) fn outputs(&self) -> Vec<u32> {
+        self.wallpapers
+            .iter()
+            .map(|wallpaper| wallpaper.output_global)
+            .collect()
+    }
+
+    pub(super) fn has_output(&self, output_global: u32) -> bool {
+        self.wallpapers
+            .iter()
+            .any(|wallpaper| wallpaper.output_global == output_global)
+    }
+
+    pub(super) fn push(&mut self, wallpaper: Wallpaper) {
+        self.wallpapers.push(wallpaper);
+    }
+
+    pub(super) fn wallpapers_mut(&mut self) -> &mut [Wallpaper] {
+        &mut self.wallpapers
+    }
+
+    pub(super) fn find_layer(
+        &mut self,
+        layer: *mut zwlr_layer_surface_v1,
+    ) -> Option<&mut Wallpaper> {
+        self.wallpapers
+            .iter_mut()
+            .find(|wallpaper| !layer.is_null() && wallpaper.surface.layer == layer)
+    }
+
+    /// Whether a layer belongs to a background, without borrowing it.
+    pub(super) fn find_layer_ref(&self, layer: *mut zwlr_layer_surface_v1) -> bool {
+        self.wallpapers
+            .iter()
+            .any(|wallpaper| wallpaper.surface.owns_layer(layer))
+    }
+
+    pub(super) fn retire_frame(&mut self, callback: *mut wl_callback) -> bool {
+        self.wallpapers
+            .iter_mut()
+            .any(|wallpaper| wallpaper.surface.retire_frame(callback))
+    }
+
+    pub(super) fn take_output(&mut self, output_global: u32) -> Option<LayerSurface> {
+        let index = self
+            .wallpapers
+            .iter()
+            .position(|wallpaper| wallpaper.output_global == output_global)?;
+        Some(self.wallpapers.remove(index).surface)
+    }
+
+    pub(super) fn take_all(&mut self) -> Vec<LayerSurface> {
+        std::mem::take(&mut self.wallpapers)
+            .into_iter()
+            .map(|wallpaper| wallpaper.surface)
+            .collect()
+    }
+
+    /// The stored scale for an output, and the buffer scale that follows from it, when it moved.
+    pub(super) fn update_output_scale(
+        &mut self,
+        output_global: u32,
+        scale: i32,
+    ) -> Option<(*mut wl_surface, i32)> {
+        let wallpaper = self
+            .wallpapers
+            .iter_mut()
+            .find(|wallpaper| wallpaper.output_global == output_global)?;
+        let wanted = SurfaceScale::Integer(scale);
+        if wallpaper.surface.scale == wanted {
+            return None;
+        }
+        wallpaper.surface.scale = wanted;
+        Some((wallpaper.surface.surface, wanted.buffer_scale()))
+    }
+
+    /// Owes every background a frame, for when the choice underneath them changed.
+    pub(super) fn mark_all_dirty(&mut self) {
+        for wallpaper in &mut self.wallpapers {
+            wallpaper.surface.pacing.mark_dirty();
+        }
+    }
+
+    pub(super) fn at_mut(&mut self, index: usize) -> Option<&mut Wallpaper> {
+        self.wallpapers.get_mut(index)
+    }
+}
+
+impl ResidentRuntime {
+    /// Gives every live output a background and takes it from every output that left.
+    pub(super) fn resolve_wallpapers(&mut self) {
+        if self.presentation_disabled || self.display.is_null() || self.layer_shell.is_null() {
+            return;
+        }
+        let live: Vec<_> = self
+            .outputs
+            .iter()
+            .map(|output| (output.global, output.scale.max(1)))
+            .collect();
+        for gone in self
+            .wallpapers
+            .outputs()
+            .into_iter()
+            .filter(|global| !live.iter().any(|(live, _)| live == global))
+            .collect::<Vec<_>>()
+        {
+            self.destroy_wallpaper(gone);
+        }
+        for (global, scale) in live {
+            if !self.wallpapers.has_output(global) {
+                self.create_wallpaper(global, scale);
+                continue;
+            }
+            let Some((surface, buffer_scale)) = self.wallpapers.update_output_scale(global, scale)
+            else {
+                continue;
+            };
+            #[cfg(test)]
+            if self.uses_synthetic_proxies() {
+                continue;
+            }
+            // SAFETY: an already-live background surface uses compositor v3.
+            unsafe {
+                surface_set_buffer_scale(surface, buffer_scale);
+            }
+        }
+    }
+
+    fn create_wallpaper(&mut self, output_global: u32, scale: i32) {
+        let output = self.output_proxy(output_global);
+        let mut surface = LayerSurface {
+            scale: SurfaceScale::Integer(scale),
+            ..LayerSurface::default()
+        };
+        #[cfg(test)]
+        if self.uses_synthetic_proxies() {
+            surface.surface = output.cast();
+            surface.layer = output.cast();
+            self.wallpapers.push(Wallpaper {
+                output_global,
+                surface,
+            });
+            return;
+        }
+        // SAFETY: compositor, layer shell and output are live proxies owned by this runtime.
+        unsafe {
+            surface.surface = compositor_create_surface(self.compositor);
+            if surface.surface.is_null() {
+                return;
+            }
+            surface.layer = layer_shell_get_surface(
+                self.layer_shell,
+                surface.surface,
+                output,
+                LAYER_BACKGROUND,
+                self.layer_shell_version,
+            );
+            let data = (self as *mut Self).cast();
+            let listener = &self.layer_listener;
+            if surface.layer.is_null()
+                || add_listener(surface.layer.cast(), listener, data).is_err()
+            {
+                let synthetic = self.uses_synthetic_proxies();
+                surface.destroy(synthetic);
+                return;
+            }
+            layer_set_size(surface.layer, WALLPAPER_SIZE.0, WALLPAPER_SIZE.1);
+            layer_set_anchor(surface.layer, WALLPAPER_ANCHOR);
+            layer_set_margin(surface.layer, 0, 0, 0, 0);
+            layer_set_exclusive_zone(surface.layer, WALLPAPER_EXCLUSIVE_ZONE);
+            // A background is not something anybody types into, and asking for the keyboard at
+            // all would put it in the running for focus against surfaces that want it.
+            layer_set_keyboard_interactivity(surface.layer, 0);
+            surface_set_buffer_scale(surface.surface, SurfaceScale::Integer(scale).buffer_scale());
+            surface_commit(surface.surface);
+        }
+        self.wallpapers.push(Wallpaper {
+            output_global,
+            surface,
+        });
+    }
+
+    /// Draws the stored image across every background, or nothing when there is no image.
+    ///
+    /// The path is read once for all of them: the choice is one path, so asking the disk about
+    /// it per output would be the same answer fetched three times.
+    pub(super) fn render_wallpapers(&mut self) {
+        // Nothing is copied to get here. The settled choice is a field, and the decoded image
+        // holds the path it was decoded from, so drawing needs neither the file it came from nor
+        // a copy of its name — both of which this asked for once a frame.
+        let now = self.now();
+        for index in 0..self.wallpapers.len() {
+            if !self.wallpaper_ready(now) {
+                return;
+            }
+            self.render_wallpaper(index);
+        }
+    }
+
+    fn wallpaper_has_pixels(&self, wallpaper: &DecodedWallpaper) -> bool {
+        wallpaper.has_cpu_pixels()
+            || self
+                .egl
+                .has_cached_image(&wallpaper.path, wallpaper.width, wallpaper.height)
+    }
+
+    fn fade_has_pixels(&self, fade: &Fade) -> bool {
+        fade.from.is_some()
+            || self
+                .egl
+                .has_cached_image(&fade.source, fade.width, fade.height)
+    }
+
+    fn render_wallpaper(&mut self, index: usize) {
+        if !self
+            .wallpaper_image
+            .as_ref()
+            .is_some_and(|decoded| self.wallpaper_has_pixels(decoded))
+        {
+            return;
+        }
+        if self
+            .wallpaper_fade
+            .as_ref()
+            .is_some_and(|fade| !self.fade_has_pixels(fade))
+        {
+            self.wallpaper_fade = None;
+        }
+        let now = self.now();
+        let data = (self as *mut Self).cast();
+        let listener = &self.frame_listener;
+        let display = self.display;
+        let Some(wallpaper) = self.wallpapers.at_mut(index) else {
+            return;
+        };
+        wallpaper.surface.recover_stale_frame(now);
+        // SAFETY: the display owns this surface and the runtime outlives its frame listener.
+        let (width, height) = match unsafe {
+            prepare_frame(
+                &mut wallpaper.surface,
+                &mut self.egl,
+                display,
+                listener,
+                data,
+                now,
+            )
+        } {
+            FramePrep::Skip => return,
+            FramePrep::RendererLost => {
+                let global = wallpaper.output_global;
+                self.log
+                    .error("wallpaper.render", "a background lost its renderer");
+                self.destroy_wallpaper(global);
+                return;
+            }
+            FramePrep::Ready { width, height } => (width, height),
+        };
+        let Some(decoded) = self.wallpaper_image.as_ref() else {
+            return;
+        };
+        let path = decoded.path.as_path();
+        // Framed by the renderer rather than here. `cover_placement` already crops an image to
+        // the proportions of the rectangle it is given, so handing it the surface says exactly
+        // what oversized bounds said — and this way the geometry stays on screen instead of
+        // being drawn three times too wide and clipped.
+        // The leaving picture underneath at full strength and the arriving one over it, so the
+        // blend is the arriving one appearing rather than both being half-there. Each is framed
+        // for this surface on its own, since two pictures need not share proportions.
+        let arriving = self
+            .wallpaper_fade
+            .as_ref()
+            .map_or(1.0, |fade| fade.progress(Instant::now()));
+        let leaving = self.wallpaper_fade.as_ref().map(|fade| RenderImage {
+            source: fade.source.as_path(),
+            data: fade.image_data(),
+            bounds: Rect::new(0.0, 0.0, width as f32, height as f32),
+            corner_radius: 0.0,
+            opacity: 1.0,
+            reveal: crate::render::ImageReveal::Whole,
+            progress: 1.0,
+        });
+        let image = RenderImage {
+            source: path,
+            data: decoded.image_data(),
+            bounds: Rect::new(0.0, 0.0, width as f32, height as f32),
+            corner_radius: 0.0,
+            opacity: 1.0,
+            reveal: self
+                .wallpaper_fade
+                .as_ref()
+                .map_or(crate::render::ImageReveal::Whole, |fade| fade.reveal),
+            progress: arriving,
+        };
+        // At most two, so they live on the stack. A vector here was a heap allocation per
+        // surface per frame, and during a change that is three of them sixty times a second.
+        let both;
+        let images: &[RenderImage<'_>] = match leaving {
+            Some(leaving) => {
+                both = [leaving, image];
+                &both
+            }
+            None => std::slice::from_ref(&image),
+        };
+        let scene = RenderScene {
+            shapes: &[],
+            text: &[],
+            icon_glyphs: &[],
+            icons: &[],
+            images,
+            editor_clip: None,
+            confined_text: &[],
+            underlays: &[],
+            clipped_text: &[],
+            scissored_text: &[],
+            editor_overlays: &[],
+            overlays: &[],
+        };
+        let target = wallpaper.surface.surface;
+        // SAFETY: this background's renderer and surface were prepared for exactly this frame.
+        let result = unsafe {
+            wallpaper
+                .surface
+                .renderer
+                .as_mut()
+                .expect("renderer exists")
+                .render(target, width, height, scene)
+        };
+        if result.is_ok() {
+            wallpaper.surface.pacing.mark_render_succeeded();
+            // Once the session's shared GPU cache holds a live texture, drop the CPU RGBA buffer
+            // so sibling outputs and subsequent frames reuse the GPU upload with zero retained
+            // wallpaper bytes in RAM.
+            self.release_uploaded_wallpaper_pixels();
+            // The whole wait, from noticing the choice moved to the last background showing it.
+            // Reported once per change rather than once per output, because what a person waited
+            // for is the picture arriving, not each monitor's share of it.
+            if let Some(started) = self.wallpaper_changed_at.take() {
+                crate::platform::log::slow("wallpaper.change", started.elapsed(), " to appear");
+            }
+            return;
+        }
+        // Reported and torn down after the borrow ends, because both reach the whole runtime.
+        let global = wallpaper.output_global;
+        self.log
+            .error("wallpaper.render", "a background could not be drawn");
+        self.destroy_wallpaper(global);
+    }
+
+    /// Drops decoded CPU wallpaper pixels once the session's shared GPU cache pins a live texture.
+    fn release_uploaded_wallpaper_pixels(&mut self) {
+        if let Some(decoded) = self.wallpaper_image.as_mut()
+            && decoded.has_cpu_pixels()
+            && self
+                .egl
+                .has_cached_image(&decoded.path, decoded.width, decoded.height)
+        {
+            decoded.release_cpu_pixels();
+        }
+        if let Some(fade) = self.wallpaper_fade.as_mut()
+            && fade.from.is_some()
+            && self
+                .egl
+                .has_cached_image(&fade.source, fade.width, fade.height)
+        {
+            fade.release_cpu_pixels();
+        }
+    }
+
+    /// Whether the one decoded image is ready, and asks for it when it is not.
+    ///
+    /// One image for every output. The framing is per output and happens while drawing, so
+    /// decoding per output read the same file once per monitor to produce pictures that differ
+    /// only in how much of each is shown.
+    fn wallpaper_ready(&mut self, now: Duration) -> bool {
+        let Some(path) = self.wallpaper_chosen.as_deref() else {
+            return false;
+        };
+        // Compared without building anything, because the answer is almost always yes and this
+        // runs per frame. Once CPU pixels are dropped, readiness also requires the shared GPU
+        // texture to remain live — if every output unplugged and evicted it, re-plugging an
+        // output of the same size asks the worker for a fresh decode.
+        if self.wallpaper_image.as_ref().is_some_and(|kept| {
+            kept.path == path
+                && self.wallpapers.cover_the_same(&kept.outputs)
+                && self.wallpaper_has_pixels(kept)
+        }) {
+            return true;
+        }
+        let outputs = self.wallpapers.sizes();
+        if outputs.is_empty() {
+            return false;
+        }
+        // Asked once per outstanding decode. A surface owing a frame owes it every turn until it
+        // draws, and a queue of identical requests would be a queue of the same work.
+        if self
+            .wallpaper_awaiting
+            .as_ref()
+            .is_some_and(|(awaited, sized_for)| awaited == path && *sized_for == outputs)
+        {
+            return false;
+        }
+        // Nor while this same request's last answer was a failure and its wait has not run out.
+        // That answer is what brought the loop round to ask, so asking straight back is a loop
+        // that needs nothing else to keep it turning.
+        if self.wallpaper_retry.holds_back(path, &outputs, now) {
+            return false;
+        }
+        let Some(worker) = self.wallpaper_worker.as_ref() else {
+            return false;
+        };
+        if worker.submit(crate::platform::wallpaper_worker::WallpaperRequest {
+            path: path.to_path_buf(),
+            outputs: outputs.clone(),
+        }) {
+            self.wallpaper_awaiting = Some((path.to_path_buf(), outputs));
+            self.wallpaper_retry.submitted();
+            #[cfg(test)]
+            {
+                self.wallpaper_requests += 1;
+            }
+        }
+        false
+    }
+
+    /// How much of a crossfade is left, or nothing when no picture is being replaced.
+    pub(super) fn wallpaper_fade_remaining(&self) -> Option<Duration> {
+        self.wallpaper_fade
+            .as_ref()
+            .and_then(|fade| fade.remaining(Instant::now()))
+    }
+
+    /// Takes whatever the worker finished and gives every background a frame to draw it in.
+    ///
+    /// A failure among them is dated `now`, and its retry counts from there.
+    pub(super) fn drain_wallpaper_worker(&mut self, now: Duration) {
+        let Some(worker) = self.wallpaper_worker.as_ref() else {
+            return;
+        };
+        for result in worker.drain() {
+            self.wallpaper_awaiting = None;
+            match result.pixels {
+                Ok(pixels) => {
+                    let Some(decoded) =
+                        DecodedWallpaper::new(result.path.clone(), result.outputs.clone(), pixels)
+                    else {
+                        self.log.error(
+                            "wallpaper.decode",
+                            &format!("{:?} decoded with invalid dimensions", result.path),
+                        );
+                        self.wallpaper_retry
+                            .failed(result.path, result.outputs, now);
+                        continue;
+                    };
+                    // Whatever failed before, decoding works now, so a later failure backs off
+                    // from one second rather than from wherever the last one had got to.
+                    self.wallpaper_retry.forget();
+                    crate::platform::log::slow(
+                        "wallpaper.decode",
+                        result.spent,
+                        &format!(" for {} output(s)", decoded.outputs.len()),
+                    );
+                    // The picture on screen becomes the one being left, unless there was none —
+                    // the first background of a session arrives over nothing and has nothing to
+                    // fade from, so it simply appears.
+                    let chosen = reveal_after(self.wallpaper_reveal_last, roll());
+                    self.wallpaper_reveal_last = chosen;
+                    self.wallpaper_fade = self.wallpaper_image.take().and_then(|leaving| {
+                        (leaving.path != decoded.path && self.wallpaper_has_pixels(&leaving)).then(
+                            || Fade {
+                                from: leaving.pixels,
+                                width: leaving.width,
+                                height: leaving.height,
+                                source: leaving.path,
+                                started: Instant::now(),
+                                reveal: chosen,
+                            },
+                        )
+                    });
+                    self.wallpaper_image = Some(decoded);
+                    self.wallpapers.mark_all_dirty();
+                }
+                Err(error) => {
+                    self.log.error(
+                        "wallpaper.decode",
+                        &format!("{:?} is unusable: {error}", result.path),
+                    );
+                    self.wallpaper_retry
+                        .failed(result.path, result.outputs, now);
+                }
+            }
+        }
+    }
+
+    pub(super) fn destroy_wallpaper(&mut self, output_global: u32) {
+        let synthetic = self.uses_synthetic_proxies();
+        if let Some(mut surface) = self.wallpapers.take_output(output_global) {
+            // SAFETY: the background surface owns every proxy it destroys here.
+            unsafe { surface.destroy(synthetic) };
+        }
+    }
+
+    pub(super) fn destroy_wallpapers(&mut self) {
+        let synthetic = self.uses_synthetic_proxies();
+        for mut surface in self.wallpapers.take_all() {
+            // SAFETY: the background surface owns every proxy it destroys here.
+            unsafe { surface.destroy(synthetic) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -877,553 +1425,5 @@ mod tests {
         });
         runtime.render_wallpaper(0);
         assert!(runtime.wallpaper_fade.is_none());
-    }
-}
-
-/// One background, bound to the output it belongs to.
-pub(super) struct Wallpaper {
-    pub(super) output_global: u32,
-    pub(super) surface: LayerSurface,
-}
-
-#[derive(Default)]
-pub(super) struct Wallpapers {
-    wallpapers: Vec<Wallpaper>,
-}
-
-impl Wallpapers {
-    /// Every surface's size, for deciding what one image has to cover.
-    pub(super) fn sizes(&self) -> Vec<(i32, i32)> {
-        self.wallpapers
-            .iter()
-            .map(|wallpaper| (wallpaper.surface.width, wallpaper.surface.height))
-            .filter(|(width, height)| *width > 0 && *height > 0)
-            .collect()
-    }
-
-    /// Whether a decoded image was sized for exactly the surfaces standing now.
-    ///
-    /// Answered by walking rather than by building a list to compare against: this is asked once
-    /// per surface per frame, and the answer is almost always yes.
-    pub(super) fn cover_the_same(&self, sized_for: &[(i32, i32)]) -> bool {
-        let mut live = self
-            .wallpapers
-            .iter()
-            .map(|wallpaper| (wallpaper.surface.width, wallpaper.surface.height))
-            .filter(|(width, height)| *width > 0 && *height > 0);
-        sized_for.iter().all(|size| live.next() == Some(*size)) && live.next().is_none()
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.wallpapers.len()
-    }
-
-    pub(super) fn outputs(&self) -> Vec<u32> {
-        self.wallpapers
-            .iter()
-            .map(|wallpaper| wallpaper.output_global)
-            .collect()
-    }
-
-    pub(super) fn has_output(&self, output_global: u32) -> bool {
-        self.wallpapers
-            .iter()
-            .any(|wallpaper| wallpaper.output_global == output_global)
-    }
-
-    pub(super) fn push(&mut self, wallpaper: Wallpaper) {
-        self.wallpapers.push(wallpaper);
-    }
-
-    pub(super) fn wallpapers_mut(&mut self) -> &mut [Wallpaper] {
-        &mut self.wallpapers
-    }
-
-    pub(super) fn find_layer(
-        &mut self,
-        layer: *mut zwlr_layer_surface_v1,
-    ) -> Option<&mut Wallpaper> {
-        self.wallpapers
-            .iter_mut()
-            .find(|wallpaper| !layer.is_null() && wallpaper.surface.layer == layer)
-    }
-
-    /// Whether a layer belongs to a background, without borrowing it.
-    pub(super) fn find_layer_ref(&self, layer: *mut zwlr_layer_surface_v1) -> bool {
-        self.wallpapers
-            .iter()
-            .any(|wallpaper| wallpaper.surface.owns_layer(layer))
-    }
-
-    pub(super) fn retire_frame(&mut self, callback: *mut wl_callback) -> bool {
-        self.wallpapers
-            .iter_mut()
-            .any(|wallpaper| wallpaper.surface.retire_frame(callback))
-    }
-
-    pub(super) fn take_output(&mut self, output_global: u32) -> Option<LayerSurface> {
-        let index = self
-            .wallpapers
-            .iter()
-            .position(|wallpaper| wallpaper.output_global == output_global)?;
-        Some(self.wallpapers.remove(index).surface)
-    }
-
-    pub(super) fn take_all(&mut self) -> Vec<LayerSurface> {
-        std::mem::take(&mut self.wallpapers)
-            .into_iter()
-            .map(|wallpaper| wallpaper.surface)
-            .collect()
-    }
-
-    /// The stored scale for an output, and the buffer scale that follows from it, when it moved.
-    pub(super) fn update_output_scale(
-        &mut self,
-        output_global: u32,
-        scale: i32,
-    ) -> Option<(*mut wl_surface, i32)> {
-        let wallpaper = self
-            .wallpapers
-            .iter_mut()
-            .find(|wallpaper| wallpaper.output_global == output_global)?;
-        let wanted = SurfaceScale::Integer(scale);
-        if wallpaper.surface.scale == wanted {
-            return None;
-        }
-        wallpaper.surface.scale = wanted;
-        Some((wallpaper.surface.surface, wanted.buffer_scale()))
-    }
-
-    /// Owes every background a frame, for when the choice underneath them changed.
-    pub(super) fn mark_all_dirty(&mut self) {
-        for wallpaper in &mut self.wallpapers {
-            wallpaper.surface.pacing.mark_dirty();
-        }
-    }
-
-    pub(super) fn at_mut(&mut self, index: usize) -> Option<&mut Wallpaper> {
-        self.wallpapers.get_mut(index)
-    }
-}
-
-impl ResidentRuntime {
-    /// Gives every live output a background and takes it from every output that left.
-    pub(super) fn resolve_wallpapers(&mut self) {
-        if self.presentation_disabled || self.display.is_null() || self.layer_shell.is_null() {
-            return;
-        }
-        let live: Vec<_> = self
-            .outputs
-            .iter()
-            .map(|output| (output.global, output.scale.max(1)))
-            .collect();
-        for gone in self
-            .wallpapers
-            .outputs()
-            .into_iter()
-            .filter(|global| !live.iter().any(|(live, _)| live == global))
-            .collect::<Vec<_>>()
-        {
-            self.destroy_wallpaper(gone);
-        }
-        for (global, scale) in live {
-            if !self.wallpapers.has_output(global) {
-                self.create_wallpaper(global, scale);
-                continue;
-            }
-            let Some((surface, buffer_scale)) = self.wallpapers.update_output_scale(global, scale)
-            else {
-                continue;
-            };
-            #[cfg(test)]
-            if self.uses_synthetic_proxies() {
-                continue;
-            }
-            // SAFETY: an already-live background surface uses compositor v3.
-            unsafe {
-                surface_set_buffer_scale(surface, buffer_scale);
-            }
-        }
-    }
-
-    fn create_wallpaper(&mut self, output_global: u32, scale: i32) {
-        let output = self.output_proxy(output_global);
-        let mut surface = LayerSurface {
-            scale: SurfaceScale::Integer(scale),
-            ..LayerSurface::default()
-        };
-        #[cfg(test)]
-        if self.uses_synthetic_proxies() {
-            surface.surface = output.cast();
-            surface.layer = output.cast();
-            self.wallpapers.push(Wallpaper {
-                output_global,
-                surface,
-            });
-            return;
-        }
-        // SAFETY: compositor, layer shell and output are live proxies owned by this runtime.
-        unsafe {
-            surface.surface = compositor_create_surface(self.compositor);
-            if surface.surface.is_null() {
-                return;
-            }
-            surface.layer = layer_shell_get_surface(
-                self.layer_shell,
-                surface.surface,
-                output,
-                LAYER_BACKGROUND,
-                self.layer_shell_version,
-            );
-            let data = (self as *mut Self).cast();
-            let listener = &self.layer_listener;
-            if surface.layer.is_null()
-                || add_listener(surface.layer.cast(), listener, data).is_err()
-            {
-                let synthetic = self.uses_synthetic_proxies();
-                surface.destroy(synthetic);
-                return;
-            }
-            layer_set_size(surface.layer, WALLPAPER_SIZE.0, WALLPAPER_SIZE.1);
-            layer_set_anchor(surface.layer, WALLPAPER_ANCHOR);
-            layer_set_margin(surface.layer, 0, 0, 0, 0);
-            layer_set_exclusive_zone(surface.layer, WALLPAPER_EXCLUSIVE_ZONE);
-            // A background is not something anybody types into, and asking for the keyboard at
-            // all would put it in the running for focus against surfaces that want it.
-            layer_set_keyboard_interactivity(surface.layer, 0);
-            surface_set_buffer_scale(surface.surface, SurfaceScale::Integer(scale).buffer_scale());
-            surface_commit(surface.surface);
-        }
-        self.wallpapers.push(Wallpaper {
-            output_global,
-            surface,
-        });
-    }
-
-    /// Draws the stored image across every background, or nothing when there is no image.
-    ///
-    /// The path is read once for all of them: the choice is one path, so asking the disk about
-    /// it per output would be the same answer fetched three times.
-    pub(super) fn render_wallpapers(&mut self) {
-        // Nothing is copied to get here. The settled choice is a field, and the decoded image
-        // holds the path it was decoded from, so drawing needs neither the file it came from nor
-        // a copy of its name — both of which this asked for once a frame.
-        let now = self.now();
-        for index in 0..self.wallpapers.len() {
-            if !self.wallpaper_ready(now) {
-                return;
-            }
-            self.render_wallpaper(index);
-        }
-    }
-
-    fn wallpaper_has_pixels(&self, wallpaper: &DecodedWallpaper) -> bool {
-        wallpaper.has_cpu_pixels()
-            || self
-                .egl
-                .has_cached_image(&wallpaper.path, wallpaper.width, wallpaper.height)
-    }
-
-    fn fade_has_pixels(&self, fade: &Fade) -> bool {
-        fade.from.is_some()
-            || self
-                .egl
-                .has_cached_image(&fade.source, fade.width, fade.height)
-    }
-
-    fn render_wallpaper(&mut self, index: usize) {
-        if !self
-            .wallpaper_image
-            .as_ref()
-            .is_some_and(|decoded| self.wallpaper_has_pixels(decoded))
-        {
-            return;
-        }
-        if self
-            .wallpaper_fade
-            .as_ref()
-            .is_some_and(|fade| !self.fade_has_pixels(fade))
-        {
-            self.wallpaper_fade = None;
-        }
-        let now = self.now();
-        let data = (self as *mut Self).cast();
-        let listener = &self.frame_listener;
-        let display = self.display;
-        let Some(wallpaper) = self.wallpapers.at_mut(index) else {
-            return;
-        };
-        wallpaper.surface.recover_stale_frame(now);
-        // SAFETY: the display owns this surface and the runtime outlives its frame listener.
-        let (width, height) = match unsafe {
-            prepare_frame(
-                &mut wallpaper.surface,
-                &mut self.egl,
-                display,
-                listener,
-                data,
-                now,
-            )
-        } {
-            FramePrep::Skip => return,
-            FramePrep::RendererLost => {
-                let global = wallpaper.output_global;
-                self.log
-                    .error("wallpaper.render", "a background lost its renderer");
-                self.destroy_wallpaper(global);
-                return;
-            }
-            FramePrep::Ready { width, height } => (width, height),
-        };
-        let Some(decoded) = self.wallpaper_image.as_ref() else {
-            return;
-        };
-        let path = decoded.path.as_path();
-        // Framed by the renderer rather than here. `cover_placement` already crops an image to
-        // the proportions of the rectangle it is given, so handing it the surface says exactly
-        // what oversized bounds said — and this way the geometry stays on screen instead of
-        // being drawn three times too wide and clipped.
-        // The leaving picture underneath at full strength and the arriving one over it, so the
-        // blend is the arriving one appearing rather than both being half-there. Each is framed
-        // for this surface on its own, since two pictures need not share proportions.
-        let arriving = self
-            .wallpaper_fade
-            .as_ref()
-            .map_or(1.0, |fade| fade.progress(Instant::now()));
-        let leaving = self.wallpaper_fade.as_ref().map(|fade| RenderImage {
-            source: fade.source.as_path(),
-            data: fade.image_data(),
-            bounds: Rect::new(0.0, 0.0, width as f32, height as f32),
-            corner_radius: 0.0,
-            opacity: 1.0,
-            reveal: crate::render::ImageReveal::Whole,
-            progress: 1.0,
-        });
-        let image = RenderImage {
-            source: path,
-            data: decoded.image_data(),
-            bounds: Rect::new(0.0, 0.0, width as f32, height as f32),
-            corner_radius: 0.0,
-            opacity: 1.0,
-            reveal: self
-                .wallpaper_fade
-                .as_ref()
-                .map_or(crate::render::ImageReveal::Whole, |fade| fade.reveal),
-            progress: arriving,
-        };
-        // At most two, so they live on the stack. A vector here was a heap allocation per
-        // surface per frame, and during a change that is three of them sixty times a second.
-        let both;
-        let images: &[RenderImage<'_>] = match leaving {
-            Some(leaving) => {
-                both = [leaving, image];
-                &both
-            }
-            None => std::slice::from_ref(&image),
-        };
-        let scene = RenderScene {
-            shapes: &[],
-            text: &[],
-            icon_glyphs: &[],
-            icons: &[],
-            images,
-            editor_clip: None,
-            confined_text: &[],
-            underlays: &[],
-            clipped_text: &[],
-            scissored_text: &[],
-            editor_overlays: &[],
-            overlays: &[],
-        };
-        let target = wallpaper.surface.surface;
-        // SAFETY: this background's renderer and surface were prepared for exactly this frame.
-        let result = unsafe {
-            wallpaper
-                .surface
-                .renderer
-                .as_mut()
-                .expect("renderer exists")
-                .render(target, width, height, scene)
-        };
-        if result.is_ok() {
-            wallpaper.surface.pacing.mark_render_succeeded();
-            // Once the session's shared GPU cache holds a live texture, drop the CPU RGBA buffer
-            // so sibling outputs and subsequent frames reuse the GPU upload with zero retained
-            // wallpaper bytes in RAM.
-            self.release_uploaded_wallpaper_pixels();
-            // The whole wait, from noticing the choice moved to the last background showing it.
-            // Reported once per change rather than once per output, because what a person waited
-            // for is the picture arriving, not each monitor's share of it.
-            if let Some(started) = self.wallpaper_changed_at.take() {
-                crate::platform::log::slow("wallpaper.change", started.elapsed(), " to appear");
-            }
-            return;
-        }
-        // Reported and torn down after the borrow ends, because both reach the whole runtime.
-        let global = wallpaper.output_global;
-        self.log
-            .error("wallpaper.render", "a background could not be drawn");
-        self.destroy_wallpaper(global);
-    }
-
-    /// Drops decoded CPU wallpaper pixels once the session's shared GPU cache pins a live texture.
-    fn release_uploaded_wallpaper_pixels(&mut self) {
-        if let Some(decoded) = self.wallpaper_image.as_mut()
-            && decoded.has_cpu_pixels()
-            && self
-                .egl
-                .has_cached_image(&decoded.path, decoded.width, decoded.height)
-        {
-            decoded.release_cpu_pixels();
-        }
-        if let Some(fade) = self.wallpaper_fade.as_mut()
-            && fade.from.is_some()
-            && self
-                .egl
-                .has_cached_image(&fade.source, fade.width, fade.height)
-        {
-            fade.release_cpu_pixels();
-        }
-    }
-
-    /// Whether the one decoded image is ready, and asks for it when it is not.
-    ///
-    /// One image for every output. The framing is per output and happens while drawing, so
-    /// decoding per output read the same file once per monitor to produce pictures that differ
-    /// only in how much of each is shown.
-    fn wallpaper_ready(&mut self, now: Duration) -> bool {
-        let Some(path) = self.wallpaper_chosen.as_deref() else {
-            return false;
-        };
-        // Compared without building anything, because the answer is almost always yes and this
-        // runs per frame. Once CPU pixels are dropped, readiness also requires the shared GPU
-        // texture to remain live — if every output unplugged and evicted it, re-plugging an
-        // output of the same size asks the worker for a fresh decode.
-        if self.wallpaper_image.as_ref().is_some_and(|kept| {
-            kept.path == path
-                && self.wallpapers.cover_the_same(&kept.outputs)
-                && self.wallpaper_has_pixels(kept)
-        }) {
-            return true;
-        }
-        let outputs = self.wallpapers.sizes();
-        if outputs.is_empty() {
-            return false;
-        }
-        // Asked once per outstanding decode. A surface owing a frame owes it every turn until it
-        // draws, and a queue of identical requests would be a queue of the same work.
-        if self
-            .wallpaper_awaiting
-            .as_ref()
-            .is_some_and(|(awaited, sized_for)| awaited == path && *sized_for == outputs)
-        {
-            return false;
-        }
-        // Nor while this same request's last answer was a failure and its wait has not run out.
-        // That answer is what brought the loop round to ask, so asking straight back is a loop
-        // that needs nothing else to keep it turning.
-        if self.wallpaper_retry.holds_back(path, &outputs, now) {
-            return false;
-        }
-        let Some(worker) = self.wallpaper_worker.as_ref() else {
-            return false;
-        };
-        if worker.submit(crate::platform::wallpaper_worker::WallpaperRequest {
-            path: path.to_path_buf(),
-            outputs: outputs.clone(),
-        }) {
-            self.wallpaper_awaiting = Some((path.to_path_buf(), outputs));
-            self.wallpaper_retry.submitted();
-            #[cfg(test)]
-            {
-                self.wallpaper_requests += 1;
-            }
-        }
-        false
-    }
-
-    /// How much of a crossfade is left, or nothing when no picture is being replaced.
-    pub(super) fn wallpaper_fade_remaining(&self) -> Option<Duration> {
-        self.wallpaper_fade
-            .as_ref()
-            .and_then(|fade| fade.remaining(Instant::now()))
-    }
-
-    /// Takes whatever the worker finished and gives every background a frame to draw it in.
-    ///
-    /// A failure among them is dated `now`, and its retry counts from there.
-    pub(super) fn drain_wallpaper_worker(&mut self, now: Duration) {
-        let Some(worker) = self.wallpaper_worker.as_ref() else {
-            return;
-        };
-        for result in worker.drain() {
-            self.wallpaper_awaiting = None;
-            match result.pixels {
-                Ok(pixels) => {
-                    let Some(decoded) =
-                        DecodedWallpaper::new(result.path.clone(), result.outputs.clone(), pixels)
-                    else {
-                        self.log.error(
-                            "wallpaper.decode",
-                            &format!("{:?} decoded with invalid dimensions", result.path),
-                        );
-                        self.wallpaper_retry
-                            .failed(result.path, result.outputs, now);
-                        continue;
-                    };
-                    // Whatever failed before, decoding works now, so a later failure backs off
-                    // from one second rather than from wherever the last one had got to.
-                    self.wallpaper_retry.forget();
-                    crate::platform::log::slow(
-                        "wallpaper.decode",
-                        result.spent,
-                        &format!(" for {} output(s)", decoded.outputs.len()),
-                    );
-                    // The picture on screen becomes the one being left, unless there was none —
-                    // the first background of a session arrives over nothing and has nothing to
-                    // fade from, so it simply appears.
-                    let chosen = reveal_after(self.wallpaper_reveal_last, roll());
-                    self.wallpaper_reveal_last = chosen;
-                    self.wallpaper_fade = self.wallpaper_image.take().and_then(|leaving| {
-                        (leaving.path != decoded.path && self.wallpaper_has_pixels(&leaving)).then(
-                            || Fade {
-                                from: leaving.pixels,
-                                width: leaving.width,
-                                height: leaving.height,
-                                source: leaving.path,
-                                started: Instant::now(),
-                                reveal: chosen,
-                            },
-                        )
-                    });
-                    self.wallpaper_image = Some(decoded);
-                    self.wallpapers.mark_all_dirty();
-                }
-                Err(error) => {
-                    self.log.error(
-                        "wallpaper.decode",
-                        &format!("{:?} is unusable: {error}", result.path),
-                    );
-                    self.wallpaper_retry
-                        .failed(result.path, result.outputs, now);
-                }
-            }
-        }
-    }
-
-    pub(super) fn destroy_wallpaper(&mut self, output_global: u32) {
-        let synthetic = self.uses_synthetic_proxies();
-        if let Some(mut surface) = self.wallpapers.take_output(output_global) {
-            // SAFETY: the background surface owns every proxy it destroys here.
-            unsafe { surface.destroy(synthetic) };
-        }
-    }
-
-    pub(super) fn destroy_wallpapers(&mut self) {
-        let synthetic = self.uses_synthetic_proxies();
-        for mut surface in self.wallpapers.take_all() {
-            // SAFETY: the background surface owns every proxy it destroys here.
-            unsafe { surface.destroy(synthetic) };
-        }
     }
 }
