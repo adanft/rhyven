@@ -1302,7 +1302,7 @@ impl ResidentRuntime {
             prompt_blocked: false,
             pairing: PairingState::default(),
             pending_call: None,
-            pairing_typed: TextInput::default(),
+            pairing_typed: TextInput::default().sensitive(),
             bluetooth_agent: None,
             toast_body_lines: Vec::new(),
             toast_body_geometry: Vec::new(),

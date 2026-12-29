@@ -5,6 +5,7 @@ use std::ops::Range;
 // The 16 px launcher query may occupy at most 128 scalar positions: at scale 2,
 // that reserves the 4096 px text-texture dimension for the widest glyph slots.
 const MAX_TEXT_INPUT_SCALARS: usize = 128;
+const HISTORY_LIMIT: usize = 32;
 
 /// An edit command independent of platform keycodes and rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,20 +17,80 @@ pub enum EditAction {
     Home { extend: bool },
     End { extend: bool },
     SelectAll,
+    Undo,
+    Redo,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Snapshot {
+    text: String,
+    cursor: usize,
+    anchor: Option<usize>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct History {
+    undo: std::collections::VecDeque<Snapshot>,
+    redo: Vec<Snapshot>,
 }
 
 /// UTF-8 text with a byte-indexed caret, selection anchor, and revision.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct TextInput {
     text: String,
     cursor: usize,
     anchor: Option<usize>,
     revision: u64,
-    /// Whether this field holds a secret, which changes how it is drawn and how it is edited.
+    /// Presentation only. Revealing a credential must not enable history or copy.
     password: bool,
+    max_chars: usize,
+    digits_only: bool,
+    sensitive: bool,
+    history: Option<Box<History>>,
+}
+
+impl std::fmt::Debug for TextInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextInput")
+            .field("revision", &self.revision)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for TextInput {
+    fn default() -> Self {
+        Self::new(MAX_TEXT_INPUT_SCALARS, false)
+    }
 }
 
 impl TextInput {
+    /// Restrict the value, not the source: paste, typing and Compose all use `insert`.
+    pub(crate) fn new(max_chars: usize, digits_only: bool) -> Self {
+        Self {
+            text: String::new(),
+            cursor: 0,
+            anchor: None,
+            revision: 0,
+            password: false,
+            max_chars: max_chars.min(MAX_TEXT_INPUT_SCALARS),
+            digits_only,
+            sensitive: false,
+            history: None,
+        }
+    }
+
+    /// A revealed credential remains sensitive. Neither history nor clipboard writes
+    /// should depend on whether the eye button happens to be down.
+    pub(crate) fn sensitive(mut self) -> Self {
+        self.sensitive = true;
+        self.history = None;
+        self
+    }
+
+    pub(crate) fn can_copy(&self) -> bool {
+        !self.sensitive
+    }
+
     /// Marks this field as holding a secret.
     ///
     /// Two things follow, and both are about the same fact: the characters are not on screen.
@@ -41,6 +102,10 @@ impl TextInput {
             return;
         }
         self.password = password;
+        if password {
+            self.sensitive = true;
+            self.history = None;
+        }
         // The revision says which string every measurement of this field describes, and lifting
         // the mask changes that string without touching a character of the text. Advanced only
         // on a real change: a field that bumped it on every redraw would never hold a map long
@@ -66,7 +131,7 @@ impl TextInput {
     /// byte length, and the two only agree while the text is shown as itself.
     pub fn display_cursor(&self) -> usize {
         // The caret is always on a character boundary of the text, so this always answers.
-        self.display_offset(self.cursor).unwrap_or(0)
+        self.display_offset(self.cursor()).unwrap_or(0)
     }
 
     /// The selection expressed within `display_text()`, for the same reason.
@@ -137,7 +202,12 @@ impl TextInput {
     }
 
     pub fn insert(&mut self, text: &str) -> bool {
-        if text.is_empty() || text.chars().any(char::is_control) {
+        if text.is_empty()
+            || text.len() > 4 * self.max_chars
+            || text
+                .chars()
+                .any(|c| c.is_control() || (self.digits_only && !c.is_ascii_digit()))
+        {
             return false;
         }
         let replaced = self
@@ -149,10 +219,10 @@ impl TextInput {
             .count()
             .saturating_sub(replaced)
             .saturating_add(text.chars().count());
-        if new_len > MAX_TEXT_INPUT_SCALARS {
+        if new_len > self.max_chars {
             return false;
         }
-        self.replace_selection(text);
+        self.replace(self.selection().unwrap_or(self.cursor..self.cursor), text);
         true
     }
 
@@ -167,15 +237,17 @@ impl TextInput {
     ) -> bool {
         let cursor_map = self.measured(cursor_map);
         match action {
+            EditAction::Undo => self.restore(false),
+            EditAction::Redo => self.restore(true),
             // A word-wise delete in a masked field takes everything: see `set_password`.
             EditAction::Backspace { by_word } => {
-                if by_word && self.password {
+                if by_word && self.password && self.selection().is_none() {
                     return self.clear();
                 }
                 self.delete_before(by_word, cursor_map)
             }
             EditAction::Delete { by_word } => {
-                if by_word && self.password {
+                if by_word && self.password && self.selection().is_none() {
                     return self.clear();
                 }
                 self.delete_after(by_word, cursor_map)
@@ -198,8 +270,8 @@ impl TextInput {
                 };
                 self.move_for_keyboard(destination, extend, false)
             }
-            EditAction::Home { extend } => self.move_for_keyboard(0, extend, true),
-            EditAction::End { extend } => self.move_for_keyboard(self.text.len(), extend, false),
+            EditAction::Home { extend } => self.move_cursor(0, extend),
+            EditAction::End { extend } => self.move_cursor(self.text.len(), extend),
             EditAction::SelectAll => {
                 if self.text.is_empty()
                     || (self.cursor == self.text.len() && self.anchor == Some(0))
@@ -219,10 +291,7 @@ impl TextInput {
         if self.text.is_empty() {
             return false;
         }
-        self.text.clear();
-        self.cursor = 0;
-        self.anchor = None;
-        self.revision = self.revision.wrapping_add(1);
+        self.replace(0..self.text.len(), "");
         true
     }
 
@@ -268,6 +337,9 @@ impl TextInput {
         position: usize,
         cursor_map: Option<&TextCursorMap>,
     ) -> bool {
+        if self.password {
+            return self.apply(EditAction::SelectAll);
+        }
         let range = self
             .measured(cursor_map)
             .zip(self.display_offset(position))
@@ -287,7 +359,7 @@ impl TextInput {
 
     fn delete_before(&mut self, by_word: bool, map: Option<&TextCursorMap>) -> bool {
         if let Some(range) = self.selection() {
-            self.delete_range(range);
+            self.replace(range, "");
             return true;
         }
         let start = if by_word {
@@ -300,13 +372,13 @@ impl TextInput {
         if start == self.cursor {
             return false;
         }
-        self.delete_range(start..self.cursor);
+        self.replace(start..self.cursor, "");
         true
     }
 
     fn delete_after(&mut self, by_word: bool, map: Option<&TextCursorMap>) -> bool {
         if let Some(range) = self.selection() {
-            self.delete_range(range);
+            self.replace(range, "");
             return true;
         }
         let end = if by_word {
@@ -319,19 +391,46 @@ impl TextInput {
         if end == self.cursor {
             return false;
         }
-        self.delete_range(self.cursor..end);
+        self.replace(self.cursor..end, "");
         true
     }
 
-    fn delete_range(&mut self, range: Range<usize>) {
-        self.text.replace_range(range.clone(), "");
-        self.cursor = range.start;
-        self.anchor = None;
+    fn restore(&mut self, redo: bool) -> bool {
+        let Some(history) = self.history.as_mut() else {
+            return false;
+        };
+        let Some(mut state) = (if redo {
+            history.redo.pop()
+        } else {
+            history.undo.pop_back()
+        }) else {
+            return false;
+        };
+        std::mem::swap(&mut self.text, &mut state.text);
+        std::mem::swap(&mut self.cursor, &mut state.cursor);
+        std::mem::swap(&mut self.anchor, &mut state.anchor);
+        if redo {
+            history.undo.push_back(state);
+        } else {
+            history.redo.push(state);
+        }
         self.revision = self.revision.wrapping_add(1);
+        true
     }
 
-    fn replace_selection(&mut self, replacement: &str) {
-        let range = self.selection().unwrap_or(self.cursor..self.cursor);
+    fn replace(&mut self, range: Range<usize>, replacement: &str) {
+        if !self.sensitive {
+            let history = self.history.get_or_insert_with(Default::default);
+            history.redo.clear();
+            if history.undo.len() == HISTORY_LIMIT {
+                history.undo.pop_front();
+            }
+            history.undo.push_back(Snapshot {
+                text: self.text.clone(),
+                cursor: self.cursor,
+                anchor: self.anchor,
+            });
+        }
         self.text.replace_range(range.clone(), replacement);
         self.cursor = range.start + replacement.len();
         self.anchor = None;
@@ -340,11 +439,7 @@ impl TextInput {
 
     fn move_cursor(&mut self, destination: usize, extend: bool) -> bool {
         if !extend {
-            if destination == self.cursor {
-                return false;
-            }
-            self.cursor = destination;
-            return true;
+            return self.place_caret(destination);
         }
         if destination == self.cursor {
             return false;
@@ -378,7 +473,9 @@ impl TextInput {
     }
 
     fn previous_boundary(&self, by_word: bool) -> usize {
-        if by_word {
+        if by_word && self.password {
+            0
+        } else if by_word {
             word_boundary_before(&self.text, self.cursor)
         } else {
             previous_char_boundary(&self.text, self.cursor)
@@ -386,7 +483,9 @@ impl TextInput {
     }
 
     fn next_boundary(&self, by_word: bool) -> usize {
-        if by_word {
+        if by_word && self.password {
+            self.text.len()
+        } else if by_word {
             word_boundary_after(&self.text, self.cursor)
         } else {
             next_char_boundary(&self.text, self.cursor)
@@ -476,6 +575,73 @@ fn word_boundary_after(text: &str, cursor: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digit_limits_apply_to_the_result_and_invalid_replacements_are_atomic() {
+        let mut field = TextInput::new(6, true);
+        assert!(field.insert("001234"));
+        field.move_to(2, true);
+        let revision = field.revision();
+        for invalid in ["12345", "4a", "١", "-3", "7\n"] {
+            assert!(!field.insert(invalid));
+            assert_eq!(field.text(), "001234");
+            assert_eq!(field.selected_text(), Some("1234"));
+            assert_eq!(field.revision(), revision);
+        }
+        assert!(field.insert("0056"));
+        assert_eq!(field.text(), "000056");
+    }
+
+    #[test]
+    fn undo_restores_utf8_selection_and_only_accepted_edits_discard_redo() {
+        let mut field = TextInput::new(3, false);
+        field.insert("aé🙂");
+        field.move_to(1, true);
+        field.insert("ñ");
+        let revision = field.revision();
+        assert!(field.apply(EditAction::Undo));
+        assert_ne!(field.revision(), revision);
+        assert_eq!(field.selected_text(), Some("é🙂"));
+        assert_eq!(field.cursor(), 1);
+        assert!(!field.insert("xyz"));
+        assert!(field.apply(EditAction::Redo));
+        assert_eq!(field.text(), "añ");
+        assert_eq!(field.cursor(), "añ".len());
+        assert!(field.apply(EditAction::Undo));
+        assert!(field.clear());
+        assert!(!field.apply(EditAction::Redo));
+    }
+
+    #[test]
+    fn history_evicts_the_oldest_edit() {
+        let mut field = TextInput::default();
+        for _ in 0..=HISTORY_LIMIT {
+            assert!(field.insert("x"));
+        }
+        for _ in 0..HISTORY_LIMIT {
+            assert!(field.apply(EditAction::Undo));
+        }
+        assert!(!field.apply(EditAction::Undo));
+        assert_eq!(field.text(), "x");
+    }
+
+    #[test]
+    fn masking_drops_existing_history_and_reveal_does_not_reenable_it() {
+        let mut field = TextInput::default();
+        field.insert("sample");
+        field.set_password(true);
+        assert!(!field.apply(EditAction::Undo));
+        field.move_to(3, true);
+        assert!(field.apply(EditAction::Backspace { by_word: true }));
+        assert_eq!(field.text(), "sam");
+        field.set_password(false);
+        assert_eq!(field.display_text(), "sam");
+        assert!(!field.can_copy());
+        assert!(!format!("{field:?}").contains("sam"));
+        field.clear();
+        assert!(!field.apply(EditAction::Undo));
+        assert!(!field.apply(EditAction::Redo));
+    }
 
     #[test]
     fn edits_utf8_selection_without_splitting_scalars() {

@@ -711,7 +711,9 @@ pub(crate) fn edit(
         KeyAction::Home { extend } => applied(query, EditAction::Home { extend }),
         KeyAction::End { extend } => applied(query, EditAction::End { extend }),
         KeyAction::SelectAll => applied(query, EditAction::SelectAll),
-        KeyAction::Copy | KeyAction::Cut if policy.text_may_leave => {
+        KeyAction::Undo => applied(query, EditAction::Undo),
+        KeyAction::Redo => applied(query, EditAction::Redo),
+        KeyAction::Copy | KeyAction::Cut if policy.text_may_leave && query.can_copy() => {
             let cut = matches!(action, KeyAction::Cut);
             query
                 .selected_text()

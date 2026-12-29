@@ -55,6 +55,10 @@ const XKB_KEY_C: u32 = 0x0063;
 const XKB_KEY_C_UPPER: u32 = 0x0043;
 const XKB_KEY_V: u32 = 0x0076;
 const XKB_KEY_V_UPPER: u32 = 0x0056;
+const XKB_KEY_Y: u32 = 0x0079;
+const XKB_KEY_Y_UPPER: u32 = 0x0059;
+const XKB_KEY_Z: u32 = 0x007a;
+const XKB_KEY_Z_UPPER: u32 = 0x005a;
 const XKB_KEY_X: u32 = 0x0078;
 const XKB_KEY_X_UPPER: u32 = 0x0058;
 
@@ -180,6 +184,8 @@ pub enum KeyAction {
         extend: bool,
     },
     SelectAll,
+    Undo,
+    Redo,
     Copy,
     Cut,
     Paste,
@@ -566,6 +572,12 @@ impl Keyboard {
             XKB_KEY_C | XKB_KEY_C_UPPER if control => Some(KeyAction::Copy),
             XKB_KEY_X | XKB_KEY_X_UPPER if control => Some(KeyAction::Cut),
             XKB_KEY_V | XKB_KEY_V_UPPER if control => Some(KeyAction::Paste),
+            XKB_KEY_Y | XKB_KEY_Y_UPPER if control => Some(KeyAction::Redo),
+            XKB_KEY_Z | XKB_KEY_Z_UPPER if control => Some(if shift {
+                KeyAction::Redo
+            } else {
+                KeyAction::Undo
+            }),
             _ => None,
         };
         if let Some(action) = action {
@@ -795,12 +807,13 @@ mod tests {
         let text = format!(
             "xkb_keymap {{\n\
              xkb_keycodes {{ minimum = 8; maximum = 255; <AD01> = 24; <RTRN> = 36; \
-             <KPEN> = 104; <AB03> = 54; <LEFT> = 113; }};\n\
+             <KPEN> = 104; <AB03> = 54; <LEFT> = 113; <AB01> = 52; <AD06> = 29; }};\n\
              xkb_types {{ type \"ONE_LEVEL\" {{ modifiers = none; map[none] = Level1; \
              level_name[Level1] = \"Any\"; }}; }};\n\
              xkb_compat {{ }};\n\
              xkb_symbols {{ name[Group1] = \"{name}\"; key <AD01> {{ [ q ] }}; \
              key <RTRN> {{ [ Return ] }}; key <KPEN> {{ [ KP_Enter ] }}; \
+             key <AB01> {{ [ z ] }}; key <AD06> {{ [ y ] }}; \
              key <AB03> {{ [ c ] }}; key <LEFT> {{ [ Left ] }}; }};\n\
              }};\n"
         );
@@ -961,6 +974,30 @@ mod tests {
                 ("latched", copy()),
                 ("locked", copy()),
             ]
+        );
+    }
+
+    #[test]
+    fn history_shortcuts_distinguish_control_z_from_both_redo_chords() {
+        let mut keyboard = keyboard_with_named_layout("History shortcuts");
+        const CONTROL: u32 = 1 << 2;
+        const SHIFT: u32 = 1;
+        const Z: u32 = 52 - XKB_EVDEV_OFFSET;
+        const Y: u32 = 29 - XKB_EVDEV_OFFSET;
+        assert_eq!(keyboard.input_for_key(Z), Some(KeyInput::Text("z".into())));
+        keyboard.update_modifiers(CONTROL, 0, 0, 0);
+        assert_eq!(
+            keyboard.input_for_key(Z),
+            Some(KeyInput::Action(KeyAction::Undo))
+        );
+        assert_eq!(
+            keyboard.input_for_key(Y),
+            Some(KeyInput::Action(KeyAction::Redo))
+        );
+        keyboard.update_modifiers(CONTROL | SHIFT, 0, 0, 0);
+        assert_eq!(
+            keyboard.input_for_key(Z),
+            Some(KeyInput::Action(KeyAction::Redo))
         );
     }
 

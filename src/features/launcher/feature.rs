@@ -379,6 +379,7 @@ impl LauncherFeature {
 
     /// One key, given to the field first and to the grid when the field had no use for it.
     fn edit_with_key(&mut self, input: &KeyInput) -> LauncherOutput {
+        let revision = self.query.revision();
         let outcome = editor::edit(
             &mut self.query,
             self.cursor_map.as_ref(),
@@ -389,12 +390,7 @@ impl LauncherFeature {
             editor::EditOutcome::Edited => {
                 // What was typed narrows the grid, so the selection cannot stay where it was
                 // pointing — there may be nothing there any more.
-                if matches!(
-                    input,
-                    KeyInput::Text(_)
-                        | KeyInput::ComposedText(_)
-                        | KeyInput::Action(KeyAction::Backspace { .. } | KeyAction::Delete { .. })
-                ) {
+                if self.query.revision() != revision {
                     self.reset_app_selection();
                 }
                 self.update_hovered_app();
