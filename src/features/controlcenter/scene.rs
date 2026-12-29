@@ -273,14 +273,6 @@ pub(crate) struct Colors {
     /// The hairline around the panel itself.
     panel_border: Color,
     row: Color,
-    /// What anything under the pointer is drawn in — one tone, and the shell's own.
-    ///
-    /// The same slot the tray menu, the launcher's grid, a notification card's hovered outline
-    /// and the bar's pills all take, and the one [`ControlColors::resolve`] draws its own hover
-    /// from. A panel that answered the pointer in a tone of its own would be the single surface
-    /// where a hover means something different, which is what the pointer crossing between them
-    /// would say.
-    row_hover: Color,
     text: Color,
     text_muted: Color,
     accent: Color,
@@ -303,7 +295,6 @@ impl Colors {
             panel: role::panel_plate(palette),
             panel_border: palette.border,
             row: palette.surface,
-            row_hover: role::under_pointer(palette),
             text: palette.text,
             text_muted: palette.text_muted,
             // The reference's accent for lit badges, lit subtitles and slider fills is its
@@ -1858,7 +1849,7 @@ pub(crate) fn compose_tab(
         layout,
         tab,
         sidebar,
-        colors,
+        &theme.palette,
         pointer_hover,
         keyboard_focus,
     );
@@ -2232,16 +2223,12 @@ fn draw_detail_header(
                 colors.slider_track,
                 on_thumb,
                 colors.text_muted,
-            );
+            )
+            .hovered(hovered, colors.control);
             if focused {
                 switch.track.border = Some(Border {
                     width: 2.0,
                     color: colors.accent,
-                });
-            } else if hovered {
-                switch.track.border = Some(Border {
-                    width: 1.5,
-                    color: colors.control.hover,
                 });
             }
             scene.shapes.push(switch.track);
@@ -2288,7 +2275,7 @@ fn draw_sidebar(
     layout: Layout,
     active_tab: Tab,
     indicators: SidebarIndicators,
-    colors: Colors,
+    palette: &Palette,
     pointer_hover: Option<ControlTarget>,
     keyboard_focus: Option<ControlTarget>,
 ) {
@@ -2300,27 +2287,28 @@ fn draw_sidebar(
             (layout.panel.height - PANEL_PADDING * 2.0).max(0.0),
         ),
         CornerRadii::all(0.0),
-        colors.panel_border,
+        palette.border,
     ));
 
+    let choice = role::ChoiceColors::resolve(palette);
     for tab in Tab::ALL {
         let bounds = layout.sidebar_button(tab);
         let active = tab == active_tab;
         let hovered = pointer_hover == Some(ControlTarget::Sidebar(tab));
         let focused = keyboard_focus == Some(ControlTarget::Sidebar(tab));
         let lit = hovered || focused;
+        let (fill, ink) = choice.tab(active, lit, palette.text_muted);
 
         if active || lit {
-            let fill = if active {
-                colors.accent
-            } else {
-                colors.row_hover
-            };
             let mut shape = RoundedRect::new(bounds, CornerRadii::all(SIDEBAR_RADIUS), fill);
             if focused {
                 shape.border = Some(Border {
                     width: 2.0,
-                    color: if active { colors.text } else { colors.accent },
+                    color: if active {
+                        palette.text
+                    } else {
+                        palette.primary
+                    },
                 });
             }
             scene.shapes.push(shape);
@@ -2330,11 +2318,6 @@ fn draw_sidebar(
             notifications::DND_GLYPH
         } else {
             tab.glyph()
-        };
-        let ink = if active || lit {
-            colors.on_accent
-        } else {
-            colors.text_muted
         };
         scene.icon_glyphs.push(OverlayIconGlyph {
             content: glyph.to_owned(),
@@ -2352,11 +2335,7 @@ fn draw_sidebar(
             scene.shapes.push(RoundedRect::new(
                 dot,
                 CornerRadii::all(SIDEBAR_BADGE_SIZE * 0.5),
-                if active {
-                    colors.on_accent
-                } else {
-                    colors.accent
-                },
+                if active || lit { ink } else { palette.primary },
             ));
         }
     }
@@ -2854,21 +2833,15 @@ fn draw_row(
         && !detail_empty
         && !matches!(control.kind, ControlKind::Devices { .. })
     {
-        let mut plate = RoundedRect::new(
+        let plate = RoundedRect::new(
             bounds,
             CornerRadii::all(ROW_RADIUS),
             if body_hovered {
-                colors.row_hover
+                colors.control.hover
             } else {
                 colors.row
             },
         );
-        if detail_switch && highlighted(ControlTarget::Glyph(index)) {
-            plate.border = Some(Border {
-                width: 1.0,
-                color: colors.control.hover,
-            });
-        }
         scene.shapes.push(plate);
     }
 
@@ -2888,7 +2861,7 @@ fn draw_row(
             chevron,
             CornerRadii::all(CHEVRON_SIZE * 0.5),
             if chevron_hovered {
-                colors.row_hover
+                colors.control.hover
             } else {
                 colors.track
             },
@@ -2902,7 +2875,11 @@ fn draw_row(
             chevron,
             chevron.glyph_baseline(VALUE_SIZE),
             VALUE_SIZE,
-            colors.text,
+            if chevron_hovered {
+                colors.control.hover_ink
+            } else {
+                colors.text
+            },
             TextAlignment::Center,
         ));
     }
@@ -2961,7 +2938,7 @@ fn draw_row(
                 glyph_bounds,
                 CornerRadii::all(ROW_RADIUS),
                 if glyph_hovered {
-                    colors.row_hover
+                    colors.control.hover
                 } else if lit {
                     colors.accent
                 } else {
@@ -3279,16 +3256,15 @@ fn draw_row(
                     colors.slider_track,
                     colors.on_accent,
                     colors.text_muted,
+                )
+                .hovered(
+                    pointer_hover == Some(ControlTarget::Glyph(index)),
+                    colors.control,
                 );
                 if keyboard_focus == Some(ControlTarget::Glyph(index)) {
                     switch.track.border = Some(Border {
                         width: 2.0,
                         color: colors.accent,
-                    });
-                } else if pointer_hover == Some(ControlTarget::Glyph(index)) {
-                    switch.track.border = Some(Border {
-                        width: 1.5,
-                        color: colors.control.hover,
                     });
                 }
                 scene.shapes.push(switch.track);
@@ -3333,33 +3309,24 @@ fn draw_row(
                 if entry_hovered {
                     entry_card.border = Some(Border {
                         width: 1.0,
-                        color: colors.row_hover,
+                        color: colors.control.hover,
                     });
                 }
                 scene.shapes.push(entry_card);
-                if let Some(action) = action {
-                    scene.shapes.push(pill::capsule(
-                        action,
-                        if action_hovered {
-                            colors.row_hover
-                        } else {
-                            colors.panel
-                        },
-                    ));
-                }
                 // The trailing word, toned by whether it is an offer at all: anything the row
                 // will act on wears the accent, and what is merely already true — the endpoint
                 // in use, an attempt still out — stays quiet. The word itself says which way the
                 // press goes, so "Disconnect" needs no second tone to say it again.
                 let word = action_word(device);
-                let word_color = if action_hovered {
-                    colors.on_accent
-                } else {
-                    match (device.action, device.is_default) {
-                        (RowAction::Pick, true) | (RowAction::Busy, _) => colors.text_muted,
-                        _ => colors.accent,
-                    }
+                let rest_ink = match (device.action, device.is_default) {
+                    (RowAction::Pick, true) | (RowAction::Busy, _) => colors.text_muted,
+                    _ => colors.accent,
                 };
+                let (fill, word_color) =
+                    colors.control.paint(action_hovered, colors.panel, rest_ink);
+                if let Some(action) = action {
+                    scene.shapes.push(pill::capsule(action, fill));
+                }
                 if let Some(word_area) = layout.device_word(all, index, option) {
                     // Laid out to the padded box rather than to the pill, so the padding survives a
                     // word wider than the room left for it: constrained to the whole pill, a word
@@ -3381,24 +3348,17 @@ fn draw_row(
                     // action always visibly, and this one only once somebody had found it. A
                     // surface that arrives with the pointer does not say a thing can be pressed
                     // until the pointer is already on it.
-                    scene.shapes.push(pill::capsule(
-                        remove,
-                        if remove_hovered {
-                            colors.row_hover
-                        } else {
-                            colors.panel
-                        },
-                    ));
+                    let (fill, ink) =
+                        colors
+                            .control
+                            .paint(remove_hovered, colors.panel, colors.accent);
+                    scene.shapes.push(pill::capsule(remove, fill));
                     scene.text.push(text(
                         REMOVE_LABEL,
                         ACTION_PILL.label_box(remove),
                         remove.text_baseline(VALUE_SIZE),
                         VALUE_SIZE,
-                        if remove_hovered {
-                            colors.on_accent
-                        } else {
-                            colors.accent
-                        },
+                        ink,
                         TextAlignment::Center,
                     ));
                 }
@@ -4124,7 +4084,7 @@ mod tests {
             border.border,
             Some(Border {
                 width: 1.0,
-                color: COLORS.row_hover,
+                color: COLORS.control.hover,
             })
         );
     }
@@ -5438,7 +5398,7 @@ mod tests {
             hovered
                 .shapes
                 .iter()
-                .any(|shape| shape.bounds == bounds && shape.fill == colors.row_hover)
+                .any(|shape| shape.bounds == bounds && shape.fill == colors.control.hover)
         );
 
         // Name and state come with it. A lit card states itself in the accent, and on the hover
@@ -6637,6 +6597,37 @@ mod tests {
     }
 
     #[test]
+    fn header_hover_only_repaints_enabled_switches_and_preserves_focus() {
+        let layout =
+            Layout::anchored_tab(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, Tab::Wifi, &[], 0);
+        let target = Some(ControlTarget::TabToggle);
+        let draw = |enabled, hover, focus| {
+            let header = TabHeader {
+                title: "Wi-Fi",
+                subtitle: None,
+                accessory: HeaderAccessory::Toggle { on: false, enabled },
+            };
+            let mut scene = OverlayScene::default();
+            draw_detail_header(&mut scene, layout, &header, COLORS, hover, focus);
+            scene.shapes
+        };
+        assert_eq!(draw(false, target, target), draw(false, None, None));
+        for focus in [None, target] {
+            let rest = draw(true, None, focus);
+            let lit = draw(true, target, focus);
+            let track = rest
+                .iter()
+                .position(|s| s.bounds == layout.header_toggle())
+                .unwrap();
+            assert_eq!(lit[track].fill, COLORS.control.hover);
+            assert_eq!(lit[track].border, rest[track].border);
+            assert_eq!(lit[track].border.is_some(), focus.is_some());
+            assert_eq!(lit[track + 1].bounds, rest[track + 1].bounds);
+            assert_eq!(lit[track + 1].fill, COLORS.control.hover_ink);
+        }
+    }
+
+    #[test]
     fn detail_tab_headers_render_toggle_or_reading_and_hit_test_cleanly() {
         let wifi_header = TabHeader {
             title: "Wi-Fi",
@@ -7223,7 +7214,7 @@ mod tests {
         // And each takes the hover tone when it is the one being pointed at.
         assert_eq!(
             filled(Some(ControlTarget::Remove { row: 0, option: 0 }), remove),
-            Some(colors.row_hover)
+            Some(colors.control.hover)
         );
     }
 
@@ -7503,7 +7494,7 @@ mod tests {
             shape.bounds == entry
                 && shape
                     .border
-                    .is_some_and(|border| border.color == colors.row_hover)
+                    .is_some_and(|border| border.color == colors.control.hover)
         }));
         assert!(
             scene
@@ -7539,13 +7530,13 @@ mod tests {
                 shape.bounds == entry
                     && shape
                         .border
-                        .is_some_and(|border| border.color == colors.row_hover)
+                        .is_some_and(|border| border.color == colors.control.hover)
             }));
             assert!(
                 scene
                     .shapes
                     .iter()
-                    .any(|shape| shape.bounds == button && shape.fill == colors.row_hover)
+                    .any(|shape| shape.bounds == button && shape.fill == colors.control.hover)
             );
         }
     }
