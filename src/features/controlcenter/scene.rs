@@ -3523,6 +3523,47 @@ mod tests {
     const COLORS: Colors = Colors::resolve(&Theme::DEFAULT.palette);
 
     #[test]
+    fn keyboard_focus_does_not_consume_the_hover_of_an_active_button() {
+        let state = NowPlaying::sample();
+        let rows = [heading(ControlKind::Switch {
+            on: true,
+            state: "Enabled".into(),
+        })];
+        let layout =
+            Layout::anchored(1920, 1080, 960.0, &rows, 0).with_media(&rows, 1080, 0, Some(&state));
+        for (target, bounds) in [
+            (
+                ControlTarget::Media(MediaButton::PlayPause),
+                layout.media_button(MediaButton::PlayPause),
+            ),
+            (ControlTarget::Glyph(0), layout.glyph_for(&rows, 0)),
+        ] {
+            for hover in [None, Some(target)] {
+                let scene = compose_in(
+                    View {
+                        pointer_hover: hover,
+                        keyboard_focus: Some(target),
+                        ..view(&rows)
+                    },
+                    Language::En,
+                    Some(MediaView {
+                        state: &state,
+                        elapsed: Some(30.0),
+                    }),
+                );
+                let shape = scene.shapes.iter().find(|s| s.bounds == bounds).unwrap();
+                let expected = if hover.is_some() {
+                    COLORS.control.hover
+                } else {
+                    COLORS.accent
+                };
+                assert_eq!(shape.fill, expected, "{target:?}");
+                assert_ne!(shape.border.unwrap().color, shape.fill);
+            }
+        }
+    }
+
+    #[test]
     fn media_hover_uses_the_shared_fill_and_ink_without_an_outline() {
         let state = NowPlaying::sample();
         let rows = [wifi_control(vec![])];

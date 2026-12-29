@@ -116,9 +116,8 @@ pub(super) fn draw(
     let state = view.state;
     let controls = state.controls;
     let card = layout.media_card();
-    let lit = |button| {
-        controls.allows(button) && [hover, focus].contains(&Some(ControlTarget::Media(button)))
-    };
+    let hovered = |button| controls.allows(button) && hover == Some(ControlTarget::Media(button));
+    let focused = |button| controls.allows(button) && focus == Some(ControlTarget::Media(button));
     scene.shapes.push(RoundedRect::new(
         card,
         CornerRadii::all(ROW_RADIUS),
@@ -178,18 +177,22 @@ pub(super) fn draw(
         TextAlignment::Start,
     ));
     let selectable = controls.allows(MediaButton::Player);
-    let player_ink = if lit(MediaButton::Player) {
-        scene.shapes.push(RoundedRect::new(
-            player,
-            CornerRadii::all(11.0),
-            colors.control.hover,
+    let (player_fill, player_ink) = colors.control.paint(
+        hovered(MediaButton::Player),
+        Color::TRANSPARENT,
+        if selectable {
+            colors.accent
+        } else {
+            colors.text_muted
+        },
+    );
+    if hovered(MediaButton::Player) || focused(MediaButton::Player) {
+        scene.shapes.push(control::focused(
+            RoundedRect::new(player, CornerRadii::all(11.0), player_fill),
+            focused(MediaButton::Player),
+            player_ink,
         ));
-        colors.control.hover_ink
-    } else if selectable {
-        colors.accent
-    } else {
-        colors.text_muted
-    };
+    }
     let mut label = player;
     if selectable {
         label.width -= 22.0;
@@ -237,13 +240,7 @@ pub(super) fn draw(
     ] {
         let bounds = layout.media_button(button);
         let primary = button == MediaButton::PlayPause && controls.allows(button);
-        let color = if lit(button) {
-            scene
-                .shapes
-                .push(control::circle(bounds, colors.control.hover));
-            colors.control.hover_ink
-        } else if primary {
-            scene.shapes.push(control::circle(bounds, colors.accent));
+        let rest_ink = if primary {
             colors.on_accent
         } else if !controls.allows(button) {
             colors.slider_track
@@ -252,6 +249,22 @@ pub(super) fn draw(
         } else {
             colors.text
         };
+        let (fill, color) = colors.control.paint(
+            hovered(button),
+            if primary {
+                colors.accent
+            } else {
+                Color::TRANSPARENT
+            },
+            rest_ink,
+        );
+        if primary || hovered(button) || focused(button) {
+            scene.shapes.push(control::focused(
+                control::circle(bounds, fill),
+                focused(button),
+                color,
+            ));
+        }
         scene.icon_glyphs.push(OverlayIconGlyph {
             content: glyph.into(),
             visual_bounds: bounds,
@@ -278,7 +291,7 @@ pub(super) fn draw(
             colors.accent,
         ));
     }
-    if lit(MediaButton::Seek) {
+    if hovered(MediaButton::Seek) || focused(MediaButton::Seek) {
         scene.shapes.push(control::circle(
             Rect::new(rail.x + width - 5.0, rail.y - 2.5, 10.0, 10.0),
             colors.accent,
