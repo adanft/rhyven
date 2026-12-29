@@ -1889,28 +1889,19 @@ pub(crate) fn compose_tab(
         let settings_bounds = layout.settings_button();
         let settings_hovered = pointer_hover == Some(ControlTarget::Settings);
         let settings_focused = keyboard_focus == Some(ControlTarget::Settings);
-        let settings_lit = settings_hovered || settings_focused;
-        let settings_fill = if settings_lit {
-            colors.control.hover
-        } else {
-            colors.panel
-        };
-        let mut settings_shape = control::circle(settings_bounds, settings_fill);
-        if settings_focused {
-            settings_shape.border = Some(Border {
-                width: 2.0,
-                color: colors.accent,
-            });
-        }
-        scene.shapes.push(settings_shape);
+        let (settings_fill, settings_ink) =
+            colors
+                .control
+                .paint(settings_hovered, colors.panel, colors.control.ink);
+        scene.shapes.push(control::focused(
+            control::circle(settings_bounds, settings_fill),
+            settings_focused,
+            settings_ink,
+        ));
         scene.icon_glyphs.push(OverlayIconGlyph {
             content: GLYPH_SETTINGS.to_owned(),
             visual_bounds: settings_bounds,
-            style: TextStyle::new(
-                FontStack::SYMBOLS,
-                SETTINGS_GLYPH_SIZE,
-                colors.control.mark(settings_lit),
-            ),
+            style: TextStyle::new(FontStack::SYMBOLS, SETTINGS_GLYPH_SIZE, settings_ink),
         });
 
         // The picture keeps a fixed place whether or not it is there, so the name beside it starts
@@ -2216,7 +2207,7 @@ fn draw_detail_header(
             } else {
                 colors.text_muted
             };
-            let mut switch = ToggleSwitch::new(
+            let switch = ToggleSwitch::new(
                 bounds,
                 *on,
                 on_track,
@@ -2225,13 +2216,11 @@ fn draw_detail_header(
                 colors.text_muted,
             )
             .hovered(hovered, colors.control);
-            if focused {
-                switch.track.border = Some(Border {
-                    width: 2.0,
-                    color: colors.accent,
-                });
-            }
-            scene.shapes.push(switch.track);
+            scene.shapes.push(control::focused(
+                switch.track,
+                focused,
+                if *on { colors.on_accent } else { colors.accent },
+            ));
             scene.shapes.push(switch.thumb);
         }
         HeaderAccessory::Reading {
@@ -2494,6 +2483,58 @@ struct RowPaint {
     spin: f32,
 }
 
+impl RowPaint {
+    fn hovered(&self, target: ControlTarget) -> bool {
+        self.pointer_hover == Some(target)
+    }
+
+    fn focused(&self, target: ControlTarget) -> bool {
+        self.keyboard_focus == Some(target)
+    }
+
+    fn knob(&self, index: usize, bounds: Rect, muted: bool) -> RoundedRect {
+        let target = ControlTarget::Track(index);
+        let hovered = self.hovered(target);
+        let mut knob = RoundedRect::new(
+            bounds,
+            CornerRadii::all(HANDLE_SIZE * 0.5),
+            knob_fill(self.colors, muted, hovered),
+        );
+        if !muted {
+            knob.border = Some(Border {
+                width: 1.0,
+                color: self.colors.accent,
+            });
+        }
+        control::focused(
+            knob,
+            self.focused(target),
+            if hovered {
+                self.colors.on_accent
+            } else {
+                self.colors.accent
+            },
+        )
+    }
+
+    fn mute(&self, target: ControlTarget, bounds: Rect, muted: bool) -> (RoundedRect, Color) {
+        let colors = self.colors;
+        let (fill, ink) = colors.control.paint(
+            self.hovered(target),
+            if muted { colors.accent } else { colors.panel },
+            if muted {
+                colors.on_accent
+            } else {
+                colors.control.ink
+            },
+        );
+        (
+            control::focused(control::circle(bounds, fill), self.focused(target), ink),
+            ink,
+        )
+    }
+}
+
 /// The circle that rescans, right-aligned in the heading it shares.
 ///
 /// Whether a scan row answers a press right now, which is always.
@@ -2550,13 +2591,7 @@ fn draw_app_level(
     app: &model::AppStream,
     paint: RowPaint,
 ) {
-    let RowPaint {
-        pointer_hover,
-        keyboard_focus,
-        colors,
-        ..
-    } = paint;
-    let highlighted = |target| pointer_hover == Some(target) || keyboard_focus == Some(target);
+    let colors = paint.colors;
     let control = &all[index];
     let ControlKind::Slider { value, muted, .. } = control.kind else {
         return;
@@ -2664,52 +2699,17 @@ fn draw_app_level(
     // text tone before, which is the one colour here that means words: a near-white disc riding
     // an accent fill read as a gap rather than as the thing that moves along it, and it said
     // nothing at all when the pointer arrived on it.
-    let knob_hovered = highlighted(ControlTarget::Track(index));
-    let mut knob = RoundedRect::new(
-        handle,
-        CornerRadii::all(HANDLE_SIZE * 0.5),
-        knob_fill(colors, muted, knob_hovered),
-    );
-    // The accent ring is what ties the knob to the fill it rides on.
-    if !muted {
-        knob.border = Some(Border {
-            width: 1.0,
-            color: colors.accent,
-        });
-    }
-    scene.shapes.push(knob);
+    scene.shapes.push(paint.knob(index, handle, muted));
 
     if let Some(mute) = layout.mute(all, index) {
-        let hovered = highlighted(ControlTarget::Mute(index));
-        // A mute somebody pressed is a toggle that is on, and this panel draws an engaged toggle
-        // in the accent everywhere else — a lit card badge, a filled switch. So the control wears
-        // the accent and its mark the accent's own foreground. Under the pointer it gives way to
-        // the shared hover pair, because a control being pointed at has to answer the pointer
-        // before it answers its own state.
-        scene.shapes.push(control::circle(
-            mute,
-            if muted && !hovered {
-                colors.accent
-            } else if hovered {
-                colors.control.hover
-            } else {
-                // The panel's own ground, which is what a card's badge sits on when the thing it
-                // switches is off — a hole in the row rather than a chip raised out of it. This
-                // wore the raised surface instead, so the one control on an application's row
-                // stood proud of every badge above it while saying the same kind of thing.
-                colors.panel
-            },
-        ));
+        let (button, ink) = paint.mute(ControlTarget::Mute(index), mute, muted);
+        scene.shapes.push(button);
         scene.text.push(glyph_text(
             model::volume_glyph(value, muted),
             mute,
             mute.glyph_baseline(MUTE_GLYPH_SIZE),
             MUTE_GLYPH_SIZE,
-            if muted && !hovered {
-                colors.on_accent
-            } else {
-                colors.control.mark(hovered)
-            },
+            ink,
         ));
     }
 }
@@ -2724,11 +2724,10 @@ fn draw_row(
     let RowPaint {
         open,
         pointer_hover,
-        keyboard_focus,
         colors,
         spin,
+        ..
     } = paint;
-    let highlighted = |target| pointer_hover == Some(target) || keyboard_focus == Some(target);
     let control = &all[index];
     let bounds = layout.row_for(all, index);
     // A heading is words on the panel and nothing else: no card, no badge, nothing to press.
@@ -2746,42 +2745,22 @@ fn draw_row(
         ));
         if let ControlKind::Scan { busy, .. } = control.kind {
             let action = wifi_scan_action(bounds);
-            let hovered = highlighted(ControlTarget::Glyph(index));
-            // A circle whatever it measures, because the radius is half its width — the shape a
-            // notification card's controls take.
-            //
-            // Drawn at rest as well, on the panel's own ground, which is where every badge and
-            // every mute in this panel stands. It used to appear only under the pointer or while
-            // a scan ran, so the one control on that heading did not say it could be pressed
-            // until the pointer was already on it — and a surface that arrives with the pointer
-            // changes shape as it comes.
-            //
-            // The ground never moves except under the pointer. Running is something the control
-            // is doing, not something being done to it, and a surface that changed tone while a
-            // scan ran would be answering a press that a scan refuses — `target_at` and
-            // `press_intent` both turn one away. What says "running" is the mark, below.
-            scene.shapes.push(control::circle(
-                action,
-                if hovered {
-                    colors.control.hover
+            // The spinner conveys a running scan even while the button is hovered.
+            let target = ControlTarget::Glyph(index);
+            let (fill, ink) = colors.control.paint(
+                paint.hovered(target),
+                colors.panel,
+                if busy {
+                    colors.accent
                 } else {
-                    colors.panel
+                    colors.control.ink
                 },
+            );
+            scene.shapes.push(control::focused(
+                control::circle(action, fill),
+                paint.focused(target),
+                ink,
             ));
-            // Hover wins over running, because a running scan is pressed like any other: there
-            // is nothing to promise that is not delivered. This used to read the other way, back
-            // when `targets` withheld a busy scan and nothing could highlight one.
-            // Pointed at, the hover tone's own foreground so the mark stays legible on it.
-            // Running, the accent — the tone this panel lights everything that is doing
-            // something in, and the one thing about this control that is meant to change while
-            // it runs.
-            let ink = if hovered {
-                colors.control.mark(true)
-            } else if busy {
-                colors.accent
-            } else {
-                colors.control.mark(false)
-            };
             if busy {
                 // The scanning mark is a ring of discrete spokes, and the phase it is given is
                 // stepped by that same count — see `motion::SPIN_SPOKES`. Turned by anything
@@ -2819,7 +2798,7 @@ fn draw_row(
     // What the row's own marks center in, which is the whole row except where it grows with a
     // list underneath them.
     let band = layout.band(all, index);
-    let body_hovered = card && highlighted(ControlTarget::Chevron(index));
+    let body_hovered = card && paint.hovered(ControlTarget::Chevron(index));
     // A quick slider on Home sits plateless; on the Sound/Microphone detail tabs it sits in a
     // clean rounded card with a clickable mute circle on the left. Empty states inside detail
     // tabs stay plateless and centered instead of boxing an absence.
@@ -2838,7 +2817,15 @@ fn draw_row(
                 colors.row
             },
         );
-        scene.shapes.push(plate);
+        scene.shapes.push(control::focused(
+            plate,
+            card && paint.focused(ControlTarget::Chevron(index)),
+            if body_hovered {
+                colors.on_accent
+            } else {
+                colors.accent
+            },
+        ));
     }
 
     // A per-application level is a card of its own shape — a picture, two lines of words over a
@@ -2852,15 +2839,14 @@ fn draw_row(
     }
 
     if let Some(chevron) = layout.chevron(all, index) {
-        let chevron_hovered = highlighted(ControlTarget::Chevron(index));
-        scene.shapes.push(RoundedRect::new(
-            chevron,
-            CornerRadii::all(CHEVRON_SIZE * 0.5),
-            if chevron_hovered {
-                colors.control.hover
-            } else {
-                colors.track
-            },
+        let target = ControlTarget::Chevron(index);
+        let (fill, ink) = colors
+            .control
+            .paint(paint.hovered(target), colors.track, colors.text);
+        scene.shapes.push(control::focused(
+            RoundedRect::new(chevron, CornerRadii::all(CHEVRON_SIZE * 0.5), fill),
+            !card && paint.focused(target),
+            ink,
         ));
         scene.text.push(text(
             if open == control.section {
@@ -2871,17 +2857,14 @@ fn draw_row(
             chevron,
             chevron.glyph_baseline(VALUE_SIZE),
             VALUE_SIZE,
-            if chevron_hovered {
-                colors.control.hover_ink
-            } else {
-                colors.text
-            },
+            ink,
             TextAlignment::Center,
         ));
     }
 
     let glyph_bounds = layout.glyph_for(all, index);
-    let glyph_hovered = highlighted(ControlTarget::Glyph(index));
+    let glyph_hovered = paint.hovered(ControlTarget::Glyph(index));
+    let glyph_focused = paint.focused(ControlTarget::Glyph(index));
     // On a card the badge is the switch. It fills with the accent when the thing is on, sits on
     // the panel's own floor when it is off, and takes the hover tone under the pointer — three
     // fills for the three things a person can be told about a control they are about to press.
@@ -2895,26 +2878,14 @@ fn draw_row(
     let lit = model::card_is_lit(control);
     let muted = matches!(control.kind, ControlKind::Slider { muted: true, .. });
     if detail_slider {
-        scene.shapes.push(control::circle(
-            glyph_bounds,
-            if muted && !glyph_hovered {
-                colors.accent
-            } else if glyph_hovered {
-                colors.control.hover
-            } else {
-                colors.panel
-            },
-        ));
+        let (button, ink) = paint.mute(ControlTarget::Glyph(index), glyph_bounds, muted);
+        scene.shapes.push(button);
         scene.text.push(glyph_text(
             control.glyph,
             glyph_bounds,
             glyph_bounds.glyph_baseline(MUTE_GLYPH_SIZE),
             MUTE_GLYPH_SIZE,
-            if muted && !glyph_hovered {
-                colors.on_accent
-            } else {
-                colors.control.mark(glyph_hovered)
-            },
+            ink,
         ));
     } else if detail_switch {
         scene.text.push(glyph_text(
@@ -2929,18 +2900,27 @@ fn draw_row(
             },
         ));
     } else {
-        if glyph_hovered || card {
-            scene.shapes.push(RoundedRect::new(
+        if glyph_hovered || glyph_focused || card {
+            let badge = RoundedRect::new(
                 glyph_bounds,
                 CornerRadii::all(ROW_RADIUS),
                 if glyph_hovered {
                     colors.control.hover
-                } else if lit {
+                } else if card && lit {
                     colors.accent
-                } else {
-                    // The panel's own floor, as the comment above promises and the reference draws:
-                    // an off badge is a hole in the card, darker than it, never a raised chip.
+                } else if card {
                     colors.panel
+                } else {
+                    Color::TRANSPARENT
+                },
+            );
+            scene.shapes.push(control::focused(
+                badge,
+                glyph_focused,
+                if glyph_hovered || (card && lit) {
+                    colors.on_accent
+                } else {
+                    colors.accent
                 },
             ));
         }
@@ -3209,21 +3189,7 @@ fn draw_row(
             }
             if quick {
                 let handle = layout.handle(all, index, *value);
-                // The same tones the plated levels wear, for the same reason.
-                let knob_hovered = highlighted(ControlTarget::Track(index));
-                let mut knob = RoundedRect::new(
-                    handle,
-                    CornerRadii::all(HANDLE_SIZE * 0.5),
-                    knob_fill(colors, muted, knob_hovered),
-                );
-                // The accent ring is what ties the knob to the fill it rides on.
-                if !muted {
-                    knob.border = Some(Border {
-                        width: 1.0,
-                        color: colors.accent,
-                    });
-                }
-                scene.shapes.push(knob);
+                scene.shapes.push(paint.knob(index, handle, muted));
             } else {
                 scene.text.push(text(
                     &format!("{value}%"),
@@ -3245,7 +3211,7 @@ fn draw_row(
             // those would be a third mark for one fact, and the first thing to disagree with the
             // other two the moment any of them is wrong.
             if card_state(control).is_none() {
-                let mut switch = ToggleSwitch::new(
+                let switch = ToggleSwitch::new(
                     layout.switch(all, index),
                     *on,
                     colors.accent,
@@ -3253,17 +3219,12 @@ fn draw_row(
                     colors.on_accent,
                     colors.text_muted,
                 )
-                .hovered(
-                    pointer_hover == Some(ControlTarget::Glyph(index)),
-                    colors.control,
-                );
-                if keyboard_focus == Some(ControlTarget::Glyph(index)) {
-                    switch.track.border = Some(Border {
-                        width: 2.0,
-                        color: colors.accent,
-                    });
-                }
-                scene.shapes.push(switch.track);
+                .hovered(glyph_hovered, colors.control);
+                scene.shapes.push(control::focused(
+                    switch.track,
+                    glyph_focused,
+                    if *on { colors.on_accent } else { colors.accent },
+                ));
                 scene.shapes.push(switch.thumb);
             }
         }
@@ -3279,9 +3240,8 @@ fn draw_row(
                 }
                 let action = layout.device_action(all, index, option);
                 let remove_action = layout.remove(all, index, option);
-                let action_hovered =
-                    highlighted(ControlTarget::Option { row: index, option }) && action.is_some();
-                let remove_hovered = highlighted(ControlTarget::Remove { row: index, option });
+                let action_target = ControlTarget::Option { row: index, option };
+                let remove_target = ControlTarget::Remove { row: index, option };
                 let entry_hovered = matches!(
                     pointer_hover,
                     Some(
@@ -3318,10 +3278,17 @@ fn draw_row(
                     (RowAction::Pick, true) | (RowAction::Busy, _) => colors.text_muted,
                     _ => colors.accent,
                 };
-                let (fill, word_color) =
-                    colors.control.paint(action_hovered, colors.panel, rest_ink);
+                let (fill, word_color) = colors.control.paint(
+                    paint.hovered(action_target) && action.is_some(),
+                    colors.panel,
+                    rest_ink,
+                );
                 if let Some(action) = action {
-                    scene.shapes.push(pill::capsule(action, fill));
+                    scene.shapes.push(control::focused(
+                        pill::capsule(action, fill),
+                        paint.focused(action_target),
+                        word_color,
+                    ));
                 }
                 if let Some(word_area) = layout.device_word(all, index, option) {
                     // Laid out to the padded box rather than to the pill, so the padding survives a
@@ -3344,11 +3311,16 @@ fn draw_row(
                     // action always visibly, and this one only once somebody had found it. A
                     // surface that arrives with the pointer does not say a thing can be pressed
                     // until the pointer is already on it.
-                    let (fill, ink) =
-                        colors
-                            .control
-                            .paint(remove_hovered, colors.panel, colors.accent);
-                    scene.shapes.push(pill::capsule(remove, fill));
+                    let (fill, ink) = colors.control.paint(
+                        paint.hovered(remove_target),
+                        colors.panel,
+                        colors.accent,
+                    );
+                    scene.shapes.push(control::focused(
+                        pill::capsule(remove, fill),
+                        paint.focused(remove_target),
+                        ink,
+                    ));
                     scene.text.push(text(
                         REMOVE_LABEL,
                         ACTION_PILL.label_box(remove),
@@ -6653,29 +6625,36 @@ mod tests {
         let layout =
             Layout::anchored_tab(1920, 1080, 960.0, BAR_BOTTOM_FALLBACK, Tab::Wifi, &[], 0);
         let target = Some(ControlTarget::TabToggle);
-        let draw = |enabled, hover, focus| {
+        let draw = |on, enabled, hover, focus| {
             let header = TabHeader {
                 title: "Wi-Fi",
                 subtitle: None,
-                accessory: HeaderAccessory::Toggle { on: false, enabled },
+                accessory: HeaderAccessory::Toggle { on, enabled },
             };
             let mut scene = OverlayScene::default();
             draw_detail_header(&mut scene, layout, &header, COLORS, hover, focus);
             scene.shapes
         };
-        assert_eq!(draw(false, target, target), draw(false, None, None));
-        for focus in [None, target] {
-            let rest = draw(true, None, focus);
-            let lit = draw(true, target, focus);
-            let track = rest
-                .iter()
-                .position(|s| s.bounds == layout.header_toggle())
-                .unwrap();
-            assert_eq!(lit[track].fill, COLORS.control.hover);
-            assert_eq!(lit[track].border, rest[track].border);
-            assert_eq!(lit[track].border.is_some(), focus.is_some());
-            assert_eq!(lit[track + 1].bounds, rest[track + 1].bounds);
-            assert_eq!(lit[track + 1].fill, COLORS.control.hover_ink);
+        for on in [false, true] {
+            assert_eq!(draw(on, false, target, target), draw(on, false, None, None));
+            for focus in [None, target] {
+                let rest = draw(on, true, None, focus);
+                let lit = draw(on, true, target, focus);
+                let track = rest
+                    .iter()
+                    .position(|s| s.bounds == layout.header_toggle())
+                    .unwrap();
+                assert_eq!(lit[track].fill, COLORS.control.hover);
+                assert_eq!(lit[track].border, rest[track].border);
+                assert_eq!(lit[track].border.is_some(), focus.is_some());
+                assert!(
+                    rest[track]
+                        .border
+                        .is_none_or(|b| b.color != rest[track].fill)
+                );
+                assert_eq!(lit[track + 1].bounds, rest[track + 1].bounds);
+                assert_eq!(lit[track + 1].fill, COLORS.control.hover_ink);
+            }
         }
     }
 
