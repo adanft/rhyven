@@ -621,7 +621,12 @@ fn each_actionable_control_has_visual_feedback_independent_of_keyboard_focus() {
     let layout = s.dialog.as_ref().unwrap().layout.unwrap();
     let palette = Theme::DEFAULT.palette;
     for (bounds, control, shape, color) in [
-        (layout.response, Focus::Response, 1, palette.surface_hover),
+        (
+            layout.response,
+            Focus::Response,
+            1,
+            role::neutral_hover(&palette),
+        ),
         (
             layout.cancel,
             Focus::Cancel,
@@ -634,7 +639,12 @@ fn each_actionable_control_has_visual_feedback_independent_of_keyboard_focus() {
             3,
             crate::shared::ui::ControlColors::resolve(&palette).hover,
         ),
-        (layout.identity, Focus::Identity, 4, palette.surface_hover),
+        (
+            layout.identity,
+            Focus::Identity,
+            4,
+            role::neutral_hover(&palette),
+        ),
     ] {
         s.pointer_position = Some((bounds.x as i32 + 1, bounds.y as i32 + 1));
         assert!(s.refresh_hover());

@@ -30,7 +30,7 @@ use crate::shared::ui::{
     CornerRadii, FontStack, Rect, RoundedRect, Text, TextAlignment, TextConstraint, TextOverflow,
     TextStyle,
     field::{Field, FieldLead, MASK},
-    modal, pill,
+    modal, pill, role,
 };
 #[cfg(test)]
 use crate::shared::ui::{FontWeight, field};
@@ -210,13 +210,13 @@ impl Dialog {
             ),
         ];
         if self.hovered == Some(Focus::Response) {
-            shapes[1].fill = palette.surface_hover;
+            shapes[1].fill = role::neutral_hover(palette);
         }
         if self.model.request().identities().len() > 1 {
             shapes.push(pill::capsule(
                 layout.identity,
                 if self.hovered == Some(Focus::Identity) || self.focus == Focus::Identity {
-                    palette.surface_hover
+                    role::neutral_hover(palette)
                 } else {
                     palette.surface
                 },

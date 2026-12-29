@@ -132,11 +132,8 @@ pub(super) fn continue_colors(
 ) -> (Color, Color) {
     if !enabled {
         (palette.background, palette.text_muted)
-    } else if hovered {
-        let controls = crate::shared::ui::ControlColors::resolve(palette);
-        (controls.hover, controls.hover_ink)
     } else {
-        (palette.primary, palette.on_accent)
+        modal::answer_colors(palette, true, hovered)
     }
 }
 
@@ -145,13 +142,11 @@ pub(super) fn cancel_colors(
     hovered: bool,
     palette: &crate::theme::Palette,
 ) -> (Color, Color) {
-    let controls = crate::shared::ui::ControlColors::resolve(palette);
     if checking {
+        let controls = crate::shared::ui::ControlColors::resolve(palette);
         (controls.background, palette.primary)
-    } else if hovered {
-        (controls.hover, controls.hover_ink)
     } else {
-        (controls.background, palette.text)
+        modal::answer_colors(palette, false, hovered)
     }
 }
 

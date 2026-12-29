@@ -43,6 +43,21 @@ pub(crate) const ANSWER_PILL: Pill = Pill::new(pill::HEIGHT, METRICS.space.lg * 
 /// A word on an answer, at the size this shell sets every action word in.
 pub(crate) const ANSWER_TEXT_SIZE: f32 = METRICS.typography.caption;
 
+/// Only the primary answer starts filled. Disabled and pending actions
+/// are not hover targets; the host resolves those before asking for paint.
+pub(crate) const fn answer_colors(
+    palette: &Palette,
+    primary: bool,
+    hovered: bool,
+) -> (Color, Color) {
+    super::role::ChoiceColors::resolve(palette).paint(
+        primary,
+        hovered,
+        control::ControlColors::resolve(palette).background,
+        palette.text,
+    )
+}
+
 /// The closest the dialog may come to a screen edge. A modal is not anchored to anything, so it
 /// keeps the same air outside it that it keeps inside it, and a short display shrinks the dialog
 /// rather than pushing it off the screen.

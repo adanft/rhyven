@@ -436,12 +436,10 @@ pub(crate) fn compose_in(
         }
 
         if let (Some(shown), Some(eye)) = (secret.then_some(*reveal).flatten(), layout.reveal()) {
-            // A bare mark, not the pill the same control wears out on the panel. Inside the field
-            // the pill would be invisible: a well one rung up the surface ladder is filled with
-            // exactly the tone this shell draws its control circles in, so the shape would be
-            // advertised and unseeable. The mark lights instead, which says the same thing and can
-            // actually be seen.
-            //
+            let reveal_hovered = hovered(PromptTarget::Reveal);
+            if reveal_hovered {
+                scene.overlays.push(control::circle(eye, controls.hover));
+            }
             // The mark says what pressing it would do, not what the field is doing: an open eye
             // over marks offers to show them, and a struck-through one over a passphrase in clear
             // text offers to put it away.
@@ -457,11 +455,7 @@ pub(crate) fn compose_in(
                     eye,
                     eye.glyph_baseline(field::ICON_SIZE),
                     field::ICON_SIZE,
-                    if hovered(PromptTarget::Reveal) {
-                        palette.primary
-                    } else {
-                        palette.text_muted
-                    },
+                    controls.mark(reveal_hovered),
                 ),
             );
         }
@@ -498,23 +492,12 @@ pub(crate) fn compose_in(
         // is: keeping the pressable tone on a button that answers nothing is the shell advertising
         // a control it will not honour, and the pointer cannot correct the impression, because a
         // refused button is not a hover target and nothing lights up to say otherwise.
-        let refuses = accepting && !ready;
-        let lit = hovered(PromptTarget::Answer(option));
-        scene.overlays.push(pill::capsule(
-            button,
-            // Accepting is the only filled answer, and it wears the accent this shell gives a
-            // primary action. A pair of equally weighted buttons on a security question invites the
-            // press that finishes fastest.
-            if refuses {
-                recessed(palette)
-            } else if lit {
-                controls.hover
-            } else if accepting {
-                palette.primary
-            } else {
-                controls.background
-            },
-        ));
+        let (fill, ink) = if accepting && !ready {
+            (recessed(palette), palette.text_muted)
+        } else {
+            modal::answer_colors(palette, accepting, hovered(PromptTarget::Answer(option)))
+        };
+        scene.overlays.push(pill::capsule(button, fill));
         confine(
             scene,
             sheet,
@@ -525,20 +508,7 @@ pub(crate) fn compose_in(
                 ANSWER_PILL.label_box(button),
                 button.text_baseline(BUTTON_TEXT_SIZE),
                 BUTTON_TEXT_SIZE,
-                // Abandoning takes the hover fill and the hover ink together, which is the rule
-                // every other hovered control in this shell obeys: a label left in the resting tone
-                // over the hover accent is a word that was never measured against what is now
-                // behind it. At rest it stays the sheet's own text — a second accent beside the
-                // accepted answer would make the two answers weigh the same.
-                if refuses {
-                    palette.text_muted
-                } else if lit {
-                    controls.hover_ink
-                } else if accepting {
-                    palette.on_accent
-                } else {
-                    palette.text
-                },
+                ink,
                 TextAlignment::Center,
             ),
         );
@@ -886,9 +856,6 @@ mod tests {
 
     #[test]
     fn the_reveal_mark_sits_inside_the_field_and_the_text_stops_beside_it() {
-        // Bare rather than on the pill the same control wears out on the panel: the well is filled
-        // with the exact tone this shell draws its control circles in, so a circle there would be
-        // advertised and invisible. The mark lights instead.
         let control = secret("hunter2", false);
         let layout = layout_of(&control);
         let band = layout.band(0);
@@ -907,8 +874,12 @@ mod tests {
             ink(&drawn(view(&control)), GLYPH_EYE),
             Some(PALETTE.text_muted)
         );
-        assert_eq!(ink(&drawn(hovering), GLYPH_EYE), Some(PALETTE.primary));
-        // No circle under it in either state.
+        let lit = drawn(hovering);
+        assert_eq!(ink(&lit, GLYPH_EYE), Some(CONTROL.hover_ink));
+        assert_eq!(
+            shape_at(&lit, eye),
+            Some(control::circle(eye, CONTROL.hover))
+        );
         assert_eq!(shape_at(&drawn(view(&control)), eye), None);
 
         // And the mark says what pressing it would do, not what the field is doing.

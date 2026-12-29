@@ -307,21 +307,8 @@ pub(crate) fn compose<'a>(
         (PromptZone::Accept, scratch.accept),
     ] {
         let bounds = layout.button(zone);
-        let lit = hovered == Some(zone);
-        // Under the pointer both answers take the shell's one hover accent. Accepting used to
-        // wear the same tone lit or not, so the only way to find out whether the pointer was even
-        // on it was to press and watch — and what follows a press is the question closing, which
-        // is also what a press that missed looks like.
-        //
-        // At rest accepting keeps the accent, so the two are told apart without reading them,
-        // which is what stops a hurried press from being the wrong one.
-        let fill = match (zone, lit) {
-            (_, true) => controls.hover,
-            (PromptZone::Accept, false) => palette.primary,
-            (PromptZone::Reject, false) => controls.background,
-            // Drawn in the heading, not in the answers row.
-            (PromptZone::Close, false) => continue,
-        };
+        let (fill, ink) =
+            modal::answer_colors(palette, zone == PromptZone::Accept, hovered == Some(zone));
         // A capsule, which is what every answer and every pill in this shell is.
         scene.shapes.push(
             RoundedRect::new(bounds, CornerRadii::all(bounds.height * 0.5), fill).scaled(factor),
@@ -330,14 +317,7 @@ pub(crate) fn compose<'a>(
             label,
             bounds,
             modal::ANSWER_TEXT_SIZE,
-            // The fill and the ink are one decision: a word left in the resting tone over the
-            // hover accent was never measured against what is now behind it.
-            match (zone, lit) {
-                (_, true) => controls.hover_ink,
-                (PromptZone::Accept, false) => palette.on_accent,
-                (PromptZone::Reject, false) => palette.text,
-                (PromptZone::Close, false) => palette.text,
-            },
+            ink,
             TextAlignment::Center,
             FontWeight::Medium,
             factor,
