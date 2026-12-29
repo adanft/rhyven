@@ -259,6 +259,7 @@ fn checking_cancel_ignores_hover_and_keeps_neutral_fill() {
         crate::shared::ui::ControlColors::resolve(&palette).background
     );
     assert_eq!(shapes[3].fill, palette.background);
+    assert_eq!(shapes[2].border, None);
     assert_eq!(shapes.len(), 4);
     assert_eq!(
         presentation::cancel_colors(true, true, &palette).1,
@@ -625,7 +626,7 @@ fn each_actionable_control_has_visual_feedback_independent_of_keyboard_focus() {
             layout.response,
             Focus::Response,
             1,
-            role::neutral_hover(&palette),
+            role::focused_field_hover(&palette),
         ),
         (
             layout.cancel,
@@ -646,11 +647,13 @@ fn each_actionable_control_has_visual_feedback_independent_of_keyboard_focus() {
             role::neutral_hover(&palette),
         ),
     ] {
+        let rest = s.dialog.as_ref().unwrap().shapes(layout, &palette)[shape];
         s.pointer_position = Some((bounds.x as i32 + 1, bounds.y as i32 + 1));
         assert!(s.refresh_hover());
         let dialog = s.dialog.as_ref().unwrap();
         assert_eq!(dialog.hovered, Some(control));
         assert_eq!(dialog.focus, Focus::Response);
+        assert_ne!(rest.fill, color);
         assert_eq!(dialog.shapes(layout, &palette)[shape].fill, color);
         s.clear_pointer();
     }
@@ -721,25 +724,28 @@ fn public_regions_scroll_independently_and_only_overflowing_regions_take_focus()
 }
 
 #[test]
-fn both_button_keyboard_focus_uses_shared_fill_without_extra_shapes() {
+fn both_buttons_keep_focus_without_preempting_hover_or_adding_shapes() {
     let mut state = responding(false);
     let dialog = state.dialog.as_mut().unwrap();
     let palette = Theme::DEFAULT.palette;
     let layout = dialog.layout.unwrap();
-    for focus in [Focus::Cancel, Focus::Continue] {
+    for (focus, index, fill) in [
+        (Focus::Cancel, 2, palette.surface_raised),
+        (Focus::Continue, 3, palette.primary),
+    ] {
         dialog.focus = focus;
         dialog.hovered = Some(focus);
         let shapes = dialog.shapes(layout, &palette);
         assert_eq!(
-            shapes[if focus == Focus::Cancel { 2 } else { 3 }].fill,
+            shapes[index].fill,
             crate::shared::ui::ControlColors::resolve(&palette).hover
         );
+        assert_ne!(shapes[index].border.unwrap().color, shapes[index].fill);
         assert_eq!(shapes.len(), 4);
         dialog.hovered = None;
-        assert_eq!(
-            dialog.shapes(layout, &palette)[if focus == Focus::Cancel { 2 } else { 3 }].fill,
-            crate::shared::ui::ControlColors::resolve(&palette).hover
-        );
+        let rest = dialog.shapes(layout, &palette)[index];
+        assert_eq!(rest.fill, fill);
+        assert_ne!(rest.border.unwrap().color, rest.fill);
     }
 }
 

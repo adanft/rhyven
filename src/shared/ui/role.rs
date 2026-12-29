@@ -29,6 +29,19 @@ pub(crate) const fn neutral_hover(palette: &Palette) -> Color {
     palette.surface_raised
 }
 
+/// An editing field is already raised for focus. Move partway toward the
+/// next neutral tone: the full tone can be too dark for light-theme text.
+pub(crate) const fn focused_field_hover(palette: &Palette) -> Color {
+    let base = palette.surface_raised;
+    let next = palette.surface_hover;
+    Color::rgba(
+        (2.0 * base.red + next.red) / 3.0,
+        (2.0 * base.green + next.green) / 3.0,
+        (2.0 * base.blue + next.blue) / 3.0,
+        base.alpha,
+    )
+}
+
 /// Shared by tiles, chips, tabs and switches. Hover is temporary; the caller
 /// still owns the selection and whether the target accepts pointer input.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -148,6 +161,12 @@ mod tests {
             assert_ne!(fill, rest);
             assert_ne!(fill, palette.primary);
             assert!(crate::theme::contrast(fill, ink) >= 4.5, "{theme:?}");
+            let field = focused_field_hover(palette);
+            assert_ne!(field, palette.surface_raised, "{theme:?}");
+            assert!(
+                crate::theme::contrast(field, palette.text) >= 4.5,
+                "{theme:?}"
+            );
             for ink in [palette.text, palette.text_muted] {
                 assert!(
                     crate::theme::contrast(neutral_hover(palette), ink) >= 4.5,

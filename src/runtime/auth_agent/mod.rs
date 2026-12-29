@@ -28,7 +28,7 @@ use crate::platform::{
 use crate::render::{RenderScene, Renderer};
 use crate::shared::ui::{
     CornerRadii, FontStack, Rect, RoundedRect, Text, TextAlignment, TextConstraint, TextOverflow,
-    TextStyle,
+    TextStyle, control,
     field::{Field, FieldLead, MASK},
     modal, pill, role,
 };
@@ -171,55 +171,59 @@ impl Dialog {
         self.response.is_some() || self.model.phase() == &Phase::AttemptFailed
     }
 
-    fn button_highlighted(&self, control: Focus) -> bool {
-        self.hovered == Some(control) || self.focus == control
-    }
-
     fn identities_enabled(&self) -> bool {
         self.model.request().identities().len() > 1
             && !matches!(self.model.phase(), Phase::Cancelling | Phase::Finished(_))
     }
 
     fn shapes(&self, layout: Layout, palette: &crate::theme::Palette) -> Vec<RoundedRect> {
+        let checking = self.model.phase() == &Phase::Submitted;
+        let (cancel_fill, cancel_ink) =
+            presentation::cancel_colors(checking, self.hovered == Some(Focus::Cancel), palette);
+        let (continue_fill, continue_ink) = presentation::continue_colors(
+            self.can_authenticate(),
+            self.hovered == Some(Focus::Continue),
+            palette,
+        );
+        let field_focused = self.focus == Focus::Response;
+        let mut field = Field::new(layout.response, FieldLead::Plain)
+            .focused(field_focused)
+            .rounded_rect(palette);
+        if self.hovered == Some(Focus::Response) {
+            field.fill = if field_focused {
+                role::focused_field_hover(palette)
+            } else {
+                role::neutral_hover(palette)
+            };
+        }
         let mut shapes = vec![
             RoundedRect::new(
                 layout.card,
                 CornerRadii::all(modal::RADIUS),
                 palette.background,
             ),
-            Field::new(layout.response, FieldLead::Plain)
-                .focused(self.focus == Focus::Response)
-                .rounded_rect(palette),
-            pill::capsule(
-                layout.cancel,
-                presentation::cancel_colors(
-                    self.model.phase() == &Phase::Submitted,
-                    self.button_highlighted(Focus::Cancel),
-                    palette,
-                )
-                .0,
+            field,
+            control::focused(
+                pill::capsule(layout.cancel, cancel_fill),
+                !checking && self.focus == Focus::Cancel,
+                cancel_ink,
             ),
-            pill::capsule(
-                layout.proceed,
-                presentation::continue_colors(
-                    self.can_authenticate(),
-                    self.button_highlighted(Focus::Continue),
-                    palette,
-                )
-                .0,
+            control::focused(
+                pill::capsule(layout.proceed, continue_fill),
+                self.can_authenticate() && self.focus == Focus::Continue,
+                continue_ink,
             ),
         ];
-        if self.hovered == Some(Focus::Response) {
-            shapes[1].fill = role::neutral_hover(palette);
-        }
         if self.model.request().identities().len() > 1 {
-            shapes.push(pill::capsule(
-                layout.identity,
-                if self.hovered == Some(Focus::Identity) || self.focus == Focus::Identity {
-                    role::neutral_hover(palette)
-                } else {
-                    palette.surface
-                },
+            let fill = if self.hovered == Some(Focus::Identity) {
+                role::neutral_hover(palette)
+            } else {
+                palette.surface
+            };
+            shapes.push(control::focused(
+                pill::capsule(layout.identity, fill),
+                self.identities_enabled() && self.focus == Focus::Identity,
+                palette.primary,
             ));
         }
         for (limit, bounds, offset) in [
@@ -1565,13 +1569,13 @@ impl State {
         }
         text[4].style.color = presentation::continue_colors(
             dialog.can_authenticate(),
-            dialog.button_highlighted(Focus::Continue),
+            dialog.hovered == Some(Focus::Continue),
             &palette,
         )
         .1;
         text[3].style.color = presentation::cancel_colors(
             dialog.model.phase() == &Phase::Submitted,
-            dialog.button_highlighted(Focus::Cancel),
+            dialog.hovered == Some(Focus::Cancel),
             &palette,
         )
         .1;
@@ -1930,6 +1934,11 @@ mod tests {
         d.response = Some((prompt, Response::new(false).unwrap()));
         assert_eq!(d.shapes(layout, &palette)[3].fill, palette.primary);
         d.focus = Focus::Continue;
+        let focused = d.shapes(layout, &palette)[3];
+        assert_eq!(focused.fill, palette.primary);
+        assert_ne!(focused.border.unwrap().color, focused.fill);
+        d.hovered = Some(Focus::Continue);
+        assert_eq!(d.shapes(layout, &palette)[3].border, focused.border);
         assert_eq!(
             d.shapes(layout, &palette).last().unwrap().fill,
             crate::shared::ui::ControlColors::resolve(&palette).hover

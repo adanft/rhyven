@@ -43,8 +43,9 @@ agent startup is not optional dynamic-loader dependency resolution.
   failed before any response was delivered; it remains visible but inert while preparing,
   waiting or checking.
   Empty current responses remain submittable. Both buttons use the same `ControlColors`
-  hover pair as Wi-Fi/Bluetooth: `secondary/on_accent`. Keyboard focus uses that same
-  fill/text pair, without decorative button underlines. Disabled Authenticate stays muted.
+  hover pair as Wi-Fi/Bluetooth: `secondary/on_accent`. Keyboard focus marks the button
+  edge without changing its fill or adding an underline. Pointer entry changes the fill
+  and text together even on a focused button. Disabled Authenticate stays muted.
   Normal Cancel uses `surface_raised/text`; enabled Authenticate uses `primary/on_accent`.
   During Checking only, Cancel ignores hover/focus highlighting: its fill stays
   `surface_raised` and its label uses `primary`. It remains actionable throughout.
