@@ -24,8 +24,7 @@ const TILE_GAP: f32 = 16.0;
 /// Far softer than a panel's, and short of a capsule. At this size the panel step would barely
 /// register, while a capsule would turn a square into a circle and lose the tile.
 const TILE_RADIUS: f32 = Theme::DEFAULT.metrics.radius.xxxl;
-/// The tile's border carries the whole state: it rests quiet and takes the action's own accent
-/// when the tile is the one about to be pressed.
+/// The border identifies the keyboard target, even when the pointer is elsewhere.
 const TILE_BORDER: f32 = 6.0;
 /// Half the tile. Stated against the tile rather than as a size of its own, because that ratio is
 /// the whole look: the glyph is the button, and a tile this large with a text-sized glyph in the
@@ -44,6 +43,8 @@ struct Colors {
     tile: Color,
     /// The border and glyph at rest, before any tile is the chosen one.
     quiet: Color,
+    hover: Color,
+    hover_ink: Color,
 }
 
 impl Colors {
@@ -51,6 +52,8 @@ impl Colors {
         Self {
             tile: role::panel_plate(palette),
             quiet: palette.surface,
+            hover: role::under_pointer(palette),
+            hover_ink: role::on_accent_fill(palette),
         }
     }
 }
@@ -211,15 +214,37 @@ pub(crate) fn compose(
     scene
 }
 
-/// One bare tile: the deep body, the border that carries the state, the glyph in the same hue.
-fn tile_shape(bounds: Rect, accent: Color, active: bool, colors: Colors) -> RoundedRect {
+/// Enter acts on the keyboard selection, not the hover. Keep its border
+/// visible while filling the pointer target, including the dangerous choice.
+fn draw_tile(
+    scene: &mut OverlayScene,
+    bounds: Rect,
+    glyph: &str,
+    accent: Color,
+    selected: bool,
+    hover_fill: Option<Color>,
+    colors: Colors,
+) {
     let scale = (bounds.width / TILE_SIZE).clamp(0.0, 1.0);
-    let mut tile = RoundedRect::new(bounds, CornerRadii::all(TILE_RADIUS * scale), colors.tile);
+    let (fill, ink) = if let Some(fill) = hover_fill {
+        (fill, colors.hover_ink)
+    } else {
+        (colors.tile, if selected { accent } else { colors.quiet })
+    };
+    let mut tile = RoundedRect::new(bounds, CornerRadii::all(TILE_RADIUS * scale), fill);
     tile.border = Some(crate::shared::ui::Border {
         width: TILE_BORDER * scale,
-        color: if active { accent } else { colors.quiet },
+        color: if selected { ink } else { colors.quiet },
     });
-    tile
+    scene.shapes.push(tile);
+    let size = bounds.width * GLYPH_RATIO;
+    scene.text.push(centered(
+        glyph,
+        bounds,
+        bounds.y + bounds.height * 0.5 + size * 0.35,
+        size,
+        ink,
+    ));
 }
 
 fn draw_choices(
@@ -230,23 +255,18 @@ fn draw_choices(
     palette: &Palette,
 ) {
     for (index, action) in SessionAction::ALL.iter().enumerate() {
-        let bounds = layout.tile(index);
-        // Pointer hover and keyboard selection light the same tile the same way: there is one
-        // "the tile you are about to press", however you arrived at it.
-        let focused =
-            model.hovered == Some(index) || (model.hovered.is_none() && model.selected == index);
-        let accent = action_accent(*action, palette);
-        let glyph_size = bounds.width * GLYPH_RATIO;
-        scene
-            .shapes
-            .push(tile_shape(bounds, accent, focused, colors));
-        scene.text.push(centered(
+        draw_tile(
+            scene,
+            layout.tile(index),
             glyph(*action),
-            bounds,
-            bounds.y + bounds.height * 0.5 + glyph_size * 0.35,
-            glyph_size,
-            if focused { accent } else { colors.quiet },
-        ));
+            action_accent(*action, palette),
+            model.selected == index,
+            (model.hovered == Some(index)).then_some(match action {
+                SessionAction::PowerOff => palette.danger,
+                _ => colors.hover,
+            }),
+            colors,
+        );
     }
 }
 
@@ -259,30 +279,25 @@ fn draw_confirmation(
 ) {
     for choice in [ConfirmChoice::Cancel, ConfirmChoice::Proceed] {
         let bounds = layout.confirm_button(choice);
-        let focused = model
-            .hovered_confirm
-            .map_or(model.confirm_choice == choice, |hovered| hovered == choice);
         // The same full tiles as the row they replaced: a cross to stay, a check to do it —
         // the check in danger colours for every action, because it is always "the one that
         // does it".
         let accent = match choice {
-            ConfirmChoice::Cancel => palette.secondary,
+            ConfirmChoice::Cancel => colors.hover,
             ConfirmChoice::Proceed => palette.danger,
         };
-        let glyph_size = bounds.width * GLYPH_RATIO;
-        scene
-            .shapes
-            .push(tile_shape(bounds, accent, focused, colors));
-        scene.text.push(centered(
+        draw_tile(
+            scene,
+            bounds,
             match choice {
                 ConfirmChoice::Cancel => GLYPH_CANCEL,
                 ConfirmChoice::Proceed => GLYPH_CONFIRM,
             },
-            bounds,
-            bounds.y + bounds.height * 0.5 + glyph_size * 0.35,
-            glyph_size,
-            if focused { accent } else { colors.quiet },
-        ));
+            accent,
+            model.confirm_choice == choice,
+            (model.hovered_confirm == Some(choice)).then_some(accent),
+            colors,
+        );
     }
 }
 
@@ -306,6 +321,30 @@ fn centered(content: &str, within: Rect, baseline: f32, size: f32, color: Color)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hovering_proceed_keeps_the_keyboard_on_cancel_and_shows_danger() {
+        let mut model = PowerMenuModel::default();
+        model.ask(SessionAction::PowerOff);
+        let rest = compose(&model, &Theme::DEFAULT, 1920, 1080);
+        model.hovered_confirm = Some(ConfirmChoice::Proceed);
+        for entry in crate::theme::Catalogue::built_in().themes() {
+            let theme = Theme {
+                palette: entry.palette(),
+                ..Theme::DEFAULT
+            };
+            let scene = compose(&model, &theme, 1920, 1080);
+            assert_eq!(
+                scene.shapes[1].border.unwrap().color,
+                theme.palette.secondary
+            );
+            assert_eq!(scene.shapes[2].fill, theme.palette.danger);
+            assert!(crate::theme::contrast(scene.shapes[2].fill, scene.text[1].style.color) >= 3.0);
+        }
+        let lit = compose(&model, &Theme::DEFAULT, 1920, 1080);
+        assert_eq!(lit.shapes[1], rest.shapes[1]);
+        assert_eq!(lit.shapes[2].border, rest.shapes[2].border);
+    }
 
     #[test]
     fn the_panel_does_not_resize_between_steps() {
