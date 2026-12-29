@@ -118,8 +118,11 @@ impl NowPlaying {
     }
 
     pub fn fraction(&self, now: Instant) -> Option<f64> {
-        let position = self.elapsed(now)?;
-        (self.length > 0.0).then(|| position / self.length)
+        if self.length > 0.0 {
+            self.elapsed(now).map(|position| position / self.length)
+        } else {
+            None
+        }
     }
 }
 
@@ -168,6 +171,17 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_requires_a_positive_duration_and_a_position() {
+        let mut state = NowPlaying::sample();
+        assert_eq!(state.fraction(state.sampled), Some(0.25));
+        state.length = 0.0;
+        assert_eq!(state.fraction(state.sampled), None);
+        state.length = 120.0;
+        state.position = None;
+        assert_eq!(state.fraction(state.sampled), None);
+    }
 
     #[test]
     fn media_redundant_samples_dont_mask_seeks_or_control_changes() {
