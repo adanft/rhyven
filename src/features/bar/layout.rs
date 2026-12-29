@@ -9,7 +9,7 @@ use crate::theme::Palette;
 /// Every color below names a role; the shades themselves live in [`crate::theme`].
 use crate::shared::ui::{
     Color, CornerRadii, FontStack, IconGlyph, Rect, RoundedRect, Text, TextAlignment,
-    TextConstraint, TextOverflow, TextStyle,
+    TextConstraint, TextOverflow, TextStyle, role,
 };
 
 /// The bar claims this much of the screen edge. The islands are shorter than it: the difference
@@ -195,6 +195,8 @@ const PILL_ACTIVE_WIDTH_FACTOR: f32 = 2.0;
 /// Every module is as tall as the island it sits in, so a run reads as one plate rather than as
 /// a set of separately-sized controls stacked on a backing.
 const MODULE_HEIGHT: f32 = ISLAND_HEIGHT;
+/// Leave the top and bottom of the island visible around the pointed module.
+const MODULE_HOVER_INSET: f32 = 3.0;
 /// Breathing room inside a module, on each side of its contents. Zero: a module no longer draws
 /// a plate of its own, so its bounds are exactly its contents and the island supplies the room.
 const MODULE_PADDING_X: f32 = 0.0;
@@ -291,11 +293,10 @@ pub(crate) struct BarColors {
     /// can never drift from what "occupied" already means everywhere else.
     pill_empty: Color,
     pill_urgent: Color,
-    /// Hovering a pill always wins visually, its own state notwithstanding. Deliberately its own
-    /// strong role, not the shared neutral hover tone: a pill's fill already carries strong
-    /// state colours, so the neutral would read as duller than the states it is overriding. It
-    /// borrows the info tone because the states claimed secondary for "occupied".
+    /// Workspace urgency takes priority over pointer feedback.
     pill_hover: Color,
+    module_hover: Color,
+    hover_muted: Color,
     text_primary: Color,
     text_on_focus: Color,
     /// A module that is present but switched off — a muted speaker, a powered-down radio, an
@@ -340,9 +341,11 @@ impl BarColors {
             pill_occupied: palette.warning,
             pill_empty: palette.warning.multiplied_alpha(PILL_EMPTY_ALPHA),
             pill_urgent: palette.danger,
-            pill_hover: palette.secondary,
+            pill_hover: role::under_pointer(palette),
+            module_hover: role::neutral_hover(palette),
+            hover_muted: palette.text_muted,
             text_primary: palette.text,
-            text_on_focus: palette.on_accent,
+            text_on_focus: role::on_accent_fill(palette),
             module_muted: palette.border,
             module_accent: palette.info,
             module_engaged: palette.primary,
@@ -779,9 +782,8 @@ impl BarLayout {
             .find(|placed| placed.module.id == ModuleId::Workspaces)
     }
 
-    /// `hover` names at most one control, [`Self::hover`]'s own result. Every pill tints on
-    /// hover, the active one included — it already reads as active from its size and color, so
-    /// nothing is lost by also acknowledging the pointer sitting over it.
+    /// `hover` names at most one control. Urgent workspaces keep their alert
+    /// color; other pills take the accent and interactive modules a neutral fill.
     ///
     /// `labels` is caller-owned scratch storage for this frame's pill text: an owned `id`
     /// formats into a `String` with nothing long-lived enough to borrow from, so every visible
@@ -889,11 +891,32 @@ impl BarLayout {
             .chain(center_row.iter())
             .chain(right_row.iter())
         {
+            // Keep status tints and tray artwork. The idle "off" tint is
+            // nearly the raised background itself, so lift that ink too.
+            let mut module_colors = colors;
+            if hover == Some(BarZone::Module(placed.module.id)) && placed.module.id.is_control() {
+                let bounds = placed.bounds;
+                let target = Rect::new(
+                    bounds.x,
+                    bounds.y + MODULE_HOVER_INSET,
+                    bounds.width,
+                    bounds.height - 2.0 * MODULE_HOVER_INSET,
+                );
+                shapes.push(
+                    RoundedRect::new(
+                        target,
+                        self.shape.rounding.corners(target.height.min(target.width)),
+                        colors.module_hover,
+                    )
+                    .scaled(factor),
+                );
+                module_colors.module_muted = colors.hover_muted;
+            }
             draw_module(
                 Paint {
                     spacing: self.spacing(),
                     factor,
-                    colors,
+                    colors: module_colors,
                     text_anchor: self.text_anchor,
                 },
                 placed,
@@ -1073,12 +1096,7 @@ fn module_islands(spacing: Spacing, placed: &[ModuleGeometry<'_>]) -> Vec<Rect> 
     islands
 }
 
-/// Draws one placed module: its glyph, its optional readings, and its optional badge.
-///
-/// No hover visual: the reference bar draws none, and the pointer cursor already says which
-/// modules press. Hover state still exists — it is what the cursor shape reads.
-/// Everything a module is painted with, which travels as one thing because it is one thing:
-/// the same spacing, scale and palette paint every module of a frame.
+/// Paint for a module's glyph, optional readings and badge.
 #[derive(Clone, Copy)]
 struct Paint {
     spacing: Spacing,
@@ -2527,7 +2545,7 @@ mod tests {
     }
 
     #[test]
-    fn hovering_a_module_draws_nothing_extra() {
+    fn hovering_a_read_only_module_draws_nothing_extra() {
         let layout = BarLayout::new(1920.0);
         let load = vec![
             crate::features::bar::modules::processor(12),
@@ -2550,8 +2568,7 @@ mod tests {
             COLORS,
         );
 
-        // Modules never draw a hover visual — the reference bar has none, and the pointer
-        // cursor already says "pressable". Every shape here is an island.
+        // A RAM reading is not a control. Every shape here is an island.
         let fills: Vec<_> = hovered.shapes.iter().map(|shape| shape.fill).collect();
         assert_eq!(fills, vec![COLORS.island, COLORS.island, COLORS.island]);
     }
@@ -4034,8 +4051,13 @@ mod tests {
         // No hover leaves every other shape exactly as it was.
         assert_eq!(on_islands(&idle_hovered)[1..], on_islands(&unhovered)[1..]);
 
-        // Hovering a module changes nothing drawn: the cursor shape is its whole hover story.
-        assert_eq!(indicator_hovered.shapes, unhovered.shapes);
+        let highlight = indicator_hovered.shapes.last().unwrap();
+        assert_eq!(highlight.fill, COLORS.module_hover);
+        assert_eq!(highlight.border, None);
+        assert_eq!(
+            &indicator_hovered.shapes[..unhovered.shapes.len()],
+            unhovered.shapes
+        );
     }
 
     #[test]
