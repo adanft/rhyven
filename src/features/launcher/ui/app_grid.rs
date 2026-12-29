@@ -2,29 +2,6 @@ use super::theme;
 use super::theme::Colors;
 use crate::shared::ui::{Color, CornerRadii, LineMetrics, Rect, RoundedRect};
 
-/// What one card is filled with, in the order the two states outrank each other.
-pub fn tile_fill(selected: bool, hovered: bool, colors: Colors) -> Color {
-    if hovered {
-        colors.app_grid_hover_fill
-    } else if selected {
-        colors.app_grid_selected_fill
-    } else {
-        Color::TRANSPARENT
-    }
-}
-
-/// The ink a card's label and fallback glyph take.
-///
-/// Derived from whether the card is filled at all rather than decided again from the same two
-/// flags: a label that worked out its own contrast could disagree with the fill it sits on.
-pub fn tile_ink(selected: bool, hovered: bool, colors: Colors) -> Color {
-    if selected || hovered {
-        colors.app_grid_label_on_fill
-    } else {
-        colors.input_text
-    }
-}
-
 /// Layout for the icon and one single-line label inside an application card.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct AppCardContent {
@@ -88,14 +65,23 @@ impl AppGrid {
             theme::APP_CARD_SIZE,
         )
     }
-    /// Hover outranks selection. The pointer is the more recent statement of intent, and a picked
-    /// card that refused to acknowledge the pointer over it would read as not being a target.
-    pub fn tile(self, index: usize, selected: bool, hovered: bool, colors: Colors) -> RoundedRect {
-        RoundedRect::new(
+    pub fn tile(
+        self,
+        index: usize,
+        selected: bool,
+        hovered: bool,
+        colors: Colors,
+    ) -> (RoundedRect, Color) {
+        let (fill, ink) =
+            colors
+                .choice
+                .paint(selected, hovered, Color::TRANSPARENT, colors.input_text);
+        let tile = RoundedRect::new(
             self.card(index),
             CornerRadii::all(theme::APP_GRID_TILE_RADIUS),
-            tile_fill(selected, hovered, colors),
-        )
+            fill,
+        );
+        (tile, ink)
     }
 
     pub(crate) fn card_content(self, index: usize, label_metrics: LineMetrics) -> AppCardContent {
@@ -136,7 +122,7 @@ mod tests {
 
     /// The default palette, resolved once for every test that asserts against a colour.
     const COLORS: super::Colors = super::Colors::resolve(&Theme::DEFAULT.palette);
-    use super::{AppGrid, Color, tile_ink};
+    use super::{AppGrid, Color};
     use crate::features::launcher::ui::theme;
     use crate::shared::ui::{CornerRadii, LineMetrics, Rect};
 
@@ -178,7 +164,7 @@ mod tests {
         assert_eq!(grid.cell(0), Rect::new(0.0, 0.0, 110.0, 110.0));
         assert_eq!(grid.cell(15), Rect::new(330.0, 330.0, 110.0, 110.0));
         assert_eq!(grid.card(0), Rect::new(3.0, 3.0, 104.0, 104.0));
-        assert_eq!(grid.tile(5, true, false, COLORS).bounds, grid.card(5));
+        assert_eq!(grid.tile(5, true, false, COLORS).0.bounds, grid.card(5));
     }
 
     #[test]
@@ -189,15 +175,19 @@ mod tests {
             scroll_rows: 0,
         };
 
-        let resting = grid.tile(5, false, false, COLORS);
-        let hovered = grid.tile(5, false, true, COLORS);
-        let selected = grid.tile(5, true, false, COLORS);
-        let selected_and_hovered = grid.tile(5, true, true, COLORS);
+        let (resting, rest_ink) = grid.tile(5, false, false, COLORS);
+        let (hovered, hover_ink) = grid.tile(5, false, true, COLORS);
+        let (selected, selected_ink) = grid.tile(5, true, false, COLORS);
+        let (selected_and_hovered, both_ink) = grid.tile(5, true, true, COLORS);
 
         // At rest a card contributes no ground of its own; the panel behind it is the ground.
         assert_eq!(resting.fill, Color::TRANSPARENT);
-        assert_eq!(hovered.fill, COLORS.app_grid_hover_fill);
-        assert_eq!(selected.fill, COLORS.app_grid_selected_fill);
+        assert_eq!(hovered.fill, COLORS.choice.hover);
+        assert_eq!(selected.fill, COLORS.choice.selected);
+        assert_eq!(rest_ink, COLORS.input_text);
+        assert_eq!(selected_ink, COLORS.choice.ink);
+        assert_eq!(hover_ink, COLORS.choice.ink);
+        assert_eq!(both_ink, hover_ink);
         // The pointer is the more recent statement of intent, so it wins over the picked card.
         assert_eq!(selected_and_hovered, hovered);
 
@@ -207,13 +197,6 @@ mod tests {
             assert_eq!(tile.border, None);
             assert_eq!(tile.radii, CornerRadii::all(theme::APP_GRID_TILE_RADIUS));
         }
-    }
-
-    #[test]
-    fn a_labels_ink_follows_whatever_its_card_is_filled_with() {
-        assert_eq!(tile_ink(false, false, COLORS), COLORS.input_text);
-        assert_eq!(tile_ink(true, false, COLORS), COLORS.app_grid_label_on_fill);
-        assert_eq!(tile_ink(false, true, COLORS), COLORS.app_grid_label_on_fill);
     }
 
     #[test]

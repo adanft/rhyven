@@ -46,16 +46,7 @@ pub struct Colors {
     pub panel_background: Color,
     pub input_placeholder: Color,
     pub input_text: Color,
-    /// The picked card, filled solid rather than outlined. A border would put the mark on the
-    /// edge of the tile, where it competes with the three neighbours' edges; a fill puts it on
-    /// the whole tile, which is the thing being picked.
-    pub app_grid_selected_fill: Color,
-    /// The card under the pointer. Its own hue rather than a lighter selection, so hovering the
-    /// picked card still says something instead of looking like a repaint of what was there.
-    pub app_grid_hover_fill: Color,
-    /// A label sitting on either of those fills. Both are saturated enough that the resting text
-    /// tone would disappear into them, and both are light enough to take the same dark one.
-    pub app_grid_label_on_fill: Color,
+    pub choice: role::ChoiceColors,
 }
 
 impl Colors {
@@ -64,9 +55,7 @@ impl Colors {
             panel_background: role::panel_plate(palette),
             input_placeholder: palette.text_muted,
             input_text: palette.text,
-            app_grid_selected_fill: palette.primary,
-            app_grid_hover_fill: role::under_pointer(palette),
-            app_grid_label_on_fill: role::on_accent_fill(palette),
+            choice: role::ChoiceColors::resolve(palette),
         }
     }
 }
@@ -82,8 +71,8 @@ mod tests {
     fn a_picked_card_and_a_hovered_one_are_told_apart_by_hue() {
         // Hovering the card that is already picked has to change something, so the two fills
         // cannot be the same tone at different strengths.
-        assert_ne!(COLORS.app_grid_selected_fill, COLORS.app_grid_hover_fill);
+        assert_ne!(COLORS.choice.selected, COLORS.choice.hover);
         // Both are strong enough that the resting label tone would vanish into them.
-        assert_ne!(COLORS.app_grid_label_on_fill, COLORS.input_text);
+        assert_ne!(COLORS.choice.ink, COLORS.input_text);
     }
 }

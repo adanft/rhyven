@@ -54,8 +54,8 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
         let hovered = view.hovered_app == Some(index);
         // Read once and handed to both the label and the fallback glyph, so the two can never
         // contrast against different assumptions about what is behind them.
-        let ink = super::ui::tile_ink(selected, hovered, colors);
-        shapes.push(grid.tile(index, selected, hovered, colors));
+        let (tile, ink) = grid.tile(index, selected, hovered, colors);
+        shapes.push(tile);
         text.push(OverlayText {
             content: app.name.clone(),
             baseline: (content.label_bounds.x, content.label_baseline_y),
