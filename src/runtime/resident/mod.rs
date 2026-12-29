@@ -76,14 +76,15 @@ use crate::runtime::bar::Bars;
 use crate::runtime::bar::{Bar, FocusAdoption};
 use crate::runtime::icon_cache::IconCache;
 use crate::runtime::layer_surface::{FramePrep, LayerSurface, prepare_frame};
+use crate::runtime::overlay::{OverlayScene, editor, field_map, field_metrics, physical_editor};
 use crate::runtime::paced_timer::PacedTimer;
 use crate::runtime::scroll::{AxisSource, AxisStepAccumulator};
 use crate::runtime::surface_scale::SurfaceScale;
 use crate::shared::ui::motion::{self, MotionSet};
 use crate::shared::ui::{
-    Clip, Color, ConstrainedTextGeometry, CornerRadii, EditAction, FontStack, FontWeight,
-    IconGlyph, Rect, RoundedRect, Text, TextAlignment, TextConstraint, TextInput, TextOverflow,
-    TextRangeSpan, TextStyle,
+    Clip, Color, ConstrainedTextGeometry, CornerRadii, FontStack, FontWeight, IconGlyph, Rect,
+    RoundedRect, Text, TextAlignment, TextConstraint, TextInput, TextOverflow, TextRangeSpan,
+    TextStyle,
 };
 use crate::theme::{CatalogueTheme, Theme};
 #[cfg(test)]
@@ -209,22 +210,6 @@ const PROMPT_ANCHOR: u32 = ANCHOR_TOP | ANCHOR_RIGHT | ANCHOR_BOTTOM | ANCHOR_LE
 /// The longest legacy Bluetooth PIN. A passkey is six digits and fits well inside it.
 const MAX_PAIRING_TYPED: usize = 16;
 
-/// The edit one key means to a single-line code field, or nothing.
-///
-/// Deliberately short. This field holds a PIN or a passkey, so there is no selection to extend
-/// and no word to jump: everything a code field needs is a caret that moves and characters that
-/// go in and come out.
-const fn pairing_edit(action: KeyAction) -> Option<EditAction> {
-    match action {
-        KeyAction::Backspace { by_word } => Some(EditAction::Backspace { by_word }),
-        KeyAction::Delete { by_word } => Some(EditAction::Delete { by_word }),
-        KeyAction::Left { extend, by_word } => Some(EditAction::MoveLeft { extend, by_word }),
-        KeyAction::Right { extend, by_word } => Some(EditAction::MoveRight { extend, by_word }),
-        KeyAction::Home { extend } => Some(EditAction::Home { extend }),
-        KeyAction::End { extend } => Some(EditAction::End { extend }),
-        _ => None,
-    }
-}
 /// How long to wait before retrying a dropped compositor stream.
 /// How long the preference directory must go quiet before the theme is re-read.
 ///
@@ -864,6 +849,7 @@ struct ResidentRuntime {
     pending_call: Option<PendingCall>,
     /// What has been typed into a question that wants a code.
     pairing_typed: TextInput,
+    pairing_editor: editor::Interaction,
     /// The pairing agent this shell exports.
     ///
     /// Registered once, here, for as long as the shell runs. It used to live inside the control
@@ -1303,6 +1289,7 @@ impl ResidentRuntime {
             pairing: PairingState::default(),
             pending_call: None,
             pairing_typed: TextInput::default().sensitive(),
+            pairing_editor: editor::Interaction::default(),
             bluetooth_agent: None,
             toast_body_lines: Vec::new(),
             toast_body_geometry: Vec::new(),
@@ -2920,11 +2907,21 @@ impl ResidentRuntime {
             return;
         }
         self.pending_call = Some(call);
-        self.pairing_typed.clear();
+        self.reset_pairing_input();
         self.prompt_deadline = Some(self.now().saturating_add(PAIRING_TIMEOUT));
         self.prompt.pacing.mark_dirty();
         self.resolve_presentation();
         self.try_render();
+    }
+
+    fn reset_pairing_input(&mut self) {
+        let digits = self
+            .pairing
+            .pending()
+            .is_some_and(|r| r.prompt == PairingPrompt::RequestPasskey);
+        self.pairing_typed =
+            TextInput::new(if digits { 6 } else { MAX_PAIRING_TYPED }, digits).sensitive();
+        self.pairing_editor = editor::Interaction::default();
     }
 
     /// Closes the open question, telling BlueZ what was decided.
@@ -4386,6 +4383,7 @@ impl ResidentRuntime {
     /// a paused record owes no frames, so the column would keep the last hovered paint on screen
     /// and never expire. [`Self::release_pointer`] orders the same two steps the same way.
     fn clear_hover(&mut self) {
+        self.pairing_editor.cancel();
         self.pointer_focus = PointerFocus::None;
         let toast_changed = self.abandon_toast_hover();
         let previous_bar = self.bars.hovered_output();
@@ -4771,37 +4769,62 @@ impl ResidentRuntime {
         let Some(request) = self.pairing.pending() else {
             return;
         };
-        let scratch = PromptStrings::in_language(
-            request,
-            self.pairing_typed.text(),
-            self.pairing_typed.cursor(),
-            self.session_config.language(),
-        );
+        let scratch = PromptStrings::in_language(request, self.session_config.language());
         // The layout a press is tested against, not one measured from this frame's buffer: the
         // pair the renderer is handed is in device pixels and the scene is scaled on the way out,
         // so laying out from it would place the answers where nobody is pressing.
-        let Some(layout) = self.prompt_layout() else {
-            return;
-        };
+        let layout = PromptLayout::new(self.prompt.width, self.prompt.height, &scratch);
+        let scale = self.prompt.scale.factor();
         let composed = prompt::compose(
             layout,
             self.prompt_hover,
-            self.prompt.scale.factor(),
+            scale,
             &self.theme.palette,
             &scratch,
         );
+        let mut layers = OverlayScene::default();
+        if scratch.typed {
+            let Some(renderer) = self.prompt.renderer.as_mut() else {
+                self.fail_pairing("the pairing editor has no renderer");
+                return;
+            };
+            self.pairing_editor.metrics = field_metrics(renderer, scale);
+            if self.pairing_editor.metrics.is_none() {
+                self.fail_pairing("the pairing field could not be measured");
+                return;
+            }
+            let input = &self.pairing_typed;
+            self.pairing_editor.map = if input.text().is_empty() {
+                None
+            } else {
+                field_map(
+                    renderer,
+                    scale,
+                    input.text(),
+                    input.revision(),
+                    input.selection(),
+                )
+            };
+            self.pairing_editor.line(input, true).draw(
+                &mut layers,
+                layout.field(),
+                &self.theme.palette,
+                "",
+            );
+        }
+        let editor = physical_editor(&layers, scale);
         let scene = RenderScene {
             shapes: &composed.shapes,
             text: &composed.text,
             icon_glyphs: &[],
             icons: &[],
             images: &[],
-            editor_clip: None,
+            editor_clip: editor.clip,
             confined_text: &[],
-            underlays: &[],
-            clipped_text: &[],
-            scissored_text: &[],
-            editor_overlays: &[],
+            underlays: &editor.underlays,
+            clipped_text: &editor.text,
+            scissored_text: &editor.selected,
+            editor_overlays: &editor.overlays,
             overlays: &[],
         };
         // SAFETY: the prompt renderer and surface were prepared for exactly this frame.
@@ -5319,17 +5342,19 @@ impl ResidentRuntime {
     /// can be answered without knowing that.
     fn prompt_layout(&self) -> Option<PromptLayout> {
         let request = self.pairing.pending()?;
-        let scratch = PromptStrings::in_language(
-            request,
-            self.pairing_typed.text(),
-            self.pairing_typed.cursor(),
-            self.session_config.language(),
-        );
+        let scratch = PromptStrings::in_language(request, self.session_config.language());
         Some(PromptLayout::new(
             self.prompt.width,
             self.prompt.height,
             &scratch,
         ))
+    }
+
+    fn pairing_boundary(&self, x: f32, y: f32) -> Option<usize> {
+        self.pairing_editor.metrics?;
+        let field = self.prompt_layout()?.field();
+        self.pairing_editor
+            .boundary(&self.pairing_typed, field, x as i32, y as i32)
     }
 
     fn resolve_prompt_hover(&mut self, x: f32, y: f32) {
@@ -5360,7 +5385,18 @@ impl ResidentRuntime {
     ///
     /// Only the two buttons answer. A press anywhere else on the surface does nothing at all: a
     /// stray press near a pairing dialog must not be able to confirm one.
-    fn press_prompt(&mut self, x: f32, y: f32) {
+    fn press_prompt(&mut self, x: f32, y: f32, time: u32) {
+        if let Some(at) = self.pairing_boundary(x, y) {
+            if self
+                .pairing_editor
+                .press(&mut self.pairing_typed, at, time, x as i32, y as i32)
+            {
+                self.prompt.pacing.mark_dirty();
+                self.try_render();
+            }
+            return;
+        }
+        self.pairing_editor.cancel();
         let zone = self.prompt_layout().and_then(|layout| layout.zone_at(x, y));
         // Said out loud, because a question that cannot be pressed looks exactly like a question
         // nobody pressed. Which of the two it is has cost this surface four attempts to tell
@@ -5429,12 +5465,13 @@ impl ResidentRuntime {
                 self.accept_pairing();
                 return;
             }
-            KeyInput::Action(action) if typing => match pairing_edit(action) {
-                Some(edit) => self.pairing_typed.apply(edit),
-                None => false,
-            },
-            KeyInput::Text(text) if typing => self.insert_pairing_text(&text.to_string()),
-            KeyInput::ComposedText(text) if typing => self.insert_pairing_text(&text),
+            // The resident does not own a clipboard transfer channel.
+            KeyInput::Action(KeyAction::Paste) => false,
+            input if typing => matches!(
+                self.pairing_editor
+                    .handle_key(&mut self.pairing_typed, &input),
+                editor::Change::Value | editor::Change::Selection
+            ),
             _ => false,
         };
         if !changed {
@@ -5442,20 +5479,6 @@ impl ResidentRuntime {
         }
         self.prompt.pacing.mark_dirty();
         self.try_render();
-    }
-
-    /// Adds typed text, up to the longest code that can be sent.
-    ///
-    /// Bounded rather than trusted: what arrives here is keyboard input, but a held key and a
-    /// composed sequence both repeat, and a field that grew without limit would be one more place
-    /// an unattended keyboard can consume memory.
-    fn insert_pairing_text(&mut self, text: &str) -> bool {
-        let room = MAX_PAIRING_TYPED.saturating_sub(self.pairing_typed.text().chars().count());
-        if room == 0 {
-            return false;
-        }
-        let clipped: String = text.chars().take(room).collect();
-        self.pairing_typed.insert(&clipped)
     }
 
     /// Brings the pairing surface up while a question is open, and takes it down when none is.
@@ -5561,6 +5584,7 @@ impl ResidentRuntime {
     }
 
     fn destroy_prompt(&mut self) {
+        self.pairing_editor = editor::Interaction::default();
         // The next question starts from silence rather than inheriting this one's complaint.
         self.prompt_blocked = false;
         let synthetic = self.uses_synthetic_proxies();
@@ -5584,6 +5608,7 @@ impl ResidentRuntime {
         self.layer_shell = ptr::null_mut();
     }
     fn release_pointer(&mut self) {
+        self.pairing_editor.cancel();
         self.pointer_focus = PointerFocus::None;
         self.pointer_axis.reset();
         // An enter serial from a focus session whose pointer capability is gone must never be
@@ -5606,6 +5631,7 @@ impl ResidentRuntime {
         unsafe { proxy_destroy(pointer.cast()) };
     }
     fn release_keyboard(&mut self) {
+        self.pairing_editor.cancel();
         self.xkb = None;
         let keyboard = std::mem::replace(&mut self.keyboard, ptr::null_mut());
         if self.uses_synthetic_proxies() {
@@ -7085,25 +7111,36 @@ unsafe extern "C" fn pointer_leave(
 unsafe extern "C" fn pointer_motion(data: *mut c_void, _: *mut wl_pointer, _: u32, x: i32, y: i32) {
     if let Some(app) = unsafe { app(data) } {
         app.pointer_position = fixed_point(x, y);
+        if app.pointer_focus == PointerFocus::Prompt && app.pairing_editor.pointer.dragging() {
+            let (x, y) = app.pointer_position;
+            let at = app.pairing_boundary(x, y);
+            if app.pairing_editor.pointer.moved(&mut app.pairing_typed, at) {
+                app.prompt.pacing.mark_dirty();
+                app.try_render();
+            }
+        }
     }
 }
 unsafe extern "C" fn pointer_button(
     data: *mut c_void,
     _: *mut wl_pointer,
     _: u32,
-    _: u32,
+    time: u32,
     button: u32,
     state: u32,
 ) {
-    if state != WL_POINTER_BUTTON_STATE_PRESSED {
-        return;
-    }
     let Some(app) = (unsafe { app(data) }) else {
         return;
     };
+    if state != WL_POINTER_BUTTON_STATE_PRESSED {
+        if button == BTN_LEFT {
+            app.pairing_editor.pointer.released();
+        }
+        return;
+    }
     let (x, y) = app.pointer_position;
     match (button, app.pointer_focus) {
-        (BTN_LEFT, PointerFocus::Prompt) => app.press_prompt(x, y),
+        (BTN_LEFT, PointerFocus::Prompt) => app.press_prompt(x, y, time),
         (BTN_LEFT, PointerFocus::Toast(surface)) => app.press_toast(surface, x, y),
         (BTN_LEFT, PointerFocus::Bar(surface)) => app.press_bar(surface, x, y),
         (BTN_RIGHT, PointerFocus::Bar(surface)) => app.press_bar_secondary(surface, x, y),
@@ -7232,6 +7269,7 @@ unsafe extern "C" fn keyboard_leave(
 ) {
     if let Some(app) = unsafe { app(data) } {
         app.keyboard_on_prompt = false;
+        app.pairing_editor.cancel();
     }
 }
 unsafe extern "C" fn keyboard_key(
@@ -9860,7 +9898,7 @@ mod tests {
             device: "/org/bluez/hci0/dev_00_11_22_33_44_55".to_owned(),
             prompt,
         }));
-        runtime.pairing_typed.clear();
+        runtime.reset_pairing_input();
         runtime.prompt_deadline = Some(runtime.now() + PAIRING_TIMEOUT);
     }
 
@@ -9889,7 +9927,8 @@ mod tests {
 
         runtime.end_pairing(PairingEnd::Cancelled);
         asking(&mut runtime, PairingPrompt::RequestPasskey);
-        runtime.pairing_typed.insert("not a number");
+        assert!(!runtime.pairing_typed.insert("not a number"));
+        assert!(!runtime.pairing_typed.insert("1234567"));
         assert_eq!(runtime.pairing_acceptance(), None);
         runtime.accept_pairing();
         assert!(runtime.pairing.pending().is_some());
@@ -9904,6 +9943,39 @@ mod tests {
     }
 
     #[test]
+    fn a_passkey_replaces_a_selection_without_losing_leading_zeros_or_keeping_history() {
+        let mut runtime = runtime_with_notification();
+        asking(&mut runtime, PairingPrompt::RequestPasskey);
+        let input = &mut runtime.pairing_typed;
+        input.insert("000123");
+        input.move_to(3, true);
+        assert_eq!(
+            runtime
+                .pairing_editor
+                .handle_key(input, &KeyInput::ComposedText("4a".into())),
+            editor::Change::None
+        );
+        assert_eq!(input.selected_text(), Some("123"));
+        assert_eq!(
+            runtime
+                .pairing_editor
+                .handle_key(input, &KeyInput::Text("042".into())),
+            editor::Change::Value
+        );
+        assert_eq!(input.text(), "000042");
+        assert_eq!(
+            runtime
+                .pairing_editor
+                .handle_key(input, &KeyInput::Action(KeyAction::Undo)),
+            editor::Change::None
+        );
+        assert_eq!(
+            runtime.pairing_acceptance(),
+            Some(PairingAnswer::Passkey(42))
+        );
+    }
+
+    #[test]
     fn a_typed_code_stops_at_the_longest_one_that_can_be_sent() {
         // What arrives here is keyboard input, and a held key repeats. A field that grew without
         // limit would be one more place an unattended keyboard can consume memory.
@@ -9911,7 +9983,7 @@ mod tests {
         asking(&mut runtime, PairingPrompt::RequestPin);
 
         for _ in 0..MAX_PAIRING_TYPED + 8 {
-            runtime.insert_pairing_text("7");
+            runtime.pairing_typed.insert("7");
         }
 
         assert_eq!(
@@ -9919,7 +9991,7 @@ mod tests {
             MAX_PAIRING_TYPED
         );
         // And one more press changes nothing rather than silently truncating what follows.
-        assert!(!runtime.insert_pairing_text("7"));
+        assert!(!runtime.pairing_typed.insert("7"));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::shared::ui::{
     Color, CornerRadii, FontStack, FontWeight, Rect, RoundedRect, Text, TextAlignment,
     TextConstraint, TextOverflow, TextStyle,
 };
-use crate::shared::ui::{ControlColors, Modal, control, field, modal};
+use crate::shared::ui::{ControlColors, Field, FieldLead, Modal, control, field, modal};
 use crate::theme::Palette;
 
 /// How wide the dialog is drawn.
@@ -42,8 +42,6 @@ const _: () = assert!(CODE_SIZE > modal::ANSWER_TEXT_SIZE);
 /// The word that refuses. Its partner is the question's own, because what accepting is called
 /// depends on what is being asked.
 const REJECT: &str = "Reject";
-/// What marks where typing lands.
-const CARET: char = '\u{2502}';
 
 /// Which part of the surface a pointer is addressing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +87,7 @@ impl PromptLayout {
         let mut layout = Self {
             modal: Modal::centered(width, height, WIDTH, &[]),
             panel: Rect::new(0.0, 0.0, 0.0, 0.0),
-            banded: scratch.detail.is_some(),
+            banded: scratch.typed || scratch.detail.is_some(),
             reject: scratch.reject,
             accept: scratch.accept,
         };
@@ -128,6 +126,10 @@ impl PromptLayout {
     /// into, at its height and its corners: one shell, one thing that holds a secret.
     pub(crate) fn band(self) -> Rect {
         self.block(1)
+    }
+
+    pub(crate) fn field(self) -> Field {
+        Field::new(self.band(), FieldLead::Plain)
     }
 
     fn answers(self) -> Rect {
@@ -184,10 +186,7 @@ impl PromptLayout {
 /// act and a subject for the reason the panel's own dialog is: "Connect to Wi-Fi" over a network
 /// name reads as one question about one thing, and a paragraph naming the thing inline reads as
 /// a sentence somebody has to parse before they can act.
-pub(crate) fn wording(
-    request: &PairingRequest,
-    typed: &str,
-) -> (&'static str, Option<String>, &'static str) {
+pub(crate) fn wording(request: &PairingRequest) -> (&'static str, Option<String>, &'static str) {
     match &request.prompt {
         PairingPrompt::Confirm { passkey } => (
             "Does this code match?",
@@ -204,12 +203,8 @@ pub(crate) fn wording(
         PairingPrompt::DisplayPin { pin } => {
             ("Type this PIN on the device", Some(pin.clone()), "Done")
         }
-        PairingPrompt::RequestPasskey => (
-            "Enter the code shown on the device",
-            Some(typed.to_owned()),
-            "Send",
-        ),
-        PairingPrompt::RequestPin => ("Enter the device's PIN", Some(typed.to_owned()), "Send"),
+        PairingPrompt::RequestPasskey => ("Enter the code shown on the device", None, "Send"),
+        PairingPrompt::RequestPin => ("Enter the device's PIN", None, "Send"),
         PairingPrompt::Authorize => ("Pair with this device?", None, "Pair"),
         PairingPrompt::AuthorizeService { .. } => ("Allow another service?", None, "Allow"),
     }
@@ -225,15 +220,6 @@ pub(crate) fn subject(request: &PairingRequest) -> String {
         .name
         .clone()
         .unwrap_or_else(|| "Unknown device".to_owned())
-}
-
-/// The typed value with a caret in it, for the prompts that are being typed into.
-pub(crate) fn with_caret(text: &str, cursor: usize) -> String {
-    let before = text[..cursor.min(text.len())].chars().count();
-    let mut shown: String = text.chars().take(before).collect();
-    shown.push(CARET);
-    shown.extend(text.chars().skip(before));
-    shown
 }
 
 /// Draws the whole surface.
@@ -298,41 +284,20 @@ pub(crate) fn compose<'a>(
         factor,
     ));
 
+    if layout.banded {
+        scene
+            .shapes
+            .push(layout.field().rounded_rect(palette).scaled(factor));
+    }
+    // Only the read-only code is a label. Editable content lives in the editor layers.
     if let Some(detail) = scratch.detail.as_ref() {
-        let band = layout.band();
-        scene.shapes.push(
-            RoundedRect::new(
-                band,
-                CornerRadii::all(field::RADIUS),
-                field::fill(false, palette),
-            )
-            .scaled(factor),
-        );
-        // A band being typed into is the field the panel's own question is: the shell's reading
-        // size, laid out from the leading edge, inside the same padding. A code being read off
-        // one screen and compared against another is not — it is set larger and centered, because
-        // at label type a six-digit number is a number people get wrong.
-        let (size, alignment, weight, column) = match scratch.typed {
-            true => (
-                field::TEXT_SIZE,
-                TextAlignment::Start,
-                FontWeight::Medium,
-                Rect::new(
-                    band.x + field::PADDING,
-                    band.y,
-                    (band.width - field::PADDING * 2.0).max(0.0),
-                    band.height,
-                ),
-            ),
-            false => (CODE_SIZE, TextAlignment::Center, FontWeight::Semibold, band),
-        };
         scene.text.push(run(
             detail,
-            column,
-            size,
+            layout.band(),
+            CODE_SIZE,
             palette.text,
-            alignment,
-            weight,
+            TextAlignment::Center,
+            FontWeight::Semibold,
             factor,
         ));
     }
@@ -397,23 +362,15 @@ pub(crate) struct PromptStrings {
 
 impl PromptStrings {
     #[cfg(test)]
-    pub(crate) fn new(request: &PairingRequest, typed: &str, cursor: usize) -> Self {
-        Self::in_language(request, typed, cursor, crate::shared::i18n::Language::En)
+    pub(crate) fn new(request: &PairingRequest) -> Self {
+        Self::in_language(request, crate::shared::i18n::Language::En)
     }
 
     pub(crate) fn in_language(
         request: &PairingRequest,
-        typed: &str,
-        cursor: usize,
         language: crate::shared::i18n::Language,
     ) -> Self {
-        let (title, detail, accept) = wording(request, typed);
-        // Only the prompts being typed into carry a caret. On a code this machine is displaying,
-        // a caret would be a character the user tries to type on the other device.
-        let detail = match request.prompt.needs_input() {
-            true => Some(with_caret(typed, cursor)),
-            false => detail,
-        };
+        let (title, detail, accept) = wording(request);
         let subject_text = request
             .name
             .clone()
@@ -514,7 +471,7 @@ mod tests {
             // The act is the heading and the device is the line under it, which is where the
             // panel's own dialog puts the network it is about.
             assert_eq!(subject(&named), "Redragon Gaming Headset");
-            assert!(!wording(&named, "").0.is_empty());
+            assert!(!wording(&named).0.is_empty());
 
             // And a device BlueZ knows no name for says so, never a path: a path is not a name,
             // and nobody can check one against the thing in their hand.
@@ -536,7 +493,7 @@ mod tests {
 
     /// The question every geometry test below is measured against, and the strings it draws.
     fn confirming() -> PromptStrings {
-        PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }), "", 0)
+        PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }))
     }
 
     fn request(prompt: PairingPrompt) -> PairingRequest {
@@ -588,7 +545,7 @@ mod tests {
     fn a_code_is_shown_with_its_leading_zeros() {
         // A passkey is a six-digit code the user compares against another screen. Dropping a
         // leading zero makes the two disagree on a pairing that is actually fine.
-        let (_, detail, accept) = wording(&request(PairingPrompt::Confirm { passkey: 42 }), "");
+        let (_, detail, accept) = wording(&request(PairingPrompt::Confirm { passkey: 42 }));
 
         assert_eq!(detail.as_deref(), Some("000042"));
         assert_eq!(accept, "Confirm");
@@ -598,12 +555,9 @@ mod tests {
     fn a_pin_is_shown_exactly_as_bluez_sent_it() {
         // A PIN is a string, not a number: it can carry leading zeros and nothing says it is
         // decimal, so reformatting one drops the characters the user has to read off.
-        let (_, detail, _) = wording(
-            &request(PairingPrompt::DisplayPin {
-                pin: "0042abc".to_owned(),
-            }),
-            "",
-        );
+        let (_, detail, _) = wording(&request(PairingPrompt::DisplayPin {
+            pin: "0042abc".to_owned(),
+        }));
 
         assert_eq!(detail.as_deref(), Some("0042abc"));
     }
@@ -613,13 +567,10 @@ mod tests {
         // What is left is what the user still has to type, which is the only part they can act
         // on. Past the end it empties rather than panicking on a count BlueZ overshot.
         let shown = |entered| {
-            wording(
-                &request(PairingPrompt::DisplayPasskey {
-                    passkey: 123_456,
-                    entered,
-                }),
-                "",
-            )
+            wording(&request(PairingPrompt::DisplayPasskey {
+                passkey: 123_456,
+                entered,
+            }))
             .1
         };
 
@@ -630,26 +581,16 @@ mod tests {
     }
 
     #[test]
-    fn only_a_prompt_being_typed_into_carries_a_caret() {
-        // On a code this machine is displaying, a caret is a character the user tries to type on
-        // the other device.
-        let typed = PromptStrings::new(&request(PairingPrompt::RequestPin), "12", 2);
-        assert_eq!(typed.detail.as_deref(), Some("12\u{2502}"));
+    fn only_a_displayed_code_belongs_in_the_static_labels() {
+        let typed = PromptStrings::new(&request(PairingPrompt::RequestPin));
+        assert!(typed.typed);
+        assert!(typed.detail.is_none());
 
-        let displayed = PromptStrings::new(
-            &request(PairingPrompt::DisplayPin {
-                pin: "1234".to_owned(),
-            }),
-            "",
-            0,
-        );
+        let displayed = PromptStrings::new(&request(PairingPrompt::DisplayPin {
+            pin: "1234".to_owned(),
+        }));
+        assert!(!displayed.typed);
         assert_eq!(displayed.detail.as_deref(), Some("1234"));
-
-        // And the caret sits where typing will land, not always at the end.
-        assert_eq!(with_caret("1234", 2), "12\u{2502}34");
-        assert_eq!(with_caret("1234", 0), "\u{2502}1234");
-        // A cursor past the end is clamped rather than slicing outside the string.
-        assert_eq!(with_caret("12", 99), "12\u{2502}");
     }
 
     #[test]
@@ -672,7 +613,7 @@ mod tests {
                 uuid: "0000110b-0000-1000-8000-00805f9b34fb".to_owned(),
             },
         ] {
-            let (title, _, accept) = wording(&request(prompt), "");
+            let (title, _, accept) = wording(&request(prompt));
             assert!(!title.is_empty());
             assert!(!accept.is_empty());
         }
@@ -683,8 +624,7 @@ mod tests {
     fn a_question_composes_at_every_size_a_surface_goes_through() {
         for (width, height) in [(0, 0), (1, 1), (200, 120), (1920, 1080), (3840, 2160)] {
             let layout = PromptLayout::new(width, height, &confirming());
-            let scratch =
-                PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }), "", 0);
+            let scratch = PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }));
             let scene = compose(layout, None, 1.0, &Theme::DEFAULT.palette, &scratch);
             assert!(
                 !scene.shapes.is_empty(),
@@ -706,7 +646,7 @@ mod tests {
     #[test]
     fn the_dialog_sits_on_a_scrim_that_covers_the_whole_surface() {
         let layout = PromptLayout::new(1920, 1080, &confirming());
-        let scratch = PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }), "", 0);
+        let scratch = PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }));
         let scene = compose(layout, None, 1.0, &Theme::DEFAULT.palette, &scratch);
 
         // The scrim is the surface, and it is drawn first so everything else lands on it. This
@@ -787,7 +727,7 @@ mod tests {
         // size and the centering that a comparison needs. A password field elsewhere takes its own
         // panel's reading size and lays out from its leading edge; the two are not the same thing.
         let layout = PromptLayout::new(1920, 1080, &confirming());
-        let scratch = PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }), "", 0);
+        let scratch = PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }));
         let scene = compose(layout, None, 1.0, &Theme::DEFAULT.palette, &scratch);
         let code = scene
             .text
@@ -880,29 +820,24 @@ mod tests {
     #[test]
     fn a_band_being_typed_into_reads_like_the_other_dialog_s_field() {
         let palette = &Theme::DEFAULT.palette;
-        // The band's own run: the fourth thing said, after the act, the device and the cross.
-        let drawn = |prompt| {
-            let scratch = PromptStrings::new(&request(prompt), "1234", 4);
-            let layout = PromptLayout::new(1920, 1080, &scratch);
-            let scene = compose(layout, None, 1.0, palette, &scratch);
-            let band = &scene.text[3];
-            (layout, band.style.size, band.constraint, band.baseline.0)
-        };
-
-        // Typed: the shell's reading size, from the leading edge, inside the field's own padding.
-        let (layout, size, constraint, x) = drawn(PairingPrompt::RequestPin);
-        assert_eq!(size, field::TEXT_SIZE);
+        let scratch = PromptStrings::new(&request(PairingPrompt::RequestPin));
+        let layout = PromptLayout::new(1920, 1080, &scratch);
+        let scene = compose(layout, None, 1.0, palette, &scratch);
+        assert!(scene.shapes.contains(&layout.field().rounded_rect(palette)));
         assert_eq!(
-            constraint.expect("the band is constrained").alignment,
-            TextAlignment::Start
+            layout.field().layout().text_bounds().x,
+            layout.band().x + field::PADDING
         );
-        assert_eq!(x, layout.band().x + field::PADDING);
 
         // Read: larger and centered, which is the one measurement this surface owns.
-        let (_, size, constraint, _) = drawn(PairingPrompt::Confirm { passkey: 42 });
-        assert_eq!(size, CODE_SIZE);
+        let scratch = confirming();
+        let scene = compose(layout, None, 1.0, palette, &scratch);
+        assert_eq!(scene.text[3].style.size, CODE_SIZE);
         assert_eq!(
-            constraint.expect("the code is constrained").alignment,
+            scene.text[3]
+                .constraint
+                .expect("the code is constrained")
+                .alignment,
             TextAlignment::Center
         );
     }
@@ -918,7 +853,7 @@ mod tests {
         use crate::shared::ui::{field, pill};
         let palette = &Theme::DEFAULT.palette;
         let layout = PromptLayout::new(1920, 1080, &confirming());
-        let scratch = PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }), "", 0);
+        let scratch = PromptStrings::new(&request(PairingPrompt::Confirm { passkey: 42 }));
         let scene = compose(layout, None, 1.0, palette, &scratch);
 
         // The sheet is the shell's sheet. No border of its own: the scrim under it is what parts
