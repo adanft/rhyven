@@ -60,9 +60,19 @@ impl ChoiceColors {
         }
     }
 
-    /// Unlike a toggleable filter, a current tab cannot be deselected.
+    /// Tabs and segmented choices are transparent only when idle.
     pub(crate) const fn tab(self, active: bool, hovered: bool, ink: Color) -> (Color, Color) {
-        self.paint(active, !active && hovered, Color::TRANSPARENT, ink)
+        self.paint(active, hovered, Color::TRANSPARENT, ink)
+    }
+
+    /// A primary focus ring would disappear on a selected choice. Draw it
+    /// in the foreground of the fill when the choice already has an accent.
+    pub(crate) const fn focus_color(self, active: bool, hovered: bool) -> Color {
+        if active || hovered {
+            self.ink
+        } else {
+            self.selected
+        }
     }
 
     const fn highlight(self, selected: bool, hovered: bool) -> Option<Color> {
@@ -131,7 +141,8 @@ mod tests {
             assert_eq!(paint(false, false), (rest, palette.text));
             assert_eq!(paint(true, false), (palette.primary, palette.on_accent));
             assert_eq!(paint(false, true), paint(true, true));
-            assert_eq!(colors.tab(true, true, palette.text), paint(true, false));
+            assert_eq!(colors.tab(true, false, palette.text), paint(true, false));
+            assert_eq!(colors.tab(true, true, palette.text), paint(true, true));
             assert_eq!(colors.tab(false, true, palette.text), paint(false, true));
             let (fill, ink) = paint(true, true);
             assert_ne!(fill, rest);

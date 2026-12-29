@@ -2296,22 +2296,14 @@ fn draw_sidebar(
         let active = tab == active_tab;
         let hovered = pointer_hover == Some(ControlTarget::Sidebar(tab));
         let focused = keyboard_focus == Some(ControlTarget::Sidebar(tab));
-        let lit = hovered || focused;
-        let (fill, ink) = choice.tab(active, lit, palette.text_muted);
+        let (fill, ink) = choice.tab(active, hovered, palette.text_muted);
 
-        if active || lit {
-            let mut shape = RoundedRect::new(bounds, CornerRadii::all(SIDEBAR_RADIUS), fill);
-            if focused {
-                shape.border = Some(Border {
-                    width: 2.0,
-                    color: if active {
-                        palette.text
-                    } else {
-                        palette.primary
-                    },
-                });
-            }
-            scene.shapes.push(shape);
+        if active || hovered || focused {
+            scene.shapes.push(control::focused(
+                RoundedRect::new(bounds, CornerRadii::all(SIDEBAR_RADIUS), fill),
+                focused,
+                choice.focus_color(active, hovered),
+            ));
         }
 
         let glyph = if tab == Tab::Notifications && indicators.dnd_enabled {
@@ -2335,7 +2327,11 @@ fn draw_sidebar(
             scene.shapes.push(RoundedRect::new(
                 dot,
                 CornerRadii::all(SIDEBAR_BADGE_SIZE * 0.5),
-                if active || lit { ink } else { palette.primary },
+                if active || hovered {
+                    ink
+                } else {
+                    palette.primary
+                },
             ));
         }
     }

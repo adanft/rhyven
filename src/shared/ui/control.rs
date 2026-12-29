@@ -10,7 +10,7 @@
 //! vocabulary, and a control that named its own tones would be a copy wearing a shared name.
 
 use super::role;
-use super::{Color, CornerRadii, Rect, RoundedRect};
+use super::{Border, Color, CornerRadii, Rect, RoundedRect};
 use crate::theme::{Metrics, Palette, Theme};
 
 const METRICS: Metrics = Theme::DEFAULT.metrics;
@@ -98,6 +98,17 @@ impl ControlColors {
 /// arrives.
 pub(crate) fn circle(bounds: Rect, fill: Color) -> RoundedRect {
     RoundedRect::new(bounds, CornerRadii::all(bounds.width * 0.5), fill)
+}
+
+/// Keep keyboard focus visible without spending the pointer's fill.
+pub(crate) fn focused(mut shape: RoundedRect, focused: bool, ink: Color) -> RoundedRect {
+    if focused {
+        shape.border = Some(Border {
+            width: 2.0,
+            color: ink,
+        });
+    }
+    shape
 }
 
 #[cfg(test)]

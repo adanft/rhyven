@@ -1147,7 +1147,9 @@ impl Layout {
                         return Some(Target::ModuleMove(entry.slot, 1));
                     }
                     for (lane, button) in parts.lanes {
-                        if lane != self.lane_view && button.contains(x, y) {
+                        // Like the current language, the current lane accepts
+                        // hover. Re-selecting it is a no-op in move_slot_to.
+                        if button.contains(x, y) {
                             return Some(Target::ModuleLane(entry.slot, lane));
                         }
                     }
@@ -1319,14 +1321,11 @@ fn draw_tabs(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
         let focused = view.focus == Some(Target::Tab(tab));
         let (fill, ink) = colors.choice.tab(active, hovered, colors.text_muted);
         if fill.alpha > 0.0 || focused {
-            let mut shape = RoundedRect::new(rect, CornerRadii::all(8.0), fill);
-            if focused {
-                shape.border = Some(Border {
-                    width: 2.0,
-                    color: colors.accent,
-                });
-            }
-            scene.shapes.push(shape);
+            scene.shapes.push(control::focused(
+                RoundedRect::new(rect, CornerRadii::all(8.0), fill),
+                focused,
+                colors.choice.focus_color(active, hovered),
+            ));
         }
 
         // Draw Nerd Font icon and UI label separately so Pango never mixes fallback metrics.
@@ -1434,7 +1433,7 @@ fn draw_general_chrome(scene: &mut OverlayScene, view: View<'_>, colors: Colors)
                 if focused {
                     seg.border = Some(Border {
                         width: 1.5,
-                        color: colors.accent,
+                        color: colors.choice.focus_color(active, hovered),
                     });
                 }
                 scene.shapes.push(seg);
@@ -1628,12 +1627,12 @@ fn draw_body(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
                     34.0,
                     34.0,
                 );
+                let (fill, ink) =
+                    colors
+                        .choice
+                        .paint(*on, hovered, colors.panel, colors.text_muted);
                 scene.shapes.push(clipped(
-                    RoundedRect::new(
-                        badge,
-                        CornerRadii::all(10.0),
-                        if *on { colors.accent } else { colors.panel },
-                    ),
+                    RoundedRect::new(badge, CornerRadii::all(10.0), fill),
                     clip,
                 ));
                 scene.clipped_icon_glyphs.push((
@@ -1642,15 +1641,7 @@ fn draw_body(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
                         OverlayIconGlyph {
                             content: (*glyph).to_owned(),
                             visual_bounds: badge,
-                            style: TextStyle::new(
-                                FontStack::SYMBOLS,
-                                17.0,
-                                if *on {
-                                    colors.choice.ink
-                                } else {
-                                    colors.text_muted
-                                },
-                            ),
+                            style: TextStyle::new(FontStack::SYMBOLS, 17.0, ink),
                         },
                         0.0,
                     ),
@@ -1962,7 +1953,7 @@ fn draw_slider_card(
     );
 
     // Match Control Center's slider look: accent fill, panel-ground knob with accent ring.
-    let knob_fill = if hovered || focused {
+    let knob_fill = if hovered {
         colors.control.hover
     } else {
         colors.panel
@@ -2221,7 +2212,7 @@ fn draw_active_module_row(
             if focused {
                 seg.border = Some(Border {
                     width: 1.5,
-                    color: colors.accent,
+                    color: colors.choice.focus_color(active, hovered),
                 });
             }
             scene.shapes.push(seg);
@@ -2354,27 +2345,18 @@ fn draw_optional_circle_button(
     viewport: Rect,
 ) {
     let clip = viewport_clip(viewport);
-    let lit = enabled && (hovered || focused);
-    let fill = if !enabled {
-        colors.panel.multiplied_alpha(0.45)
-    } else if lit {
-        colors.control.hover
+    let (fill, ink) = if enabled {
+        colors
+            .control
+            .paint(hovered, colors.panel, colors.control.ink)
     } else {
-        colors.panel
+        (
+            colors.panel.multiplied_alpha(0.45),
+            colors.text_muted.multiplied_alpha(0.35),
+        )
     };
-    let ink = if !enabled {
-        colors.text_muted.multiplied_alpha(0.35)
-    } else {
-        colors.control.mark(lit)
-    };
-    let mut shape = clipped(control::circle(bounds, fill), clip);
-    if enabled && focused {
-        shape.border = Some(Border {
-            width: 2.0,
-            color: colors.accent,
-        });
-    }
-    scene.shapes.push(shape);
+    let shape = control::focused(control::circle(bounds, fill), enabled && focused, ink);
+    scene.shapes.push(clipped(shape, clip));
     scene.clipped_icon_glyphs.push((
         viewport,
         OverlayRotatedIconGlyph::new(
@@ -2399,16 +2381,8 @@ fn draw_circle_button(
     colors: Colors,
     viewport: Option<Rect>,
 ) {
-    let lit = hovered || focused;
-    let fill = if lit { colors.control.hover } else { rest_fill };
-    let ink = colors.control.mark(lit);
-    let mut shape = control::circle(bounds, fill);
-    if focused {
-        shape.border = Some(Border {
-            width: 2.0,
-            color: colors.accent,
-        });
-    }
+    let (fill, ink) = colors.control.paint(hovered, rest_fill, colors.control.ink);
+    let shape = control::focused(control::circle(bounds, fill), focused, ink);
     let icon = OverlayIconGlyph {
         content: glyph.to_owned(),
         visual_bounds: bounds,
@@ -2440,14 +2414,12 @@ fn draw_pill_button(
 ) {
     let (fill, ink) = colors
         .choice
-        .paint(active, !active && hovered, rest_fill, colors.text_muted);
-    let mut shape = pill::capsule(bounds, fill);
-    if focused {
-        shape.border = Some(Border {
-            width: 2.0,
-            color: colors.accent,
-        });
-    }
+        .paint(active, hovered, rest_fill, colors.text_muted);
+    let shape = control::focused(
+        pill::capsule(bounds, fill),
+        focused,
+        colors.choice.focus_color(active, hovered),
+    );
     let label_box = metrics.label_box(bounds);
     let text = OverlayText {
         content: label.to_owned(),
@@ -2495,6 +2467,99 @@ mod tests {
                 caret_visible: false,
             },
             error: None,
+        }
+    }
+
+    #[test]
+    fn active_settings_choices_answer_the_pointer_and_restore_selection_on_leave() {
+        let mut model = SettingsModel::new(BarConfig::standard(), SessionConfig::standard());
+        let palette = Theme::DEFAULT.palette;
+        let check = |model: &SettingsModel, layout: &Layout, rect: Rect, target| {
+            let hit = layout.target_at(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+            assert_eq!(hit, Some(target));
+            let draw = |hover| {
+                let mut view = plain_view(layout, &Theme::DEFAULT, model);
+                view.hover = hover;
+                compose(view)
+                    .shapes
+                    .into_iter()
+                    .find(|s| s.bounds == rect)
+                    .unwrap()
+            };
+            let hovered = draw(hit);
+            assert_eq!(hovered.fill, role::under_pointer(&palette), "{target:?}");
+            assert_eq!(hovered.border, None);
+            assert_eq!(draw(None).fill, palette.primary, "{target:?}");
+        };
+        let layout = Layout::compute(1920, 1080, &model, 0);
+        check(
+            &model,
+            &layout,
+            layout.tab_rect(layout.tab),
+            Target::Tab(layout.tab),
+        );
+        let (_, buttons) = layout.language_buttons().unwrap();
+        let (_, cell) = buttons
+            .into_iter()
+            .find(|(lang, _)| *lang == layout.lang)
+            .unwrap();
+        check(&model, &layout, cell, Target::Language(layout.lang));
+
+        model.tab = Tab::Modules;
+        let media = Slot::Fixed(ModuleId::Media);
+        model.move_slot_to(media, LaneView::Left);
+        let layout = Layout::compute(1920, 1080, &model, 0);
+        let (lane, rect) = layout.lane_tab_rects()[0];
+        check(&model, &layout, rect, Target::LaneView(lane));
+        let module_row =
+            |slot| layout.row_rect(layout.row_index_of(Target::ModulePlate(slot)).unwrap());
+        let ram = Slot::Fixed(ModuleId::Ram);
+        check(
+            &model,
+            &layout,
+            layout.active_module_controls(module_row(ram)).join,
+            Target::ModuleGroup(ram),
+        );
+        let rect = module_row(media);
+        check(
+            &model,
+            &layout,
+            layout.media_mode_button(rect),
+            Target::MediaMode,
+        );
+        let parts = layout.active_module_controls(rect);
+        check(&model, &layout, parts.plate, Target::ModulePlate(media));
+        check(
+            &model,
+            &layout,
+            parts.lanes[0].1,
+            Target::ModuleLane(media, lane),
+        );
+        assert!(!model.move_slot_to(media, lane).any());
+    }
+
+    #[test]
+    fn toggle_badge_and_switch_answer_as_one_target() {
+        let mut model = SettingsModel::new(BarConfig::standard(), SessionConfig::standard());
+        model.tab = Tab::Bar;
+        let target = Target::Toggle(ToggleId::BarBackground);
+        for _ in 0..2 {
+            let layout = Layout::compute(1920, 1080, &model, 0);
+            let row = layout.row_rect(layout.row_index_of(target).unwrap());
+            let switch = layout.toggle_switch_rect(row);
+            let mut view = plain_view(&layout, &Theme::DEFAULT, &model);
+            view.hover = layout.target_at(row.x + ROW_INSET + 10.0, row.y + row.height * 0.5);
+            assert_eq!(view.hover, Some(target));
+            let scene = compose(view);
+            let highlighted: Vec<_> = scene
+                .shapes
+                .iter()
+                .filter(|s| s.fill == role::under_pointer(&Theme::DEFAULT.palette))
+                .collect();
+            assert_eq!(highlighted.len(), 2);
+            assert!(highlighted.iter().any(|s| s.bounds == switch));
+            assert!(highlighted.iter().any(|s| s.bounds.x == row.x + ROW_INSET));
+            model.toggle_bar_background();
         }
     }
 
