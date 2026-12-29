@@ -29,7 +29,7 @@ use crate::render::{RenderScene, Renderer};
 use crate::shared::ui::{
     CornerRadii, FontStack, Rect, RoundedRect, Text, TextAlignment, TextConstraint, TextOverflow,
     TextStyle,
-    field::{Field, FieldLead},
+    field::{Field, FieldLead, MASK},
     modal, pill,
 };
 #[cfg(test)]
@@ -139,7 +139,7 @@ fn response_text(response: Option<&Response>) -> std::borrow::Cow<'_, str> {
     match response {
         Some(response) => match response.echo_text() {
             Some(text) => std::borrow::Cow::Borrowed(text),
-            None => std::borrow::Cow::Owned("•".repeat(response.characters().min(64))),
+            None => std::borrow::Cow::Owned(MASK.repeat(response.characters().min(64))),
         },
         None => std::borrow::Cow::Borrowed(""),
     }

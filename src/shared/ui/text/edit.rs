@@ -1,15 +1,10 @@
 use super::TextCursorMap;
+use crate::shared::ui::field::MASK;
 use std::ops::Range;
 
 // The 16 px launcher query may occupy at most 128 scalar positions: at scale 2,
 // that reserves the 4096 px text-texture dimension for the widest glyph slots.
 const MAX_TEXT_INPUT_SCALARS: usize = 128;
-
-/// The mark a masked field draws in place of each character.
-///
-/// Three bytes where most of what it stands in for is one, which is the whole reason an offset
-/// into the text is not an offset into what the field drew.
-const MASK: &str = "\u{2022}";
 
 /// An edit command independent of platform keycodes and rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

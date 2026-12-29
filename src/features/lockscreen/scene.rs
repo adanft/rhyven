@@ -14,7 +14,7 @@
 use super::layout::{Layout, TextAnchor};
 use super::model::{Lockscreen, Phase};
 use crate::runtime::overlay::{OverlayImage, OverlayScene, OverlayText};
-use crate::shared::ui::field::{self, PADDING};
+use crate::shared::ui::field::{self, Field, FieldLead, MASK as MASK_DOT};
 use crate::shared::ui::{
     Border, Color, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint,
     TextOverflow, TextStyle, Tint,
@@ -30,13 +30,10 @@ const AVATAR_RING: f32 = 3.0;
 const LOCK_GLYPH: &str = "\u{f456}";
 /// The air between that mark and the words after it, inside the one run they share.
 const LOCK_GLYPH_GAP: &str = "  ";
-/// One masked character.
-const MASK_DOT: &str = "\u{25cf}";
 /// The width one dot is budgeted, as a share of the size it is set in.
 ///
 /// A budget rather than a measurement, for the reason the bar's own per-character budget gives:
-/// a scene is pure and has no rasterizer to ask. Deliberately generous — U+25CF advances around
-/// four fifths of an em in the faces this stack resolves — because the two directions are not
+/// a scene is pure and has no rasterizer to ask. Deliberately generous because the two directions are not
 /// equally bad. Under-budgeting lets a dot past the padding and into the capsule's curve; the
 /// cost of over-budgeting is a few pixels of air at a row's ends that nobody can see, since the
 /// row is centered and every dot in it looks like every other.
@@ -114,7 +111,7 @@ pub(crate) fn scene_in(
 
     draw_readings(&mut scene, model, layout, colors, language);
     draw_portrait(&mut scene, model, layout, colors);
-    draw_field(&mut scene, model, layout, colors, language);
+    draw_field(&mut scene, model, layout, &theme.palette, language);
     draw_message(&mut scene, model, layout, colors, language);
     scene
 }
@@ -201,16 +198,17 @@ fn draw_field(
     scene: &mut OverlayScene,
     model: &Lockscreen,
     layout: &Layout,
-    colors: Colors,
+    palette: &Palette,
     language: crate::shared::i18n::Language,
 ) {
+    let colors = Colors::resolve(palette);
     let bounds = layout.field;
     // The shell's field is a fill and nothing else, because it is a well sunk into a panel. This
     // one stands on a wallpaper with no panel under it, and a well needs an edge to be read as
     // one against a picture that could be any tone. The edge is the accent at the medium width:
     // the one control on this screen that takes typing, wearing the same tone as the ring around
     // the portrait above it.
-    let mut well = RoundedRect::new(bounds, CornerRadii::all(field::RADIUS), colors.surface);
+    let mut well = Field::new(bounds, FieldLead::Plain).rounded_rect(palette);
     well.border = Some(Border {
         width: METRICS.border.medium,
         color: colors.accent,
@@ -252,7 +250,10 @@ fn draw_field(
 /// Never the whole width. A capsule's ends curve away from its own box, so ink budgeted to the
 /// box reaches the edge where there is no longer a field to hold it.
 fn usable_width(bounds: Rect) -> f32 {
-    (bounds.width - PADDING * 2.0).max(0.0)
+    Field::new(bounds, FieldLead::Plain)
+        .layout()
+        .text_bounds()
+        .width
 }
 
 /// How many dots a row can show before it would reach the field's padding.
@@ -315,12 +316,13 @@ fn greeting(
 /// Every string the field draws goes through here, so none of them can be given the whole box by
 /// forgetting the air at its ends — and the longest of them is the one a PAM module wrote.
 fn field_text(content: String, bounds: Rect, baseline: f32, color: Color) -> OverlayText {
+    let area = Field::new(bounds, FieldLead::Plain).layout().text_bounds();
     OverlayText {
         content,
-        baseline: (bounds.x + PADDING, baseline),
+        baseline: (area.x, baseline),
         style: TextStyle::new(FontStack::UI, field::TEXT_SIZE, color),
         constraint: Some(TextConstraint {
-            maximum_width: usable_width(bounds),
+            maximum_width: area.width,
             maximum_lines: 1,
             alignment: TextAlignment::Center,
             overflow: TextOverflow::EndEllipsis,
@@ -508,7 +510,7 @@ mod tests {
         assert_eq!(placeholder.style.color, Theme::DEFAULT.palette.text_muted);
         let constraint = placeholder.constraint.expect("a budget");
         assert_eq!(constraint.alignment, TextAlignment::Center);
-        assert_eq!(placeholder.baseline.0, layout.field.x + PADDING);
+        assert_eq!(placeholder.baseline.0, layout.field.x + field::PADDING);
         assert_eq!(constraint.maximum_width, usable_width(layout.field));
         assert!(!texts(&scene).iter().any(|run| run.contains(MASK_DOT)));
     }

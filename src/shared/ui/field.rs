@@ -67,6 +67,9 @@ pub(crate) const fn fill(focused: bool, palette: &Palette) -> Color {
 /// How wide the caret is drawn, in logical pixels.
 pub(crate) const CARET_WIDTH: f32 = 1.5;
 
+/// One glyph for each hidden character. Protected hosts supply only a count.
+pub(crate) const MASK: &str = "\u{2022}";
+
 /// One field, as every surface in this shell draws it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Field {
