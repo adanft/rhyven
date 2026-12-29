@@ -979,8 +979,8 @@ impl Card {
     /// Appends this card's primitives, already scaled to physical pixels.
     ///
     /// `hover` names at most one zone, [`Self::locate`]'s own result at the current pointer
-    /// position — never a separate guess. Every zone gives the card its hover outline without
-    /// changing the fill. A button zone also swaps its own fill; it is never layered as a second
+    /// position — never a separate guess. The card's focus ring outranks its hover outline.
+    /// A button zone still swaps its own fill; it is never layered as a second
     /// shape on top of the existing one, which would double-composite alpha against premultiplied
     /// output.
     ///
@@ -1002,10 +1002,10 @@ impl Card {
         let mut surface = self.surface;
         surface.fill = colors.card_background;
         if let Some(border) = surface.border.as_mut() {
-            border.color = if hover.is_some() {
-                colors.card_hover_border
-            } else if record.focused {
+            border.color = if record.focused {
                 colors.focus_ring
+            } else if hover.is_some() {
+                colors.card_hover_border
             } else {
                 colors.card_border
             };
@@ -3177,7 +3177,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_ring_returns_after_card_hover_leaves() {
+    fn focus_ring_survives_hover_on_the_card_or_its_actions() {
         let mut subject = record(&[], &[]);
         subject.focused = true;
         let card = Card::new(16.0, 92.0, &subject);
@@ -3188,10 +3188,9 @@ mod tests {
         };
 
         assert_eq!(compose_border(None), Some(COLORS.focus_ring));
-        assert_eq!(
-            compose_border(Some(CardZone::Surface)),
-            Some(COLORS.card_hover_border)
-        );
+        for zone in [CardZone::Surface, CardZone::Dismiss] {
+            assert_eq!(compose_border(Some(zone)), Some(COLORS.focus_ring));
+        }
         assert_eq!(compose_border(None), Some(COLORS.focus_ring));
     }
 
