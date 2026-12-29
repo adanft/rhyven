@@ -23,6 +23,59 @@ pub(crate) const fn under_pointer(palette: &Palette) -> Color {
     palette.secondary
 }
 
+/// Mixed content keeps its own inks (status marks, descriptions, images).
+/// Only the background moves up a rung.
+pub(crate) const fn neutral_hover(palette: &Palette) -> Color {
+    palette.surface_raised
+}
+
+/// Shared by tiles, chips, tabs and switches. Hover is temporary; the caller
+/// still owns the selection and whether the target accepts pointer input.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ChoiceColors {
+    pub selected: Color,
+    pub hover: Color,
+    pub ink: Color,
+}
+
+impl ChoiceColors {
+    pub(crate) const fn resolve(palette: &Palette) -> Self {
+        Self {
+            selected: palette.primary,
+            hover: under_pointer(palette),
+            ink: on_accent_fill(palette),
+        }
+    }
+
+    pub(crate) const fn paint(
+        self,
+        selected: bool,
+        hovered: bool,
+        rest: Color,
+        rest_ink: Color,
+    ) -> (Color, Color) {
+        match self.highlight(selected, hovered) {
+            Some(fill) => (fill, self.ink),
+            None => (rest, rest_ink),
+        }
+    }
+
+    /// Unlike a toggleable filter, a current tab cannot be deselected.
+    pub(crate) const fn tab(self, active: bool, hovered: bool, ink: Color) -> (Color, Color) {
+        self.paint(active, !active && hovered, Color::TRANSPARENT, ink)
+    }
+
+    const fn highlight(self, selected: bool, hovered: bool) -> Option<Color> {
+        if hovered {
+            Some(self.hover)
+        } else if selected {
+            Some(self.selected)
+        } else {
+            None
+        }
+    }
+}
+
 /// What is drawn on top of an accent fill.
 ///
 /// Paired with whatever fills — the selection, the hover, an active pill — because the only reason
@@ -56,24 +109,31 @@ mod tests {
     use super::*;
     use crate::theme::ThemeId;
 
-    /// The point of naming these is that every surface gets the same answer, so the test that
-    /// matters is that they are one answer rather than what that answer happens to be.
     #[test]
-    fn every_surface_asking_the_same_question_gets_the_same_answer() {
+    fn hover_keeps_labels_readable_and_does_not_look_like_selection() {
         for theme in ThemeId::ALL {
             let palette = &theme.palette();
-            assert_eq!(under_pointer(palette), under_pointer(palette));
-            assert_eq!(on_accent_fill(palette), on_accent_fill(palette));
-            assert_eq!(panel_plate(palette), panel_plate(palette));
-            assert_eq!(link(palette), link(palette));
+            let colors = ChoiceColors::resolve(palette);
+            let rest = panel_plate(palette);
+            let paint = |selected, hovered| colors.paint(selected, hovered, rest, palette.text);
+            assert_eq!(paint(false, false), (rest, palette.text));
+            assert_eq!(paint(true, false), (palette.primary, palette.on_accent));
+            assert_eq!(paint(false, true), paint(true, true));
+            assert_eq!(colors.tab(true, true, palette.text), paint(true, false));
+            assert_eq!(colors.tab(false, true, palette.text), paint(false, true));
+            let (fill, ink) = paint(true, true);
+            assert_ne!(fill, rest);
+            assert_ne!(fill, palette.primary);
+            assert!(crate::theme::contrast(fill, ink) >= 4.5, "{theme:?}");
+            for ink in [palette.text, palette.text_muted] {
+                assert!(
+                    crate::theme::contrast(neutral_hover(palette), ink) >= 4.5,
+                    "{theme:?}"
+                );
+            }
         }
     }
 
-    /// The three are distinct in every theme this shell offers.
-    ///
-    /// Not decoration: a hover that resolved to the plate it sits on would be invisible, and text
-    /// on an accent fill that matched the fill would be too. A palette that collapsed any pair
-    /// would look like a rendering fault rather than like the theme it is.
     /// A link has to be legible as a link.
     ///
     /// Same ink as the words around it and it is not a link at all — it just reads as text that

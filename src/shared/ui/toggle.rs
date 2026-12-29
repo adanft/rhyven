@@ -1,4 +1,4 @@
-use super::{Color, CornerRadii, Rect, RoundedRect};
+use super::{Color, ControlColors, CornerRadii, Rect, RoundedRect};
 
 /// Pure visual geometry for a two-state switch.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -8,6 +8,16 @@ pub struct ToggleSwitch {
 }
 
 impl ToggleSwitch {
+    /// The thumb position continues to show the value. A focus ring, if
+    /// present, belongs to the keyboard and is independent of pointer paint.
+    pub(crate) fn hovered(mut self, hovered: bool, colors: ControlColors) -> Self {
+        if hovered {
+            self.track.fill = colors.hover;
+            self.thumb.fill = colors.hover_ink;
+        }
+        self
+    }
+
     pub fn new(
         bounds: Rect,
         on: bool,

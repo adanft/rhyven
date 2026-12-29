@@ -60,26 +60,34 @@ pub(crate) struct ControlColors {
 
 impl ControlColors {
     pub(crate) const fn resolve(palette: &Palette) -> Self {
+        let choice = role::ChoiceColors::resolve(palette);
         Self {
             background: palette.surface_raised,
             ink: palette.text_muted,
-            // Hover wears the accent the reference's `hover` role carries, which lands in this
-            // theme's secondary slot.
-            hover: role::under_pointer(palette),
-            hover_ink: palette.on_accent,
+            hover: choice.hover,
+            hover_ink: choice.ink,
+        }
+    }
+
+    /// An action can have its own resting colors, never its own hover pair.
+    pub(crate) const fn paint(self, hovered: bool, fill: Color, ink: Color) -> (Color, Color) {
+        if hovered {
+            (self.hover, self.hover_ink)
+        } else {
+            (fill, ink)
         }
     }
 
     /// The tone a control is filled with in one state.
     pub(crate) const fn fill(self, hovered: bool) -> Color {
-        if hovered { self.hover } else { self.background }
+        self.paint(hovered, self.background, self.ink).0
     }
 
     /// What its mark reads in, in that same state. Asked beside [`Self::fill`] and never apart from
     /// it: the fill and the ink are one decision, and a caller that takes one without the other is
     /// the drift this pair exists to prevent.
     pub(crate) const fn mark(self, hovered: bool) -> Color {
-        if hovered { self.hover_ink } else { self.ink }
+        self.paint(hovered, self.background, self.ink).1
     }
 }
 

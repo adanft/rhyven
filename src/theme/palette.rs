@@ -112,7 +112,8 @@ impl Palette {
         text_subtle: Color::srgb8(0x8c, 0x8f, 0xa1),
         on_accent: Color::srgb8(0xef, 0xf1, 0xf5),
         primary: Color::srgb8(0x88, 0x39, 0xef),
-        secondary: Color::srgb8(0x17, 0x92, 0x99),
+        // Deepened teal so small on-accent labels stay readable on hover.
+        secondary: Color::srgb8(0x12, 0x75, 0x7b),
         info: Color::srgb8(0x1e, 0x66, 0xf5),
         success: Color::srgb8(0x40, 0xa0, 0x2b),
         warning: Color::srgb8(0xfe, 0x64, 0x0b),
@@ -355,7 +356,8 @@ impl Palette {
         // Deepened from the imported blue, which is bright enough that the near-white this
         // theme writes on it lands at 3.88:1 — under what a button label needs.
         primary: Color::srgb8(0x3a, 0x6d, 0xdc),
-        secondary: Color::srgb8(0x50, 0xa1, 0x4f),
+        // Hover carries text; the original green remains the success mark.
+        secondary: Color::srgb8(0x3c, 0x7e, 0x3b),
         info: Color::srgb8(0x01, 0x84, 0xbc),
         success: Color::srgb8(0x50, 0xa1, 0x4f),
         warning: Color::srgb8(0x98, 0x68, 0x01),

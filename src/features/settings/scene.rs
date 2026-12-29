@@ -320,12 +320,11 @@ fn bar_slider(model: &SettingsModel, metric: BarMetric) -> SliderItem {
 struct Colors {
     panel: Color,
     card: Color,
-    card_raised: Color,
-    hover: Color,
+    card_hover: Color,
+    choice: role::ChoiceColors,
     text: Color,
     text_muted: Color,
     accent: Color,
-    on_accent: Color,
     danger: Color,
     slider_track: Color,
     scrollbar: Color,
@@ -337,12 +336,11 @@ impl Colors {
         Self {
             panel: role::panel_plate(palette),
             card: palette.surface,
-            card_raised: palette.surface_raised,
-            hover: role::under_pointer(palette),
+            card_hover: role::neutral_hover(palette),
+            choice: role::ChoiceColors::resolve(palette),
             text: palette.text,
             text_muted: palette.text_muted,
             accent: palette.primary,
-            on_accent: role::on_accent_fill(palette),
             danger: palette.danger,
             slider_track: palette.border,
             scrollbar: palette.border_strong,
@@ -1301,7 +1299,6 @@ fn draw_header(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
         view.hover == Some(Target::Close),
         view.focus == Some(Target::Close),
         colors.control.background,
-        colors.control.hover,
         colors,
         None,
     );
@@ -1320,20 +1317,7 @@ fn draw_tabs(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
         let active = layout.tab == tab;
         let hovered = view.hover == Some(Target::Tab(tab));
         let focused = view.focus == Some(Target::Tab(tab));
-        let fill = if active {
-            colors.accent
-        } else if hovered {
-            colors.card_raised
-        } else {
-            Color::TRANSPARENT
-        };
-        let ink = if active {
-            colors.on_accent
-        } else if hovered {
-            colors.text
-        } else {
-            colors.text_muted
-        };
+        let (fill, ink) = colors.choice.tab(active, hovered, colors.text_muted);
         if fill.alpha > 0.0 || focused {
             let mut shape = RoundedRect::new(rect, CornerRadii::all(8.0), fill);
             if focused {
@@ -1407,7 +1391,7 @@ fn draw_general_chrome(scene: &mut OverlayScene, view: View<'_>, colors: Colors)
         scene.icon_glyphs.push(OverlayIconGlyph {
             content: GLYPH_LANGUAGE.to_owned(),
             visual_bounds: badge,
-            style: TextStyle::new(FontStack::SYMBOLS, 17.0, colors.on_accent),
+            style: TextStyle::new(FontStack::SYMBOLS, 17.0, colors.choice.ink),
         });
 
         let text_x = badge.x + badge.width + 12.0;
@@ -1442,22 +1426,9 @@ fn draw_general_chrome(scene: &mut OverlayScene, view: View<'_>, colors: Colors)
         for (option, cell) in buttons {
             let active = lang == option;
             let target = Target::Language(option);
-            let hovered = !active && view.hover == Some(target);
+            let hovered = view.hover == Some(target);
             let focused = view.focus == Some(target);
-            let fill = if active {
-                colors.accent
-            } else if hovered {
-                colors.card_raised
-            } else {
-                Color::TRANSPARENT
-            };
-            let ink = if active {
-                colors.on_accent
-            } else if hovered {
-                colors.text
-            } else {
-                colors.text_muted
-            };
+            let (fill, ink) = colors.choice.tab(active, hovered, colors.text_muted);
             if fill.alpha > 0.0 || focused {
                 let mut seg = pill::capsule(cell, fill);
                 if focused {
@@ -1541,7 +1512,6 @@ fn draw_general_chrome(scene: &mut OverlayScene, view: View<'_>, colors: Colors)
                 view.hover == Some(Target::FontSearchClear),
                 view.focus == Some(Target::FontSearchClear),
                 colors.panel,
-                colors.control.hover,
                 colors,
                 None,
             );
@@ -1640,13 +1610,8 @@ fn draw_body(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
                 let target = Target::Toggle(*id);
                 let hovered = view.hover == Some(target);
                 let focused = view.focus == Some(target);
-                let fill = if hovered {
-                    colors.card_raised
-                } else {
-                    colors.card
-                };
                 let mut card = clipped(
-                    RoundedRect::new(rect, CornerRadii::all(ROW_RADIUS), fill),
+                    RoundedRect::new(rect, CornerRadii::all(ROW_RADIUS), colors.card),
                     clip,
                 );
                 if focused {
@@ -1681,7 +1646,7 @@ fn draw_body(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
                                 FontStack::SYMBOLS,
                                 17.0,
                                 if *on {
-                                    colors.on_accent
+                                    colors.choice.ink
                                 } else {
                                     colors.text_muted
                                 },
@@ -1697,9 +1662,10 @@ fn draw_body(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
                     *on,
                     colors.accent,
                     colors.slider_track,
-                    colors.on_accent,
+                    colors.choice.ink,
                     colors.text_muted,
-                );
+                )
+                .hovered(hovered, colors.control);
                 scene.shapes.push(clipped(switch.track, clip));
                 scene.shapes.push(clipped(switch.thumb, clip));
 
@@ -1825,7 +1791,7 @@ fn draw_font_row(
     let hovered = view.hover == Some(target);
     let focused = view.focus == Some(target);
     let fill = if hovered {
-        colors.card_raised
+        colors.card_hover
     } else {
         colors.card
     };
@@ -1997,7 +1963,7 @@ fn draw_slider_card(
 
     // Match Control Center's slider look: accent fill, panel-ground knob with accent ring.
     let knob_fill = if hovered || focused {
-        colors.hover
+        colors.control.hover
     } else {
         colors.panel
     };
@@ -2014,7 +1980,7 @@ fn draw_slider_card(
     }
     let mut handle = clipped(slider.handle, clip);
     handle.border = Some(Border {
-        width: if hovered || focused { 2.0 } else { 1.5 },
+        width: if focused { 2.0 } else { 1.5 },
         color: colors.accent,
     });
     scene.shapes.push(handle);
@@ -2247,22 +2213,9 @@ fn draw_active_module_row(
     for (lane, cell) in parts.lanes {
         let active = lane == view.layout.lane_view;
         let target = Target::ModuleLane(entry.slot, lane);
-        let hovered = !active && view.hover == Some(target);
+        let hovered = view.hover == Some(target);
         let focused = !active && view.focus == Some(target);
-        let fill = if active {
-            colors.accent
-        } else if hovered {
-            colors.card_raised
-        } else {
-            Color::TRANSPARENT
-        };
-        let ink = if active {
-            colors.on_accent
-        } else if hovered {
-            colors.text
-        } else {
-            colors.text_muted
-        };
+        let (fill, ink) = colors.choice.tab(active, hovered, colors.text_muted);
         if fill.alpha > 0.0 || focused {
             let mut seg = clipped(pill::capsule(cell, fill), clip);
             if focused {
@@ -2290,7 +2243,7 @@ fn draw_active_module_row(
         ));
     }
 
-    // Hide button on recessed ground, highlighting in danger tone on hover/focus.
+    // Hiding a module is reversible, just like moving it to another lane.
     draw_circle_button(
         scene,
         parts.hide,
@@ -2298,7 +2251,6 @@ fn draw_active_module_row(
         view.hover == Some(Target::ModuleLane(entry.slot, LaneView::Hidden)),
         view.focus == Some(Target::ModuleLane(entry.slot, LaneView::Hidden)),
         colors.panel,
-        colors.danger,
         colors,
         Some(viewport),
     );
@@ -2444,17 +2396,12 @@ fn draw_circle_button(
     hovered: bool,
     focused: bool,
     rest_fill: Color,
-    hover_fill: Color,
     colors: Colors,
     viewport: Option<Rect>,
 ) {
     let lit = hovered || focused;
-    let fill = if lit { hover_fill } else { rest_fill };
-    let ink = if lit {
-        colors.on_accent
-    } else {
-        colors.control.ink
-    };
+    let fill = if lit { colors.control.hover } else { rest_fill };
+    let ink = colors.control.mark(lit);
     let mut shape = control::circle(bounds, fill);
     if focused {
         shape.border = Some(Border {
@@ -2491,20 +2438,9 @@ fn draw_pill_button(
     colors: Colors,
     viewport: Option<Rect>,
 ) {
-    let fill = if active {
-        colors.accent
-    } else if hovered {
-        colors.card_raised
-    } else {
-        rest_fill
-    };
-    let ink = if active {
-        colors.on_accent
-    } else if hovered {
-        colors.text
-    } else {
-        colors.text_muted
-    };
+    let (fill, ink) = colors
+        .choice
+        .paint(active, !active && hovered, rest_fill, colors.text_muted);
     let mut shape = pill::capsule(bounds, fill);
     if focused {
         shape.border = Some(Border {
@@ -2560,6 +2496,32 @@ mod tests {
             },
             error: None,
         }
+    }
+
+    #[test]
+    fn hovering_a_tab_changes_fill_and_ink_without_moving_the_active_tab() {
+        let model = SettingsModel::new(BarConfig::standard(), SessionConfig::standard());
+        let layout = Layout::compute(1920, 1080, &model, 0);
+        let other = Tab::ALL.into_iter().find(|tab| *tab != layout.tab).unwrap();
+        let mut view = plain_view(&layout, &Theme::DEFAULT, &model);
+        view.hover = Some(Target::Tab(other));
+        let scene = compose(view);
+        let colors = ControlColors::resolve(&Theme::DEFAULT.palette);
+        let shape = |tab| {
+            scene
+                .shapes
+                .iter()
+                .find(|s| s.bounds == layout.tab_rect(tab))
+                .unwrap()
+        };
+        assert_eq!(shape(layout.tab).fill, Theme::DEFAULT.palette.primary);
+        assert_eq!(shape(other).fill, colors.hover);
+        assert_eq!(shape(other).border, None);
+        assert!(
+            scene.icon_glyphs.iter().any(|icon| {
+                icon.content == other.glyph() && icon.style.color == colors.hover_ink
+            })
+        );
     }
 
     #[test]
