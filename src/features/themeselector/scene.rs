@@ -6,9 +6,9 @@
 use crate::runtime::overlay::editor;
 use crate::runtime::overlay::{OverlayScene, OverlayText};
 use crate::shared::ui::{
-    Border, Color, CornerRadii, Field, FieldLead, FontStack, GridWindow, LineMetrics, Modal, Rect,
+    Color, CornerRadii, Field, FieldLead, FontStack, GridWindow, LineMetrics, Modal, Rect,
     RoundedRect, TextAlignment, TextConstraint, TextCursorMap, TextInput, TextOverflow, TextStyle,
-    field,
+    field, role::ChoiceColors,
 };
 use crate::theme::{CatalogueTheme, Theme};
 
@@ -274,27 +274,23 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
         // Hover outranks the pressed state: the pointer is the more recent statement, and a
         // pressed chip that ignored it would read as one you cannot press again to turn off.
         let hovered_chip = view.hovered_chip == Some(index);
+        let (fill, ink) = ChoiceColors::resolve(&current.palette).paint(
+            active,
+            hovered_chip,
+            current.palette.surface,
+            current.palette.text,
+        );
         scene.shapes.push(RoundedRect::new(
             bounds,
             CornerRadii::all(CHIP_RADIUS),
-            if hovered_chip {
-                current.palette.secondary
-            } else if active {
-                current.palette.primary
-            } else {
-                current.palette.surface
-            },
+            fill,
         ));
         scene.text.push(glyph(
             chip.glyph(),
             bounds,
             bounds.y + CHIP_SIZE * 0.5 + CHIP_GLYPH_SIZE * 0.35,
             CHIP_GLYPH_SIZE,
-            if hovered_chip || active {
-                current.palette.on_accent
-            } else {
-                current.palette.text
-            },
+            ink,
         ));
     }
 
@@ -357,19 +353,12 @@ fn draw_card(
     // The ring is drawn in the CURRENT theme's roles, never the offered one's: it says where you
     // are in the chooser, which is a fact about the chooser rather than about the palette. Drawn
     // in the offered palette it would be invisible on exactly the themes that need it most.
-    let ring = if state.hovered {
-        Some(current.palette.secondary)
-    } else if state.selected {
-        Some(current.palette.primary)
-    } else if state.applied {
-        Some(current.palette.info)
-    } else {
-        None
-    };
-    card.border = ring.map(|color| Border {
-        width: CARD_BORDER,
-        color,
-    });
+    card.border = ChoiceColors::resolve(&current.palette).preview_border(
+        state.selected,
+        state.hovered,
+        state.applied.then_some(current.palette.info),
+        CARD_BORDER,
+    );
     scene.shapes.push(card);
 
     // The four accents a palette is recognised by. Its background is not among them: two themes

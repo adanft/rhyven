@@ -11,7 +11,7 @@
 //! are three things that happen to share a colour, and folding them together would be an
 //! abstraction that breaks the first time one of them should change alone.
 
-use crate::shared::ui::Color;
+use crate::shared::ui::{Border, Color};
 use crate::theme::Palette;
 
 /// What says the pointer is on this.
@@ -73,6 +73,18 @@ impl ChoiceColors {
         } else {
             None
         }
+    }
+
+    /// A fill would obscure the image or palette being previewed.
+    pub(crate) fn preview_border(
+        self,
+        selected: bool,
+        hovered: bool,
+        applied: Option<Color>,
+        width: f32,
+    ) -> Option<Border> {
+        let color = self.highlight(selected, hovered).or(applied)?;
+        Some(Border { width, color })
     }
 }
 

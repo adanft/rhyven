@@ -14,7 +14,7 @@ use crate::runtime::overlay::{
 };
 use crate::shared::ui::role;
 use crate::shared::ui::{
-    Border, Color, CornerRadii, Field, FieldLead, FontStack, GridWindow, Modal, Rect, RoundedRect,
+    Color, CornerRadii, Field, FieldLead, FontStack, GridWindow, Modal, Rect, RoundedRect,
     TextAlignment, TextConstraint, TextInput, TextOverflow, TextStyle, field,
 };
 #[cfg(test)]
@@ -87,11 +87,7 @@ use crate::theme::{Palette, Theme};
 #[derive(Debug, Clone, Copy)]
 struct Colors {
     panel: Color,
-    accent: Color,
-    /// The pointer's own hue, and deliberately not a dimmer accent: hovering the card that is
-    /// already picked has to change something, and one tone at two strengths cannot say which
-    /// of the two states you are looking at.
-    hover: Color,
+    choice: role::ChoiceColors,
     /// The wallpaper actually on the screen right now. Its own hue again, because "the one I am
     /// pointing at", "the one I have moved to" and "the one already in use" are three different
     /// facts and a gallery that told them apart by brightness alone would tell them apart badly.
@@ -104,23 +100,18 @@ struct Colors {
     /// The placeholder, and the magnifier beside it. A magnifier labels the field rather than
     /// acting in it, so it wears the same quiet tone the prompt does.
     placeholder: Color,
-    /// A mark sitting on an accent fill. Its own role rather than the panel's colour, which only
-    /// happens to be the same shade in the dark palettes and is a surface everywhere.
-    on_accent: Color,
 }
 
 impl Colors {
     const fn resolve(palette: &Palette) -> Self {
         Self {
             panel: role::panel_plate(palette),
-            accent: palette.primary,
-            hover: role::under_pointer(palette),
+            choice: role::ChoiceColors::resolve(palette),
             applied: palette.info,
             card: palette.surface,
             field: palette.surface,
             text: palette.text,
             placeholder: palette.text_muted,
-            on_accent: role::on_accent_fill(palette),
         }
     }
 }
@@ -915,16 +906,13 @@ impl OverlayFeature for WallpaperFeature {
             // pointer is the more recent statement, and a chip that ignored it would read as
             // something you cannot press again to turn off.
             let hovered = self.hovered_chip == Some(index);
+            let (fill, ink) = colors
+                .choice
+                .paint(active, hovered, colors.field, colors.text);
             scene.shapes.push(RoundedRect {
                 bounds,
                 radii: CornerRadii::all(CHIP_RADIUS),
-                fill: if hovered {
-                    colors.hover
-                } else if active {
-                    colors.accent
-                } else {
-                    colors.field
-                },
+                fill,
                 border: None,
                 softness: 0.85,
                 clip: None,
@@ -932,15 +920,7 @@ impl OverlayFeature for WallpaperFeature {
             scene.text.push(OverlayText {
                 content: format.glyph().to_owned(),
                 baseline: (bounds.x, bounds.y + bounds.height * 0.5 + glyph_size * 0.35),
-                style: TextStyle::new(
-                    FontStack::SYMBOLS,
-                    glyph_size,
-                    if hovered || active {
-                        colors.on_accent
-                    } else {
-                        colors.text
-                    },
-                ),
+                style: TextStyle::new(FontStack::SYMBOLS, glyph_size, ink),
                 constraint: Some(TextConstraint {
                     maximum_width: bounds.width,
                     maximum_lines: 1,
@@ -1037,20 +1017,15 @@ fn card_outline(
     // Three states, ranked by how recent the statement is. The pointer is now, the selection is
     // this session, and the applied wallpaper is whatever was decided last time — so hovering a
     // card always says something, even when that card is both picked and already in use.
-    let color = if hovered {
-        colors.hover
-    } else if selected {
-        colors.accent
-    } else if applied {
-        colors.applied
-    } else {
-        return None;
-    };
+    let border =
+        colors
+            .choice
+            .preview_border(selected, hovered, applied.then_some(colors.applied), 2.0)?;
     Some(RoundedRect {
         bounds,
         radii: CornerRadii::all(CARD_RADIUS),
         fill: Color::TRANSPARENT,
-        border: Some(Border { width: 2.0, color }),
+        border: Some(border),
         softness: 0.85,
         clip: None,
     })
@@ -2156,7 +2131,7 @@ mod tests {
         assert_eq!(scene.clipped_text[0].content, "wall");
         // The glyphs inside the highlight repeat in the accent's own ink, scissored to the run.
         assert_eq!(scene.scissored_text.len(), 1);
-        assert_eq!(scene.scissored_text[0].1.style.color, COLORS.on_accent);
+        assert_eq!(scene.scissored_text[0].1.style.color, COLORS.choice.ink);
         assert!(scene.scissored_text[0].0.width > 0.0);
         assert_eq!(
             scene.text_cursor_map.unwrap().selection,
@@ -2544,13 +2519,13 @@ mod tests {
 
         // The pointer is now, the selection is this session, and the applied wallpaper was
         // decided last time — so each one still says something over the ones beneath it.
-        assert_eq!(colour(true, true, true), COLORS.hover);
-        assert_eq!(colour(true, false, true), COLORS.accent);
+        assert_eq!(colour(true, true, true), COLORS.choice.hover);
+        assert_eq!(colour(true, false, true), COLORS.choice.selected);
         assert_eq!(colour(false, false, true), COLORS.applied);
         // Three facts need three hues; brightness alone could not tell them apart.
-        assert_ne!(COLORS.hover, COLORS.accent);
-        assert_ne!(COLORS.accent, COLORS.applied);
-        assert_ne!(COLORS.hover, COLORS.applied);
+        assert_ne!(COLORS.choice.hover, COLORS.choice.selected);
+        assert_ne!(COLORS.choice.selected, COLORS.applied);
+        assert_ne!(COLORS.choice.hover, COLORS.applied);
     }
 
     #[test]
@@ -2576,7 +2551,7 @@ mod tests {
                 .border
                 .expect("overlay outline has a border")
                 .color,
-            COLORS.hover
+            COLORS.choice.hover
         );
     }
 
