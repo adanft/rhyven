@@ -79,11 +79,10 @@ pub(crate) fn scene_in(
     for card in layout.targets {
         let chosen = model.target == card.target;
         let hovered = model.hovered_target == Some(card.target);
-        let mut shape = RoundedRect::new(
-            card.bounds,
-            CornerRadii::all(layout::CARD_RADIUS),
-            fill(chosen, hovered, colors),
-        );
+        let (fill, ink) = colors
+            .choice
+            .paint(chosen, hovered, Color::TRANSPARENT, colors.text);
+        let mut shape = RoundedRect::new(card.bounds, CornerRadii::all(layout::CARD_RADIUS), fill);
         if model.focus == Focus::Targets && chosen {
             shape.border = Some(Border {
                 width: 2.0,
@@ -100,11 +99,7 @@ pub(crate) fn scene_in(
             FontStack::SYMBOLS,
             // At rest the mark is quieter than its word: a row of four full-strength glyphs
             // reads as four things lit up rather than four things to choose between.
-            if chosen || hovered {
-                colors.on_accent
-            } else {
-                colors.icon
-            },
+            if chosen || hovered { ink } else { colors.icon },
         ));
         text.push(centered(
             crate::shared::i18n::tr(language, name),
@@ -112,7 +107,7 @@ pub(crate) fn scene_in(
             card.label_bounds.y + layout.target_label_size,
             layout.target_label_size,
             FontStack::UI,
-            ink(chosen, hovered, colors),
+            ink,
         ));
     }
 
@@ -126,11 +121,10 @@ pub(crate) fn scene_in(
     for (index, option) in layout.delays.iter().copied().enumerate() {
         let chosen = model.delay == index;
         let hovered = model.hovered_delay == Some(index);
-        let mut shape = RoundedRect::new(
-            option,
-            CornerRadii::all(option.height * 0.5),
-            fill(chosen, hovered, colors),
-        );
+        let (fill, ink) = colors
+            .choice
+            .paint(chosen, hovered, Color::TRANSPARENT, colors.text);
+        let mut shape = RoundedRect::new(option, CornerRadii::all(option.height * 0.5), fill);
         if model.focus == Focus::Delay && chosen {
             shape.border = Some(Border {
                 width: 2.0,
@@ -144,7 +138,7 @@ pub(crate) fn scene_in(
             option.y + option.height * 0.5 + layout.delay_label_size * 0.35,
             layout.delay_label_size,
             FontStack::UI,
-            ink(chosen, hovered, colors),
+            ink,
         ));
     }
 
@@ -155,14 +149,16 @@ pub(crate) fn scene_in(
         crate::shared::i18n::tr(language, "Cursor"),
         colors,
     );
+    let (track, thumb) = colors.choice.paint(
+        model.include_cursor,
+        model.hovered_switch,
+        colors.track_off,
+        colors.choice.ink,
+    );
     let mut cursor_track = RoundedRect::new(
         layout.cursor_switch,
         CornerRadii::all(layout::SWITCH_RADIUS),
-        if model.include_cursor {
-            colors.accent
-        } else {
-            colors.track_off
-        },
+        track,
     );
     if model.focus == Focus::Cursor {
         cursor_track.border = Some(Border {
@@ -175,7 +171,7 @@ pub(crate) fn scene_in(
     shapes.push(RoundedRect::new(
         knob,
         CornerRadii::all(knob.height * 0.5),
-        colors.on_accent,
+        thumb,
     ));
 
     OverlayScene {
@@ -221,26 +217,6 @@ fn append_row(
         .style
         .with_weight(crate::shared::ui::FontWeight::Semibold);
     text.push(label);
-}
-
-/// What a control is filled with, in the order its states outrank each other.
-fn fill(chosen: bool, hovered: bool, colors: Colors) -> Color {
-    if hovered {
-        colors.hover
-    } else if chosen {
-        colors.accent
-    } else {
-        Color::TRANSPARENT
-    }
-}
-
-/// The ink on a control, following whatever it is filled with rather than being decided again.
-fn ink(chosen: bool, hovered: bool, colors: Colors) -> Color {
-    if chosen || hovered {
-        colors.on_accent
-    } else {
-        colors.text
-    }
 }
 
 fn centered(
@@ -327,7 +303,7 @@ mod tests {
                 .find(|shape| shape.bounds == card.bounds)
                 .expect("every target draws a shape");
             let expected = if card.target == Target::All {
-                COLORS.accent
+                COLORS.choice.selected
             } else {
                 Color::TRANSPARENT
             };
@@ -352,7 +328,7 @@ mod tests {
                 .iter()
                 .find(|shape| shape.bounds == bounds)
                 .expect("the control draws a shape");
-            assert_eq!(shape.fill, COLORS.hover);
+            assert_eq!(shape.fill, COLORS.choice.hover);
         }
     }
 
@@ -396,7 +372,7 @@ mod tests {
             .iter()
             .find(|shape| shape.bounds == layout.cursor_switch)
             .expect("the switch draws a track");
-        assert_eq!(on_track.fill, COLORS.accent);
+        assert_eq!(on_track.fill, COLORS.choice.selected);
         // The knob moves as well as the track recolouring: one of the two alone would leave the
         // control saying its state in a way somebody could miss.
         assert!(
@@ -405,6 +381,36 @@ mod tests {
                 .any(|shape| shape.bounds == layout.cursor_knob(1.0))
         );
         assert_ne!(layout.cursor_knob(1.0), layout.cursor_knob(0.0));
+    }
+
+    #[test]
+    fn hovering_the_cursor_switch_changes_its_fill_not_its_position_or_focus() {
+        let layout = Layout::centered(1920, 1080);
+        for on in [false, true] {
+            for focus in [Focus::Targets, Focus::Cursor] {
+                let model = ScreenshotModel {
+                    include_cursor: on,
+                    hovered_switch: true,
+                    focus,
+                    ..ScreenshotModel::default()
+                };
+                let scene = drawn(&model);
+                let track = scene
+                    .shapes
+                    .iter()
+                    .find(|s| s.bounds == layout.cursor_switch)
+                    .unwrap();
+                assert_eq!(track.fill, COLORS.choice.hover);
+                assert_eq!(track.border.is_some(), focus == Focus::Cursor);
+                let knob = layout.cursor_knob(f32::from(u8::from(on)));
+                assert!(
+                    scene
+                        .shapes
+                        .iter()
+                        .any(|s| s.bounds == knob && s.fill == COLORS.choice.ink)
+                );
+            }
+        }
     }
 
     #[test]

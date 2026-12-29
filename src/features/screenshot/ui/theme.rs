@@ -11,13 +11,7 @@ use crate::theme::Palette;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Colors {
     pub panel: Color,
-    /// A tile or an option under the pointer. Its own hue rather than a dimmer accent, so hovering
-    /// the thing already chosen still says something.
-    pub hover: Color,
-    /// A tile or an option that is chosen.
-    pub accent: Color,
-    /// Anything drawn on top of either of those two fills.
-    pub on_accent: Color,
+    pub choice: role::ChoiceColors,
     /// The track of the cursor switch while it is off — a groove, not a control.
     pub track_off: Color,
     pub text: Color,
@@ -32,9 +26,7 @@ impl Colors {
     pub(crate) const fn resolve(palette: &Palette) -> Self {
         Self {
             panel: role::panel_plate(palette),
-            hover: role::under_pointer(palette),
-            accent: palette.primary,
-            on_accent: role::on_accent_fill(palette),
+            choice: role::ChoiceColors::resolve(palette),
             track_off: palette.surface_hover,
             text: palette.text,
             focus: palette.info,
@@ -56,9 +48,9 @@ mod tests {
         let colors = Colors::resolve(&palette);
 
         assert_eq!(colors.panel, palette.background);
-        assert_eq!(colors.hover, palette.secondary);
-        assert_eq!(colors.accent, palette.primary);
-        assert_eq!(colors.on_accent, palette.on_accent);
+        assert_eq!(colors.choice.hover, palette.secondary);
+        assert_eq!(colors.choice.selected, palette.primary);
+        assert_eq!(colors.choice.ink, palette.on_accent);
         assert_eq!(colors.track_off, palette.surface_hover);
         assert_eq!(colors.text, palette.text);
         assert_eq!(colors.focus, palette.info);
@@ -78,13 +70,13 @@ mod tests {
 
         // Chosen, hovered, and at rest each have to read differently, or the panel can show a
         // state it cannot be understood to be in.
-        assert_ne!(colors.accent, colors.hover);
-        assert_ne!(colors.accent, colors.panel);
-        assert_ne!(colors.hover, colors.panel);
+        assert_ne!(colors.choice.selected, colors.choice.hover);
+        assert_ne!(colors.choice.selected, colors.panel);
+        assert_ne!(colors.choice.hover, colors.panel);
         // And whatever is drawn on the first two has to survive being on them.
-        assert_ne!(colors.on_accent, colors.accent);
-        assert_ne!(colors.on_accent, colors.hover);
+        assert_ne!(colors.choice.ink, colors.choice.selected);
+        assert_ne!(colors.choice.ink, colors.choice.hover);
         // An off track is a groove, never mistakable for a switch that is on.
-        assert_ne!(colors.track_off, colors.accent);
+        assert_ne!(colors.track_off, colors.choice.selected);
     }
 }
