@@ -13,15 +13,15 @@ use crate::features::bar::config::Slot;
 use crate::features::bar::model::ModuleId;
 use crate::features::lockscreen::config::MAX_IDLE_MINUTES;
 use crate::runtime::overlay::{
-    OverlayIconGlyph, OverlayRotatedIconGlyph, OverlayScene, OverlayText,
+    OverlayIconGlyph, OverlayRotatedIconGlyph, OverlayScene, OverlayText, editor,
 };
 use crate::shared::i18n::{Language, format_locks_after, tr};
 use crate::shared::ui::role;
 use crate::shared::ui::slider::TRACK_HEIGHT;
 use crate::shared::ui::{
-    Border, Clip, Color, ControlColors, CornerRadii, FontStack, FontWeight, Modal, Pill, Rect,
-    RoundedRect, RowGeometry, Slider, TextAlignment, TextConstraint, TextOverflow, TextStyle,
-    ToggleSwitch, control, pill,
+    Border, Clip, Color, ControlColors, CornerRadii, Field, FieldLead, FontStack, FontWeight,
+    Modal, Pill, Rect, RoundedRect, RowGeometry, Slider, TextAlignment, TextConstraint,
+    TextOverflow, TextStyle, ToggleSwitch, control, field, pill,
 };
 use crate::theme::{Palette, Theme};
 
@@ -36,7 +36,7 @@ const TOP_CLEARANCE: f32 = 76.0;
 const HEADER_HEIGHT: f32 = 30.0;
 const TAB_BAR_HEIGHT: f32 = 38.0;
 const SUBBAR_HEIGHT: f32 = 30.0;
-const FONT_SEARCH_HEIGHT: f32 = 38.0;
+const FONT_SEARCH_HEIGHT: f32 = field::HEIGHT;
 const SECTION_GAP: f32 = 10.0;
 const ROW_GAP: f32 = 6.0;
 const ROW_RADIUS: f32 = 12.0;
@@ -73,7 +73,6 @@ const GLYPH_IDLE_TOGGLE: &str = "\u{f13ab}";
 const GLYPH_IDLE_SLIDER: &str = "\u{f0150}";
 const GLYPH_LANGUAGE: &str = "\u{f05ca}";
 const GLYPH_FONT: &str = "\u{f06d6}";
-const GLYPH_SEARCH: &str = "\u{f0349}";
 const GLYPH_CHECK: &str = "\u{f012c}";
 
 const LANE_PILL: Pill = Pill::new(pill::DENSE_HEIGHT, 16.0);
@@ -365,7 +364,7 @@ pub(crate) struct Layout {
     tab: Tab,
     lang: Language,
     active_font: Option<String>,
-    font_query: String,
+    has_query: bool,
     lane_view: LaneView,
     lane_counts: [usize; 4],
     media_mode: crate::features::bar::config::MediaMode,
@@ -445,7 +444,7 @@ impl Layout {
             tab: model.tab,
             lang: model.language(),
             active_font: model.session.font_family().map(str::to_owned),
-            font_query: model.font_query().to_owned(),
+            has_query: !model.font_query().text().is_empty(),
             lane_view: model.lane_view,
             lane_counts,
             media_mode: model.bar.media_mode,
@@ -621,16 +620,12 @@ impl Layout {
     }
 
     pub(crate) fn font_search_clear_rect(&self) -> Option<Rect> {
-        if self.font_query.is_empty() {
-            return None;
-        }
-        let search = self.font_search_rect()?;
-        Some(Rect::new(
-            search.x + search.width - 8.0 - CONTROL_SIZE,
-            search.y + (search.height - CONTROL_SIZE) * 0.5,
-            CONTROL_SIZE,
-            CONTROL_SIZE,
-        ))
+        let field = self.font_field()?;
+        self.has_query.then(|| field.action_bounds())
+    }
+
+    pub(super) fn font_field(&self) -> Option<Field> {
+        Some(Field::new(self.font_search_rect()?, FieldLead::Icon))
     }
 
     fn subbar_rect(&self) -> Option<Rect> {
@@ -1202,8 +1197,7 @@ pub(crate) struct View<'a> {
     pub theme: &'a Theme,
     pub hover: Option<Target>,
     pub focus: Option<Target>,
-    pub font_search_focused: bool,
-    pub caret_visible: bool,
+    pub font_line: editor::Line<'a>,
     pub error: Option<&'a str>,
 }
 
@@ -1531,77 +1525,15 @@ fn draw_general_chrome(scene: &mut OverlayScene, view: View<'_>, colors: Colors)
     }
 
     // 3. Search box for filtering installed fonts.
-    if let Some(search) = layout.font_search_rect() {
-        let search_focused = view.font_search_focused || view.focus == Some(Target::FontSearch);
-        let search_hovered = view.hover == Some(Target::FontSearch);
-        let fill = if search_hovered && !search_focused {
-            colors.card_raised
-        } else {
-            colors.card
-        };
-        let mut box_shape = RoundedRect::new(search, CornerRadii::all(10.0), fill);
-        if search_focused {
-            box_shape.border = Some(Border {
-                width: 1.5,
-                color: colors.accent,
-            });
-        }
-        scene.shapes.push(box_shape);
-
-        let icon_box = Rect::new(
-            search.x + 12.0,
-            search.y + (search.height - 16.0) * 0.5,
-            16.0,
-            16.0,
+    if let Some(search) = layout.font_field() {
+        view.font_line.search(
+            scene,
+            search.focused(view.focus == Some(Target::FontSearch)),
+            &view.theme.palette,
+            tr(lang, "Search fonts..."),
+            true,
         );
-        scene.icon_glyphs.push(OverlayIconGlyph {
-            content: GLYPH_SEARCH.to_owned(),
-            visual_bounds: icon_box,
-            style: TextStyle::new(
-                FontStack::SYMBOLS,
-                15.0,
-                if search_focused {
-                    colors.accent
-                } else {
-                    colors.text_muted
-                },
-            ),
-        });
-
-        let text_x = icon_box.x + icon_box.width + 8.0;
-        let clear = layout.font_search_clear_rect();
-        let right_edge = clear.map_or(search.x + search.width - 12.0, |rect| rect.x - 8.0);
-        let text_w = (right_edge - text_x).max(0.0);
-        let empty = layout.font_query.is_empty();
-        let display = if empty {
-            tr(lang, "Search fonts...").to_owned()
-        } else if search_focused && view.caret_visible {
-            format!("{}|", layout.font_query)
-        } else {
-            layout.font_query.clone()
-        };
-        scene.text.push(OverlayText {
-            content: display,
-            baseline: (text_x, search.text_baseline(13.0)),
-            style: TextStyle::new(
-                FontStack::UI,
-                13.0,
-                if empty {
-                    colors.text_muted
-                } else {
-                    colors.text
-                },
-            ),
-            constraint: Some(TextConstraint {
-                maximum_width: text_w,
-                maximum_lines: 1,
-                alignment: TextAlignment::Start,
-                overflow: TextOverflow::EndEllipsis,
-            }),
-            tints: Vec::new(),
-        });
-
-        if let Some(clear_rect) = clear {
+        if let Some(clear_rect) = layout.font_search_clear_rect() {
             draw_circle_button(
                 scene,
                 clear_rect,
@@ -2614,14 +2546,18 @@ mod tests {
     use crate::features::bar::config::BarConfig;
     use crate::features::lockscreen::config::SessionConfig;
 
-    fn plain_view<'a>(layout: &'a Layout, theme: &'a Theme) -> View<'a> {
+    fn plain_view<'a>(layout: &'a Layout, theme: &'a Theme, model: &'a SettingsModel) -> View<'a> {
         View {
             layout,
             theme,
             hover: None,
             focus: None,
-            font_search_focused: false,
-            caret_visible: false,
+            font_line: editor::Line {
+                query: model.font_query(),
+                metrics: None,
+                cursor_map: None,
+                caret_visible: false,
+            },
             error: None,
         }
     }
@@ -2635,7 +2571,7 @@ mod tests {
             "panel top {} overlapped bar strip",
             layout.panel.y
         );
-        let scene = compose(plain_view(&layout, &Theme::DEFAULT));
+        let scene = compose(plain_view(&layout, &Theme::DEFAULT, &model));
         assert_eq!(
             scene.shapes[0],
             Modal::backdrop(Rect::new(0.0, 0.0, 1920.0, 1080.0), &Theme::DEFAULT.palette)
@@ -2668,7 +2604,7 @@ mod tests {
                     Some(Target::Tab(target_tab))
                 );
             }
-            let scene = compose(plain_view(&layout, &Theme::DEFAULT));
+            let scene = compose(plain_view(&layout, &Theme::DEFAULT, &model));
             assert!(!scene.shapes.is_empty());
             for tab_item in Tab::ALL {
                 assert!(
@@ -2710,7 +2646,7 @@ mod tests {
         // Switching to Spanish translates visible header and tabs live.
         model.set_language(Language::Es);
         let spanish_layout = Layout::compute(1920, 1080, &model, 0);
-        let spanish_scene = compose(plain_view(&spanish_layout, &Theme::DEFAULT));
+        let spanish_scene = compose(plain_view(&spanish_layout, &Theme::DEFAULT, &model));
         assert!(
             spanish_scene
                 .text
@@ -2737,7 +2673,7 @@ mod tests {
         model.tab = Tab::Modules;
         model.lane_view = LaneView::Hidden;
         let layout = Layout::compute(1920, 1080, &model, 0);
-        let scene = compose(plain_view(&layout, &Theme::DEFAULT));
+        let scene = compose(plain_view(&layout, &Theme::DEFAULT, &model));
         assert!(!scene.confined_text.is_empty());
     }
 
@@ -2857,8 +2793,12 @@ mod tests {
                 theme: &theme,
                 hover: Some(Target::Tab(Tab::Modules)),
                 focus: Some(Target::Language(Language::Es)),
-                font_search_focused: true,
-                caret_visible: true,
+                font_line: editor::Line {
+                    query: model.font_query(),
+                    metrics: None,
+                    cursor_map: None,
+                    caret_visible: true,
+                },
                 error: None,
             });
             assert!(!scene.shapes.is_empty(), "{}", entry.key());

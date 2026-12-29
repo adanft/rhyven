@@ -8,10 +8,10 @@ use crate::features::lockscreen::config::SessionConfig;
 use crate::platform::preferences;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
-    FeatureSources, OverlayEffect, OverlayFeature, OverlayScene, OverlaySession, PointerButton,
-    PointerCursor, SessionInputEvent,
+    FeatureSources, OverlayClipboardCompletion, OverlayEffect, OverlayFeature, OverlayScene,
+    OverlaySession, PointerButton, PointerCursor, SessionInputEvent, editor,
 };
-use crate::shared::ui::Rect;
+use crate::shared::ui::{Rect, TextInput};
 use crate::theme::Theme;
 use std::time::{Duration, Instant};
 
@@ -77,7 +77,7 @@ pub(crate) struct SettingsFeature {
     scroll: usize,
     hover: Option<Target>,
     focus: Option<Target>,
-    font_search_focused: bool,
+    editor: editor::Interaction,
     pointer: Option<(f32, f32)>,
     dragging: Option<SliderId>,
     pending_font_change: Option<Option<String>>,
@@ -122,7 +122,7 @@ impl SettingsFeature {
             scroll: 0,
             hover: None,
             focus: None,
-            font_search_focused: false,
+            editor: editor::Interaction::default(),
             pointer: None,
             dragging: None,
             pending_font_change: None,
@@ -303,10 +303,33 @@ impl SettingsFeature {
         OverlayEffect::Redraw
     }
 
-    fn activate(&mut self, target: Target) -> OverlayEffect {
-        if target != Target::FontSearch {
-            self.font_search_focused = false;
+    fn font_boundary(&mut self, x: i32, y: i32) -> Option<usize> {
+        let field = self
+            .ensure_layout()
+            .font_field()?
+            .text_area(!self.model.font_query().text().is_empty());
+        self.editor.boundary(self.model.font_query(), field, x, y)
+    }
+
+    fn query_changed(&mut self) -> OverlayEffect {
+        self.focus = Some(Target::FontSearch);
+        self.scroll = 0;
+        self.reconcile_layout();
+        OverlayEffect::Redraw
+    }
+
+    fn edit_font(&mut self, input: &KeyInput) -> OverlayEffect {
+        let change = self
+            .model
+            .edit_font_query(|query| self.editor.handle_key(query, input));
+        match change {
+            editor::Change::Value => self.query_changed(),
+            editor::Change::Selection => OverlayEffect::Redraw,
+            editor::Change::None | editor::Change::Passed => OverlayEffect::None,
         }
+    }
+
+    fn activate(&mut self, target: Target) -> OverlayEffect {
         match target {
             Target::Close => {
                 self.flush_all();
@@ -339,7 +362,7 @@ impl SettingsFeature {
                 self.model.tab = tab;
                 self.scroll = 0;
                 self.dragging = None;
-                self.font_search_focused = false;
+                self.editor.cancel();
                 self.reconcile_layout();
                 OverlayEffect::Redraw
             }
@@ -354,21 +377,14 @@ impl SettingsFeature {
             }
             Target::FontDefault => self.apply_font_family(None),
             Target::FontSearch => {
-                if self.font_search_focused {
-                    OverlayEffect::None
-                } else {
-                    self.font_search_focused = true;
-                    OverlayEffect::Redraw
-                }
+                self.focus = Some(target);
+                OverlayEffect::Redraw
             }
             Target::FontSearchClear => {
-                if !self.model.clear_font_query() {
+                if !self.model.edit_font_query(TextInput::clear) {
                     return OverlayEffect::None;
                 }
-                self.scroll = 0;
-                self.font_search_focused = true;
-                self.reconcile_layout();
-                OverlayEffect::Redraw
+                self.query_changed()
             }
             Target::FontOption(index) => {
                 let Some(family) = self.ensure_layout().font_option(index) else {
@@ -545,6 +561,23 @@ impl SettingsFeature {
 }
 
 impl OverlayFeature for SettingsFeature {
+    fn editor(&mut self) -> Option<&mut editor::Interaction> {
+        (self.model.tab == Tab::General).then_some(&mut self.editor)
+    }
+
+    fn clipboard_completed(&mut self, completion: OverlayClipboardCompletion) -> OverlayEffect {
+        if self.focus == Some(Target::FontSearch)
+            && self.model.tab == Tab::General
+            && self
+                .model
+                .edit_font_query(|query| editor::complete(query, completion))
+        {
+            self.query_changed()
+        } else {
+            OverlayEffect::None
+        }
+    }
+
     fn resized(&mut self, width: i32, height: i32) {
         self.width = width;
         self.height = height;
@@ -596,6 +629,15 @@ impl OverlayFeature for SettingsFeature {
             SessionInputEvent::PointerMoved { x, y } => {
                 let (fx, fy) = (x as f32, y as f32);
                 self.pointer = Some((fx, fy));
+                if self.focus == Some(Target::FontSearch) && self.editor.pointer.dragging() {
+                    let at = self.font_boundary(x, y);
+                    if self
+                        .model
+                        .edit_font_query(|query| self.editor.pointer.moved(query, at))
+                    {
+                        return OverlayEffect::Redraw;
+                    }
+                }
                 if let Some(slider) = self.dragging {
                     let value = self.ensure_layout().slider_value_at(slider, fx);
                     return match value {
@@ -612,6 +654,7 @@ impl OverlayFeature for SettingsFeature {
                 }
             }
             SessionInputEvent::PointerLeft => {
+                self.editor.cancel();
                 self.pointer = None;
                 if self.hover.take().is_some() {
                     OverlayEffect::Redraw
@@ -619,7 +662,13 @@ impl OverlayFeature for SettingsFeature {
                     OverlayEffect::None
                 }
             }
-            SessionInputEvent::PointerPressed { button, x, y, .. } => {
+            SessionInputEvent::PointerPressed {
+                button,
+                x,
+                y,
+                time_millis,
+                ..
+            } => {
                 let (fx, fy) = (x as f32, y as f32);
                 self.pointer = Some((fx, fy));
                 let (inside_panel, target) = {
@@ -634,10 +683,17 @@ impl OverlayFeature for SettingsFeature {
                     return OverlayEffect::None;
                 }
                 let had_focus = self.focus.take().is_some();
-                let had_search = self.font_search_focused;
+                if target == Some(Target::FontSearch) {
+                    if let Some(at) = self.font_boundary(x, y) {
+                        self.model.edit_font_query(|query| {
+                            self.editor.press(query, at, time_millis, x, y)
+                        });
+                    }
+                } else {
+                    self.editor.cancel();
+                }
                 let Some(target) = target else {
-                    self.font_search_focused = false;
-                    return if had_focus || had_search {
+                    return if had_focus {
                         OverlayEffect::Redraw
                     } else {
                         OverlayEffect::None
@@ -664,6 +720,9 @@ impl OverlayFeature for SettingsFeature {
                 }
             }
             SessionInputEvent::PointerReleased { button, .. } => {
+                if button == PointerButton::Left {
+                    self.editor.pointer.released();
+                }
                 if button == PointerButton::Left && self.dragging.take().is_some() {
                     self.flush_all();
                 }
@@ -684,29 +743,26 @@ impl OverlayFeature for SettingsFeature {
             }
             SessionInputEvent::Key { input, .. } => match input {
                 KeyInput::Action(KeyAction::Dismiss) => {
-                    if self.model.tab == Tab::General && self.model.clear_font_query() {
-                        self.scroll = 0;
-                        self.reconcile_layout();
-                        return OverlayEffect::Redraw;
+                    if self.model.tab == Tab::General
+                        && self.model.edit_font_query(TextInput::clear)
+                    {
+                        return self.query_changed();
                     }
                     self.flush_all();
                     OverlayEffect::Dismiss
                 }
-                KeyInput::Action(KeyAction::Backspace { by_word })
-                    if self.model.tab == Tab::General && self.model.pop_font_query(by_word) =>
-                {
-                    self.scroll = 0;
-                    self.font_search_focused = true;
-                    self.reconcile_layout();
-                    OverlayEffect::Redraw
-                }
                 KeyInput::Action(KeyAction::Tab | KeyAction::Down) => {
-                    self.font_search_focused = false;
+                    self.editor.cancel();
                     self.move_focus(1)
                 }
                 KeyInput::Action(KeyAction::Backtab | KeyAction::Up) => {
-                    self.font_search_focused = false;
+                    self.editor.cancel();
                     self.move_focus(-1)
+                }
+                input
+                    if self.model.tab == Tab::General && self.focus == Some(Target::FontSearch) =>
+                {
+                    self.edit_font(&input)
                 }
                 KeyInput::Action(KeyAction::Home { .. }) => self.focus_edge(true),
                 KeyInput::Action(KeyAction::End { .. }) => self.focus_edge(false),
@@ -716,27 +772,22 @@ impl OverlayFeature for SettingsFeature {
                     .focus
                     .map_or(OverlayEffect::None, |target| self.activate(target)),
                 KeyInput::Text(text)
-                    if text == " "
-                        && !self.font_search_focused
-                        && self.focus.is_some_and(|t| t != Target::FontSearch) =>
+                    if text == " " && self.focus.is_some_and(|t| t != Target::FontSearch) =>
                 {
                     self.focus
                         .map_or(OverlayEffect::None, |target| self.activate(target))
                 }
-                KeyInput::Text(text) if self.model.tab == Tab::General => {
-                    if !self.model.push_font_query(&text) {
-                        return OverlayEffect::None;
-                    }
-                    self.focus = None;
-                    self.font_search_focused = true;
-                    self.scroll = 0;
-                    self.reconcile_layout();
-                    OverlayEffect::Redraw
+                KeyInput::Text(_)
+                | KeyInput::ComposedText(_)
+                | KeyInput::Action(KeyAction::Backspace { .. })
+                    if self.model.tab == Tab::General =>
+                {
+                    self.edit_font(&input)
                 }
                 _ => OverlayEffect::None,
             },
             SessionInputEvent::CaretVisibilityChanged => {
-                if self.model.tab == Tab::General && self.font_search_focused {
+                if self.model.tab == Tab::General && self.focus == Some(Target::FontSearch) {
                     OverlayEffect::Redraw
                 } else {
                     OverlayEffect::None
@@ -764,8 +815,10 @@ impl OverlayFeature for SettingsFeature {
             theme: &self.theme,
             hover: self.hover,
             focus: self.focus,
-            font_search_focused: self.font_search_focused,
-            caret_visible,
+            font_line: self.editor.line(
+                self.model.font_query(),
+                caret_visible && self.focus == Some(Target::FontSearch),
+            ),
             error: self.error.as_deref(),
         })
     }
@@ -780,6 +833,7 @@ mod tests {
     use super::*;
     use crate::features::bar::config::Slot;
     use crate::features::bar::model::ModuleId;
+    use crate::runtime::overlay::OverlayClipboardIntent;
 
     fn test_feature() -> SettingsFeature {
         let mut feature = SettingsFeature::with_state(
@@ -913,6 +967,43 @@ mod tests {
     }
 
     #[test]
+    fn font_search_filters_on_paste_undo_and_redo_without_writing_preferences() {
+        let mut feature = test_feature();
+        feature.activate(Target::FontSearch);
+        let key = |action| SessionInputEvent::Key {
+            serial: 1,
+            input: KeyInput::Action(action),
+            reset_caret: false,
+        };
+        feature.handle_input(key(KeyAction::Paste));
+        assert!(matches!(
+            feature.take_clipboard_intent(),
+            Some(OverlayClipboardIntent::Read)
+        ));
+        feature.clipboard_completed(OverlayClipboardCompletion::Read(Some("inter".into())));
+        assert_eq!(feature.model.filtered_fonts().1, ["Inter"]);
+        feature.handle_input(key(KeyAction::SelectAll));
+        feature.handle_input(SessionInputEvent::Key {
+            serial: 2,
+            input: KeyInput::ComposedText("noto".into()),
+            reset_caret: true,
+        });
+        assert_eq!(feature.model.filtered_fonts().1, ["Noto Sans"]);
+        feature.handle_input(key(KeyAction::Undo));
+        assert_eq!(feature.model.font_query().selected_text(), Some("inter"));
+        assert_eq!(feature.model.filtered_fonts().1, ["Inter"]);
+        feature.handle_input(key(KeyAction::Redo));
+        assert_eq!(feature.model.filtered_fonts().1, ["Noto Sans"]);
+        assert_eq!(
+            feature.handle_input(key(KeyAction::Dismiss)),
+            OverlayEffect::Redraw
+        );
+        assert!(feature.model.font_query().text().is_empty());
+        assert_eq!(feature.model.filtered_fonts().1.len(), 3);
+        assert!(writes(&feature).1.is_empty());
+    }
+
+    #[test]
     fn general_tab_persists_language_and_live_font_changes() {
         let mut feature = test_feature();
         assert_eq!(
@@ -928,7 +1019,7 @@ mod tests {
             }),
             OverlayEffect::Redraw
         );
-        assert_eq!(feature.model.font_query(), "inter");
+        assert_eq!(feature.model.font_query().text(), "inter");
         assert_eq!(
             feature.activate(Target::FontOption(0)),
             OverlayEffect::Redraw

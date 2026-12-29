@@ -9,7 +9,7 @@ use crate::features::bar::model::{ModuleId, starts_island};
 use crate::features::lockscreen::config::{MAX_IDLE_MINUTES, SessionConfig, sanitize_font_family};
 use crate::shared::i18n::{Language, format_idle_minutes as i18n_format_idle_minutes};
 use crate::shared::ui::glyph::{BALANCED, BLUETOOTH, MICROPHONE, WIFI_CONNECTED};
-use crate::shared::ui::volume;
+use crate::shared::ui::{TextInput, volume};
 
 /// Maximum logical corner radius shown on the bar rounding slider (a full capsule on 30px plates).
 pub(crate) const MAX_ROUNDED: u32 = 15;
@@ -308,7 +308,7 @@ struct FontCatalogEntry {
 }
 
 /// Authoritative in-memory state of the settings overlay.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct SettingsModel {
     pub bar: BarConfig,
     pub session: SessionConfig,
@@ -316,7 +316,7 @@ pub(crate) struct SettingsModel {
     pub tab: Tab,
     pub lane_view: LaneView,
     available_fonts: Vec<FontCatalogEntry>,
-    font_query: String,
+    font_query: TextInput,
     filtered_include_default: bool,
     filtered_fonts: Vec<String>,
 }
@@ -351,7 +351,7 @@ impl SettingsModel {
             tab: Tab::General,
             lane_view: LaneView::Left,
             available_fonts: entries,
-            font_query: String::new(),
+            font_query: TextInput::new(64, false),
             filtered_include_default: true,
             filtered_fonts: Vec::new(),
         };
@@ -359,60 +359,17 @@ impl SettingsModel {
         model
     }
 
-    pub(crate) fn font_query(&self) -> &str {
+    pub(super) fn font_query(&self) -> &TextInput {
         &self.font_query
     }
 
-    pub(crate) fn push_font_query(&mut self, text: &str) -> bool {
-        let remaining = 64usize.saturating_sub(self.font_query.chars().count());
-        if remaining == 0 {
-            return false;
+    pub(super) fn edit_font_query<T>(&mut self, edit: impl FnOnce(&mut TextInput) -> T) -> T {
+        let before = self.font_query.revision();
+        let result = edit(&mut self.font_query);
+        if self.font_query.revision() != before {
+            self.rebuild_font_filter();
         }
-        let before = self.font_query.len();
-        self.font_query
-            .extend(text.chars().filter(|ch| !ch.is_control()).take(remaining));
-        if self.font_query.len() == before {
-            return false;
-        }
-        self.rebuild_font_filter();
-        true
-    }
-
-    pub(crate) fn pop_font_query(&mut self, by_word: bool) -> bool {
-        if self.font_query.is_empty() {
-            return false;
-        }
-        if by_word {
-            while self
-                .font_query
-                .chars()
-                .next_back()
-                .is_some_and(char::is_whitespace)
-            {
-                self.font_query.pop();
-            }
-            while self
-                .font_query
-                .chars()
-                .next_back()
-                .is_some_and(|ch| !ch.is_whitespace())
-            {
-                self.font_query.pop();
-            }
-        } else {
-            self.font_query.pop();
-        }
-        self.rebuild_font_filter();
-        true
-    }
-
-    pub(crate) fn clear_font_query(&mut self) -> bool {
-        if self.font_query.is_empty() {
-            return false;
-        }
-        self.font_query.clear();
-        self.rebuild_font_filter();
-        true
+        result
     }
 
     pub(crate) const fn language(&self) -> Language {
@@ -453,7 +410,7 @@ impl SettingsModel {
     }
 
     fn rebuild_font_filter(&mut self) {
-        let needle = self.font_query.trim().to_ascii_lowercase();
+        let needle = self.font_query.text().trim().to_ascii_lowercase();
         self.filtered_include_default = needle.is_empty()
             || "system default".contains(&needle)
             || "sans-serif".contains(&needle)
@@ -1274,7 +1231,7 @@ mod tests {
         assert!(has_default);
         assert_eq!(all.len(), 5);
 
-        assert!(model.push_font_query("inter"));
+        assert!(model.edit_font_query(|query| query.insert("inter")));
         let (has_default, hits) = model.filtered_fonts();
         assert!(!has_default);
         assert_eq!(hits, ["Inter", "Ubuntu Inter"]);
