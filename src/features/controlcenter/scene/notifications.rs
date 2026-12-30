@@ -605,12 +605,11 @@ pub(super) fn draw(
             .get(row.index)
             .and_then(|image| image.as_ref())
             .cloned();
-        let bitmap = if attached.is_none()
-            && (!record.icon_name.is_empty() || !record.desktop_entry.is_empty())
-        {
+        let bitmap = if attached.is_none() && record.needs_icon_lookup() {
             let slot = BitmapIconSlot {
                 desktop_entry: record.desktop_entry.to_owned(),
                 icon_name: record.icon_name.to_owned(),
+                fallback_app_name: record.app_name.to_owned(),
             };
             scene.icon_requests.push(BitmapIconRequest {
                 bitmap: slot.clone(),

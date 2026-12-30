@@ -79,6 +79,7 @@ impl OverlayRotatedIconGlyph {
 pub(crate) struct BitmapIconSlot {
     pub(crate) desktop_entry: String,
     pub(crate) icon_name: String,
+    pub(crate) fallback_app_name: String,
 }
 
 /// Requests a bitmap at the logical size needed by a feature, without exposing
@@ -247,6 +248,7 @@ mod tests {
                 bitmap: Some(BitmapIconSlot {
                     desktop_entry: "org.example.App.desktop".into(),
                     icon_name: "example".into(),
+                    fallback_app_name: String::new(),
                 }),
                 pixels: None,
                 bounds: fallback.visual_bounds,
@@ -257,6 +259,7 @@ mod tests {
                 bitmap: BitmapIconSlot {
                     desktop_entry: "org.example.App.desktop".into(),
                     icon_name: "example".into(),
+                    fallback_app_name: String::new(),
                 },
                 width: 32.0,
                 height: 32.0,

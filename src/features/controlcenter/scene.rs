@@ -2604,6 +2604,7 @@ fn draw_app_level(
     let bitmap = app.icon.as_ref().map(|icon| BitmapIconSlot {
         desktop_entry: icon.desktop_entry.clone(),
         icon_name: icon.icon_name.clone(),
+        fallback_app_name: String::new(),
     });
     if let Some(bitmap) = bitmap.clone() {
         scene.icon_requests.push(BitmapIconRequest {
@@ -6658,6 +6659,13 @@ mod tests {
         assert_eq!(
             card_shape.border.map(|b| b.color),
             Some(card_colors.focus_ring)
+        );
+        // The record has a sender name but no icon or desktop ID.
+        assert_eq!(scene.icon_requests.len(), 1);
+        assert_eq!(scene.icon_requests[0].bitmap.fallback_app_name, "Chat");
+        assert_eq!(
+            scene.icons[0].bitmap.as_ref(),
+            Some(&scene.icon_requests[0].bitmap)
         );
     }
 

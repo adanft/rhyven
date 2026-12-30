@@ -8,7 +8,8 @@ use super::pacing::RenderPacing;
 use super::pump::{PumpSource, SessionPump};
 use super::registry::Bound;
 use super::scene::{
-    OverlayIconGlyph, OverlayImage, OverlayRotatedIconGlyph, OverlayScene, OverlayText,
+    BitmapIconSlot, OverlayIconGlyph, OverlayImage, OverlayRotatedIconGlyph, OverlayScene,
+    OverlayText,
 };
 use crate::platform::clipboard::{ClipboardRead, ClipboardWrite, ReadProgress};
 use crate::platform::control::{Response as ControlResponse, Server as ControlServer};
@@ -1092,15 +1093,12 @@ impl<F: OverlayFeature> OverlaySession<F> {
             .icons
             .iter()
             .map(|icon| {
-                icon.bitmap.as_ref().map(|bitmap| IconBitmapKey {
-                    desktop_entry: bitmap.desktop_entry.clone(),
-                    icon_name: bitmap.icon_name.clone(),
-                    fallback_app_name: String::new(),
-                    // Overlay features name icons through the installed themes only; no overlay
-                    // publishes a directory of its own the way a tray item can.
-                    theme_dir: String::new(),
-                    width: icon_dimension(icon.bounds.width * scale),
-                    height: icon_dimension(icon.bounds.height * scale),
+                icon.bitmap.as_ref().map(|bitmap| {
+                    icon_bitmap_key(
+                        bitmap,
+                        icon.bounds.width * scale,
+                        icon.bounds.height * scale,
+                    )
                 })
             })
             .collect();
@@ -1109,8 +1107,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             .iter()
             .map(|request| {
                 icon_bitmap_key(
-                    &request.bitmap.desktop_entry,
-                    &request.bitmap.icon_name,
+                    &request.bitmap,
                     request.width * scale,
                     request.height * scale,
                 )
@@ -1695,11 +1692,11 @@ impl<F> OverlaySession<F> {
     }
 }
 
-fn icon_bitmap_key(desktop_entry: &str, icon_name: &str, width: f32, height: f32) -> IconBitmapKey {
+fn icon_bitmap_key(bitmap: &BitmapIconSlot, width: f32, height: f32) -> IconBitmapKey {
     IconBitmapKey {
-        desktop_entry: desktop_entry.into(),
-        icon_name: icon_name.into(),
-        fallback_app_name: String::new(),
+        desktop_entry: bitmap.desktop_entry.clone(),
+        icon_name: bitmap.icon_name.clone(),
+        fallback_app_name: bitmap.fallback_app_name.clone(),
         theme_dir: String::new(),
         width: icon_dimension(width),
         height: icon_dimension(height),
