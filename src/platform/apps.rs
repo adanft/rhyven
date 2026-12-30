@@ -1,9 +1,10 @@
 //! XDG desktop-entry discovery and parsing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const MAX_DESKTOP_FILES: usize = 4096;
@@ -41,11 +42,20 @@ impl AppEntry {
 }
 
 pub fn discover() -> Vec<AppEntry> {
-    let mut seen = HashSet::new();
+    discover_in_roots(&application_roots())
+}
+
+fn discover_in_roots(roots: &[PathBuf]) -> Vec<AppEntry> {
     let mut apps = Vec::new();
-    for root in application_roots() {
-        scan_root(&root, &mut seen, &mut apps);
-    }
+    scan_desktop_files(
+        roots,
+        || false,
+        |id, path, contents| {
+            if let Some(app) = parse_desktop_entry(id, path, contents) {
+                apps.push(app);
+            }
+        },
+    );
     apps.sort_by_key(|app| app.name.to_lowercase());
     apps
 }
@@ -59,9 +69,13 @@ pub(crate) fn icon_for_desktop_entry(desktop_entry: &str) -> Option<String> {
 }
 
 fn read_desktop_file(path: &Path) -> Option<String> {
-    // `File::open` follows a desktop-file symlink, as package managers commonly use them for
-    // alternatives. Directory symlinks remain non-recursive in `scan_root`.
-    let file = File::open(path).ok()?;
+    // Follow packaged desktop-file symlinks, but never wait for a writer if a
+    // link leads to a FIFO. Only regular files pass the metadata check below.
+    let file = File::options()
+        .read(true)
+        .custom_flags(super::descriptor::NONBLOCK)
+        .open(path)
+        .ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_DESKTOP_FILE_BYTES {
         return None;
@@ -102,24 +116,23 @@ fn normalized_desktop_entry(desktop_entry: &str) -> Option<&str> {
 }
 
 fn desktop_entry_icon(contents: &str) -> Option<String> {
+    desktop_entry_fields(contents).find_map(|(key, value)| (key == "Icon").then(|| unescape(value)))
+}
+
+fn desktop_entry_fields(contents: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut in_entry = false;
-    for line in contents.lines() {
+    contents.lines().filter_map(move |line| {
         let line = line.trim();
         if line.starts_with('[') && line.ends_with(']') {
             in_entry = line == "[Desktop Entry]";
-            continue;
+            return None;
         }
         if !in_entry || line.is_empty() || line.starts_with('#') {
-            continue;
+            return None;
         }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim() == "Icon" {
-            return Some(unescape(value.trim()));
-        }
-    }
-    None
+        let (key, value) = line.split_once('=')?;
+        Some((key.trim(), value.trim()))
+    })
 }
 
 fn application_roots() -> Vec<PathBuf> {
@@ -164,19 +177,34 @@ fn push_application_root(roots: &mut Vec<PathBuf>, data_dir: &Path) {
     }
 }
 
-fn scan_root(root: &Path, seen: &mut HashSet<String>, apps: &mut Vec<AppEntry>) {
-    let mut directories = vec![root.to_path_buf()];
-    while let Some(directory) = directories.pop() {
+fn scan_desktop_files(
+    roots: &[PathBuf],
+    cancelled: impl Fn() -> bool,
+    mut visit: impl FnMut(&str, &Path, &str),
+) -> bool {
+    let mut seen = HashSet::new();
+    let mut directories: Vec<_> = roots
+        .iter()
+        .rev()
+        .map(|root| (root, root.clone()))
+        .collect();
+    while let Some((root, directory)) = directories.pop() {
+        if cancelled() {
+            return false;
+        }
         let Ok(entries) = fs::read_dir(directory) else {
             continue;
         };
         for entry in entries.flatten() {
+            if cancelled() {
+                return false;
+            }
             let path = entry.path();
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
             if kind.is_dir() {
-                directories.push(path);
+                directories.push((root, path));
                 continue;
             }
             if !(kind.is_file() || kind.is_symlink())
@@ -187,7 +215,7 @@ fn scan_root(root: &Path, seen: &mut HashSet<String>, apps: &mut Vec<AppEntry>) 
                 continue;
             }
             if seen.len() >= MAX_DESKTOP_FILES {
-                return;
+                return false;
             }
             let Ok(relative) = path.strip_prefix(root) else {
                 continue;
@@ -199,33 +227,20 @@ fn scan_root(root: &Path, seen: &mut HashSet<String>, apps: &mut Vec<AppEntry>) 
             let Some(contents) = read_desktop_file(&path) else {
                 continue;
             };
-            if let Some(app) = parse_desktop_entry(&id, &path, &contents) {
-                apps.push(app);
-            }
+            visit(&id, &path, &contents);
         }
     }
+    true
 }
 
 fn parse_desktop_entry(id: &str, path: &Path, contents: &str) -> Option<AppEntry> {
-    let mut in_entry = false;
-    let mut values = std::collections::HashMap::new();
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            in_entry = line == "[Desktop Entry]";
-            continue;
-        }
-        if !in_entry || line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        values.entry(key.trim()).or_insert_with(|| {
-            if key.trim() == "Exec" {
-                value.trim().to_owned()
+    let mut values = HashMap::new();
+    for (key, value) in desktop_entry_fields(contents) {
+        values.entry(key).or_insert_with(|| {
+            if key == "Exec" {
+                value.to_owned()
             } else {
-                unescape(value.trim())
+                unescape(value)
             }
         });
     }
@@ -366,8 +381,9 @@ fn parse_exec(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_DESKTOP_FILE_BYTES, application_roots_from, icon_for_desktop_entry_in_roots,
-        normalized_desktop_entry, parse_desktop_entry, parse_exec, read_desktop_file, scan_root,
+        MAX_DESKTOP_FILE_BYTES, application_roots_from, discover_in_roots,
+        icon_for_desktop_entry_in_roots, normalized_desktop_entry, parse_desktop_entry, parse_exec,
+        read_desktop_file,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -436,9 +452,7 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(root.join("target"), root.join("linked.desktop")).unwrap();
 
-        let mut seen = std::collections::HashSet::new();
-        let mut apps = Vec::new();
-        scan_root(&root, &mut seen, &mut apps);
+        let apps = discover_in_roots(std::slice::from_ref(&root));
         std::fs::remove_dir_all(&root).unwrap();
 
         assert_eq!(apps.len(), 1);
