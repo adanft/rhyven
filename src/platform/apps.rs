@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 
 const MAX_DESKTOP_FILES: usize = 4096;
 const MAX_DESKTOP_FILE_BYTES: u64 = 256 * 1024;
+// Keep the worker snapshot bounded even when a desktop file has oversized fields.
+const MAX_INDEX_NAME_BYTES: usize = 2 * 1024;
+const MAX_INDEX_ICON_BYTES: usize = 4096;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppEntry {
     pub id: String,
@@ -66,6 +69,61 @@ fn discover_in_roots(roots: &[PathBuf]) -> Vec<AppEntry> {
 /// it. No application name or fuzzy matching participates in this lookup.
 pub(crate) fn icon_for_desktop_entry(desktop_entry: &str) -> Option<String> {
     icon_for_desktop_entry_in_roots(desktop_entry, &application_roots())
+}
+
+/// A worker-local snapshot. A second desktop ID with the same name rules out
+/// that name, even if one of the applications has no icon.
+#[derive(Default)]
+pub(super) struct AppNameIcons {
+    by_name: HashMap<String, Option<String>>,
+}
+
+impl AppNameIcons {
+    pub(super) fn load(cancelled: impl Fn() -> bool) -> Self {
+        Self::from_roots(&application_roots(), cancelled)
+    }
+
+    fn from_roots(roots: &[PathBuf], cancelled: impl Fn() -> bool) -> Self {
+        let mut index = Self::default();
+        let complete = scan_desktop_files(roots, cancelled, |_, _, contents| {
+            index.add(contents);
+        });
+        // A partial scan cannot establish uniqueness.
+        if complete { index } else { Self::default() }
+    }
+
+    fn add(&mut self, contents: &str) {
+        // NoDisplay hides a launcher item, not a notification sender. Hidden
+        // instead masks this desktop ID, including copies in lower-priority roots.
+        let mut name = None;
+        let mut icon = None;
+        let mut application = false;
+        for (key, value) in desktop_entry_fields(contents) {
+            match key {
+                "Type" => application = value == "Application",
+                "Hidden" if value.eq_ignore_ascii_case("true") => return,
+                "Name" => name = Some(value),
+                "Icon" => icon = Some(value),
+                _ => {}
+            }
+        }
+        let Some(name) = name
+            .filter(|name| application && !name.is_empty() && name.len() <= MAX_INDEX_NAME_BYTES)
+        else {
+            return;
+        };
+        self.by_name
+            .entry(unescape(name).to_lowercase())
+            .and_modify(|entry| *entry = None)
+            .or_insert_with(|| {
+                icon.filter(|s| !s.is_empty() && s.len() <= MAX_INDEX_ICON_BYTES)
+                    .map(unescape)
+            });
+    }
+
+    pub(super) fn lookup(&self, name: &str) -> Option<&str> {
+        self.by_name.get(&name.to_lowercase())?.as_deref()
+    }
 }
 
 fn read_desktop_file(path: &Path) -> Option<String> {
@@ -381,7 +439,7 @@ fn parse_exec(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_DESKTOP_FILE_BYTES, application_roots_from, discover_in_roots,
+        AppNameIcons, MAX_DESKTOP_FILE_BYTES, application_roots_from, discover_in_roots,
         icon_for_desktop_entry_in_roots, normalized_desktop_entry, parse_desktop_entry, parse_exec,
         read_desktop_file,
     };
@@ -487,6 +545,44 @@ mod tests {
         let app = parse_desktop_entry("org.test.App.desktop", Path::new("a"), "[Desktop Entry]\nType=Application\nName=App\nGenericName=Test\nExec=app --flag\nKeywords=test;demo;\nIcon=app-icon\n").unwrap();
         assert!(app.matches("demo"));
         assert_eq!(app.icon.as_deref(), Some("app-icon"));
+    }
+
+    #[test]
+    fn notification_names_match_only_unique_application_names() {
+        let mut index = AppNameIcons::default();
+        index.add("[Desktop Entry]\nType=Application\nName=Etcher\nIcon=balena-etcher\n[Desktop Action Open]\nName=Open\nIcon=open");
+        index.add("[Desktop Entry]\nType=Application\nName=Sketcher\nIcon=other");
+        index.add("[Desktop Entry]\nType=Application\nName=Etcher\nHidden=true\nIcon=hidden");
+        index.add("[Desktop Entry]\nType=Link\nName=Etcher\nIcon=link");
+        assert_eq!(index.lookup("eTCHer"), Some("balena-etcher"));
+        assert_eq!(index.lookup("etch"), None);
+        assert_eq!(index.lookup("Open"), None);
+        index.add("[Desktop Entry]\nType=Application\nName=ETCHER\nNoDisplay=true");
+        assert_eq!(index.lookup("Etcher"), None);
+        index.add("[Desktop Entry]\nType=Application\nName=Etcher\nIcon=another");
+        assert_eq!(index.lookup("Etcher"), None);
+    }
+
+    #[test]
+    fn notification_name_index_respects_desktop_id_precedence_and_keeps_a_snapshot() {
+        let root = std::env::temp_dir().join(format!(
+            "rhyven-icon-index-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let roots = [root.join("user"), root.join("system")];
+        for (dir, icon) in roots.iter().zip(["preferred", "other"]) {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("vendor-app.desktop"),
+                format!("[Desktop Entry]\nType=Application\nName=Some\\sApp\nNoDisplay=true\nIcon={icon}\n")).unwrap();
+        }
+        let index = AppNameIcons::from_roots(&roots, || false);
+        assert_eq!(
+            AppNameIcons::from_roots(&roots, || true).lookup("Some App"),
+            None
+        );
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(index.lookup("some app"), Some("preferred"));
     }
 
     #[test]

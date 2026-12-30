@@ -3646,6 +3646,7 @@ mod tests {
         IconBitmapKey {
             desktop_entry: "org.example.App.desktop".into(),
             icon_name: "example".into(),
+            fallback_app_name: String::new(),
             theme_dir: String::new(),
             width: 48,
             height: 48,

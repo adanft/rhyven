@@ -24,6 +24,8 @@ const RESULT_CAPACITY: usize = 8;
 pub struct IconBitmapKey {
     pub desktop_entry: String,
     pub icon_name: String,
+    /// Only notifications opt into matching the sender against desktop `Name`.
+    pub fallback_app_name: String,
     /// A directory searched before any installed theme, or empty for none. Tray items publish
     /// one when their icons live outside every theme, and it is part of the key because the same
     /// name may resolve differently under different directories.
@@ -139,11 +141,12 @@ fn run_worker(
     // Asked once, outside the loop: the level cannot change while this thread runs, and a
     // question per icon would be a question per icon for an answer that never moves.
     let narrating = crate::platform::log::debug_enabled();
+    let mut app_icons = None;
     while let Ok(request) = jobs.recv() {
         if cancelled.load(Ordering::Acquire) {
             break;
         }
-        let (resolved, pixels) = resolve_key(&request.key);
+        let (resolved, pixels) = resolve_key(&request.key, &mut app_icons, &cancelled);
         if narrating {
             report_icon_diagnostic(&request.key, &resolved, &pixels);
         }
@@ -161,12 +164,24 @@ fn run_worker(
 /// The directory wins when it has the file: an application that says where its icon lives is
 /// more specific than a theme that happens to define the same name. An absent, unresolved, or
 /// undecodable sender icon then falls back to the exact desktop file's own `Icon` value.
-fn resolve_key(key: &IconBitmapKey) -> (Option<PathBuf>, Result<IconPixels, String>) {
+/// Only after both fail does a notification need the index of unique application names.
+fn resolve_key(
+    key: &IconBitmapKey,
+    app_icons: &mut Option<apps::AppNameIcons>,
+    cancelled: &AtomicBool,
+) -> (Option<PathBuf>, Result<IconPixels, String>) {
     let desktop_icon = apps::icon_for_desktop_entry(&key.desktop_entry);
     let size = i32::try_from(key.width).unwrap_or(i32::MAX);
     resolve_key_with(
         key,
         desktop_icon.as_deref(),
+        || {
+            app_icons
+                .get_or_insert_with(|| {
+                    apps::AppNameIcons::load(|| cancelled.load(Ordering::Acquire))
+                })
+                .lookup(&key.fallback_app_name)
+        },
         |name, sender_owned| {
             if sender_owned
                 && !key.theme_dir.is_empty()
@@ -181,9 +196,10 @@ fn resolve_key(key: &IconBitmapKey) -> (Option<PathBuf>, Result<IconPixels, Stri
     )
 }
 
-fn resolve_key_with(
+fn resolve_key_with<'a>(
     key: &IconBitmapKey,
     desktop_icon: Option<&str>,
+    by_name: impl FnOnce() -> Option<&'a str>,
     mut resolve_icon: impl FnMut(&str, bool) -> Result<Option<PathBuf>, String>,
     mut alternatives: impl FnMut(&str, &Path) -> Vec<PathBuf>,
     mut decode_icon: impl FnMut(&Path, u32, u32) -> Result<IconPixels, String>,
@@ -194,9 +210,17 @@ fn resolve_key_with(
             .filter(|name| !name.is_empty() && *name != key.icon_name.as_str())
             .map(|name| (name, false)),
     ];
+    let fallback = std::iter::once_with(|| {
+        if key.fallback_app_name.trim().is_empty() {
+            return None;
+        }
+        by_name()
+            .filter(|name| *name != key.icon_name && Some(*name) != desktop_icon)
+            .map(|name| (name, false))
+    });
     let mut last_path = None;
     let mut last_error = None;
-    for (name, sender_owned) in candidates.into_iter().flatten() {
+    for (name, sender_owned) in candidates.into_iter().chain(fallback).flatten() {
         match resolve_icon(name, sender_owned) {
             Ok(Some(path)) => match decode_icon(&path, key.width, key.height) {
                 Ok(pixels) => return (Some(path), Ok(pixels)),
@@ -284,6 +308,7 @@ mod tests {
             key: IconBitmapKey {
                 desktop_entry: "org.example.App.desktop".into(),
                 icon_name: "example".into(),
+                fallback_app_name: "Example".into(),
                 theme_dir: String::new(),
                 width: 48,
                 height: 48,
@@ -328,6 +353,7 @@ mod tests {
         let (path, result) = resolve_key_with(
             &key,
             Some("desktop-icon"),
+            || panic!("the desktop ID wins without scanning applications"),
             |name, sender_owned| {
                 resolved.push((name.to_owned(), sender_owned));
                 Ok(Some(PathBuf::from(name)))
@@ -349,6 +375,7 @@ mod tests {
         let (path, result) = resolve_key_with(
             &key,
             Some("desktop-icon"),
+            || panic!("the desktop ID wins without scanning applications"),
             |name, _| Ok(Some(PathBuf::from(name))),
             |_, _| Vec::new(),
             |path, _, _| {
@@ -375,6 +402,7 @@ mod tests {
         let (path, result) = resolve_key_with(
             &key,
             Some("other-icon"),
+            || panic!("the inherited icon wins without scanning applications"),
             |name, _| {
                 assert_eq!(name, key.icon_name);
                 Ok(Some(PathBuf::from("preferred")))
@@ -400,6 +428,7 @@ mod tests {
         let (path, result) = resolve_key_with(
             &key,
             Some("desktop-icon"),
+            || panic!("the sender icon wins without scanning applications"),
             |name, sender_owned| {
                 resolved.push((name.to_owned(), sender_owned));
                 Ok(Some(PathBuf::from(name)))
@@ -414,12 +443,46 @@ mod tests {
     }
 
     #[test]
+    fn notification_name_is_the_last_resort_after_failed_icon_and_desktop_id() {
+        let key = request(1).key;
+        let mut attempts = Vec::new();
+        let (path, result) = resolve_key_with(
+            &key,
+            Some("desktop-icon"),
+            || Some("name-icon"),
+            |name, sender_owned| {
+                attempts.push((name.to_owned(), sender_owned));
+                Ok(Some(PathBuf::from(name)))
+            },
+            |_, _| Vec::new(),
+            |path, _, _| {
+                if path == Path::new("name-icon") {
+                    Ok(pixels())
+                } else {
+                    Err("unreadable".into())
+                }
+            },
+        );
+        assert_eq!(
+            attempts,
+            [
+                ("example".into(), true),
+                ("desktop-icon".into(), false),
+                ("name-icon".into(), false)
+            ]
+        );
+        assert_eq!(path.as_deref(), Some(Path::new("name-icon")));
+        assert!(result.is_ok());
+    }
+
+    #[test]
     fn missing_sender_and_failed_desktop_icons_return_no_pixels() {
         let key = request(1).key;
 
         let (path, result) = resolve_key_with(
             &key,
             Some("desktop-icon"),
+            || None,
             |name, _| {
                 if name == "example" {
                     Ok(None)

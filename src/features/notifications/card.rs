@@ -445,6 +445,15 @@ pub(crate) struct CardRecord<'a> {
 }
 
 impl<'a> CardRecord<'a> {
+    /// Attached pictures already have pixels. Otherwise even a sender name alone
+    /// can identify an installed application's icon.
+    pub(crate) fn needs_icon_lookup(&self) -> bool {
+        self.image.is_none()
+            && !(self.icon_name.is_empty()
+                && self.desktop_entry.is_empty()
+                && self.app_name.trim().is_empty())
+    }
+
     /// The actions that get a button. `default` is excluded because pressing the card is how it
     /// is invoked; drawing it too would offer the same thing twice, often with an empty label.
     pub(crate) fn button_actions(&self) -> Vec<usize> {

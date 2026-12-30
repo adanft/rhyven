@@ -1095,6 +1095,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 icon.bitmap.as_ref().map(|bitmap| IconBitmapKey {
                     desktop_entry: bitmap.desktop_entry.clone(),
                     icon_name: bitmap.icon_name.clone(),
+                    fallback_app_name: String::new(),
                     // Overlay features name icons through the installed themes only; no overlay
                     // publishes a directory of its own the way a tray item can.
                     theme_dir: String::new(),
@@ -1698,6 +1699,7 @@ fn icon_bitmap_key(desktop_entry: &str, icon_name: &str, width: f32, height: f32
     IconBitmapKey {
         desktop_entry: desktop_entry.into(),
         icon_name: icon_name.into(),
+        fallback_app_name: String::new(),
         theme_dir: String::new(),
         width: icon_dimension(width),
         height: icon_dimension(height),

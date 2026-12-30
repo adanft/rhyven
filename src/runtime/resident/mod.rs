@@ -6545,13 +6545,14 @@ fn card_icons(
     slots
         .iter()
         .map(|(bounds, record)| {
-            if record.icon_name.is_empty() && record.desktop_entry.is_empty() {
+            if !record.needs_icon_lookup() {
                 return None;
             }
             let size = (bounds.width * factor).round().max(1.0) as u32;
             let key = IconBitmapKey {
                 desktop_entry: record.desktop_entry.to_owned(),
                 icon_name: record.icon_name.to_owned(),
+                fallback_app_name: record.app_name.to_owned(),
                 theme_dir: String::new(),
                 width: size,
                 height: size,
@@ -11807,6 +11808,7 @@ mod tests {
         let key = IconBitmapKey {
             desktop_entry: "org.example.App".into(),
             icon_name: "example".into(),
+            fallback_app_name: "Example App".into(),
             theme_dir: String::new(),
             width: 24,
             height: 24,
@@ -11814,6 +11816,7 @@ mod tests {
 
         let keys = [Some(key)];
         let cache = IconCache::new();
+        assert_eq!(card_icons(&mut IconCache::new(), None, &slots, 1.0), [None]);
         let icons = render_icons(
             &slots,
             &keys,
@@ -11833,11 +11836,32 @@ mod tests {
     }
 
     #[test]
+    fn toast_icon_lookup_distinguishes_senders_with_only_an_app_name() {
+        let bounds = Rect::new(0.0, 0.0, 24.0, 24.0);
+        let slots = ["Etcher", "Sketcher", ""].map(|app_name| {
+            (
+                bounds,
+                CardRecord {
+                    app_name,
+                    icon_name: "",
+                    desktop_entry: "",
+                    ..sample_card_record()
+                },
+            )
+        });
+        let keys = card_icons(&mut IconCache::new(), None, &slots, 1.0);
+        assert!(keys[0].is_some());
+        assert_ne!(keys[0], keys[1]);
+        assert!(keys[2].is_none());
+    }
+
+    #[test]
     fn a_notification_with_no_picture_still_draws_its_applications_icon() {
         let slots = [(Rect::new(0.0, 0.0, 24.0, 24.0), sample_card_record())];
         let key = IconBitmapKey {
             desktop_entry: "org.example.App".into(),
             icon_name: "example".into(),
+            fallback_app_name: "Example App".into(),
             theme_dir: String::new(),
             width: 24,
             height: 24,
