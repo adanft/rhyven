@@ -582,8 +582,12 @@ Open Terminal Here, in the right-click menu, opens your terminal in the folder y
 or in the one folder you picked. It is the terminal the launcher uses for `Terminal=true`
 applications.
 
-The sidebar lists your folders, the trash, and anything mounted under `/run/media`, `/media` or
-`/mnt`. It is read again when you change folder, and is hidden in a narrow window.
+The sidebar lists your folders, the trash and your drives, and is hidden in a narrow window.
+A drive that is not mounted is listed too, dimmed; pressing it mounts and opens it, and the
+button at the end of a mounted one lets it go once everything is written to it. Drives come
+and go by themselves. GIO reports them, through udisks where gvfs is installed. Without it
+only what is already mounted is listed. An encrypted drive has to be unlocked elsewhere.
+Anything mounted under `/run/media`, `/media` or `/mnt` is listed either way.
 They are the desktop, downloads, documents, pictures, music and videos folders
 `~/.config/user-dirs.dirs` names, under the names they really have;
 `xdg-user-dirs-update` writes that file when a session starts, in the system's

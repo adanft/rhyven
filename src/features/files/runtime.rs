@@ -7,7 +7,9 @@ use super::layout::{Crumb, Layout, Target, crumbs};
 use super::menu::{Command, Menu, Situation};
 use super::model::{Browser, Contents, SortKey, Step, ViewMode};
 use super::scene::{self, Job, Shown, Thumbnails, View, preview_lines};
+use super::sidebar::{self, Leads, Row};
 use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
+use crate::platform::drives::{Drive, DriveError, DriveId, DrivesUpdate, DrivesWorker};
 use crate::platform::file_ops::{Conflict, Outcome, Problem, Reason, Request, valid_name};
 use crate::platform::files::{FileEntry, FilesUpdate, FilesWorker, Preview};
 use crate::platform::gio::{self, OpenError};
@@ -49,6 +51,14 @@ pub(super) struct FilesFeature {
     browser: Browser,
     crumbs: Vec<Crumb>,
     places: Vec<Place>,
+    drives: Vec<Drive>,
+    /// What the sidebar shows, made of the two above.
+    rows: Vec<Row>,
+    drives_worker: DrivesWorker,
+    /// Drives something was asked of, until it has been done.
+    busy_drives: Vec<DriveId>,
+    /// The drive to go to once it is mounted.
+    opening: Option<DriveId>,
     editor: editor::Interaction,
     /// Whether keys that could mean either go to the filter rather than to the listing.
     filter_focused: bool,
@@ -137,6 +147,11 @@ impl FilesFeature {
             browser: Browser::new(start),
             crumbs: Vec::new(),
             places: Vec::new(),
+            drives: Vec::new(),
+            rows: Vec::new(),
+            drives_worker: DrivesWorker::start()?,
+            busy_drives: Vec::new(),
+            opening: None,
             editor: editor::Interaction::default(),
             filter_focused: false,
             preview: None,
@@ -190,8 +205,92 @@ impl FilesFeature {
         // Followed again once it has been read, so a mount that is stuck stalls the worker alone.
         self.folder_watch.follow(None);
         self.crumbs = crumbs(self.browser.location(), &self.home, self.language);
-        self.places = places::discover();
+        self.opening = None;
+        self.refresh_places();
         self.worker.list(self.browser.location().clone());
+    }
+
+    fn refresh_places(&mut self) {
+        self.places = places::discover();
+        self.refresh_rows();
+    }
+
+    fn refresh_rows(&mut self) {
+        self.rows = sidebar::rows(&self.places, &self.drives, &self.busy_drives);
+    }
+
+    /// Goes where a row of the sidebar leads, mounting it first if it has to be.
+    fn open_row(&mut self, index: usize) -> OverlayEffect {
+        match self.rows[index].leads.clone() {
+            Leads::To(location) => self.navigate(|browser| browser.go(location)),
+            Leads::Unmounted(id) => {
+                self.opening = Some(id);
+                self.drives_worker.mount(id);
+                self.asked_of(id)
+            }
+        }
+    }
+
+    fn eject_row(&mut self, index: usize) -> OverlayEffect {
+        let Some(id) = self.rows[index].eject else {
+            return OverlayEffect::None;
+        };
+        self.drives_worker.eject(id);
+        self.asked_of(id)
+    }
+
+    fn asked_of(&mut self, id: DriveId) -> OverlayEffect {
+        self.busy_drives.push(id);
+        self.refresh_rows();
+        self.refresh_hover();
+        OverlayEffect::Redraw
+    }
+
+    /// Takes what became of the drives.
+    fn collect_drives(&mut self) -> OverlayEffect {
+        let updates = self.drives_worker.drain();
+        self.take_drives(updates)
+    }
+
+    fn take_drives(&mut self, updates: Vec<DrivesUpdate>) -> OverlayEffect {
+        if updates.is_empty() {
+            return OverlayEffect::None;
+        }
+        for update in updates {
+            match update {
+                DrivesUpdate::Listed(drives) => {
+                    let lost = sidebar::lost_under(self.browser.location(), &self.drives, &drives);
+                    self.drives = drives;
+                    // The folder went with its drive, let go here or pulled out.
+                    if lost.is_some() {
+                        let home = Location::Folder(self.home.clone());
+                        self.navigate(|browser| browser.go(home));
+                    }
+                }
+                DrivesUpdate::Mounted { id, path } => {
+                    if self.opening == Some(id) {
+                        self.navigate(|browser| browser.go(Location::Folder(path)));
+                    }
+                }
+                DrivesUpdate::Settled { id, failure } => {
+                    self.busy_drives.retain(|busy| *busy != id);
+                    if let Some((name, error)) = failure {
+                        let reason = match &error {
+                            DriveError::Busy => tr(self.language, "Something is still using it"),
+                            DriveError::Denied => {
+                                tr(self.language, "You do not have permission to do this")
+                            }
+                            DriveError::Other(message) => message,
+                        };
+                        let title = tr(self.language, "Files");
+                        error_notification::notify(title, &format!("{name}: {reason}"));
+                    }
+                }
+            }
+        }
+        self.refresh_places();
+        self.refresh_hover();
+        OverlayEffect::Redraw
     }
 
     fn navigate(&mut self, change: impl FnOnce(&mut Browser) -> bool) -> OverlayEffect {
@@ -866,10 +965,8 @@ impl FilesFeature {
                 let location = self.crumbs[index].location.clone();
                 self.navigate(|browser| browser.go(location))
             }
-            Some(Target::Place(index)) => {
-                let location = self.places[index].location.clone();
-                self.navigate(|browser| browser.go(location))
-            }
+            Some(Target::Place(index)) => self.open_row(index),
+            Some(Target::Eject(index)) => self.eject_row(index),
             Some(Target::Primary) => self.run(Command::primary(self.browser.in_trash())),
             Some(Target::Hidden) => self.toggle_hidden(),
             Some(Target::View) => {
@@ -960,7 +1057,7 @@ impl FilesFeature {
         self.layout().hit(
             point,
             &self.crumbs,
-            self.places.len(),
+            &self.rows,
             self.browser.count(),
             self.browser.scroll,
             self.preview.is_some(),
@@ -1129,7 +1226,7 @@ impl OverlayFeature for FilesFeature {
             layout: self.layout(),
             browser: &self.browser,
             crumbs: &self.crumbs,
-            places: &self.places,
+            rows: &self.rows,
             thumbnails: &self.thumbnails,
             preview: self.preview.as_ref().map(|open| &open.shown),
             hovered: self.hovered,
@@ -1283,7 +1380,8 @@ impl OverlayFeature for FilesFeature {
         let now = self.started.elapsed();
         let watches = [&self.folder_watch, &self.theme_watch];
         FeatureSources {
-            fds: [(self.worker.fd(), POLLIN), (self.jobs.fd(), POLLIN)]
+            fds: [self.worker.fd(), self.jobs.fd(), self.drives_worker.fd()]
+                .map(|fd| (fd, POLLIN))
                 .into_iter()
                 .chain(watches.iter().filter_map(|watch| {
                     watch.watcher.as_ref().map(|watcher| (watcher.fd(), POLLIN))
@@ -1301,6 +1399,7 @@ impl OverlayFeature for FilesFeature {
         let mut ready = ready.iter().copied();
         let worker = ready.next().unwrap_or_default();
         let jobs = ready.next().unwrap_or_default();
+        let drives = ready.next().unwrap_or_default();
         // In the order they were handed over, skipping whichever had nothing to watch.
         let mut turn = |watch: &mut Watch| {
             let ready = watch.watcher.as_ref().and_then(|_| ready.next());
@@ -1316,6 +1415,9 @@ impl OverlayFeature for FilesFeature {
             effect = self.adopt_preferences();
         }
         if worker != 0 && self.collect() == OverlayEffect::Redraw {
+            effect = OverlayEffect::Redraw;
+        }
+        if drives != 0 && self.collect_drives() == OverlayEffect::Redraw {
             effect = OverlayEffect::Redraw;
         }
         if jobs != 0 {
@@ -2062,5 +2164,69 @@ mod tests {
         feature.run(Command::Sort(SortKey::Size));
         assert_eq!(last(&feature), "readme.txt");
         assert_eq!(feature.browser.entry(0).unwrap().name, "inner", "on top");
+    }
+
+    #[test]
+    fn a_drive_is_opened_once_it_is_mounted_and_left_when_it_goes() {
+        let folder = Folder::new("drive");
+        let mut feature = opened(&folder);
+        let id = DriveId::for_test(7);
+        let drive = |mounted: Option<PathBuf>| Drive {
+            id,
+            name: "USB".into(),
+            ejectable: mounted.is_some(),
+            mounted,
+        };
+        feature.home = folder.0.clone();
+        feature.take_drives(vec![DrivesUpdate::Listed(vec![drive(None)])]);
+        let row = |feature: &FilesFeature| {
+            let rows = feature.rows.iter();
+            rows.clone().position(|row| row.name.is_some()).unwrap()
+        };
+        let at = row(&feature);
+        feature.open_row(at);
+        assert!(feature.rows[at].busy);
+        assert_eq!(
+            feature.browser.folder(),
+            Some(folder.0.as_path()),
+            "not yet"
+        );
+
+        let mounted = folder.0.join("inner");
+        let settled = |failure| DrivesUpdate::Settled { id, failure };
+        feature.take_drives(vec![
+            DrivesUpdate::Listed(vec![drive(Some(mounted.clone()))]),
+            settled(None),
+            DrivesUpdate::Mounted {
+                id,
+                path: mounted.clone(),
+            },
+        ]);
+        assert_eq!(feature.browser.folder(), Some(mounted.as_path()));
+        let at = row(&feature);
+        assert!(!feature.rows[at].busy);
+
+        feature.eject_row(at);
+        feature.take_drives(vec![settled(Some(("USB".into(), DriveError::Busy)))]);
+        assert_eq!(
+            feature.browser.folder(),
+            Some(mounted.as_path()),
+            "still there"
+        );
+        feature.take_drives(vec![DrivesUpdate::Listed(Vec::new())]);
+        assert_eq!(feature.browser.folder(), Some(folder.0.as_path()));
+    }
+
+    #[test]
+    fn a_drive_that_takes_its_time_does_not_pull_the_window_back() {
+        let folder = Folder::new("drive-late");
+        let mut feature = opened(&folder);
+        let id = DriveId::for_test(7);
+        feature.opening = Some(id);
+        feature.navigate(|browser| browser.go(Location::Folder(folder.0.join("inner"))));
+        let path = folder.0.clone();
+        feature.take_drives(vec![DrivesUpdate::Mounted { id, path }]);
+        let inner = folder.0.join("inner");
+        assert_eq!(feature.browser.folder(), Some(inner.as_path()));
     }
 }

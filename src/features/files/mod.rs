@@ -1,7 +1,7 @@
 //! A file manager window: look through folders, find a file, look at it, open it.
 //!
 //! [`model`] is where the window is and [`selection`] what is picked in it, [`layout`] is where
-//! everything sits, [`scene`] is what it looks like, with the [`menu`] and the [`dialog`] over it.
+//! everything sits, [`sidebar`] the rows beside the listing, [`scene`] is what it looks like, with the [`menu`] and the [`dialog`] over it.
 //! [`jobs`] is what has been asked to be done to files and how to take it back; doing it is
 //! `platform::file_ops`'s. [`clipboard`] is what has been copied or cut, here or in another
 //! application. [`runtime`] is the only part that touches the workers, the watchers and
@@ -17,6 +17,7 @@ mod runtime;
 mod scene;
 mod selection;
 pub(crate) mod service;
+mod sidebar;
 
 use crate::runtime::overlay::{OverlaySession, WindowSpec};
 use std::ffi::CString;

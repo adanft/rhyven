@@ -344,6 +344,8 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
             "Lo que aún no se ha borrado se queda en la papelera."
         }
         "Nothing says where it was" => "No se sabe dónde estaba",
+        "Something is still using it" => "Algo todavía lo está usando",
+        "You do not have permission to do this" => "No tienes permiso para hacer esto",
         "Sort by Name" => "Ordenar por nombre",
         "Sort by Size" => "Ordenar por tamaño",
         "Sort by Date" => "Ordenar por fecha",

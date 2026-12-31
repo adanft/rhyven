@@ -1,14 +1,15 @@
 //! What the window looks like, from values alone.
 
 use super::layout::{
-    Crumb, Layout, PADDING, ROW_ICON, Target, contained, crumb_gap, crumb_label, tile,
+    Crumb, Layout, PADDING, ROW_ICON, Target, contained, crumb_gap, crumb_label, eject, tile,
 };
 use super::menu::order_mark;
 use super::model::{Browser, Contents, SortKey, ViewMode};
+use super::sidebar::{Leads, Row};
 use crate::platform::files::{FileEntry, FolderError};
 use crate::platform::icon::IconPixels;
 use crate::platform::local_time::local_time;
-use crate::platform::places::{Location, Place, PlaceKind};
+use crate::platform::places::{Location, PlaceKind};
 use crate::runtime::overlay::editor::Line;
 use crate::runtime::overlay::{
     BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayImage, OverlayScene,
@@ -54,7 +55,7 @@ pub(super) struct View<'a> {
     pub(super) layout: Layout,
     pub(super) browser: &'a Browser,
     pub(super) crumbs: &'a [Crumb],
-    pub(super) places: &'a [Place],
+    pub(super) rows: &'a [Row],
     pub(super) thumbnails: &'a Thumbnails,
     pub(super) preview: Option<&'a Shown>,
     pub(super) hovered: Option<Target>,
@@ -185,18 +186,27 @@ fn sidebar(scene: &mut OverlayScene, view: &View<'_>) {
         return;
     };
     scene.shapes.push(ground(bounds, palette.surface));
-    for (index, place) in view.places.iter().enumerate() {
+    for (index, row) in view.rows.iter().enumerate() {
         let Some(bounds) = view.layout.place(index) else {
             break;
         };
+        let here = row.is_at(view.browser.location());
+        let ejecting = view.hovered == Some(Target::Eject(index));
         let ink = row_plate(
             scene,
             bounds,
             ROW_RADIUS,
-            place.location == *view.browser.location(),
-            view.hovered == Some(Target::Place(index)),
+            here,
+            ejecting || view.hovered == Some(Target::Place(index)),
             palette,
         );
+        // A drive that is not mounted is there to be opened, and quieter than what already is.
+        let quiet = row.busy || matches!(row.leads, Leads::Unmounted(_));
+        let ink = if quiet && !here {
+            palette.text_muted
+        } else {
+            ink
+        };
         let icon = Rect::new(
             bounds.x + PADDING,
             bounds.y + (bounds.height - ROW_ICON) * 0.5,
@@ -205,24 +215,34 @@ fn sidebar(scene: &mut OverlayScene, view: &View<'_>) {
         );
         scene
             .icon_glyphs
-            .push(glyph(place_glyph(place.kind), icon, 16.0, ink));
-        let label = match &place.location {
-            Location::Trash => tr(view.language, "Trash").to_owned(),
-            Location::Folder(_) if place.kind == PlaceKind::Home => {
-                tr(view.language, "Home").to_owned()
-            }
-            Location::Folder(path) => {
+            .push(glyph(place_glyph(row.kind), icon, 16.0, ink));
+        let label = match (&row.name, &row.leads) {
+            (Some(name), _) => name.clone(),
+            (None, Leads::To(Location::Trash)) => tr(view.language, "Trash").to_owned(),
+            (None, Leads::To(Location::Folder(path))) if row.kind != PlaceKind::Home => {
                 let name = path.file_name().unwrap_or(path.as_os_str());
                 name.to_string_lossy().into_owned()
             }
+            (None, _) => tr(view.language, "Home").to_owned(),
         };
         let left = icon.x + icon.width + 10.0;
-        let room = Rect::new(
-            left,
-            bounds.y,
-            (bounds.x + bounds.width - PADDING - left).max(0.0),
-            bounds.height,
-        );
+        let mut right = bounds.x + bounds.width - PADDING;
+        if row.eject.is_some() {
+            let button = eject(bounds);
+            right = button.x - 4.0;
+            if ejecting {
+                scene
+                    .shapes
+                    .push(control::circle(button, palette.surface_raised));
+            }
+            // On the accent of the open folder the button keeps the ink of its row.
+            let mark = if ejecting { palette.text } else { ink };
+            let mark_glyph = if row.busy { "\u{f141}" } else { "\u{f052}" };
+            scene
+                .icon_glyphs
+                .push(glyph(mark_glyph, button, 12.0, mark));
+        }
+        let room = Rect::new(left, bounds.y, (right - left).max(0.0), bounds.height);
         scene
             .text
             .push(line(label, room, TEXT_SIZE, ink, TextAlignment::Start));

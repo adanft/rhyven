@@ -1,6 +1,7 @@
 //! Pure geometry: where everything in the window sits, and what a point is over.
 
 use super::model::{SortKey, ViewMode};
+use super::sidebar::Row;
 use crate::platform::places::Location;
 use crate::shared::i18n::{Language, tr};
 use crate::shared::ui::{Field, FieldLead, GridWindow, Rect, control, field};
@@ -50,6 +51,8 @@ pub(super) enum Target {
     Hidden,
     View,
     Place(usize),
+    /// Lets go of the drive in that row.
+    Eject(usize),
     Column(SortKey),
     Entry(usize),
     ClosePreview,
@@ -420,7 +423,7 @@ impl Layout {
         &self,
         point: (f32, f32),
         crumbs: &[Crumb],
-        places: usize,
+        rows: &[Row],
         entries: usize,
         scroll: usize,
         previewing: bool,
@@ -437,8 +440,16 @@ impl Layout {
         {
             return Some(Target::Crumb(index));
         }
-        if let Some(index) = (0..places).find(|index| self.place(*index).is_some_and(on)) {
-            return Some(Target::Place(index));
+        for (index, row) in rows.iter().enumerate() {
+            let Some(bounds) = self.place(index).filter(|bounds| on(*bounds)) else {
+                continue;
+            };
+            // Nothing more can be asked of a drive until it has done what it was asked.
+            return match row.eject {
+                _ if row.busy => None,
+                Some(_) if on(eject(bounds)) => Some(Target::Eject(index)),
+                _ => Some(Target::Place(index)),
+            };
         }
         if previewing {
             return on(self.close_preview()).then_some(Target::ClosePreview);
@@ -455,6 +466,16 @@ impl Layout {
             .enumerate()
             .find_map(|(slot, index)| on(self.plate(slot)).then_some(Target::Entry(index)))
     }
+}
+
+/// The button that lets a drive go, at the end of its row.
+pub(super) fn eject(row: Rect) -> Rect {
+    Rect::new(
+        row.x + row.width - control::SIZE - 5.0,
+        row.y + (row.height - control::SIZE) * 0.5,
+        control::SIZE,
+        control::SIZE,
+    )
 }
 
 /// Where a step's name goes inside it.
@@ -614,7 +635,7 @@ mod tests {
                     bounds.x + bounds.width * 0.5,
                     bounds.y + bounds.height * 0.5,
                 );
-                let hit = |previewing| layout.hit(middle, &[], 0, 500, scroll, previewing);
+                let hit = |previewing| layout.hit(middle, &[], &[], 500, scroll, previewing);
                 assert_eq!(hit(false), Some(Target::Entry(index)));
                 assert_eq!(hit(true), None, "a preview covers the listing");
             }
@@ -623,7 +644,7 @@ mod tests {
 
     #[test]
     fn a_full_folder_still_has_somewhere_to_press_that_is_not_an_entry() {
-        let hit = |layout: &Layout, point| layout.hit(point, &[], 0, 500, 0, false);
+        let hit = |layout: &Layout, point| layout.hit(point, &[], &[], 500, 0, false);
         let list = Layout::new(960, 620, ViewMode::List);
         let (above, below) = (list.plate(3), list.plate(4));
         assert_eq!(below.y - (above.y + above.height), ROW_GAP * 2.0);
@@ -691,5 +712,31 @@ mod tests {
             contained(bounds, (20.0, 10.0)),
             Rect::new(50.0, 30.0, 20.0, 10.0)
         );
+    }
+
+    #[test]
+    fn a_drive_is_let_go_from_the_end_of_its_row_and_opened_from_the_rest() {
+        let layout = Layout::new(960, 600, ViewMode::Grid);
+        let drive = crate::platform::drives::Drive {
+            id: crate::platform::drives::DriveId::for_test(1),
+            name: "USB".into(),
+            mounted: Some("/run/media/me/usb".into()),
+            ejectable: true,
+        };
+        let mut rows = super::super::sidebar::rows(&[], &[drive], &[]);
+        let bounds = layout.place(0).unwrap();
+        let button = eject(bounds);
+        let at = |rows: &[Row], x| layout.hit((x, button.y + 5.0), &[], rows, 0, 0, false);
+        assert_eq!(at(&rows, button.x + 5.0), Some(Target::Eject(0)));
+        assert_eq!(at(&rows, bounds.x + 5.0), Some(Target::Place(0)));
+        rows[0].busy = true;
+        assert_eq!(at(&rows, button.x + 5.0), None);
+        assert_eq!(at(&rows, bounds.x + 5.0), None);
+        rows[0] = Row {
+            busy: false,
+            eject: None,
+            ..rows[0].clone()
+        };
+        assert_eq!(at(&rows, button.x + 5.0), Some(Target::Place(0)));
     }
 }
