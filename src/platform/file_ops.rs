@@ -1,9 +1,9 @@
 //! Changing files: making, renaming, copying, moving and putting in the trash, away from the thread
 //! that draws and one request at a time.
 //!
-//! What this module may never do decides its shape. It deletes nothing for good and overwrites
-//! nothing: whatever is in the way goes to the trash first, and every final step is a rename the
-//! kernel refuses if the name is taken. A copy is made under a hidden name and only then given its
+//! What this module may never do decides its shape. It overwrites nothing, and deletes nothing for
+//! good but what is already in the trash, when told to empty it: whatever is in the way goes to the
+//! trash first, and every final step is a rename the kernel refuses if the name is taken. A copy is made under a hidden name and only then given its
 //! own, so what a folder shows is always whole. An original on another disk goes only once its copy
 //! is complete and written down, and only the parts of it that were copied.
 //!
@@ -68,6 +68,14 @@ pub(crate) enum Request {
     Trash {
         paths: Vec<PathBuf>,
     },
+    /// Puts things from the trash back where they were.
+    Restore {
+        items: Vec<Trashed>,
+    },
+    /// Deletes these for good: what somebody was shown, and not whatever has arrived since.
+    EmptyTrash {
+        items: Vec<Trashed>,
+    },
     Undo(Reversal),
 }
 
@@ -90,7 +98,8 @@ enum Step {
         from: PathBuf,
         to: PathBuf,
     },
-    /// A copy was made, and goes to the trash: it may have been worked on since.
+    /// Something was copied here or came out of the trash, and goes there: it may have been worked on
+    /// since.
     Discard(PathBuf),
     Restore(Trashed),
 }
@@ -130,6 +139,8 @@ pub(crate) enum Reason {
     Special,
     /// It changed while it was being copied, so the original stays.
     Changed,
+    /// It is in the trash with nothing to say where it was.
+    Unplaced,
     /// Anything rarer, in the system's own words.
     Other(String),
 }
@@ -204,10 +215,12 @@ fn perform(request: Request, host: &mut dyn Host) -> Outcome {
         Request::Rename { path, name } => job.rename(&path, &name),
         Request::Copy { sources, into } => {
             job.progress.total = sources.iter().map(|source| size_of(source)).sum();
-            job.transfer_all(&sources, &into, false);
+            job.transfer_all(&sources, &into, Errand::Copy);
         }
-        Request::Move { sources, into } => job.transfer_all(&sources, &into, true),
+        Request::Move { sources, into } => job.transfer_all(&sources, &into, Errand::Move),
         Request::Trash { paths } => job.trash_all(&paths),
+        Request::Restore { items } => job.restore_all(&items),
+        Request::EmptyTrash { items } => job.empty_trash(&items),
         Request::Undo(reversal) => job.undo(reversal),
     }
     job.outcome
@@ -241,6 +254,15 @@ struct Copied {
     path: PathBuf,
     directory: bool,
     stamp: Stamp,
+}
+
+/// What is being done with something on its way to a new place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Errand {
+    Copy,
+    Move,
+    /// A move out of the trash.
+    Restore,
 }
 
 type Stamp = (u64, u64, u64, i64, i64);
@@ -314,17 +336,80 @@ impl Job<'_> {
         Ok(())
     }
 
-    fn transfer_all(&mut self, sources: &[PathBuf], into: &Path, moving: bool) {
-        for (index, source) in sources.iter().enumerate() {
+    fn restore_all(&mut self, items: &[Trashed]) {
+        self.each(items, Trashed::known_as, |job, item, more| {
+            job.restore(item, more)
+        });
+    }
+
+    fn restore(&mut self, item: &Trashed, more: bool) -> Result<(), Halt> {
+        let original = item.original.as_deref().ok_or(Reason::Unplaced)?;
+        if !item.is_current() {
+            return Err(Reason::Missing.into());
+        }
+        let folder = original.parent().ok_or(Reason::BadName)?;
+        // The folder it was in may be gone, or in the trash itself.
+        fs::create_dir_all(folder)?;
+        let place = Place {
+            target: original.to_owned(),
+            replace: false,
+            keep_both: false,
+        };
+        let metadata = fs::symlink_metadata(&item.file)?;
+        let real = fs::canonicalize(item.file.parent().ok_or(Reason::BadName)?)?
+            .join(item.file.file_name().ok_or(Reason::BadName)?);
+        self.deliver(&item.file, &metadata, place, &real, Errand::Restore, more)?;
+        // Still there if it was skipped, or changed while it was being copied to another disk.
+        if !is_there(&item.file) {
+            item.forget();
+        }
+        Ok(())
+    }
+
+    /// The one thing here that deletes. The note goes last, so what could not be deleted can still be
+    /// put back.
+    fn empty_trash(&mut self, items: &[Trashed]) {
+        self.progress.total = items.len() as u64;
+        for item in items {
+            if self.host.cancelled() {
+                return;
+            }
+            // Gone already, or another thing under its name: either way not what was to be deleted.
+            if item.is_current() {
+                match remove_tree(&item.file) {
+                    Ok(()) => item.forget(),
+                    Err(error) => self.problem(item.known_as(), error.into()),
+                }
+            }
+            self.progress.done += 1;
+            self.host.progress(self.progress);
+        }
+    }
+
+    fn transfer_all(&mut self, sources: &[PathBuf], into: &Path, errand: Errand) {
+        self.each(sources, PathBuf::as_path, |job, source, more| {
+            job.transfer(source, into, errand, more)
+        });
+    }
+
+    /// Does one thing after another, until told to stop. Each is told whether there are more.
+    fn each<T>(
+        &mut self,
+        things: &[T],
+        path: impl Fn(&T) -> &Path,
+        mut act: impl FnMut(&mut Self, &T, bool) -> Result<(), Halt>,
+    ) {
+        for (index, thing) in things.iter().enumerate() {
             if self.stopped || self.host.cancelled() {
                 return;
             }
-            let more = index + 1 < sources.len();
-            match self.transfer(source, into, moving, more) {
+            match act(self, thing, index + 1 < things.len()) {
                 Ok(()) => {}
                 Err(Halt::Stopped) => return,
-                Err(Halt::Failed(reason)) => self.problem(source, reason),
-                Err(Halt::OtherDisk) => self.problem(source, ErrorKind::CrossesDevices.into()),
+                Err(Halt::Failed(reason)) => self.problem(path(thing), reason),
+                Err(Halt::OtherDisk) => {
+                    self.problem(path(thing), ErrorKind::CrossesDevices.into());
+                }
             }
         }
     }
@@ -333,7 +418,7 @@ impl Job<'_> {
         &mut self,
         source: &Path,
         into: &Path,
-        moving: bool,
+        errand: Errand,
         more: bool,
     ) -> Result<(), Halt> {
         let name = source.file_name().ok_or(Reason::BadName)?;
@@ -346,27 +431,43 @@ impl Job<'_> {
             return Err(Reason::IntoItself.into());
         }
         let here = parent == folder;
-        if here && moving {
+        if here && errand == Errand::Move {
             return Ok(());
         }
-        let mut place = Place {
+        let place = Place {
             target: into.join(name),
             replace: false,
             // A copy beside its original can only mean another one.
             keep_both: here,
         };
-        if !self.settle(&mut place, &real, more)? {
+        self.deliver(source, &metadata, place, &real, errand, more)
+    }
+
+    /// Takes something to its place, by a rename where one will do and by a copy where not. `real` is
+    /// where the source really is.
+    fn deliver(
+        &mut self,
+        source: &Path,
+        metadata: &Metadata,
+        mut place: Place,
+        real: &Path,
+        errand: Errand,
+        more: bool,
+    ) -> Result<(), Halt> {
+        if !self.settle(&mut place, real, more)? {
             return Ok(());
         }
+        let moving = errand != Errand::Copy;
+        let folder = place.target.parent().ok_or(Reason::BadName)?.to_owned();
         if moving {
             // Known before anything in the way is put aside. A mount of the same disk elsewhere is
             // only found out by trying.
-            if !crosses_devices(&metadata, &folder) {
-                match self.put(source, &mut place, &real, more) {
+            if !crosses_devices(metadata, &folder) {
+                match self.put(source, &mut place, real, more) {
                     Err(Halt::OtherDisk) => {}
                     other => {
                         if other? {
-                            self.moved(source, &place.target);
+                            self.arrived(errand, source, place.target);
                         }
                         return Ok(());
                     }
@@ -376,16 +477,14 @@ impl Job<'_> {
         }
         let mut copied = Vec::new();
         let staged = Staged::beside(&place.target);
-        self.copy_tree(source, &staged.0, &metadata, moving, &mut copied)?;
-        if !self.put(&staged.0, &mut place, &real, more)? {
+        self.copy_tree(source, &staged.0, metadata, moving, &mut copied)?;
+        if !self.put(&staged.0, &mut place, real, more)? {
             return Ok(());
         }
+        self.arrived(errand, source, place.target);
         if !moving {
-            self.step(Step::Discard(place.target.clone()));
-            self.outcome.made.push(place.target);
             return Ok(());
         }
-        self.moved(source, &place.target);
         // Written down before the only other copy goes.
         flush(&folder)?;
         if !remove_copied(&copied) {
@@ -394,12 +493,15 @@ impl Job<'_> {
         Ok(())
     }
 
-    fn moved(&mut self, from: &Path, to: &Path) {
-        self.step(Step::MoveBack {
-            from: to.to_owned(),
-            to: from.to_owned(),
+    fn arrived(&mut self, errand: Errand, from: &Path, to: PathBuf) {
+        self.step(match errand {
+            Errand::Copy | Errand::Restore => Step::Discard(to.clone()),
+            Errand::Move => Step::MoveBack {
+                from: to.clone(),
+                to: from.to_owned(),
+            },
         });
-        self.outcome.made.push(to.to_owned());
+        self.outcome.made.push(to);
     }
 
     /// Decides where an entry goes, asking when its name is taken. False means it does not go.
@@ -567,7 +669,8 @@ impl Job<'_> {
     }
 
     /// Undoes what it can, last thing first. What could not be undone is handed back, so it can be
-    /// tried again once whatever was in the way is not.
+    /// tried again once whatever was in the way is not. What has left the trash since is let go: there
+    /// is nothing to try again with, and it would stand in the way of everything done before it.
     fn undo(&mut self, reversal: Reversal) {
         let mut left = Vec::new();
         for step in reversal.0.into_iter().rev() {
@@ -578,13 +681,17 @@ impl Job<'_> {
             };
             if let Err(halt) = result {
                 if let Halt::Failed(reason) = halt {
-                    let (Step::RemoveEmpty(path)
-                    | Step::MoveBack { from: path, .. }
-                    | Step::Discard(path)
-                    | Step::Restore(Trashed { original: path, .. })) = &step;
+                    let path = match &step {
+                        Step::RemoveEmpty(path)
+                        | Step::MoveBack { from: path, .. }
+                        | Step::Discard(path) => path,
+                        Step::Restore(trashed) => trashed.known_as(),
+                    };
                     self.problem(path, reason);
                 }
-                left.push(step);
+                if !matches!(&step, Step::Restore(trashed) if !trashed.is_current()) {
+                    left.push(step);
+                }
             }
         }
         left.reverse();
@@ -599,9 +706,13 @@ impl Job<'_> {
                 Ok(())
             }
             Step::Restore(trashed) => {
-                rename_new(&trashed.file, &trashed.original)?;
+                if !trashed.is_current() {
+                    return Err(Reason::Missing.into());
+                }
+                let original = trashed.original.as_deref().ok_or(Reason::Unplaced)?;
+                rename_new(&trashed.file, original)?;
                 trashed.forget();
-                self.outcome.made.push(trashed.original.clone());
+                self.outcome.made.push(original.to_owned());
                 Ok(())
             }
             Step::MoveBack { from, to } => {
@@ -659,22 +770,34 @@ impl Drop for Staged {
     }
 }
 
-/// Removes an unfinished copy, the only thing here that is ever removed outright. Links in it are
-/// removed as links.
+/// Removes an unfinished copy.
 fn remove_staged(path: &Path) {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return;
-    };
-    if !metadata.is_dir() {
-        let _ = fs::remove_file(path);
-        return;
+    let _ = remove_tree(path);
+}
+
+/// Deletes something and everything in it. A link is deleted as a link, wherever it is found.
+fn remove_tree(path: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return fs::remove_file(path);
     }
-    // A finished folder inside already wears its original's permissions, which may forbid this.
-    let _ = fs::set_permissions(path, Permissions::from_mode(0o700));
-    for entry in fs::read_dir(path).into_iter().flatten().flatten() {
-        remove_staged(&entry.path());
+    match fs::remove_dir_all(path) {
+        // A folder nobody may write in keeps what it holds, its owner's own included.
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            unlock(path);
+            fs::remove_dir_all(path)
+        }
+        other => other,
     }
-    let _ = fs::remove_dir(path);
+}
+
+/// Lets the owner write in a folder and every folder in it.
+fn unlock(folder: &Path) {
+    let _ = fs::set_permissions(folder, Permissions::from_mode(0o700));
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            unlock(&entry.path());
+        }
+    }
 }
 
 /// Removes a moved original, and only what was copied of it. Whatever changed or appeared since is

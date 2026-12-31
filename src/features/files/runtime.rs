@@ -1222,6 +1222,7 @@ fn describe(first: &Problem, count: usize, language: Language) -> String {
         Reason::NoTrash => "There is no trash here, so nothing was removed",
         Reason::Special => "This is not a file that can be copied",
         Reason::Changed => "It changed meanwhile, so the original was kept",
+        Reason::Unplaced => "Nothing says where it was",
         Reason::Other(message) => message,
     };
     let reason = match &first.reason {

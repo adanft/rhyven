@@ -331,6 +331,7 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
         "Rename" => "Renombrar",
         "Move to Trash" => "Mover a la papelera",
         "New Folder" => "Nueva carpeta",
+        "Nothing says where it was" => "No se sabe dónde estaba",
         "Select All" => "Seleccionar todo",
         "Undo" => "Deshacer",
         "Create" => "Crear",

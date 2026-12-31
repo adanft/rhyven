@@ -611,3 +611,174 @@ fn the_worker_asks_waits_and_reports() {
     }
     assert!(bench.at("a.txt").exists());
 }
+
+/// Puts something in the bench's trash the way the desktop does, with a note.
+fn trashed(bench: &Bench, name: &str, contents: &str, original: &str) -> Trashed {
+    let folder = trash::Folder::for_test(bench.at("trash"));
+    bench.write(&format!("trash/files/{name}"), contents);
+    let note = format!("[Trash Info]\nPath={}\n", bench.at(original).display());
+    bench.write(&format!("trash/info/{name}.trashinfo"), &note);
+    folder.item(folder.files().join(name))
+}
+
+fn restore(bench: &mut Bench, items: Vec<Trashed>) -> Outcome {
+    perform(Request::Restore { items }, bench)
+}
+
+#[test]
+fn restoring_puts_a_thing_back_even_where_its_folder_is_gone_and_can_be_undone() {
+    let mut bench = Bench::new("restore");
+    let item = trashed(&bench, "a.2.txt", "a", "work/deep/a.txt");
+    let outcome = restore(&mut bench, vec![item]);
+    assert_eq!(problems(&outcome), []);
+    assert_eq!(outcome.made, [bench.at("work/deep/a.txt")]);
+    assert_eq!(bench.read("work/deep/a.txt").as_deref(), Some("a"));
+    assert!(!bench.at("trash/files/a.2.txt").exists());
+    assert!(!bench.at("trash/info/a.2.txt.trashinfo").exists());
+
+    perform(Request::Undo(outcome.reversal), &mut bench);
+    assert!(!bench.at("work/deep/a.txt").exists());
+    assert_eq!(bench.read("trash/1").as_deref(), Some("a"), "in the trash");
+}
+
+#[test]
+fn restoring_onto_a_taken_name_asks_and_loses_neither() {
+    let mut bench = Bench::new("restore-taken").answering(&[
+        (Answer::Skip, false),
+        (Answer::KeepBoth, false),
+        (Answer::Replace, false),
+    ]);
+    bench.write("a.txt", "new");
+    let item = trashed(&bench, "a.txt", "old", "a.txt");
+    restore(&mut bench, vec![item.clone()]);
+    assert_eq!(bench.read("trash/files/a.txt").as_deref(), Some("old"));
+    assert!(bench.at("trash/info/a.txt.trashinfo").exists(), "skipped");
+
+    restore(&mut bench, vec![item]);
+    assert_eq!(bench.read("a.txt").as_deref(), Some("new"));
+    assert_eq!(bench.read("a (2).txt").as_deref(), Some("old"));
+
+    let item = trashed(&bench, "a.txt", "older", "a.txt");
+    restore(&mut bench, vec![item]);
+    assert_eq!(bench.read("a.txt").as_deref(), Some("older"));
+    assert_eq!(bench.read("trash/1").as_deref(), Some("new"));
+}
+
+#[test]
+fn what_cannot_be_restored_says_why_and_stays() {
+    let mut bench = Bench::new("restore-refused");
+    let stray = trash::Folder::for_test(bench.at("trash"));
+    bench.write("trash/files/stray", "s");
+    let stray = stray.item(stray.files().join("stray"));
+    let stale = trashed(&bench, "b.txt", "first", "b.txt");
+    trashed(&bench, "b.txt", "second", "other.txt");
+    let outcome = restore(&mut bench, vec![stray, stale]);
+    assert_eq!(
+        problems(&outcome),
+        [("stray", &Reason::Unplaced), ("b.txt", &Reason::Missing)]
+    );
+    assert_eq!(bench.read("trash/files/stray").as_deref(), Some("s"));
+    assert_eq!(bench.read("trash/files/b.txt").as_deref(), Some("second"));
+    assert!(bench.everything().iter().all(|path| path == "into"));
+}
+
+#[test]
+fn restoring_to_another_disk_copies_it_whole_before_it_leaves_the_trash() {
+    let shared = Path::new("/dev/shm");
+    let mut bench = Bench::new("restore-disk");
+    let crosses = fs::metadata(shared)
+        .is_ok_and(|shared| shared.dev() != fs::metadata(&bench.root).unwrap().dev());
+    if !crosses {
+        return;
+    }
+    let other = shared.join(format!("rhyven-ops-restore-{}", std::process::id()));
+    remove_staged(&other);
+    trashed(&bench, "folder/x", "x", "unused");
+    let note = format!("[Trash Info]\nPath={}/folder\n", other.display());
+    bench.write("trash/info/folder.trashinfo", &note);
+    let folder = trash::Folder::for_test(bench.at("trash"));
+    let item = folder.item(folder.files().join("folder"));
+
+    bench.cancel_at = Some(1);
+    let outcome = restore(&mut bench, vec![item.clone()]);
+    assert_eq!(outcome, Outcome::default());
+    assert!(bench.at("trash/files/folder/x").exists());
+    assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+
+    bench.cancel_at = None;
+    let outcome = restore(&mut bench, vec![item]);
+    assert_eq!(problems(&outcome), []);
+    assert_eq!(fs::read_to_string(other.join("folder/x")).unwrap(), "x");
+    assert!(!bench.at("trash/files/folder").exists());
+    assert!(!bench.at("trash/info/folder.trashinfo").exists());
+    remove_staged(&other);
+}
+
+#[test]
+fn emptying_deletes_what_was_shown_and_nothing_it_leads_to() {
+    let mut bench = Bench::new("empty");
+    let precious = bench.write("precious/kept.txt", "kept");
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(precious.parent().unwrap(), Permissions::from_mode(0o755)).unwrap();
+    let items = vec![
+        trashed(&bench, "a.txt", "a", "a.txt"),
+        trashed(&bench, "locked/deep/b.txt", "b", "unused"),
+    ];
+    let folder = trash::Folder::for_test(bench.at("trash"));
+    symlink(precious.parent().unwrap(), bench.at("trash/files/link")).unwrap();
+    symlink(
+        precious.parent().unwrap(),
+        bench.at("trash/files/locked/link"),
+    )
+    .unwrap();
+    for locked in ["trash/files/locked/deep", "trash/files/locked"] {
+        fs::set_permissions(bench.at(locked), Permissions::from_mode(0o500)).unwrap();
+    }
+    let mut items: Vec<Trashed> = items.into_iter().take(1).collect();
+    items.push(folder.item(folder.files().join("locked")));
+    items.push(folder.item(folder.files().join("link")));
+    // Arrived after the question was asked, one of them under a name that was asked about.
+    trashed(&bench, "late.txt", "late", "late.txt");
+    let replaced = trashed(&bench, "c.txt", "c", "c.txt");
+    trashed(&bench, "c.txt", "another", "elsewhere/c.txt");
+    items.push(replaced);
+
+    let outcome = perform(Request::EmptyTrash { items }, &mut bench);
+    assert_eq!(outcome, Outcome::default(), "and nothing to undo it with");
+    assert_eq!(bench.copied, 4, "told how far along it was");
+    let mut left: Vec<_> = fs::read_dir(bench.at("trash/files"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["c.txt", "late.txt"]);
+    assert_eq!(bench.read("trash/files/c.txt").as_deref(), Some("another"));
+    assert!(!bench.at("trash/info/a.txt.trashinfo").exists());
+    assert_eq!(bench.read("precious/kept.txt").as_deref(), Some("kept"));
+    assert_eq!(mode(&bench.at("precious")), 0o755, "not even unlocked");
+}
+
+#[test]
+fn emptying_stops_between_two_things_when_told_to() {
+    let mut bench = Bench::new("empty-stop");
+    let items: Vec<Trashed> = ["1", "2", "3"]
+        .into_iter()
+        .map(|name| trashed(&bench, name, name, name))
+        .collect();
+    bench.cancel_at = Some(1);
+    perform(Request::EmptyTrash { items }, &mut bench);
+    assert!(!bench.at("trash/files/1").exists());
+    assert!(bench.at("trash/files/2").exists() && bench.at("trash/info/2.trashinfo").exists());
+}
+
+#[test]
+fn undoing_lets_go_of_what_has_left_the_trash() {
+    let mut bench = Bench::new("undo-emptied");
+    bench.write("a.txt", "a");
+    let paths = vec![bench.at("a.txt")];
+    let outcome = perform(Request::Trash { paths }, &mut bench);
+    fs::remove_file(bench.at("trash/1")).unwrap();
+    let undone = perform(Request::Undo(outcome.reversal), &mut bench);
+    assert_eq!(problems(&undone), [("a.txt", &Reason::Missing)]);
+    assert!(undone.reversal.is_empty(), "or it would be tried for ever");
+}

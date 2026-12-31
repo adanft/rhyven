@@ -65,14 +65,39 @@ pub(crate) fn discover() -> Vec<Place> {
         .into_iter()
         .filter_map(|(kind, directory)| Some((kind, configured(directory)?)))
         .filter(|(_, path)| is_in_use(path, &home));
-    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    let drives = drives(&mounts)
+    let drives = drives(&mounts())
         .into_iter()
         .map(|path| (PlaceKind::Drive, path));
     std::iter::once((PlaceKind::Home, home.clone()))
         .chain(folders)
         .chain(drives)
         .map(|(kind, path)| Place { kind, path })
+        .collect()
+}
+
+fn mounts() -> String {
+    fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()
+}
+
+/// Where every disk of this machine is mounted.
+pub(super) fn disks() -> Vec<PathBuf> {
+    disk_mounts(&mounts())
+}
+
+/// The mounts with a device behind them. That leaves out the kernel's own file systems, and network
+/// ones, where only asking whether something exists can take for ever.
+fn disk_mounts(mountinfo: &str) -> Vec<PathBuf> {
+    let on_a_device = |line: &&str| {
+        // After the separator come the type and the source.
+        let source = line
+            .split_once(" - ")
+            .and_then(|(_, rest)| rest.split(' ').nth(1));
+        source.is_some_and(|source| source.starts_with("/dev/"))
+    };
+    mountinfo
+        .lines()
+        .filter(on_a_device)
+        .filter_map(|line| line.split(' ').nth(4).map(unescape))
         .collect()
 }
 
@@ -156,6 +181,21 @@ broken line
                 PathBuf::from("/run/media/user/My Disk"),
                 PathBuf::from("/mnt/backup"),
             ]
+        );
+    }
+
+    #[test]
+    fn only_mounts_with_a_device_behind_them_are_disks() {
+        let table = "\
+22 1 0:20 / / rw shared:1 - btrfs /dev/sda2 rw
+23 22 0:5 / /proc rw - proc proc rw
+41 22 8:17 / /run/media/user/My\\040Disk rw - vfat /dev/sdb1 rw
+45 22 0:50 / /mnt/far rw - nfs4 server:/export rw
+broken line
+";
+        assert_eq!(
+            disk_mounts(table),
+            [PathBuf::from("/"), PathBuf::from("/run/media/user/My Disk")]
         );
     }
 
