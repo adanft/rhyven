@@ -813,3 +813,25 @@ fn letting_go_moves_on_the_same_disk_and_copies_to_another() {
     assert_eq!(fs::read_to_string(other.join("a.txt")).unwrap(), "a");
     remove_staged(&other);
 }
+
+#[test]
+fn permissions_change_only_what_they_say_and_come_back() {
+    let mut bench = Bench::new("permit");
+    let file = bench.write("run.sh", "x");
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    fs::set_permissions(&file, Permissions::from_mode(0o4755)).unwrap();
+    let permit = |bench: &mut Bench, path: &Path, permissions| {
+        let path = path.to_owned();
+        perform(Request::Permit { path, permissions }, bench)
+    };
+    let outcome = permit(&mut bench, &file, 0o7600);
+    assert_eq!(mode(&file), 0o4600, "nothing but the nine bits");
+    perform(Request::Undo(outcome.reversal), &mut bench);
+    assert_eq!(mode(&file), 0o4755);
+
+    let link = bench.at("link");
+    symlink(&file, &link).unwrap();
+    let outcome = permit(&mut bench, &link, 0o777);
+    assert_eq!(problems(&outcome), [("link", &Reason::Special)]);
+    assert_eq!(mode(&file), 0o4755, "nor what a link leads to");
+}

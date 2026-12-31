@@ -31,6 +31,7 @@ pub(super) enum Command {
     EmptyTrash,
     SelectAll,
     Undo,
+    Properties,
     Sort(SortKey),
 }
 
@@ -49,6 +50,7 @@ impl Command {
             Self::EmptyTrash => "Empty Trash",
             Self::SelectAll => "Select All",
             Self::Undo => "Undo",
+            Self::Properties => "Properties",
             Self::Sort(SortKey::Name) => "Sort by Name",
             Self::Sort(SortKey::Size) => "Sort by Size",
             Self::Sort(SortKey::Modified) => "Sort by Date",
@@ -60,7 +62,7 @@ impl Command {
     pub(super) const fn belongs(self, in_trash: bool) -> bool {
         match self {
             Self::Restore | Self::EmptyTrash => in_trash,
-            Self::SelectAll | Self::Undo | Self::Sort(_) => true,
+            Self::SelectAll | Self::Undo | Self::Properties | Self::Sort(_) => true,
             _ => !in_trash,
         }
     }
@@ -88,6 +90,7 @@ impl Command {
             Self::EmptyTrash => "\u{f05e9}",
             Self::SelectAll => "\u{f046}",
             Self::Undo => "\u{f0e2}",
+            Self::Properties => "\u{f05a}",
             Self::Sort(_) => "\u{f0dc}",
         }
     }
@@ -132,6 +135,8 @@ impl Situation {
         offer(Command::EmptyTrash, !some && self.holds_any);
         offer(Command::SelectAll, !some);
         offer(Command::Undo, self.can_undo);
+        // Of what is picked, or of the folder. The trash is not one.
+        offer(Command::Properties, some || !self.in_trash);
         // The titles of the columns do this too, and a grid has none.
         for key in [SortKey::Name, SortKey::Size, SortKey::Modified] {
             offer(Command::Sort(key), !some);
@@ -290,14 +295,20 @@ mod tests {
         let and_sort = |first: &[Command]| [first, &BY].concat();
         assert_eq!(
             offered(0, false, false),
-            and_sort(&[NewFolder, Terminal, SelectAll])
+            and_sort(&[NewFolder, Terminal, SelectAll, Properties])
         );
         assert_eq!(
             offered(0, true, true),
-            and_sort(&[NewFolder, Paste, Terminal, SelectAll, Undo])
+            and_sort(&[NewFolder, Paste, Terminal, SelectAll, Undo, Properties])
         );
-        assert_eq!(offered(1, false, false), [Open, Cut, Copy, Rename, Trash]);
-        assert_eq!(offered(3, false, false), [Open, Cut, Copy, Trash]);
+        assert_eq!(
+            offered(1, false, false),
+            [Open, Cut, Copy, Rename, Trash, Properties]
+        );
+        assert_eq!(
+            offered(3, false, false),
+            [Open, Cut, Copy, Trash, Properties]
+        );
 
         let folders = |picked| {
             Situation {
@@ -307,8 +318,15 @@ mod tests {
             }
             .commands()
         };
-        assert_eq!(folders(1), [Open, Cut, Copy, Rename, Trash, Terminal]);
-        assert_eq!(folders(2), [Open, Cut, Copy, Trash], "one place at a time");
+        assert_eq!(
+            folders(1),
+            [Open, Cut, Copy, Rename, Trash, Terminal, Properties]
+        );
+        assert_eq!(
+            folders(2),
+            [Open, Cut, Copy, Trash, Properties],
+            "one place at a time"
+        );
 
         let in_trash = |picked, holds_any| {
             Situation {
@@ -321,7 +339,7 @@ mod tests {
             }
             .commands()
         };
-        assert_eq!(in_trash(2, true), [Restore]);
+        assert_eq!(in_trash(2, true), [Restore, Properties]);
         assert_eq!(in_trash(0, true), and_sort(&[EmptyTrash, SelectAll]));
         assert_eq!(
             in_trash(0, false),
@@ -359,7 +377,7 @@ mod tests {
     fn arrows_go_round_and_a_press_finds_the_row_under_it() {
         let mut menu = Menu::open(nothing(), (100.0, 100.0), WINDOW);
         menu.step(false);
-        assert_eq!(menu.highlighted, Some(5), "the last of six");
+        assert_eq!(menu.highlighted, Some(6), "the last of seven");
         menu.step(true);
         assert_eq!(menu.highlighted, Some(0));
         let row = menu.row(1);

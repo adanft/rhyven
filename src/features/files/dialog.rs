@@ -1,6 +1,7 @@
 //! The questions the window asks: a name, what to do about a name that is taken, whether to empty the
 //! trash, and whether to leave while something is still being done.
 
+use super::properties::Properties;
 use super::scene::over;
 use crate::platform::file_ops::{Answer, Conflict};
 use crate::platform::trash::Trashed;
@@ -33,6 +34,8 @@ pub(super) enum Dialog {
     },
     /// Holds what would be deleted: the count it gives and what goes are the same things.
     Emptying(Vec<Trashed>),
+    /// Not a question at all, but it stands where one does.
+    Properties(Box<Properties>),
     Leaving {
         /// Whether what is being done is deleting, which nothing takes back.
         emptying: bool,
@@ -48,6 +51,8 @@ pub(super) enum Choice {
     /// Turns "for all of them" on or off.
     Always,
     Leave,
+    /// Gives or takes one of the nine permissions.
+    Permission(u32),
 }
 
 impl Dialog {
@@ -104,6 +109,7 @@ impl Dialog {
                 (Choice::Answer(Answer::KeepBoth), "Keep Both"),
             ],
             Self::Emptying(_) => vec![(Choice::Confirm, "Empty Trash"), (Choice::Cancel, "Cancel")],
+            Self::Properties(_) => vec![(Choice::Cancel, "Close")],
             Self::Leaving { .. } => vec![
                 (Choice::Leave, "Stop and Close"),
                 (Choice::Cancel, "Keep Working"),
@@ -121,7 +127,7 @@ impl Dialog {
     pub(super) fn dismissal(&self) -> Choice {
         match self {
             Self::Conflict { .. } => Choice::Answer(Answer::Stop),
-            Self::Name { .. } | Self::Emptying(_) | Self::Leaving { .. } => Choice::Cancel,
+            _ => Choice::Cancel,
         }
     }
 
@@ -144,6 +150,12 @@ impl Dialog {
                 blocks
             }
             Self::Emptying(_) => vec![modal::TITLE_SIZE, LINE, LINE, pill::HEIGHT],
+            Self::Properties(properties) => {
+                let mut blocks = vec![modal::TITLE_SIZE];
+                blocks.extend(properties.blocks());
+                blocks.push(pill::HEIGHT);
+                blocks
+            }
             Self::Leaving { .. } => vec![modal::TITLE_SIZE, LINE, pill::HEIGHT],
         }
     }
@@ -189,6 +201,16 @@ impl Dialog {
             .find(|(_, _, bounds)| bounds.contains(x, y))
             .map(|(choice, ..)| choice);
         button.or_else(|| {
+            if let Self::Properties(properties) = self {
+                let block = self.modal(size).block(&self.blocks(), 2);
+                properties
+                    .permissions()
+                    .filter(|_| properties.may_change())?;
+                let mut switches = properties.switches(block).into_iter();
+                return switches
+                    .find(|(_, cell)| cell.contains(x, y))
+                    .map(|(bit, _)| Choice::Permission(bit));
+            }
             let Self::Conflict { conflict, .. } = self else {
                 return None;
             };
@@ -268,6 +290,17 @@ impl Dialog {
                 say(1, &format!("{count} {noun}"), TEXT_SIZE, palette.text);
                 let note = tr(language, "Deleted for good. This cannot be undone.");
                 say(2, note, TEXT_SIZE, palette.warning);
+            }
+            Self::Properties(properties) => {
+                say(0, &properties.name, modal::TITLE_SIZE, palette.text);
+                let inner: Vec<Rect> = (1..blocks.len() - 1)
+                    .map(|index| modal.block(&blocks, index))
+                    .collect();
+                let hovered = match hovered {
+                    Some(Choice::Permission(bit)) => Some(bit),
+                    _ => None,
+                };
+                properties.compose(scene, &inner, hovered, palette, language);
             }
             Self::Leaving { emptying } => {
                 let (title, note) = if *emptying {
@@ -360,9 +393,11 @@ mod tests {
                     conflict(false),
                     conflict(true),
                     Dialog::Emptying(Vec::new()),
+                    Dialog::Properties(Box::new(super::super::properties::tests::one(0o644, true))),
                     Dialog::Leaving { emptying: false },
                 ] {
                     let sheet = dialog.modal(size).content();
+                    assert!(sheet.y >= 0.0 && sheet.y + sheet.height <= size.1 as f32 + 0.5);
                     for (choice, _, bounds) in dialog.placed(size, language) {
                         assert!(bounds.x >= sheet.x - 0.5, "{choice:?} at {size:?}");
                         let middle = (bounds.x + bounds.width * 0.5, bounds.y + 5.0);
@@ -382,5 +417,24 @@ mod tests {
         let at = |dialog: &Dialog| dialog.at(row.x + 5.0, row.y + 5.0, size, Language::En);
         assert_eq!(at(&conflict(true)), Some(Choice::Always));
         assert_ne!(at(&conflict(false)), Some(Choice::Always));
+    }
+
+    #[test]
+    fn a_permission_is_switched_only_by_who_owns_the_file() {
+        let size = (960, 620);
+        let sheet = |mine| {
+            let properties = super::super::properties::tests::one(0o644, mine);
+            Dialog::Properties(Box::new(properties))
+        };
+        let dialog = sheet(true);
+        let block = dialog.modal(size).block(&dialog.blocks(), 2);
+        let Dialog::Properties(properties) = &dialog else {
+            unreachable!()
+        };
+        for (bit, cell) in properties.switches(block) {
+            let at = |dialog: &Dialog| dialog.at(cell.x + 5.0, cell.y + 5.0, size, Language::En);
+            assert_eq!(at(&dialog), Some(Choice::Permission(bit)));
+            assert_eq!(at(&sheet(false)), None);
+        }
     }
 }

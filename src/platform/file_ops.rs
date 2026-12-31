@@ -71,6 +71,11 @@ pub(crate) enum Request {
         sources: Vec<PathBuf>,
         into: PathBuf,
     },
+    /// Says who may do what with one file, in the nine bits of `chmod`.
+    Permit {
+        path: PathBuf,
+        permissions: u32,
+    },
     Trash {
         paths: Vec<PathBuf>,
     },
@@ -108,6 +113,11 @@ enum Step {
     /// since.
     Discard(PathBuf),
     Restore(Trashed),
+    /// Its permissions were changed, and these are the ones it had.
+    Permit {
+        path: PathBuf,
+        permissions: u32,
+    },
 }
 
 /// Something with the wanted name is already there.
@@ -225,6 +235,11 @@ fn perform(request: Request, host: &mut dyn Host) -> Outcome {
         }
         Request::Move { sources, into } => job.transfer_all(&sources, &into, Errand::Move),
         Request::Drop { sources, into } => job.drop_all(&sources, &into),
+        Request::Permit { path, permissions } => {
+            if let Err(reason) = job.permit(&path, permissions) {
+                job.problem(&path, reason);
+            }
+        }
         Request::Trash { paths } => job.trash_all(&paths),
         Request::Restore { items } => job.restore_all(&items),
         Request::EmptyTrash { items } => job.empty_trash(&items),
@@ -323,6 +338,23 @@ impl Job<'_> {
             }
             Err(reason) => self.problem(path, reason),
         }
+    }
+
+    /// Changes the nine bits and no other: what else a program was given is not anybody's to lose by
+    /// letting others read it.
+    fn permit(&mut self, path: &Path, permissions: u32) -> Result<(), Reason> {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.is_symlink() {
+            return Err(Reason::Special);
+        }
+        let before = metadata.permissions().mode() & 0o7777;
+        let after = (before & !0o777) | (permissions & 0o777);
+        fs::set_permissions(path, Permissions::from_mode(after))?;
+        self.step(Step::Permit {
+            path: path.to_owned(),
+            permissions: before,
+        });
+        Ok(())
     }
 
     fn trash_all(&mut self, paths: &[PathBuf]) {
@@ -706,7 +738,8 @@ impl Job<'_> {
                     let path = match &step {
                         Step::RemoveEmpty(path)
                         | Step::MoveBack { from: path, .. }
-                        | Step::Discard(path) => path,
+                        | Step::Discard(path)
+                        | Step::Permit { path, .. } => path,
                         Step::Restore(trashed) => trashed.known_as(),
                     };
                     self.problem(path, reason);
@@ -736,6 +769,16 @@ impl Job<'_> {
                 trashed.forget();
                 self.outcome.made.push(original.to_owned());
                 Ok(())
+            }
+            Step::Permit { path, permissions } => {
+                let link = fs::symlink_metadata(path)?.is_symlink();
+                if link {
+                    return Err(Reason::Special.into());
+                }
+                Ok(fs::set_permissions(
+                    path,
+                    Permissions::from_mode(*permissions),
+                )?)
             }
             Step::MoveBack { from, to } => {
                 let metadata = fs::symlink_metadata(from)?;

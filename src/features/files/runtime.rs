@@ -7,8 +7,10 @@ use super::jobs::{Jobs, News};
 use super::layout::{Crumb, Layout, Target, crumbs};
 use super::menu::{Command, Menu, Situation};
 use super::model::{Browser, Contents, SortKey, Step, ViewMode};
+use super::properties::Properties;
 use super::scene::{self, Job, Shown, Thumbnails, View, preview_lines};
 use super::sidebar::{self, Leads, Row};
+use crate::platform::details::{Inspection, Totals};
 use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::drives::{Drive, DriveError, DriveId, DrivesUpdate, DrivesWorker};
 use crate::platform::file_ops::{Conflict, Outcome, Problem, Reason, Request, valid_name};
@@ -82,6 +84,8 @@ pub(super) struct FilesFeature {
     /// For the field of a question, apart from the filter's: each keeps its own caret and clicks.
     dialog_editor: editor::Interaction,
     dialog_hover: Option<Choice>,
+    /// Looking at what the properties on screen are about.
+    inspection: Option<Inspection>,
     /// Asked by the work while another question was open, and waiting its turn.
     waiting: Option<Conflict>,
     /// Counts questions, so a paste asked for in one never lands in the next.
@@ -184,6 +188,7 @@ impl FilesFeature {
             dialog: None,
             dialog_editor: editor::Interaction::default(),
             dialog_hover: None,
+            inspection: None,
             waiting: None,
             questions: 0,
             band: None,
@@ -452,6 +457,7 @@ impl FilesFeature {
             }
             Command::Terminal => self.open_terminal(),
             Command::Undo => self.jobs.undo(),
+            Command::Properties => self.show_properties(),
             Command::SelectAll => self.browser.select_all(),
             Command::Sort(key) => return self.sort(key),
             // Drawn as out of reach in a folder that did not open, and so it is.
@@ -470,6 +476,74 @@ impl FilesFeature {
                 }
             }
         }
+        OverlayEffect::Redraw
+    }
+
+    /// Of what is picked, or of the folder when nothing is.
+    fn show_properties(&mut self) {
+        let entries: Vec<&FileEntry> = self.browser.picked().collect();
+        let mut paths: Vec<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
+        paths.extend(
+            self.browser
+                .folder()
+                .filter(|_| paths.is_empty())
+                .map(Path::to_owned),
+        );
+        let Some(first) = paths.first() else {
+            return;
+        };
+        let known = entries.first();
+        let trashed = known.and_then(|entry| entry.trashed.as_ref());
+        // What is in the trash is said to be where it was.
+        let place = trashed.map_or(first.as_path(), |trashed| trashed.known_as());
+        let place = place.parent().unwrap_or(place).display().to_string();
+        let name = match (paths.len(), known) {
+            (1, Some(entry)) => entry.name.clone(),
+            (1, None) => first
+                .file_name()
+                .unwrap_or(first.as_os_str())
+                .display()
+                .to_string(),
+            (many, _) => format!("{many} {}", tr(self.language, "items")),
+        };
+        let properties = Properties {
+            name,
+            place,
+            folder: known.is_none_or(|entry| entry.is_directory()),
+            fixed: trashed.is_some(),
+            details: None,
+            totals: Totals::default(),
+            paths,
+        };
+        self.ask(Dialog::Properties(Box::new(properties)));
+        self.inspect();
+    }
+
+    /// Looks, again if need be, at what the properties on screen are about.
+    fn inspect(&mut self) {
+        self.inspection = match &self.dialog {
+            Some(Dialog::Properties(properties)) => {
+                Inspection::start(properties.paths.clone()).ok()
+            }
+            _ => None,
+        };
+    }
+
+    /// Takes what has been found out so far.
+    fn collect_details(&mut self) -> OverlayEffect {
+        let (Some(inspection), Some(Dialog::Properties(properties))) =
+            (&self.inspection, &mut self.dialog)
+        else {
+            return OverlayEffect::None;
+        };
+        let (details, totals) = inspection.latest();
+        // Looking again starts from nothing, and what is on screen stands until there is something.
+        let nothing_yet = details.is_none() && totals == Totals::default();
+        if nothing_yet || (&details, totals) == (&properties.details, properties.totals) {
+            return OverlayEffect::None;
+        }
+        properties.details = details;
+        properties.totals = totals;
         OverlayEffect::Redraw
     }
 
@@ -514,12 +588,14 @@ impl FilesFeature {
         self.questions += 1;
         self.dialog_editor = editor::Interaction::default();
         self.dialog = Some(dialog);
+        self.inspection = None;
         self.dialog_hover = None;
         self.hovered = None;
     }
 
     fn close_dialog(&mut self) {
         self.dialog = None;
+        self.inspection = None;
         self.dialog_hover = None;
         self.questions += 1;
         self.refresh_hover();
@@ -589,6 +665,18 @@ impl FilesFeature {
                 };
                 self.jobs.submit(request);
                 self.close_dialog();
+            }
+            (Choice::Permission(bit), Some(Dialog::Properties(properties))) => {
+                let details = properties.details.as_mut();
+                if let Some(permissions) = details.and_then(|it| it.permissions.as_mut()) {
+                    // Shown at once, and read again when it is done, or was not.
+                    *permissions ^= bit;
+                    let request = Request::Permit {
+                        path: properties.paths[0].clone(),
+                        permissions: *permissions,
+                    };
+                    self.jobs.submit(request);
+                }
             }
             (Choice::Confirm, Some(Dialog::Emptying(items))) => {
                 let items = std::mem::take(items);
@@ -929,6 +1017,7 @@ impl FilesFeature {
         if !here.is_empty() {
             self.browser.expect(here);
         }
+        self.inspect();
         // Not left to the watcher, which a folder on some file systems does not have.
         self.worker.list(self.browser.location().clone());
     }
@@ -1592,6 +1681,8 @@ impl OverlayFeature for FilesFeature {
                 .chain(watches.iter().filter_map(|watch| {
                     watch.watcher.as_ref().map(|watcher| (watcher.fd(), POLLIN))
                 }))
+                // Last, being the one that comes and goes: it is asked whether or not it was ready.
+                .chain(self.inspection.iter().map(|it| (it.fd(), POLLIN)))
                 .collect(),
             timeout: watches
                 .iter()
@@ -1622,6 +1713,9 @@ impl OverlayFeature for FilesFeature {
             effect = self.adopt_preferences();
         }
         if worker != 0 && self.collect() == OverlayEffect::Redraw {
+            effect = OverlayEffect::Redraw;
+        }
+        if self.collect_details() == OverlayEffect::Redraw {
             effect = OverlayEffect::Redraw;
         }
         if drives != 0 && self.collect_drives() == OverlayEffect::Redraw {
@@ -2552,5 +2646,44 @@ mod tests {
         work(&mut feature, |feature| !feature.jobs.busy());
         assert!(folder.0.join("photo.txt").exists());
         assert!(elsewhere.0.join("photo.txt").exists());
+    }
+
+    #[test]
+    fn permissions_are_changed_from_the_properties_and_undone_like_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Folder::new("properties");
+        let file = folder.0.join("notes.txt");
+        let mode = || fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut feature = opened(&folder);
+        feature.browser.selection.only(1);
+        feature.run(Command::Properties);
+        let known = |feature: &FilesFeature| match &feature.dialog {
+            Some(Dialog::Properties(properties)) => properties.totals.done,
+            _ => false,
+        };
+        let look = |feature: &mut FilesFeature| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !known(feature) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+                feature.collect_details();
+            }
+        };
+        look(&mut feature);
+        feature.choose(Choice::Permission(0o004));
+        work(&mut feature, |feature| !feature.jobs.busy());
+        assert_eq!(mode(), 0o640);
+        look(&mut feature);
+        press_key(&mut feature, KeyAction::Undo);
+        feature.choose(Choice::Cancel);
+        assert!(feature.dialog.is_none() && feature.inspection.is_none());
+        feature.run(Command::Undo);
+        work(&mut feature, |feature| !feature.jobs.busy());
+        assert_eq!(mode(), 0o644);
+
+        feature.browser.selection.clear();
+        feature.run(Command::Properties);
+        assert!(matches!(&feature.dialog, Some(Dialog::Properties(it)) if it.folder));
     }
 }

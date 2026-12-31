@@ -12,6 +12,7 @@ pub mod control;
 pub mod cpu_temperature;
 pub mod dbusmenu;
 mod descriptor;
+pub(crate) mod details;
 pub mod directory_watch;
 pub(crate) mod drives;
 pub mod error_notification;

@@ -41,6 +41,8 @@ unsafe extern "C" {
         error: *mut *mut GError,
     ) -> *mut c_void;
     fn g_file_info_get_icon(info: *mut c_void) -> *mut c_void;
+    fn g_file_info_get_content_type(info: *mut c_void) -> *const c_char;
+    fn g_content_type_get_description(kind: *const c_char) -> *mut c_char;
     fn g_io_error_quark() -> u32;
     fn g_file_trash(file: *mut c_void, cancellable: *mut c_void, error: *mut *mut GError) -> c_int;
     fn g_file_copy_attributes(
@@ -198,30 +200,61 @@ pub(crate) fn copy_attributes(source: &Path, target: &Path, everything: bool) {
     }
 }
 
-/// The icon the desktop gives whatever is at `path`, which is the question every file manager built
-/// on GIO asks of every entry it shows. The user's own folders, a link and a script with no
-/// extension are all its business: it reads the start of a file only when the name says too little.
-pub(crate) fn icon(path: &Path) -> Option<ThemedIcon> {
+/// What the desktop calls the kind of file at `path`, in the language of the system.
+pub(crate) fn kind(path: &Path) -> Option<String> {
+    let info = query(path, c"standard::content-type")?;
+    // SAFETY: the type is borrowed from the live info, and the description is owned, copied and
+    // freed here.
+    unsafe {
+        let kind = g_file_info_get_content_type(info.0);
+        if kind.is_null() {
+            return None;
+        }
+        let described = g_content_type_get_description(kind);
+        if described.is_null() {
+            return None;
+        }
+        let text = CStr::from_ptr(described).to_string_lossy().into_owned();
+        g_free(described.cast());
+        Some(text)
+    }
+}
+
+/// What GIO knows about a file, released once done with.
+struct Info(*mut c_void);
+
+impl Drop for Info {
+    fn drop(&mut self) {
+        // SAFETY: owned by this value and released once.
+        unsafe { g_object_unref(self.0) };
+    }
+}
+
+fn query(path: &Path, attributes: &CStr) -> Option<Info> {
     let path = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
-    // SAFETY: the file and the info are owned and released here, and the icon is borrowed from the
-    // info only while the info lives. A null error pointer asks GIO to report none.
+    // SAFETY: the file is owned and released here, and the info handed to the caller. A null error
+    // pointer asks GIO to report none.
     unsafe {
         let file = g_file_new_for_path(path.as_ptr());
         let info = g_file_query_info(
             file,
-            c"standard::icon".as_ptr(),
+            attributes.as_ptr(),
             0,
             ptr::null_mut(),
             ptr::null_mut(),
         );
         g_object_unref(file);
-        if info.is_null() {
-            return None;
-        }
-        let named = themed(g_file_info_get_icon(info));
-        g_object_unref(info);
-        named
+        (!info.is_null()).then_some(Info(info))
     }
+}
+
+/// The icon the desktop gives whatever is at `path`, which is the question every file manager built
+/// on GIO asks of every entry it shows. The user's own folders, a link and a script with no
+/// extension are all its business: it reads the start of a file only when the name says too little.
+pub(crate) fn icon(path: &Path) -> Option<ThemedIcon> {
+    let info = query(path, c"standard::icon")?;
+    // SAFETY: the icon is borrowed from the info, which outlives the read.
+    unsafe { themed(g_file_info_get_icon(info.0)) }
 }
 
 /// The names of an icon, most particular first. The symbolic ones GIO adds after them are another

@@ -583,6 +583,10 @@ gone when that window closes, unless a clipboard manager keeps it. Only files on
 computer can be pasted, and a sandboxed application may not be allowed to open what it is
 given.
 
+Properties, in the right-click menu, says what the picked files are and how much they hold,
+or the folder itself with nothing picked. A folder is counted in the background. Whoever owns
+a file can change who may read, write and execute it there, and Ctrl+Z takes it back.
+
 Open Terminal Here, in the right-click menu, opens your terminal in the folder you are in,
 or in the one folder you picked. It is the terminal the launcher uses for `Terminal=true`
 applications.

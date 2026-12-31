@@ -826,7 +826,7 @@ fn line(
 }
 
 /// A length in the binary units the rest of the shell reports in.
-fn human_size(bytes: u64) -> String {
+pub(super) fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
     if bytes < 1024 {
         return format!("{bytes} B");
@@ -841,7 +841,7 @@ fn human_size(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
-fn date(modified: SystemTime) -> Option<String> {
+pub(super) fn date(modified: SystemTime) -> Option<String> {
     let seconds = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?;
     let local = local_time(seconds.as_secs())?;
     Some(format!(

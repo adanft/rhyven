@@ -1,7 +1,8 @@
 //! A file manager window: look through folders, find a file, look at it, open it.
 //!
 //! [`model`] is where the window is and [`selection`] what is picked in it, [`layout`] is where
-//! everything sits, [`sidebar`] the rows beside the listing, [`scene`] is what it looks like, with the [`menu`] and the [`dialog`] over it.
+//! everything sits, [`sidebar`] the rows beside the listing, [`scene`] is what it looks like, with the [`menu`] and the [`dialog`] over it, one of which is
+//! [`properties`].
 //! [`jobs`] is what has been asked to be done to files and how to take it back; doing it is
 //! `platform::file_ops`'s. [`clipboard`] is what has been copied or cut, here or in another
 //! application, and [`drag`] what is on its way with the pointer. [`runtime`] is the only part that touches the workers, the watchers and
@@ -14,6 +15,7 @@ mod jobs;
 mod layout;
 mod menu;
 mod model;
+mod properties;
 mod runtime;
 mod scene;
 mod selection;
