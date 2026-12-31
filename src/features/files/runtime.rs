@@ -1113,11 +1113,13 @@ impl OverlayFeature for FilesFeature {
     }
 
     fn close_requested(&mut self) -> OverlayEffect {
-        if !self.jobs.busy() {
+        // Asked again after being told to stop: whatever is being done does not answer, as on a disk
+        // that is gone. The original of an unfinished copy is where it was, so nothing is lost.
+        if self.leaving || !self.jobs.busy() {
             return OverlayEffect::Dismiss;
         }
-        // Whatever is being asked about the names comes first: it is what is holding the work up.
-        if self.dialog.is_none() {
+        // A question about a name already on screen says what is holding the window open.
+        if !matches!(self.dialog, Some(Dialog::Conflict { .. })) {
             self.ask(Dialog::Leaving);
         }
         OverlayEffect::Redraw
@@ -1697,5 +1699,27 @@ mod tests {
         work(&mut feature, |feature| picks(feature) == ["New Folder"]);
         let shown = feature.layout().grid.visible(63, feature.browser.scroll);
         assert!(shown.contains(&feature.browser.selection.cursor().unwrap()));
+    }
+
+    #[test]
+    fn closing_is_never_ignored_in_silence_and_a_second_time_does_not_wait() {
+        let folder = Folder::new("insist");
+        fs::write(folder.0.join("inner/notes.txt"), "there").unwrap();
+        let mut feature = opened(&folder);
+        feature.browser.selection.only(1);
+        press_key(&mut feature, KeyAction::Cut);
+        feature.navigate(|browser| browser.go(folder.0.join("inner")));
+        press_key(&mut feature, KeyAction::Paste);
+        work(&mut feature, |feature| feature.dialog.is_some());
+        // A name being typed when the window is asked to close.
+        feature.ask(Dialog::new_folder(Language::En));
+        feature.close_requested();
+        assert!(
+            matches!(feature.dialog, Some(Dialog::Leaving)),
+            "says why it is still here"
+        );
+        assert_eq!(feature.choose(Choice::Leave), OverlayEffect::Redraw);
+        // Told to stop, and it has not said that it did: a disk that no longer answers never will.
+        assert_eq!(feature.close_requested(), OverlayEffect::Dismiss);
     }
 }
