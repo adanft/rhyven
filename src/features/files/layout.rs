@@ -1,0 +1,493 @@
+//! Pure geometry: where everything in the window sits, and what a point is over.
+
+use super::model::{SortKey, ViewMode};
+use crate::shared::ui::{Field, FieldLead, GridWindow, Rect, control, field};
+use std::path::{Path, PathBuf};
+
+pub(super) const PADDING: f32 = 12.0;
+const SIDEBAR_WIDTH: f32 = 190.0;
+/// Narrower than this and the listing needs the room more than the places do.
+const SIDEBAR_MIN_WINDOW: f32 = 620.0;
+const TOOLBAR_HEIGHT: f32 = field::HEIGHT + PADDING * 2.0;
+const BUTTON_GAP: f32 = 6.0;
+const FILTER_WIDTH: f32 = 220.0;
+/// The least the path keeps before the filter gives up room to it.
+const PATH_MIN_WIDTH: f32 = 160.0;
+const HEADER_HEIGHT: f32 = 26.0;
+const STATUS_HEIGHT: f32 = 28.0;
+pub(super) const ROW_HEIGHT: f32 = 32.0;
+pub(super) const ROW_ICON: f32 = 20.0;
+const PLACE_HEIGHT: f32 = 34.0;
+const SIZE_WIDTH: f32 = 90.0;
+const MODIFIED_WIDTH: f32 = 140.0;
+/// Below this a row has room for a name and nothing else.
+const COLUMNS_MIN_WIDTH: f32 = 420.0;
+const TILE_WIDTH: f32 = 124.0;
+const TILE_HEIGHT: f32 = 128.0;
+const TILE_PICTURE: f32 = 88.0;
+const TILE_LABEL: f32 = 24.0;
+const CRUMB_HEIGHT: f32 = 28.0;
+const CRUMB_MAX_WIDTH: f32 = 180.0;
+const CRUMB_PADDING: f32 = 10.0;
+
+/// Everything a press can land on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Target {
+    Back,
+    Forward,
+    Up,
+    Crumb(usize),
+    Hidden,
+    View,
+    Place(usize),
+    Column(SortKey),
+    Entry(usize),
+    ClosePreview,
+}
+
+/// One step of the path, from the root or the home folder down to where the window is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Crumb {
+    pub(super) label: String,
+    pub(super) path: PathBuf,
+}
+
+/// The path as steps. Everything above the home folder is left out while inside it.
+pub(super) fn crumbs(location: &Path, home: &Path, home_label: &str) -> Vec<Crumb> {
+    let inside_home = location.starts_with(home) && home != Path::new("/");
+    let mut crumbs: Vec<Crumb> = location
+        .ancestors()
+        .take_while(|path| !inside_home || path.starts_with(home))
+        .map(|path| Crumb {
+            label: match path.file_name() {
+                _ if inside_home && path == home => home_label.to_owned(),
+                Some(name) => name.to_string_lossy().into_owned(),
+                None => "/".to_owned(),
+            },
+            path: path.to_owned(),
+        })
+        .collect();
+    crumbs.reverse();
+    crumbs
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Layout {
+    pub(super) window: Rect,
+    pub(super) sidebar: Option<Rect>,
+    /// Everything right of the sidebar and under the toolbar, down to the status line.
+    pub(super) content: Rect,
+    /// The column titles; only a list has them.
+    pub(super) header: Option<Rect>,
+    pub(super) status: Rect,
+    toolbar: Rect,
+    /// Where rows or tiles go.
+    listing: Rect,
+    view: ViewMode,
+    pub(super) grid: GridWindow,
+}
+
+impl Layout {
+    pub(super) fn new(width: i32, height: i32, view: ViewMode) -> Self {
+        let window = Rect::new(0.0, 0.0, width.max(0) as f32, height.max(0) as f32);
+        let sidebar = (window.width >= SIDEBAR_MIN_WINDOW)
+            .then(|| Rect::new(0.0, 0.0, SIDEBAR_WIDTH, window.height));
+        let left = sidebar.map_or(0.0, |sidebar| sidebar.width);
+        let main = (window.width - left).max(0.0);
+        let toolbar = Rect::new(left, 0.0, main, TOOLBAR_HEIGHT);
+        let status = Rect::new(
+            left + PADDING,
+            (window.height - STATUS_HEIGHT).max(0.0),
+            (main - PADDING * 2.0).max(0.0),
+            STATUS_HEIGHT,
+        );
+        let content = Rect::new(
+            left + PADDING,
+            TOOLBAR_HEIGHT,
+            status.width,
+            (status.y - TOOLBAR_HEIGHT).max(0.0),
+        );
+        let header = (view == ViewMode::List)
+            .then(|| Rect::new(content.x, content.y, content.width, HEADER_HEIGHT));
+        let taken = header.map_or(0.0, |header| header.height);
+        let listing = Rect::new(
+            content.x,
+            content.y + taken,
+            content.width,
+            (content.height - taken).max(0.0),
+        );
+        let grid = match view {
+            ViewMode::List => GridWindow::new(1, (listing.height / ROW_HEIGHT) as usize),
+            ViewMode::Grid => GridWindow::new(
+                (listing.width / TILE_WIDTH) as usize,
+                (listing.height / TILE_HEIGHT) as usize,
+            ),
+        };
+        Self {
+            window,
+            sidebar,
+            content,
+            header,
+            status,
+            toolbar,
+            listing,
+            view,
+            grid,
+        }
+    }
+
+    /// A round button by its place from the toolbar's left edge.
+    fn button(&self, place: usize) -> Rect {
+        Rect::new(
+            self.toolbar.x + PADDING + place as f32 * (control::SIZE + BUTTON_GAP),
+            (TOOLBAR_HEIGHT - control::SIZE) * 0.5,
+            control::SIZE,
+            control::SIZE,
+        )
+    }
+
+    pub(super) fn buttons(&self) -> [(Target, Rect); 5] {
+        let field = self.filter().bounds;
+        let before_field = |place: f32| {
+            Rect::new(
+                field.x - place * (control::SIZE + BUTTON_GAP),
+                self.button(0).y,
+                control::SIZE,
+                control::SIZE,
+            )
+        };
+        [
+            (Target::Back, self.button(0)),
+            (Target::Forward, self.button(1)),
+            (Target::Up, self.button(2)),
+            (Target::Hidden, before_field(2.0)),
+            (Target::View, before_field(1.0)),
+        ]
+    }
+
+    pub(super) fn filter(&self) -> Field {
+        let fixed = PADDING * 2.0 + 5.0 * (control::SIZE + BUTTON_GAP) + PATH_MIN_WIDTH;
+        let width = FILTER_WIDTH
+            .min(self.toolbar.width - fixed)
+            .max(field::HEIGHT * 2.0);
+        Field::new(
+            Rect::new(
+                self.toolbar.x + self.toolbar.width - PADDING - width,
+                PADDING,
+                width,
+                field::HEIGHT,
+            ),
+            FieldLead::Icon,
+        )
+    }
+
+    /// Where each step of the path goes. The steps that do not fit are the ones furthest up.
+    ///
+    /// A width is budgeted from the letters rather than measured, because a layout has no
+    /// rasterizer; the label is centered in it and cut with an ellipsis, so a wrong guess costs air.
+    pub(super) fn crumbs(&self, crumbs: &[Crumb]) -> Vec<(usize, Rect)> {
+        let left = self.button(3).x;
+        let right = self.buttons()[3].1.x - BUTTON_GAP;
+        let widths: Vec<f32> = crumbs
+            .iter()
+            .map(|crumb| {
+                let text: f32 = crumb
+                    .label
+                    .chars()
+                    .map(|letter| if letter.is_ascii() { 8.0 } else { 14.0 })
+                    .sum();
+                (text + CRUMB_PADDING * 2.0).min(CRUMB_MAX_WIDTH)
+            })
+            .collect();
+        let room = (right - left).max(0.0);
+        let mut first = crumbs.len();
+        let mut used = 0.0;
+        while first > 0 && used + widths[first - 1] <= room {
+            first -= 1;
+            used += widths[first];
+        }
+        // Where the window is always shows, cut to whatever there is.
+        let first = first.min(crumbs.len().saturating_sub(1));
+        let mut x = left;
+        (first..crumbs.len())
+            .map(|index| {
+                let width = widths[index].min((right - x).max(0.0));
+                let bounds = Rect::new(
+                    x,
+                    (TOOLBAR_HEIGHT - CRUMB_HEIGHT) * 0.5,
+                    width,
+                    CRUMB_HEIGHT,
+                );
+                x += width;
+                (index, bounds)
+            })
+            .collect()
+    }
+
+    pub(super) fn place(&self, index: usize) -> Option<Rect> {
+        let sidebar = self.sidebar?;
+        let bounds = Rect::new(
+            sidebar.x + PADDING * 0.5,
+            PADDING + index as f32 * PLACE_HEIGHT,
+            sidebar.width - PADDING,
+            PLACE_HEIGHT,
+        );
+        (bounds.y + bounds.height <= sidebar.height).then_some(bounds)
+    }
+
+    /// The name, size and date columns of `row`, the last two only where there is room.
+    pub(super) fn columns(&self, row: Rect) -> (Rect, Option<(Rect, Rect)>) {
+        let inner = Rect::new(
+            row.x + PADDING,
+            row.y,
+            (row.width - PADDING * 2.0).max(0.0),
+            row.height,
+        );
+        if row.width < COLUMNS_MIN_WIDTH {
+            return (inner, None);
+        }
+        let modified = Rect::new(
+            inner.x + inner.width - MODIFIED_WIDTH,
+            row.y,
+            MODIFIED_WIDTH,
+            row.height,
+        );
+        let size = Rect::new(
+            modified.x - SIZE_WIDTH - PADDING,
+            row.y,
+            SIZE_WIDTH,
+            row.height,
+        );
+        let name = Rect::new(inner.x, row.y, size.x - inner.x - PADDING, row.height);
+        (name, Some((size, modified)))
+    }
+
+    pub(super) fn column_titles(&self) -> Vec<(SortKey, Rect)> {
+        let Some(header) = self.header else {
+            return Vec::new();
+        };
+        let (name, rest) = self.columns(header);
+        let mut titles = vec![(SortKey::Name, name)];
+        if let Some((size, modified)) = rest {
+            titles.extend([(SortKey::Size, size), (SortKey::Modified, modified)]);
+        }
+        titles
+    }
+
+    /// One row or tile by its place on screen, never by its place in the folder.
+    pub(super) fn slot(&self, slot: usize) -> Rect {
+        let (column, row) = (slot % self.grid.columns, slot / self.grid.columns);
+        match self.view {
+            ViewMode::List => Rect::new(
+                self.listing.x,
+                self.listing.y + row as f32 * ROW_HEIGHT,
+                self.listing.width,
+                ROW_HEIGHT,
+            ),
+            ViewMode::Grid => {
+                // The width left over goes between the tiles, so both edges line up.
+                let width = self.listing.width / self.grid.columns as f32;
+                Rect::new(
+                    self.listing.x + column as f32 * width,
+                    self.listing.y + row as f32 * TILE_HEIGHT,
+                    width,
+                    TILE_HEIGHT,
+                )
+            }
+        }
+    }
+
+    pub(super) fn close_preview(&self) -> Rect {
+        Rect::new(
+            self.content.x + self.content.width - control::SIZE,
+            self.content.y,
+            control::SIZE,
+            control::SIZE,
+        )
+    }
+
+    /// The box a preview fills, under its title and its close button.
+    pub(super) fn preview(&self) -> Rect {
+        let top = control::SIZE + PADDING;
+        Rect::new(
+            self.content.x,
+            self.content.y + top,
+            self.content.width,
+            (self.content.height - top).max(0.0),
+        )
+    }
+
+    /// What is under a point. While a preview is open it stands where the listing was.
+    pub(super) fn hit(
+        &self,
+        point: (f32, f32),
+        crumbs: &[Crumb],
+        places: usize,
+        entries: usize,
+        scroll: usize,
+        previewing: bool,
+    ) -> Option<Target> {
+        let (x, y) = point;
+        let on = |bounds: Rect| bounds.contains(x, y);
+        if let Some((target, _)) = self.buttons().into_iter().find(|(_, bounds)| on(*bounds)) {
+            return Some(target);
+        }
+        if let Some((index, _)) = self
+            .crumbs(crumbs)
+            .into_iter()
+            .find(|(_, bounds)| on(*bounds))
+        {
+            return Some(Target::Crumb(index));
+        }
+        if let Some(index) = (0..places).find(|index| self.place(*index).is_some_and(on)) {
+            return Some(Target::Place(index));
+        }
+        if previewing {
+            return on(self.close_preview()).then_some(Target::ClosePreview);
+        }
+        if let Some((key, _)) = self
+            .column_titles()
+            .into_iter()
+            .find(|(_, bounds)| on(*bounds))
+        {
+            return Some(Target::Column(key));
+        }
+        self.grid
+            .visible(entries, scroll)
+            .enumerate()
+            .find_map(|(slot, index)| on(self.slot(slot)).then_some(Target::Entry(index)))
+    }
+}
+
+/// The picture and the label inside a tile.
+pub(super) fn tile(bounds: Rect) -> (Rect, Rect) {
+    let picture = Rect::new(
+        bounds.x + (bounds.width - TILE_PICTURE) * 0.5,
+        bounds.y + 8.0,
+        TILE_PICTURE,
+        TILE_PICTURE,
+    );
+    let label = Rect::new(
+        bounds.x + 6.0,
+        picture.y + picture.height + 2.0,
+        (bounds.width - 12.0).max(0.0),
+        TILE_LABEL,
+    );
+    (picture, label)
+}
+
+/// `size` centered in `bounds`, shrunk to fit and never enlarged.
+pub(super) fn contained(bounds: Rect, size: (f32, f32)) -> Rect {
+    let scale = (bounds.width / size.0.max(1.0))
+        .min(bounds.height / size.1.max(1.0))
+        .clamp(0.0, 1.0);
+    let (width, height) = (size.0 * scale, size.1 * scale);
+    Rect::new(
+        bounds.x + (bounds.width - width) * 0.5,
+        bounds.y + (bounds.height - height) * 0.5,
+        width,
+        height,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(crumbs: &[Crumb]) -> Vec<&str> {
+        crumbs.iter().map(|crumb| crumb.label.as_str()).collect()
+    }
+
+    #[test]
+    fn the_path_starts_at_home_inside_it_and_at_the_root_outside() {
+        let home = Path::new("/home/me");
+        let inside = crumbs(Path::new("/home/me/Music/Live"), home, "Home");
+        assert_eq!(labels(&inside), ["Home", "Music", "Live"]);
+        assert_eq!(inside[0].path, home);
+        assert_eq!(
+            labels(&crumbs(Path::new("/etc/xdg"), home, "Home")),
+            ["/", "etc", "xdg"]
+        );
+        // A sibling whose name merely starts the same is not inside it.
+        assert_eq!(
+            labels(&crumbs(Path::new("/home/meg"), home, "Home")),
+            ["/", "home", "meg"]
+        );
+        assert_eq!(
+            labels(&crumbs(Path::new("/"), Path::new("/"), "Home")),
+            ["/"]
+        );
+    }
+
+    #[test]
+    fn a_long_path_drops_its_top_and_always_shows_where_it_is() {
+        let deep = format!("/{}", ["a-long-folder-name"; 12].join("/"));
+        let steps = crumbs(Path::new(&deep), Path::new("/home/me"), "Home");
+        for width in [300, 620, 900, 1600] {
+            let layout = Layout::new(width, 600, ViewMode::List);
+            let placed = layout.crumbs(&steps);
+            assert_eq!(placed.last().unwrap().0, steps.len() - 1, "at {width}");
+            assert!(placed.len() < steps.len());
+            let end = placed.last().unwrap().1;
+            assert!(end.x + end.width <= layout.buttons()[3].1.x, "at {width}");
+        }
+    }
+
+    #[test]
+    fn nothing_in_the_toolbar_overlaps_down_to_the_smallest_window() {
+        for width in [super::super::MIN_SIZE.0, 620, 960, 2560] {
+            let layout = Layout::new(width, 600, ViewMode::Grid);
+            let mut bounds: Vec<Rect> = layout.buttons().map(|(_, bounds)| bounds).into();
+            bounds.push(layout.filter().bounds);
+            for (index, left) in bounds.iter().enumerate() {
+                assert!(left.x >= 0.0 && left.x + left.width <= width as f32);
+                for right in &bounds[index + 1..] {
+                    assert!(
+                        left.x + left.width <= right.x || right.x + right.width <= left.x,
+                        "{left:?} and {right:?} at {width}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_finds_the_entry_drawn_under_it_in_both_views() {
+        for view in [ViewMode::List, ViewMode::Grid] {
+            let layout = Layout::new(960, 620, view);
+            let scroll = 2;
+            for (slot, index) in layout.grid.visible(500, scroll).enumerate() {
+                let bounds = layout.slot(slot);
+                assert!(bounds.y + bounds.height <= layout.status.y + 0.5);
+                let middle = (
+                    bounds.x + bounds.width * 0.5,
+                    bounds.y + bounds.height * 0.5,
+                );
+                let hit = |previewing| layout.hit(middle, &[], 0, 500, scroll, previewing);
+                assert_eq!(hit(false), Some(Target::Entry(index)));
+                assert_eq!(hit(true), None, "a preview covers the listing");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_with_no_room_still_has_a_grid() {
+        let layout = Layout::new(0, 0, ViewMode::Grid);
+        assert_eq!(layout.grid.capacity(), 1);
+        assert_eq!(layout.sidebar, None);
+        assert_eq!(layout.place(0), None);
+    }
+
+    #[test]
+    fn a_picture_keeps_its_proportions_and_its_size_when_it_fits() {
+        let bounds = Rect::new(10.0, 10.0, 100.0, 50.0);
+        assert_eq!(
+            contained(bounds, (400.0, 100.0)),
+            Rect::new(10.0, 22.5, 100.0, 25.0)
+        );
+        assert_eq!(
+            contained(bounds, (20.0, 10.0)),
+            Rect::new(50.0, 30.0, 20.0, 10.0)
+        );
+    }
+}

@@ -18,6 +18,7 @@ pub(crate) mod pairing;
 
 pub(crate) mod calendar;
 pub(crate) mod controlcenter;
+pub(crate) mod files;
 pub(crate) mod launcher;
 pub(crate) mod lockscreen;
 pub(crate) mod media;

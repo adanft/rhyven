@@ -305,6 +305,19 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
         }
         "Policy" => "Política",
         "Policy vendor" => "Proveedor de política",
+
+        // File manager
+        "Files" => "Archivos",
+        "Name" => "Nombre",
+        "Size" => "Tamaño",
+        "Modified" => "Modificado",
+        "item" => "elemento",
+        "items" => "elementos",
+        "Loading..." => "Cargando...",
+        "This folder is empty" => "Esta carpeta está vacía",
+        "This folder cannot be opened" => "No se puede abrir esta carpeta",
+        "Nothing matches" => "No hay coincidencias",
+        "No preview for this file" => "Este archivo no tiene vista previa",
         _ => return None,
     })
 }

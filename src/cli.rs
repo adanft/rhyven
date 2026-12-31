@@ -1,7 +1,7 @@
 use crate::features::controlcenter::model::Tab;
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage: rhyven [command]\n\nWithout a command, run the resident desktop shell service.\n\nOptions:\n  -h, --help            Print this usage message and exit\n  -V, --version         Print version information and exit\n\nCommands:\n  polkit                Run the optional native authentication agent\n  notifications         Open the control center on the Notifications tab\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  calendar [X Y]        Show the calendar panel, optionally anchored at X Y\n  lock                  Cover the session until the password opens it\n  controlcenter [X] [TAB]  Show the unified control center, centered on screen x X. TAB opens\n                        on one of home, ethernet, wifi, bluetooth, microphone,\n                        sound, notifications\n  settings              Show live bar and session settings\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
+pub(crate) const USAGE: &str = "Usage: rhyven [command]\n\nWithout a command, run the resident desktop shell service.\n\nOptions:\n  -h, --help            Print this usage message and exit\n  -V, --version         Print version information and exit\n\nCommands:\n  polkit                Run the optional native authentication agent\n  notifications         Open the control center on the Notifications tab\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  calendar [X Y]        Show the calendar panel, optionally anchored at X Y\n  lock                  Cover the session until the password opens it\n  controlcenter [X] [TAB]  Show the unified control center, centered on screen x X. TAB opens\n                        on one of home, ethernet, wifi, bluetooth, microphone,\n                        sound, notifications\n  settings              Show live bar and session settings\n  files [FOLDER]        Open a file manager window\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -15,6 +15,10 @@ pub(crate) enum Command {
     Wallpaper,
     PowerMenu,
     Settings,
+    /// A file manager window, opened on a folder or on the user's home.
+    Files {
+        folder: Option<PathBuf>,
+    },
     Calendar {
         anchor: Option<(i32, i32)>,
     },
@@ -136,6 +140,10 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         [command] if command == "wallpaper" => Ok(Command::Wallpaper),
         [command] if command == "powermenu" => Ok(Command::PowerMenu),
         [command] if command == "settings" => Ok(Command::Settings),
+        [command] if command == "files" => Ok(Command::Files { folder: None }),
+        [command, folder] if command == "files" => Ok(Command::Files {
+            folder: Some(folder.into()),
+        }),
         [command] if command == "calendar" => Ok(Command::Calendar { anchor: None }),
         [command, x, y] if command == "calendar" => Ok(Command::Calendar {
             anchor: x.parse().ok().zip(y.parse().ok()),
@@ -236,6 +244,7 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
                     | "wallpaper"
                     | "powermenu"
                     | "settings"
+                    | "files"
                     | "calendar"
                     | "lock"
                     | "-h"
@@ -385,6 +394,21 @@ mod tests {
     fn launcher_command_selects_the_launcher() {
         assert_eq!(parse(["launcher".into()]), Ok(Command::Launcher));
         assert_eq!(parse(["lock".into()]), Ok(Command::Lock { ready_fd: None }));
+    }
+
+    #[test]
+    fn files_opens_on_one_folder_or_on_none_named() {
+        assert_eq!(parse(["files".into()]), Ok(Command::Files { folder: None }));
+        assert_eq!(
+            parse(["files".into(), "/tmp".into()]),
+            Ok(Command::Files {
+                folder: Some("/tmp".into())
+            })
+        );
+        assert_eq!(
+            parse(["files".into(), "/tmp".into(), "/etc".into()]),
+            Err(ParseError::UnexpectedArguments("files".into()))
+        );
     }
 
     #[test]

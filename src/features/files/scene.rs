@@ -1,0 +1,636 @@
+//! What the window looks like, from values alone.
+
+use super::layout::{Crumb, Layout, PADDING, ROW_ICON, Target, contained, tile};
+use super::model::{Browser, Contents, SortKey, ViewMode};
+use crate::platform::files::FileEntry;
+use crate::platform::icon::IconPixels;
+use crate::platform::local_time::local_time;
+use crate::platform::places::{Place, PlaceKind};
+use crate::runtime::overlay::editor::Line;
+use crate::runtime::overlay::{
+    BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayImage, OverlayScene,
+    OverlayText,
+};
+use crate::shared::i18n::{Language, tr};
+use crate::shared::ui::role::{self, ChoiceColors};
+use crate::shared::ui::{
+    Color, ControlColors, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint,
+    TextOverflow, TextStyle, control,
+};
+use crate::theme::{Palette, Theme};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+const TEXT_SIZE: f32 = 14.0;
+const DETAIL_SIZE: f32 = 13.0;
+const ROW_RADIUS: f32 = Theme::DEFAULT.metrics.radius.md;
+const TILE_RADIUS: f32 = Theme::DEFAULT.metrics.radius.lg;
+const PICTURE_RADIUS: f32 = 6.0;
+const TILE_ICON: f32 = 64.0;
+pub(super) const PREVIEW_LINE: f32 = 20.0;
+
+const GLYPH_FOLDER: &str = "\u{f07b}";
+const GLYPH_FILE: &str = "\u{f15b}";
+
+/// Pictures by path. `None` is one that was asked for and cannot be made.
+pub(super) type Thumbnails = HashMap<PathBuf, Option<Arc<IconPixels>>>;
+
+/// What the open preview has to show.
+pub(super) enum Shown {
+    Loading,
+    Picture(Arc<IconPixels>),
+    Text { lines: Vec<String>, scroll: usize },
+    Unavailable,
+}
+
+pub(super) struct View<'a> {
+    pub(super) theme: &'a Theme,
+    pub(super) language: Language,
+    pub(super) layout: Layout,
+    pub(super) browser: &'a Browser,
+    pub(super) crumbs: &'a [Crumb],
+    pub(super) places: &'a [Place],
+    pub(super) thumbnails: &'a Thumbnails,
+    pub(super) preview: Option<&'a Shown>,
+    pub(super) hovered: Option<Target>,
+    pub(super) filter: Line<'a>,
+    pub(super) filter_focused: bool,
+}
+
+pub(super) fn compose(view: &View<'_>) -> OverlayScene {
+    let palette = &view.theme.palette;
+    let mut scene = OverlayScene::default();
+    let window = view.layout.window;
+    scene.shapes.push(ground(
+        Rect::new(0.0, 0.0, window.width + 2.0, window.height),
+        role::panel_plate(palette),
+    ));
+    sidebar(&mut scene, view);
+    toolbar(&mut scene, view);
+    match view.preview {
+        Some(shown) => preview(&mut scene, view, shown),
+        None => listing(&mut scene, view),
+    }
+    status(&mut scene, view);
+    scene
+}
+
+fn sidebar(scene: &mut OverlayScene, view: &View<'_>) {
+    let palette = &view.theme.palette;
+    let Some(bounds) = view.layout.sidebar else {
+        return;
+    };
+    scene.shapes.push(ground(bounds, palette.surface));
+    for (index, place) in view.places.iter().enumerate() {
+        let Some(bounds) = view.layout.place(index) else {
+            break;
+        };
+        let ink = row_plate(
+            scene,
+            bounds,
+            ROW_RADIUS,
+            place.path == view.browser.location(),
+            view.hovered == Some(Target::Place(index)),
+            palette,
+        );
+        let icon = Rect::new(
+            bounds.x + PADDING,
+            bounds.y + (bounds.height - ROW_ICON) * 0.5,
+            ROW_ICON,
+            ROW_ICON,
+        );
+        scene
+            .icon_glyphs
+            .push(glyph(place_glyph(place.kind), icon, 16.0, ink));
+        let label = match (place.kind, place.path.file_name()) {
+            (PlaceKind::Home, _) | (_, None) => tr(view.language, "Home").to_owned(),
+            (_, Some(name)) => name.to_string_lossy().into_owned(),
+        };
+        let left = icon.x + icon.width + 10.0;
+        let room = Rect::new(
+            left,
+            bounds.y,
+            (bounds.x + bounds.width - PADDING - left).max(0.0),
+            bounds.height,
+        );
+        scene
+            .text
+            .push(line(label, room, TEXT_SIZE, ink, TextAlignment::Start));
+    }
+}
+
+const fn place_glyph(kind: PlaceKind) -> &'static str {
+    match kind {
+        PlaceKind::Home => "\u{f015}",
+        PlaceKind::Desktop => "\u{f108}",
+        PlaceKind::Documents => "\u{f15c}",
+        PlaceKind::Downloads => "\u{f019}",
+        PlaceKind::Music => "\u{f001}",
+        PlaceKind::Pictures => "\u{f03e}",
+        PlaceKind::Videos => "\u{f008}",
+        PlaceKind::Drive => "\u{f0a0}",
+    }
+}
+
+fn toolbar(scene: &mut OverlayScene, view: &View<'_>) {
+    let palette = &view.theme.palette;
+    let browser = view.browser;
+    let colors = ControlColors::resolve(palette);
+    let choice = ChoiceColors::resolve(palette);
+    for (target, bounds) in view.layout.buttons() {
+        let (mark, enabled, on) = match target {
+            Target::Back => ("\u{f053}", browser.can_go_back(), false),
+            Target::Forward => ("\u{f054}", browser.can_go_forward(), false),
+            Target::Up => ("\u{f077}", browser.can_go_up(), false),
+            Target::Hidden if browser.show_hidden => ("\u{f06e}", true, true),
+            Target::Hidden => ("\u{f070}", true, false),
+            // The mark is the view a press brings, not the one already in front of you.
+            Target::View if browser.view == ViewMode::List => ("\u{f00a}", true, false),
+            _ => ("\u{f03a}", true, false),
+        };
+        let hovered = enabled && view.hovered == Some(target);
+        let rest = if enabled { colors.ink } else { palette.border };
+        let (fill, ink) = choice.paint(on, hovered, colors.background, rest);
+        scene.shapes.push(control::circle(bounds, fill));
+        scene
+            .icon_glyphs
+            .push(glyph(mark, bounds, control::GLYPH_SIZE, ink));
+    }
+    let last = view.crumbs.len().saturating_sub(1);
+    for (place, (index, bounds)) in view.layout.crumbs(view.crumbs).into_iter().enumerate() {
+        if place > 0 {
+            // On the seam between two steps, in the air each of them keeps at its ends.
+            let seam = Rect::new(bounds.x - 4.0, bounds.y, 8.0, bounds.height);
+            scene
+                .icon_glyphs
+                .push(glyph("\u{f054}", seam, 8.0, palette.text_subtle));
+        }
+        let hovered = view.hovered == Some(Target::Crumb(index));
+        if hovered {
+            scene.shapes.push(plate(
+                bounds,
+                bounds.height * 0.5,
+                role::neutral_hover(palette),
+            ));
+        }
+        let ink = if index == last || hovered {
+            palette.text
+        } else {
+            palette.text_muted
+        };
+        scene.text.push(line(
+            view.crumbs[index].label.clone(),
+            bounds,
+            TEXT_SIZE,
+            ink,
+            TextAlignment::Center,
+        ));
+    }
+    view.filter.search(
+        scene,
+        view.layout.filter().focused(view.filter_focused),
+        palette,
+        tr(view.language, "Search..."),
+        false,
+    );
+}
+
+fn listing(scene: &mut OverlayScene, view: &View<'_>) {
+    let palette = &view.theme.palette;
+    let browser = view.browser;
+    column_titles(scene, view);
+    let notice = match &browser.contents {
+        // Said only by the status line: most folders arrive before a word here could be read.
+        Contents::Loading => return,
+        Contents::Failed(error) => Some(format!(
+            "{}: {error}",
+            tr(view.language, "This folder cannot be opened")
+        )),
+        Contents::Ready if browser.count() > 0 => None,
+        Contents::Ready if browser.query.text().is_empty() => {
+            Some(tr(view.language, "This folder is empty").to_owned())
+        }
+        Contents::Ready => Some(tr(view.language, "Nothing matches").to_owned()),
+    };
+    if let Some(notice) = notice {
+        scene.text.push(line(
+            notice,
+            view.layout.content,
+            TEXT_SIZE,
+            palette.text_muted,
+            TextAlignment::Center,
+        ));
+        return;
+    }
+    let window = view.layout.grid.visible(browser.count(), browser.scroll);
+    for (slot, index) in window.enumerate() {
+        let Some(entry) = browser.entry(index) else {
+            continue;
+        };
+        let bounds = view.layout.slot(slot);
+        let picked = browser.selected == Some(index);
+        let hovered = view.hovered == Some(Target::Entry(index));
+        match browser.view {
+            ViewMode::List => row(scene, view, entry, bounds, picked, hovered),
+            ViewMode::Grid => card(scene, view, entry, bounds, picked, hovered),
+        }
+    }
+}
+
+fn column_titles(scene: &mut OverlayScene, view: &View<'_>) {
+    let palette = &view.theme.palette;
+    for (key, bounds) in view.layout.column_titles() {
+        let name = tr(
+            view.language,
+            match key {
+                SortKey::Name => "Name",
+                SortKey::Size => "Size",
+                SortKey::Modified => "Modified",
+            },
+        );
+        let sorted = view.browser.sort == key;
+        let label = match (sorted, view.browser.descending) {
+            (false, _) => name.to_owned(),
+            (true, false) => format!("{name} \u{2191}"),
+            (true, true) => format!("{name} \u{2193}"),
+        };
+        let ink = if sorted || view.hovered == Some(Target::Column(key)) {
+            palette.text
+        } else {
+            palette.text_muted
+        };
+        scene
+            .text
+            .push(line(label, bounds, DETAIL_SIZE, ink, alignment(key)));
+    }
+}
+
+/// Sizes line up on their units; everything else starts where its column does.
+const fn alignment(key: SortKey) -> TextAlignment {
+    match key {
+        SortKey::Size => TextAlignment::End,
+        SortKey::Name | SortKey::Modified => TextAlignment::Start,
+    }
+}
+
+fn row(
+    scene: &mut OverlayScene,
+    view: &View<'_>,
+    entry: &FileEntry,
+    bounds: Rect,
+    picked: bool,
+    hovered: bool,
+) {
+    let palette = &view.theme.palette;
+    let ink = row_plate(scene, bounds, ROW_RADIUS, picked, hovered, palette);
+    let quiet = if picked { ink } else { palette.text_muted };
+    let (name, rest) = view.layout.columns(bounds);
+    let icon = Rect::new(
+        name.x,
+        bounds.y + (bounds.height - ROW_ICON) * 0.5,
+        ROW_ICON,
+        ROW_ICON,
+    );
+    file_icon(scene, entry, icon, quiet);
+    let text = ROW_ICON + 10.0;
+    let label = Rect::new(
+        name.x + text,
+        name.y,
+        (name.width - text).max(0.0),
+        name.height,
+    );
+    scene
+        .text
+        .push(file_name(entry, label, ink, TextAlignment::Start));
+    let Some((size, modified)) = rest else { return };
+    if !entry.is_directory() {
+        scene.text.push(line(
+            human_size(entry.bytes),
+            size,
+            DETAIL_SIZE,
+            quiet,
+            alignment(SortKey::Size),
+        ));
+    }
+    if let Some(when) = entry.modified.and_then(date) {
+        scene.text.push(line(
+            when,
+            modified,
+            DETAIL_SIZE,
+            quiet,
+            alignment(SortKey::Modified),
+        ));
+    }
+}
+
+fn card(
+    scene: &mut OverlayScene,
+    view: &View<'_>,
+    entry: &FileEntry,
+    bounds: Rect,
+    picked: bool,
+    hovered: bool,
+) {
+    let palette = &view.theme.palette;
+    let inset = Rect::new(
+        bounds.x + 3.0,
+        bounds.y + 3.0,
+        (bounds.width - 6.0).max(0.0),
+        (bounds.height - 6.0).max(0.0),
+    );
+    let ink = row_plate(scene, inset, TILE_RADIUS, picked, hovered, palette);
+    let (picture, label) = tile(bounds);
+    match view.thumbnails.get(&entry.path) {
+        Some(Some(pixels)) => scene.images.push(image(entry, pixels, picture)),
+        _ => file_icon(
+            scene,
+            entry,
+            contained(picture, (TILE_ICON, TILE_ICON)),
+            if picked { ink } else { palette.text_muted },
+        ),
+    }
+    scene
+        .text
+        .push(file_name(entry, label, ink, TextAlignment::Center));
+}
+
+fn preview(scene: &mut OverlayScene, view: &View<'_>, shown: &Shown) {
+    let palette = &view.theme.palette;
+    let Some(entry) = view.browser.selected_entry() else {
+        return;
+    };
+    let close = view.layout.close_preview();
+    let colors = ControlColors::resolve(palette);
+    let hovered = view.hovered == Some(Target::ClosePreview);
+    scene
+        .shapes
+        .push(control::circle(close, colors.fill(hovered)));
+    scene.icon_glyphs.push(glyph(
+        control::DISMISS_GLYPH,
+        close,
+        control::GLYPH_SIZE,
+        colors.mark(hovered),
+    ));
+    let title = Rect::new(
+        view.layout.content.x,
+        close.y,
+        (close.x - view.layout.content.x - PADDING).max(0.0),
+        close.height,
+    );
+    scene
+        .text
+        .push(file_name(entry, title, palette.text, TextAlignment::Start));
+    let bounds = view.layout.preview();
+    match shown {
+        Shown::Loading => {}
+        Shown::Picture(pixels) => scene.images.push(image(entry, pixels, bounds)),
+        Shown::Text { lines, scroll } => {
+            scene
+                .shapes
+                .push(plate(bounds, TILE_RADIUS, palette.surface));
+            let visible = preview_lines(bounds);
+            for (slot, content) in lines.iter().skip(*scroll).take(visible).enumerate() {
+                let row = Rect::new(
+                    bounds.x + PADDING,
+                    bounds.y + PADDING + slot as f32 * PREVIEW_LINE,
+                    (bounds.width - PADDING * 2.0).max(0.0),
+                    PREVIEW_LINE,
+                );
+                if !content.is_empty() {
+                    scene.text.push(line(
+                        content.clone(),
+                        row,
+                        DETAIL_SIZE,
+                        palette.text,
+                        TextAlignment::Start,
+                    ));
+                }
+            }
+        }
+        Shown::Unavailable => {
+            let icon = contained(bounds, (96.0, 96.0));
+            file_icon(scene, entry, icon, palette.text_muted);
+            let below = Rect::new(bounds.x, icon.y + icon.height + PADDING, bounds.width, 24.0);
+            scene.text.push(line(
+                tr(view.language, "No preview for this file").to_owned(),
+                below,
+                TEXT_SIZE,
+                palette.text_muted,
+                TextAlignment::Center,
+            ));
+        }
+    }
+}
+
+/// How many lines of text the preview box shows at once.
+pub(super) fn preview_lines(bounds: Rect) -> usize {
+    ((bounds.height - PADDING * 2.0) / PREVIEW_LINE).max(1.0) as usize
+}
+
+fn status(scene: &mut OverlayScene, view: &View<'_>) {
+    let browser = view.browser;
+    let text = match (&browser.contents, browser.selected_entry()) {
+        (Contents::Loading, _) => tr(view.language, "Loading...").to_owned(),
+        (Contents::Failed(_), _) => return,
+        (Contents::Ready, Some(entry)) if entry.is_directory() => entry.name.clone(),
+        (Contents::Ready, Some(entry)) => {
+            format!("{} \u{b7} {}", entry.name, human_size(entry.bytes))
+        }
+        (Contents::Ready, None) => {
+            let (shown, total) = (browser.count(), browser.total());
+            let noun = tr(view.language, if total == 1 { "item" } else { "items" });
+            // A folder past the limit says it was cut rather than passing for a complete one.
+            let more = if browser.truncated { "+" } else { "" };
+            if shown == total {
+                format!("{total}{more} {noun}")
+            } else {
+                format!("{shown} / {total}{more} {noun}")
+            }
+        }
+    };
+    scene.text.push(line(
+        text,
+        view.layout.status,
+        DETAIL_SIZE,
+        view.theme.palette.text_muted,
+        TextAlignment::Start,
+    ));
+}
+
+/// The plate under a row or a tile, and the ink that stays legible on it.
+///
+/// A picked row takes the accent. A pointed one only moves its ground up a rung, because it holds
+/// artwork with colours of its own that an accent would fight.
+fn row_plate(
+    scene: &mut OverlayScene,
+    bounds: Rect,
+    radius: f32,
+    picked: bool,
+    hovered: bool,
+    palette: &Palette,
+) -> Color {
+    let choice = ChoiceColors::resolve(palette);
+    if picked {
+        scene.shapes.push(plate(bounds, radius, choice.selected));
+        return choice.ink;
+    }
+    if hovered {
+        scene
+            .shapes
+            .push(plate(bounds, radius, role::neutral_hover(palette)));
+    }
+    palette.text
+}
+
+fn plate(bounds: Rect, radius: f32, fill: Color) -> RoundedRect {
+    RoundedRect::new(bounds, CornerRadii::all(radius), fill)
+}
+
+/// A ground that reaches the window's own edges. Drawn past them, because the softened edge every
+/// shape has would otherwise let whatever is behind the window show through its outermost pixels.
+fn ground(bounds: Rect, fill: Color) -> RoundedRect {
+    const BLEED: f32 = 2.0;
+    plate(
+        Rect::new(
+            bounds.x - BLEED,
+            bounds.y - BLEED,
+            bounds.width + BLEED,
+            bounds.height + BLEED * 2.0,
+        ),
+        0.0,
+        fill,
+    )
+}
+
+/// The theme's icon for this kind of file, with a plain mark standing in until it arrives.
+fn file_icon(scene: &mut OverlayScene, entry: &FileEntry, bounds: Rect, ink: Color) {
+    let bitmap = BitmapIconSlot {
+        desktop_entry: String::new(),
+        icon_name: entry.icon.to_string(),
+        fallback_app_name: String::new(),
+    };
+    let request = BitmapIconRequest {
+        bitmap: bitmap.clone(),
+        width: bounds.width,
+        height: bounds.height,
+    };
+    // One folder shows a handful of kinds over and over.
+    if !scene.icon_requests.contains(&request) {
+        scene.icon_requests.push(request);
+    }
+    let mark = if entry.is_directory() {
+        GLYPH_FOLDER
+    } else {
+        GLYPH_FILE
+    };
+    scene.icons.push(OverlayIcon {
+        bitmap: Some(bitmap),
+        pixels: None,
+        bounds,
+        clip: None,
+        fallback: glyph(mark, bounds, bounds.height * 0.8, ink),
+    });
+}
+
+fn image(entry: &FileEntry, pixels: &Arc<IconPixels>, bounds: Rect) -> OverlayImage {
+    OverlayImage {
+        source: entry.path.clone(),
+        pixels: Some(Arc::clone(pixels)),
+        bounds: contained(bounds, (pixels.width as f32, pixels.height as f32)),
+        corner_radius: PICTURE_RADIUS,
+        opacity: 1.0,
+    }
+}
+
+fn glyph(content: &str, bounds: Rect, size: f32, ink: Color) -> OverlayIconGlyph {
+    OverlayIconGlyph {
+        content: content.to_owned(),
+        visual_bounds: Rect::new(
+            bounds.x + (bounds.width - size) * 0.5,
+            bounds.y + (bounds.height - size) * 0.5,
+            size,
+            size,
+        ),
+        style: TextStyle::new(FontStack::SYMBOLS, size, ink),
+    }
+}
+
+/// Cut in the middle, because a name's extension says as much as its beginning.
+fn file_name(entry: &FileEntry, bounds: Rect, ink: Color, alignment: TextAlignment) -> OverlayText {
+    let mut text = line(entry.name.clone(), bounds, TEXT_SIZE, ink, alignment);
+    if let Some(constraint) = &mut text.constraint {
+        constraint.overflow = TextOverflow::MiddleEllipsis;
+    }
+    text
+}
+
+fn line(
+    content: String,
+    bounds: Rect,
+    size: f32,
+    ink: Color,
+    alignment: TextAlignment,
+) -> OverlayText {
+    OverlayText {
+        content,
+        baseline: (bounds.x, bounds.text_baseline(size)),
+        style: TextStyle::new(FontStack::UI, size, ink),
+        constraint: Some(TextConstraint {
+            maximum_width: bounds.width,
+            maximum_lines: 1,
+            alignment,
+            overflow: TextOverflow::EndEllipsis,
+        }),
+        tints: Vec::new(),
+    }
+}
+
+/// A length in the binary units the rest of the shell reports in.
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    // On what would be printed, so nothing ever reads as 1024.0 of a unit.
+    while value >= 1023.95 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+fn date(modified: SystemTime) -> Option<String> {
+    let seconds = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    let local = local_time(seconds.as_secs())?;
+    Some(format!(
+        "{:04}-{:02}-{:02} {}",
+        local.year,
+        local.month,
+        local.day,
+        local.to_hhmm()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_read_in_one_unit_and_never_round_up_past_it() {
+        for (bytes, text) in [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (1024, "1.0 KiB"),
+            (1536, "1.5 KiB"),
+            (1024 * 1024 - 1, "1.0 MiB"),
+            (5 * 1024 * 1024 * 1024, "5.0 GiB"),
+            (u64::MAX, "16777216.0 TiB"),
+        ] {
+            assert_eq!(human_size(bytes), text);
+        }
+    }
+}

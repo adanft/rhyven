@@ -41,13 +41,14 @@ toolkit, no async runtime, no serde, no `libc` crate. Every OS and C-library
 boundary is a hand-written `extern "C"` block, and every protocol table is
 hand-maintained and checked by a test.
 
-Three process shapes, and the choice of which hosts what is `runtime`'s
+Four process shapes, and the choice of which hosts what is `runtime`'s
 concern, never a feature's:
 
 | Shape | Command | Lives |
 | --- | --- | --- |
 | Resident service | `rhyven` | The whole session |
 | Overlay session | `rhyven launcher`, and the rest | One invocation |
+| Window | `rhyven files` | Until its window is closed |
 | Lock session | `rhyven lock` | As long as the screen is covered |
 
 `src/main.rs` (215 lines) is the entire dispatch. `src/cli.rs` (428) parses.
@@ -152,6 +153,7 @@ worker only knows how to get off the thread and back.
 | `traymenu/` | 2,906 | DBusMenu popup |
 | `wallpaper/` | 2,625 | Gallery overlay |
 | `launcher/` | 2,481 | XDG desktop entries |
+| `files/` | 2,300 | File manager window: `model`, `layout`, `scene`, `runtime` |
 | `screenshot/` | 2,068 | Capture overlay |
 | `lockscreen/` | 2,024 | Lock model, layout, scene, and `[session]` config |
 | `themeselector/` | 1,840 | |
@@ -221,6 +223,13 @@ feature-local — an absent global just disables copy and paste);
 `wp_fractional_scale_v1`; one `wl_surface` and `zwlr_layer_surface_v1`; its own
 `RenderPacing`, `Renderer`, `IconWorker` and `IconCache`; a `SessionPump`; and
 a `ControlServer`.
+
+**A window is the same session with another role.** `OverlaySession::window(feature,
+WindowSpec)` hosts the same `OverlayFeature` on an `xdg_toplevel`. Everything that
+differs lives in `overlay/role.rs`: the global it needs, the objects that give the
+surface its role, and how a configure is acknowledged and sized. A window has no
+control slot, returns `false` from `is_modal`, and answers `shows_caret` honestly,
+because it stays open and must not repaint for a caret nobody can see.
 
 **It shares no runtime state with the resident.** Separate process, separate
 bus connection. Two consequences you will meet:

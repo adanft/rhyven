@@ -1,0 +1,42 @@
+//! A file manager window: look through folders, find a file, look at it, open it.
+//!
+//! Nothing here changes a file. [`model`] is where the window is and what is picked, [`layout`] is
+//! where everything sits, [`scene`] is what it looks like, and [`runtime`] is the only part that
+//! touches the worker, the watchers and the applications a file is opened with.
+
+mod layout;
+mod model;
+mod runtime;
+mod scene;
+
+use crate::runtime::overlay::{OverlaySession, WindowSpec};
+use std::path::PathBuf;
+
+/// Small enough for half a laptop screen, and the least the toolbar needs to keep its parts apart.
+const MIN_SIZE: (i32, i32) = (480, 320);
+
+pub(crate) fn run(folder: Option<PathBuf>) -> Result<(), String> {
+    let start = folder.map_or_else(|| Ok(crate::platform::places::home()), resolve)?;
+    OverlaySession::window(
+        runtime::FilesFeature::new(start)?,
+        WindowSpec {
+            title: c"Files",
+            app_id: c"rhyven-files",
+            size: (960, 620),
+            min_size: MIN_SIZE,
+        },
+    )
+    .run()
+}
+
+/// A folder named on the command line, made absolute. Its links are kept: the path shown is the one
+/// that was asked for.
+fn resolve(folder: PathBuf) -> Result<PathBuf, String> {
+    let path = std::path::absolute(&folder)
+        .map_err(|error| format!("cannot open {}: {error}", folder.display()))?;
+    if path.is_dir() {
+        Ok(path)
+    } else {
+        Err(format!("{} is not a folder", folder.display()))
+    }
+}

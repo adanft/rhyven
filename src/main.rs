@@ -112,6 +112,13 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        cli::Command::Files { folder } => {
+            // Not through `run_overlay`: a window is not a panel, and a second one is a second one.
+            if let Err(error) = features::files::run(folder) {
+                eprintln!("rhyven: {error}");
+                std::process::exit(1);
+            }
+        }
         cli::Command::Calendar { anchor } => {
             if let Err(error) = run_overlay(platform::control::Command::Calendar, move |control| {
                 features::calendar::run(anchor, control)

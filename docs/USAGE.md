@@ -125,6 +125,7 @@ bare `rhyven`.
 | `rhyven calendar [X Y]` | Calendar panel, optionally anchored at screen coordinates `X Y` |
 | `rhyven notifications` | Open the unified control center on the Notifications tab |
 | `rhyven wallpaper` | Wallpaper gallery |
+| `rhyven files [FOLDER]` | File manager window, on your home folder unless one is named |
 | `rhyven screenshot` | Screenshot options |
 | `rhyven powermenu` | Lock, suspend, log out, reboot or power off |
 | `rhyven lock` | Lock the session directly |
@@ -508,13 +509,45 @@ The resident watches selection changes. An invalid or relative directory
 override falls back to `~/Wallpapers` when `HOME` is usable.
 
 Thumbnails, not source images, are cached under
-`$XDG_CACHE_HOME/rhyven/wallpaper-thumbnails`, capped at 128 MiB. Invalid or stale
+`$XDG_CACHE_HOME/rhyven/wallpaper-thumbnails`, shared with the file manager and capped at 128 MiB. Invalid or stale
 entries are discarded. A wallpaper file may be up to 64 MiB; application icons
 keep their own 8 MiB limit. A file over that limit shows "Too large" in place of
 its preview, and choosing it is refused with a desktop notification naming the
 limit: the saved choice and the current wallpaper are kept. Unsupported images
 may still fail to preview or apply even when their filename extension is
 recognized.
+
+## Files
+
+`rhyven files` opens an ordinary window: the compositor tiles, moves, resizes and
+closes it like any other, and running it again opens another. It needs
+`xdg-shell`, not `wlr-layer-shell`. Its class is `rhyven-files`, for window rules:
+
+```lua
+hl.bind("SUPER + E", hl.dsp.exec_cmd("rhyven files"))
+```
+
+It only looks and opens. It does not create, rename, copy, move or delete.
+
+| Key | Action |
+| --- | --- |
+| Letters | Filter this folder; the first match is picked |
+| Up, Down | Previous or next row |
+| Left, Right | In a list, out of or into a folder; in a grid or a preview, previous or next |
+| Home, End | First or last entry |
+| Enter, double click | Open the folder, or the file with its default application |
+| Space | Preview an image or a text file; again to close |
+| Backspace | Up one folder, when the filter is empty |
+| Escape | Close the preview, then clear the filter; never the window |
+
+The sidebar lists the folders in `user-dirs.dirs` and anything mounted under
+`/run/media`, `/media` or `/mnt`. It is read again when you change folder, and is
+hidden in a narrow window. The two buttons beside the search field show hidden
+files and switch between list and grid. Column titles sort; folders stay on top.
+
+The default application is the one your MIME configuration names (`xdg-mime`), and
+opening a file never runs it. A folder shows at most 50,000 entries, and its count
+gains a `+` when there are more. Text previews read the first 64 KiB.
 
 ## Themes
 
