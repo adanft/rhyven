@@ -1,6 +1,7 @@
 //! Overlay host for the live settings panel: handles input, debounced atomic writes, and
 //! keyboard/pointer interaction.
 
+use super::app_list::AppList;
 use super::model::{Change, LaneView, SettingsModel, Tab};
 use super::scene::{self, Layout, SliderId, Target, ToggleId, View};
 use crate::features::bar::config::BarConfig;
@@ -373,33 +374,47 @@ impl SettingsFeature {
         self.model.open_role = None;
     }
 
-    /// Shows what could fill a role, all of it in sight if it fits, or puts it away.
-    fn toggle_role(&mut self, role: Role) -> OverlayEffect {
-        let open = self.model.open_role != Some(role);
-        self.model.open_role = open.then_some(role);
-        self.reconcile_layout();
-        if open {
-            let choices = self.model.apps.iter().find(|choices| choices.role == role);
-            let last = choices.map_or(0, |choices| choices.apps.len().saturating_sub(1));
-            for target in [Target::App(last), Target::Role(role)] {
-                self.scroll = self.ensure_layout().reveal_target(target);
-                self.reconcile_layout();
-            }
+    /// Opens the list of what could fill a role, on the one that does.
+    fn open_role(&mut self, role: Role) -> OverlayEffect {
+        self.model.open_role = Some(role);
+        self.model.first_app = 0;
+        let list = self.ensure_fresh_list();
+        let current =
+            list.and_then(|list| Some((list.current()?, list.revealing(list.current()?))));
+        if let Some((place, first)) = current {
+            self.model.first_app = first;
+            // The keyboard starts from it. A pointer points at one by itself.
+            self.focus = self.focus.map(|_| Target::App(place));
         }
+        self.reconcile_layout();
         OverlayEffect::Redraw
+    }
+
+    fn close_role(&mut self) -> OverlayEffect {
+        if let Some(role) = self.model.open_role.take() {
+            // The keyboard goes back to where it opened the list from.
+            self.focus = self.focus.map(|_| Target::Role(role));
+        }
+        self.reconcile_layout();
+        OverlayEffect::Redraw
+    }
+
+    fn ensure_fresh_list(&mut self) -> Option<&AppList> {
+        self.invalidate_layout();
+        self.ensure_layout().list.as_ref()
     }
 
     /// Puts the list away once one is chosen from it. A choice that was not kept leaves it open.
     fn choose_app(&mut self, place: usize) -> OverlayEffect {
-        let Some((role, app)) = self.ensure_layout().app_choice(place) else {
+        let list = self.ensure_layout().list.as_ref();
+        let Some((role, id)) =
+            list.and_then(|list| Some((list.role, list.apps.get(place)?.id.clone())))
+        else {
             return OverlayEffect::None;
         };
-        let id = app.id.clone();
         let chosen = self.persistence.choose_app(role, &id);
         if chosen.is_ok() {
-            self.model.open_role = None;
-            // The keyboard goes back to where it opened the list from.
-            self.focus = self.focus.map(|_| Target::Role(role));
+            self.close_role();
         }
         self.error = match chosen {
             Ok(None) => None,
@@ -534,7 +549,7 @@ impl SettingsFeature {
                 self.reconcile_layout();
                 OverlayEffect::Redraw
             }
-            Target::Role(role) => self.toggle_role(role),
+            Target::Role(role) => self.open_role(role),
             Target::App(place) => self.choose_app(place),
             Target::Slider(_) => OverlayEffect::None,
             Target::Step(slider, delta) => self.step_slider(slider, delta, true),
@@ -609,9 +624,22 @@ impl SettingsFeature {
             let target = targets[next_index];
             (target, layout.reveal_target(target))
         };
-        self.focus = Some(next.0);
-        if self.scroll != next.1 {
-            self.scroll = next.1;
+        self.focus_on(next.0, next.1)
+    }
+
+    /// Puts the keyboard on a target, in sight at `scroll`, or in the open list wherever that is.
+    fn focus_on(&mut self, target: Target, scroll: usize) -> OverlayEffect {
+        self.focus = Some(target);
+        // Where the keyboard is and where the pointer was would both be marked.
+        if self.model.open_role.is_some() {
+            self.hover = None;
+        }
+        if let (Target::App(place), Some(list)) = (target, &self.ensure_layout().list) {
+            self.model.first_app = list.revealing(place);
+            self.invalidate_layout();
+        }
+        if self.scroll != scroll {
+            self.scroll = scroll;
             self.invalidate_layout();
         }
         OverlayEffect::Redraw
@@ -631,12 +659,7 @@ impl SettingsFeature {
             };
             (target, layout.reveal_target(target))
         };
-        self.focus = Some(next.0);
-        if self.scroll != next.1 {
-            self.scroll = next.1;
-            self.invalidate_layout();
-        }
-        OverlayEffect::Redraw
+        self.focus_on(next.0, next.1)
     }
 
     fn handle_horizontal_key(&mut self, delta: i32) -> OverlayEffect {
@@ -783,6 +806,10 @@ impl OverlayFeature for SettingsFeature {
                     self.flush_all();
                     return OverlayEffect::Dismiss;
                 }
+                // A press beside an open list puts it away and does nothing else.
+                if self.model.open_role.is_some() && target.is_none() {
+                    return self.close_role();
+                }
                 if button != PointerButton::Left {
                     return OverlayEffect::None;
                 }
@@ -836,6 +863,11 @@ impl OverlayFeature for SettingsFeature {
                 if rows == 0 {
                     return OverlayEffect::None;
                 }
+                if let Some(list) = &self.ensure_layout().list {
+                    self.model.first_app = list.scrolled(rows);
+                    self.reconcile_layout();
+                    return OverlayEffect::Redraw;
+                }
                 let next = self.ensure_layout().scroll_by(rows);
                 if next != self.scroll {
                     self.scroll = next;
@@ -846,6 +878,9 @@ impl OverlayFeature for SettingsFeature {
                 }
             }
             SessionInputEvent::Key { input, .. } => match input {
+                KeyInput::Action(KeyAction::Dismiss) if self.model.open_role.is_some() => {
+                    self.close_role()
+                }
                 KeyInput::Action(KeyAction::Dismiss) => {
                     if self.model.tab == Tab::General
                         && self.model.edit_font_query(TextInput::clear)
@@ -1212,7 +1247,7 @@ mod tests {
     }
 
     #[test]
-    fn a_role_opens_in_place_and_an_application_is_chosen_for_it() {
+    fn a_role_opens_a_list_and_an_application_is_chosen_from_it() {
         let app = |id: &str| crate::platform::gio::App {
             id: id.into(),
             name: id.to_uppercase(),
@@ -1243,8 +1278,16 @@ mod tests {
         assert_eq!(shown(&mut feature), 0);
         assert!(feature.ensure_layout().reset_button().is_none());
 
+        feature.focus = Some(Target::Role(Role::Terminal));
+        let rows = feature.ensure_layout().panel;
         feature.activate(Target::Role(Role::Terminal));
         assert_eq!(shown(&mut feature), 2);
+        assert_eq!(
+            feature.ensure_layout().panel,
+            rows,
+            "nothing moves under it"
+        );
+        assert_eq!(feature.focus, Some(Target::App(0)), "on the one in use");
         feature.focus = Some(Target::App(1));
         feature.activate(Target::App(1));
         assert_eq!(current(&feature), "two");
@@ -1260,9 +1303,8 @@ mod tests {
         }
         feature.activate(Target::Role(Role::Terminal));
         let scene = feature.scene(1920, 1080, false);
-        // The role's own and one for each choice, asked for once and cut where the list ends.
-        assert_eq!(scene.icons.len(), 3);
-        assert!(scene.icons.iter().all(|icon| icon.clip.is_some()));
+        // The role's own under the list and one for each choice over it, asked for once.
+        assert_eq!((scene.icons.len(), scene.overlay_icons.len()), (1, 2));
         let sizes = scene.icon_requests.iter();
         let wanted: Vec<_> = sizes.map(|one| one.bitmap.desktop_entry.as_str()).collect();
         assert_eq!(wanted, ["one", "two"]);
@@ -1271,10 +1313,30 @@ mod tests {
         assert_eq!(shown(&mut feature), 2);
         assert_eq!(current(&feature), "one", "what is shown is what is so");
 
-        // Another role takes the place of the open one, and one nothing fills says so.
-        feature.activate(Target::Role(Role::Mail));
-        assert_eq!(shown(&mut feature), 0);
-        feature.activate(Target::Role(Role::Mail));
+        // Escape puts the list away before the panel, and so does a press beside it.
+        let press = |feature: &mut SettingsFeature| {
+            let panel = feature.ensure_layout().panel;
+            feature.handle_input(SessionInputEvent::PointerPressed {
+                serial: 1,
+                button: PointerButton::Left,
+                x: panel.x as i32 + 4,
+                y: panel.y as i32 + 4,
+                time_millis: 0,
+            })
+        };
+        assert_eq!(press(&mut feature), OverlayEffect::Redraw);
         assert_eq!(feature.model.open_role, None);
+        feature.activate(Target::Role(Role::Mail));
+        assert_eq!(shown(&mut feature), 0, "nothing opens mail here");
+        let escape = |feature: &mut SettingsFeature| {
+            feature.handle_input(SessionInputEvent::Key {
+                input: KeyInput::Action(KeyAction::Dismiss),
+                serial: 1,
+                reset_caret: false,
+            })
+        };
+        assert_eq!(escape(&mut feature), OverlayEffect::Redraw);
+        assert_eq!(feature.model.open_role, None);
+        assert_eq!(escape(&mut feature), OverlayEffect::Dismiss);
     }
 }

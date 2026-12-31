@@ -345,6 +345,8 @@ pub(crate) struct SettingsModel {
     pub apps: Vec<Choices>,
     /// The role whose applications are being shown to choose from.
     pub open_role: Option<Role>,
+    /// The first of them in sight, when they are more than fit.
+    pub first_app: usize,
     available_fonts: Vec<FontCatalogEntry>,
     font_query: TextInput,
     filtered_include_default: bool,
@@ -382,6 +384,7 @@ impl SettingsModel {
             lane_view: LaneView::Left,
             apps: Vec::new(),
             open_role: None,
+            first_app: 0,
             available_fonts: entries,
             font_query: TextInput::new(64, false),
             filtered_include_default: true,

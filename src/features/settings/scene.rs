@@ -5,6 +5,7 @@
 //! underlying windows. Reuses Rhyven's shared `ToggleSwitch`, `Slider`, `Pill`, `control::circle`,
 //! `RowGeometry`, and Nerd Font symbols.
 
+use super::app_list::{self, AppList, draw_app_icon};
 use super::model::{
     BarMetric, LaneEntry, LaneView, MIN_IDLE_MINUTES, SettingsModel, Tab, format_idle_minutes,
     idle_minutes_to_ratio, ratio_to_idle_minutes, role_meta, slot_meta,
@@ -15,8 +16,7 @@ use crate::features::lockscreen::config::MAX_IDLE_MINUTES;
 use crate::platform::default_apps::Role;
 use crate::platform::gio::App;
 use crate::runtime::overlay::{
-    BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayRotatedIconGlyph,
-    OverlayScene, OverlayText, editor,
+    OverlayIconGlyph, OverlayRotatedIconGlyph, OverlayScene, OverlayText, editor,
 };
 use crate::shared::i18n::{Language, format_locks_after, tr};
 use crate::shared::ui::role;
@@ -51,7 +51,6 @@ const FONT_ROW_HEIGHT: f32 = 42.0;
 const MODULE_ROW_HEIGHT: f32 = 54.0;
 const HIDDEN_ROW_HEIGHT: f32 = 48.0;
 const ROLE_ROW_HEIGHT: f32 = 46.0;
-const APP_ICON: f32 = 22.0;
 const EMPTY_ROW_HEIGHT: f32 = 56.0;
 
 const ROW_INSET: f32 = 12.0;
@@ -78,8 +77,7 @@ const GLYPH_IDLE_TOGGLE: &str = "\u{f13ab}";
 const GLYPH_IDLE_SLIDER: &str = "\u{f0150}";
 const GLYPH_LANGUAGE: &str = "\u{f05ca}";
 const GLYPH_FONT: &str = "\u{f06d6}";
-const GLYPH_APP: &str = "\u{f08c6}";
-const GLYPH_CHECK: &str = "\u{f012c}";
+pub(super) const GLYPH_CHECK: &str = "\u{f012c}";
 
 const LANE_PILL: Pill = Pill::new(pill::DENSE_HEIGHT, 16.0);
 const ACTION_PILL: Pill = Pill::new(26.0, 14.0);
@@ -158,11 +156,6 @@ pub(crate) enum Row {
         app: Option<App>,
         open: bool,
     },
-    App {
-        place: usize,
-        app: App,
-        active: bool,
-    },
     Empty(&'static str),
 }
 
@@ -172,7 +165,7 @@ impl Row {
             Self::Heading(_) => HEADING_HEIGHT,
             Self::Toggle { .. } => TOGGLE_ROW_HEIGHT,
             Self::Slider(_) | Self::SliderPair(_, _) => SLIDER_ROW_HEIGHT,
-            Self::FontOption { .. } | Self::App { .. } => FONT_ROW_HEIGHT,
+            Self::FontOption { .. } => FONT_ROW_HEIGHT,
             Self::Role { .. } => ROLE_ROW_HEIGHT,
             Self::ActiveModule(_) => MODULE_ROW_HEIGHT,
             Self::HiddenModule(_) => HIDDEN_ROW_HEIGHT,
@@ -310,30 +303,12 @@ pub(crate) fn rows_for(model: &SettingsModel) -> Vec<Row> {
             rows
         }
         Tab::Apps => {
-            let mut rows = Vec::with_capacity(model.apps.len());
-            for choices in &model.apps {
-                let open = model.open_role == Some(choices.role);
-                let current = choices.current.as_ref();
-                rows.push(Row::Role {
-                    role: choices.role,
-                    app: current.cloned(),
-                    open,
-                });
-                if !open {
-                    continue;
-                }
-                for (place, app) in choices.apps.iter().enumerate() {
-                    rows.push(Row::App {
-                        place,
-                        app: app.clone(),
-                        active: current.is_some_and(|current| current.id == app.id),
-                    });
-                }
-                if choices.apps.is_empty() {
-                    rows.push(Row::Empty(tr(lang, "No installed application opens this.")));
-                }
-            }
-            rows
+            let roles = model.apps.iter().map(|choices| Row::Role {
+                role: choices.role,
+                app: choices.current.clone(),
+                open: model.open_role == Some(choices.role),
+            });
+            roles.collect()
         }
     }
 }
@@ -415,6 +390,8 @@ pub(crate) struct Layout {
     can_reset: bool,
     has_auto_plates_action: bool,
     has_default_bare_action: bool,
+    /// What could fill the open role, over everything else.
+    pub(super) list: Option<AppList>,
 }
 
 impl Layout {
@@ -477,7 +454,7 @@ impl Layout {
                 .is_some_and(|lane| model.lane_has_custom_groups(lane));
         let has_default_bare_action = model.tab == Tab::Modules && model.bar.bare.is_some();
 
-        Self {
+        let mut layout = Self {
             surface: Rect::new(0.0, 0.0, output_width, output_height),
             panel,
             viewport,
@@ -495,7 +472,17 @@ impl Layout {
             can_reset,
             has_auto_plates_action,
             has_default_bare_action,
-        }
+            list: None,
+        };
+        layout.list = layout.app_list(model);
+        layout
+    }
+
+    fn app_list(&self, model: &SettingsModel) -> Option<AppList> {
+        let role = model.open_role.filter(|_| model.tab == Tab::Apps)?;
+        let choices = model.apps.iter().find(|choices| choices.role == role)?;
+        let row = self.row_rect(self.row_index_of(Target::Role(role))?);
+        Some(AppList::open(choices, row, self.panel, model.first_app))
     }
 
     const fn fixed_chrome_height(tab: Tab) -> f32 {
@@ -532,20 +519,6 @@ impl Layout {
             Some(Row::FontOption { family, .. }) => Some(family.clone()),
             _ => None,
         }
-    }
-
-    /// The application a `Target::App` stands for, and the role it would fill.
-    pub(crate) fn app_choice(&self, wanted: usize) -> Option<(Role, &App)> {
-        let role = self.rows.iter().find_map(|row| match row {
-            Row::Role {
-                role, open: true, ..
-            } => Some(*role),
-            _ => None,
-        })?;
-        self.rows.iter().find_map(|row| match row {
-            Row::App { place, app, .. } if *place == wanted => Some((role, app)),
-            _ => None,
-        })
     }
 
     fn header_rect(&self) -> Rect {
@@ -1007,13 +980,16 @@ impl Layout {
             }
             (Row::HiddenModule(slot), Target::ModuleLane(s, _)) => *slot == s,
             (Row::Role { role, .. }, Target::Role(wanted)) => *role == wanted,
-            (Row::App { place, .. }, Target::App(wanted)) => *place == wanted,
             _ => false,
         })
     }
 
     /// Ordered keyboard navigation targets across chrome and body rows.
     pub(crate) fn targets(&self) -> Vec<Target> {
+        // An open list takes the keyboard until something is chosen or it is put away.
+        if let Some(list) = &self.list {
+            return (0..list.apps.len()).map(Target::App).collect();
+        }
         let mut out: Vec<_> = Tab::ALL.into_iter().map(Target::Tab).collect();
         if self.can_reset {
             out.push(Target::Reset);
@@ -1050,7 +1026,6 @@ impl Layout {
                 }
                 Row::FontOption { .. } => out.push(Target::FontOption(index)),
                 Row::Role { role, .. } => out.push(Target::Role(*role)),
-                Row::App { place, .. } => out.push(Target::App(*place)),
                 Row::ActiveModule(entry) => {
                     if entry.slot == Slot::Fixed(ModuleId::Media) {
                         out.push(Target::MediaMode);
@@ -1116,6 +1091,9 @@ impl Layout {
 
     /// Resolves which interactive target lies under `(x, y)`, respecting viewport clipping.
     pub(crate) fn target_at(&self, x: f32, y: f32) -> Option<Target> {
+        if let Some(list) = &self.list {
+            return list.at(x, y).map(Target::App);
+        }
         if self.close_button().contains(x, y) {
             return Some(Target::Close);
         }
@@ -1188,7 +1166,6 @@ impl Layout {
                 }
                 Row::FontOption { .. } => return Some(Target::FontOption(index)),
                 Row::Role { role, .. } => return Some(Target::Role(*role)),
-                Row::App { place, .. } => return Some(Target::App(*place)),
                 Row::ActiveModule(entry) => {
                     let parts = self.active_module_controls(rect);
                     if entry.slot == Slot::Fixed(ModuleId::Media)
@@ -1300,6 +1277,10 @@ pub(crate) fn compose(view: View<'_>) -> OverlayScene {
         draw_modules_subbar(&mut scene, view, colors);
     }
     draw_body(&mut scene, view, colors);
+    if let Some(list) = &layout.list {
+        let highlighted = view.hover.or(view.focus);
+        list.compose(&mut scene, highlighted, &view.theme.palette, layout.lang);
+    }
 
     scene
 }
@@ -1765,12 +1746,10 @@ fn draw_body(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
                 draw_slider_card(scene, right, right_card, true, view, colors, viewport);
             }
             Row::FontOption { family, active } => {
-                let family = family.as_deref();
-                draw_choice_row(
+                draw_font_row(
                     scene,
-                    Target::FontOption(index),
-                    Mark::Glyph(GLYPH_FONT),
-                    family.unwrap_or_else(|| tr(layout.lang, "System default")),
+                    index,
+                    family.as_deref(),
                     *active,
                     rect,
                     view,
@@ -1780,22 +1759,6 @@ fn draw_body(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
             }
             Row::Role { role, app, open } => {
                 draw_role_row(scene, *role, app.as_ref(), *open, rect, view, colors);
-            }
-            Row::App { place, app, active } => {
-                // Held in from its role, whose they are.
-                let inset = ROW_INSET * 2.0;
-                let rect = Rect::new(rect.x + inset, rect.y, rect.width - inset, rect.height);
-                draw_choice_row(
-                    scene,
-                    Target::App(*place),
-                    Mark::App(app),
-                    &app.name,
-                    *active,
-                    rect,
-                    view,
-                    colors,
-                    viewport,
-                );
             }
             Row::ActiveModule(entry) => {
                 draw_active_module_row(scene, *entry, rect, view, colors, viewport);
@@ -1849,56 +1812,11 @@ fn draw_body(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
     }
 }
 
-/// What stands before the words of a choice.
-#[derive(Clone, Copy)]
-enum Mark<'a> {
-    Glyph(&'a str),
-    App(&'a App),
-}
-
-/// The icon the user's theme has for an application, with a mark standing in until it arrives, and
-/// for good where there is none.
-fn draw_app_icon(
-    scene: &mut OverlayScene,
-    app: &App,
-    bounds: Rect,
-    colors: Colors,
-    viewport: Rect,
-) {
-    let bitmap = BitmapIconSlot {
-        desktop_entry: app.id.clone(),
-        icon_name: String::new(),
-        generic_icon_name: String::new(),
-        fallback_app_name: String::new(),
-    };
-    let request = BitmapIconRequest {
-        bitmap: bitmap.clone(),
-        width: bounds.width,
-        height: bounds.height,
-    };
-    // One application often fills several roles.
-    if !scene.icon_requests.contains(&request) {
-        scene.icon_requests.push(request);
-    }
-    scene.icons.push(OverlayIcon {
-        bitmap: Some(bitmap),
-        pixels: None,
-        bounds,
-        clip: Some(viewport),
-        fallback: OverlayIconGlyph {
-            content: GLYPH_APP.to_owned(),
-            visual_bounds: bounds,
-            style: TextStyle::new(FontStack::SYMBOLS, 15.0, colors.text_muted),
-        },
-    });
-}
-
 #[allow(clippy::too_many_arguments)]
-fn draw_choice_row(
+fn draw_font_row(
     scene: &mut OverlayScene,
-    target: Target,
-    mark: Mark<'_>,
-    label: &str,
+    index: usize,
+    family: Option<&str>,
     active: bool,
     rect: Rect,
     view: View<'_>,
@@ -1906,6 +1824,7 @@ fn draw_choice_row(
     viewport: Rect,
 ) {
     let clip = viewport_clip(viewport);
+    let target = Target::FontOption(index);
     let hovered = view.hover == Some(target);
     let focused = view.focus == Some(target);
     let fill = if hovered {
@@ -1927,34 +1846,31 @@ fn draw_choice_row(
     }
     scene.shapes.push(card);
 
-    let size = match mark {
-        Mark::Glyph(_) => 18.0,
-        Mark::App(_) => APP_ICON,
-    };
     let icon_bounds = Rect::new(
         rect.x + ROW_INSET,
-        rect.y + (rect.height - size) * 0.5,
-        size,
-        size,
+        rect.y + (rect.height - 18.0) * 0.5,
+        18.0,
+        18.0,
     );
-    match mark {
-        Mark::Glyph(glyph) => {
-            let ink = if active {
-                colors.accent
-            } else {
-                colors.text_muted
-            };
-            let icon = OverlayIconGlyph {
-                content: glyph.to_owned(),
+    scene.clipped_icon_glyphs.push((
+        viewport,
+        OverlayRotatedIconGlyph::new(
+            OverlayIconGlyph {
+                content: GLYPH_FONT.to_owned(),
                 visual_bounds: icon_bounds,
-                style: TextStyle::new(FontStack::SYMBOLS, 15.0, ink),
-            };
-            scene
-                .clipped_icon_glyphs
-                .push((viewport, OverlayRotatedIconGlyph::new(icon, 0.0)));
-        }
-        Mark::App(app) => draw_app_icon(scene, app, icon_bounds, colors, viewport),
-    }
+                style: TextStyle::new(
+                    FontStack::SYMBOLS,
+                    15.0,
+                    if active {
+                        colors.accent
+                    } else {
+                        colors.text_muted
+                    },
+                ),
+            },
+            0.0,
+        ),
+    ));
 
     let check_bounds = Rect::new(
         rect.x + rect.width - ROW_INSET - 18.0,
@@ -1982,11 +1898,15 @@ fn draw_choice_row(
     } else {
         rect.x + rect.width - ROW_INSET
     };
+    let label = match family {
+        Some(name) => name.to_owned(),
+        None => tr(view.layout.lang, "System default").to_owned(),
+    };
     let text_w = (right_limit - text_x).max(0.0);
     scene.confined_text.push((
         viewport,
         OverlayText {
-            content: label.to_owned(),
+            content: label,
             baseline: (text_x, rect.text_baseline(13.0)),
             style: TextStyle::new(
                 FontStack::UI,
@@ -2009,6 +1929,11 @@ fn draw_choice_row(
     ));
 }
 
+/// Where the applications of the roles start, one under the other.
+pub(super) fn app_column(row: Rect) -> f32 {
+    row.x + row.width * 0.46
+}
+
 /// A role with the application that fills it, which opens to show the others that could.
 fn draw_role_row(
     scene: &mut OverlayScene,
@@ -2022,7 +1947,7 @@ fn draw_role_row(
     let viewport = view.layout.viewport;
     let clip = viewport_clip(viewport);
     let target = Target::Role(role);
-    let fill = if view.hover == Some(target) {
+    let fill = if open || view.hover == Some(target) {
         colors.card_hover
     } else {
         colors.card
@@ -2056,16 +1981,17 @@ fn draw_role_row(
     }
 
     let left = rect.x + ROW_INSET + 18.0 + 10.0;
-    let middle = left + (right - left) * 0.45;
+    let middle = app_column(rect);
     // The applications line up under each other, whatever their names measure.
     let icon = Rect::new(
         middle,
-        rect.y + (rect.height - APP_ICON) * 0.5,
-        APP_ICON,
-        APP_ICON,
+        rect.y + (rect.height - app_list::ICON) * 0.5,
+        app_list::ICON,
+        app_list::ICON,
     );
     if let Some(app) = app {
-        draw_app_icon(scene, app, icon, colors, viewport);
+        let icon = draw_app_icon(scene, app, icon, colors.text_muted, Some(viewport));
+        scene.icons.push(icon);
     }
     let name = app.map_or_else(|| tr(lang, "Not chosen"), |app| &app.name);
     for (x, end, content, color, weight) in [
