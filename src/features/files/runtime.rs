@@ -758,6 +758,8 @@ impl FilesFeature {
             KeyAction::Delete { .. } if !editing => self.run(Command::Trash),
             KeyAction::Rename => self.run(Command::Rename),
             KeyAction::NewFolder => self.run(Command::NewFolder),
+            KeyAction::ToggleHidden if held => OverlayEffect::None,
+            KeyAction::ToggleHidden => self.toggle_hidden(),
             KeyAction::Menu if self.preview.is_none() => self.open_menu_from_keyboard(),
             KeyAction::Activate if held => OverlayEffect::None,
             KeyAction::Activate => self.open_selected(),
@@ -828,10 +830,7 @@ impl FilesFeature {
                 self.navigate(|browser| browser.go(location))
             }
             Some(Target::Primary) => self.run(Command::primary(self.browser.in_trash())),
-            Some(Target::Hidden) => {
-                self.browser.toggle_hidden();
-                self.after_reorder()
-            }
+            Some(Target::Hidden) => self.toggle_hidden(),
             Some(Target::View) => {
                 self.browser.toggle_view();
                 self.after_reorder()
@@ -859,6 +858,11 @@ impl FilesFeature {
                 OverlayEffect::Redraw
             }
         }
+    }
+
+    fn toggle_hidden(&mut self) -> OverlayEffect {
+        self.browser.toggle_hidden();
+        self.after_reorder()
     }
 
     fn sort(&mut self, key: SortKey) -> OverlayEffect {
@@ -1941,5 +1945,21 @@ mod tests {
             Some(OverlayClipboardIntent::Clear)
         ));
         assert!(!feature.clipboard.can_paste());
+    }
+
+    #[test]
+    fn one_key_shows_hidden_files_even_while_a_name_is_being_typed() {
+        let folder = Folder::new("hidden-key");
+        fs::write(folder.0.join(".notes"), "").unwrap();
+        let mut feature = opened(&folder);
+        type_text(&mut feature, "notes");
+        assert_eq!(feature.browser.count(), 1);
+        press_key(&mut feature, KeyAction::ToggleHidden);
+        assert_eq!(feature.browser.count(), 2);
+        feature.key(&KeyInput::Action(KeyAction::ToggleHidden), true);
+        assert_eq!(feature.browser.count(), 2, "held down is one press");
+        press_key(&mut feature, KeyAction::ToggleHidden);
+        assert_eq!(feature.browser.count(), 1);
+        assert_eq!(feature.browser.query.text(), "notes");
     }
 }

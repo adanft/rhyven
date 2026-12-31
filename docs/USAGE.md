@@ -553,6 +553,7 @@ on the network is not looked through.
 | Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste, here or with another application |
 | F2 | Rename |
 | Ctrl+Shift+N | New folder |
+| Ctrl+H | Show or hide hidden files |
 | Delete | Move to the trash |
 | Ctrl+Z | Undo the last operation, up to twenty back |
 | Right click, Menu, Shift+F10 | What can be done here |

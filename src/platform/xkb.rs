@@ -55,6 +55,8 @@ const XKB_KEY_C: u32 = 0x0063;
 const XKB_KEY_C_UPPER: u32 = 0x0043;
 const XKB_KEY_V: u32 = 0x0076;
 const XKB_KEY_V_UPPER: u32 = 0x0056;
+const XKB_KEY_H: u32 = 0x0068;
+const XKB_KEY_H_UPPER: u32 = 0x0048;
 const XKB_KEY_N: u32 = 0x006e;
 const XKB_KEY_N_UPPER: u32 = 0x004e;
 const XKB_KEY_F2: u32 = 0xffbf;
@@ -199,6 +201,8 @@ pub enum KeyAction {
     Rename,
     /// Ctrl+Shift+N, everywhere a folder can be made.
     NewFolder,
+    /// Shows or puts away hidden files.
+    ToggleHidden,
     /// The Menu key, and Shift+F10 where there is none: what a right press would do.
     Menu,
     Dismiss,
@@ -590,6 +594,7 @@ impl Keyboard {
             XKB_KEY_MENU => Some(KeyAction::Menu),
             XKB_KEY_F10 if shift => Some(KeyAction::Menu),
             XKB_KEY_N | XKB_KEY_N_UPPER if control && shift => Some(KeyAction::NewFolder),
+            XKB_KEY_H | XKB_KEY_H_UPPER if control => Some(KeyAction::ToggleHidden),
             XKB_KEY_A | XKB_KEY_A_UPPER if control => Some(KeyAction::SelectAll),
             XKB_KEY_C | XKB_KEY_C_UPPER if control => Some(KeyAction::Copy),
             XKB_KEY_X | XKB_KEY_X_UPPER if control => Some(KeyAction::Cut),
@@ -836,14 +841,14 @@ mod tests {
         let text = format!(
             "xkb_keymap {{\n\
              xkb_keycodes {{ minimum = 8; maximum = 255; <AD01> = 24; <RTRN> = 36; \
-             <KPEN> = 104; <AB03> = 54; <LEFT> = 113; <AB01> = 52; <AD06> = 29; }};\n\
+             <KPEN> = 104; <AB03> = 54; <AC06> = 43; <LEFT> = 113; <AB01> = 52; <AD06> = 29; }};\n\
              xkb_types {{ type \"ONE_LEVEL\" {{ modifiers = none; map[none] = Level1; \
              level_name[Level1] = \"Any\"; }}; }};\n\
              xkb_compat {{ }};\n\
              xkb_symbols {{ name[Group1] = \"{name}\"; key <AD01> {{ [ q ] }}; \
              key <RTRN> {{ [ Return ] }}; key <KPEN> {{ [ KP_Enter ] }}; \
              key <AB01> {{ [ z ] }}; key <AD06> {{ [ y ] }}; \
-             key <AB03> {{ [ c ] }}; key <LEFT> {{ [ Left ] }}; }};\n\
+             key <AB03> {{ [ c ] }}; key <AC06> {{ [ h ] }}; key <LEFT> {{ [ Left ] }}; }};\n\
              }};\n"
         );
         let path = keymap_fixture_path();
@@ -1027,6 +1032,19 @@ mod tests {
         assert_eq!(
             keyboard.input_for_key(Z),
             Some(KeyInput::Action(KeyAction::Redo))
+        );
+    }
+
+    #[test]
+    fn control_h_is_hidden_files_and_a_plain_h_is_a_letter() {
+        let mut keyboard = keyboard_with_named_layout("Hidden files");
+        const CONTROL: u32 = 1 << 2;
+        const H: u32 = 43 - XKB_EVDEV_OFFSET;
+        assert_eq!(keyboard.input_for_key(H), Some(KeyInput::Text("h".into())));
+        keyboard.update_modifiers(CONTROL, 0, 0, 0);
+        assert_eq!(
+            keyboard.input_for_key(H),
+            Some(KeyInput::Action(KeyAction::ToggleHidden))
         );
     }
 
