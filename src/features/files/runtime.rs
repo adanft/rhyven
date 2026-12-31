@@ -901,8 +901,10 @@ impl FilesFeature {
                     if self.preview.is_some() && kept != before.as_ref() {
                         self.preview = None;
                     }
-                    // A pick brought here by going up is shown; one left behind by the wheel stays.
-                    effect = self.rearranged(before.is_none());
+                    // A pick that came with this reading is shown: the folder just left, or what was
+                    // just made. One that was here already and left behind by the wheel stays there.
+                    let arrived = kept != before.as_ref();
+                    effect = self.rearranged(arrived);
                 }
                 FilesUpdate::Thumbnail { path, pixels } => {
                     self.thumbnails.insert(path, pixels.map(Arc::new));
@@ -1677,5 +1679,23 @@ mod tests {
             assert_eq!(menu.command(0), Some(Command::NewFolder));
             feature.browser.toggle_view();
         }
+    }
+
+    #[test]
+    fn what_was_just_made_is_brought_into_view_even_with_something_else_picked() {
+        let folder = Folder::new("reveal");
+        for index in 0..60 {
+            fs::write(folder.0.join(format!("file {index}.txt")), "").unwrap();
+        }
+        let mut feature = FilesFeature::new(folder.0.clone()).unwrap();
+        feature.resized(960, 620);
+        settle(&mut feature, |feature| feature.browser.count() == 63);
+        press_key(&mut feature, KeyAction::End { extend: false });
+        assert!(feature.browser.scroll > 0);
+        press_key(&mut feature, KeyAction::NewFolder);
+        enter(&mut feature);
+        work(&mut feature, |feature| picks(feature) == ["New Folder"]);
+        let shown = feature.layout().grid.visible(63, feature.browser.scroll);
+        assert!(shown.contains(&feature.browser.selection.cursor().unwrap()));
     }
 }
