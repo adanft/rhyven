@@ -1,4 +1,9 @@
-# Rhyven
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo-light.svg" alt="Rhyven" width="320">
+  </picture>
+</h1>
 
 A desktop shell for Hyprland, written in Rust without third-party crates. It runs
 inside your compositor, not in place of it.
