@@ -19,6 +19,7 @@ use crate::platform::icon_worker::{
     Admission, DecodedIcon, IconBitmapKey, IconRequest, IconWorker, result_is_current,
 };
 use crate::platform::wayland::*;
+use crate::platform::xkb::Modifiers;
 use crate::render::{RenderIcon, RenderImage, RenderScene, Renderer};
 use crate::runtime::icon_cache::IconCache;
 use crate::runtime::overlay::SessionInputEvent;
@@ -113,6 +114,15 @@ pub(crate) trait OverlayFeature: 'static {
 
     fn editor(&mut self) -> Option<&mut Interaction> {
         None
+    }
+
+    /// What is held down on the keyboard, told before every input it could change the meaning of.
+    fn modifiers_changed(&mut self, _: Modifiers) {}
+
+    /// The compositor was asked to close this window. A feature with something to finish can say
+    /// anything but `Dismiss`, and is then expected to say why on screen.
+    fn close_requested(&mut self) -> OverlayEffect {
+        OverlayEffect::Dismiss
     }
 
     /// Takes the real widths of whatever text the feature places things by, just before a frame is
@@ -635,6 +645,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             }
             _ => {}
         }
+        self.feature.modifiers_changed(self.input.modifiers());
         // Hyprland's focus grab keeps pointer focus on this output-sized surface while normal hit
         // testing sees the application beneath the panel. Its button event therefore arrives here
         // first with the last surface-local motion coordinates; clearing the grab follows. Keep
@@ -2217,7 +2228,8 @@ unsafe extern "C" fn window_configured<F: OverlayFeature>(
 
 unsafe extern "C" fn window_closed<F: OverlayFeature>(data: *mut c_void, _: *mut xdg_toplevel) {
     if let Some(app) = unsafe { app_from_data::<F>(data) } {
-        app.running = false;
+        let effect = app.feature.close_requested();
+        app.apply_effect(effect);
     }
 }
 

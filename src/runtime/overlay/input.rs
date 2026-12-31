@@ -1,6 +1,6 @@
 //! Typed, session-local translation of Wayland input callbacks.
 
-use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat, Keyboard};
+use crate::platform::xkb::{KeyAction, KeyInput, KeyRepeat, Keyboard, Modifiers};
 use crate::runtime::input_timing::InputTiming;
 use std::time::{Duration, Instant};
 
@@ -267,6 +267,14 @@ impl SessionInput {
         if let Some(keyboard) = self.keyboard.as_mut() {
             keyboard.update_modifiers(depressed, latched, locked, group);
         }
+    }
+
+    /// What is held down now, or nothing for a surface the keyboard is not on.
+    pub(crate) fn modifiers(&self) -> Modifiers {
+        self.keyboard
+            .as_ref()
+            .filter(|_| self.has_keyboard_focus())
+            .map_or_else(Modifiers::default, Keyboard::modifiers)
     }
 
     /// The active layout's human name, once a keymap has arrived.

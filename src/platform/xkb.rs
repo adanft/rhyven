@@ -55,6 +55,11 @@ const XKB_KEY_C: u32 = 0x0063;
 const XKB_KEY_C_UPPER: u32 = 0x0043;
 const XKB_KEY_V: u32 = 0x0076;
 const XKB_KEY_V_UPPER: u32 = 0x0056;
+const XKB_KEY_N: u32 = 0x006e;
+const XKB_KEY_N_UPPER: u32 = 0x004e;
+const XKB_KEY_F2: u32 = 0xffbf;
+const XKB_KEY_F10: u32 = 0xffc7;
+const XKB_KEY_MENU: u32 = 0xff67;
 const XKB_KEY_Y: u32 = 0x0079;
 const XKB_KEY_Y_UPPER: u32 = 0x0059;
 const XKB_KEY_Z: u32 = 0x007a;
@@ -190,7 +195,20 @@ pub enum KeyAction {
     Cut,
     Paste,
     Activate,
+    /// F2, everywhere a name can be changed.
+    Rename,
+    /// Ctrl+Shift+N, everywhere a folder can be made.
+    NewFolder,
+    /// The Menu key, and Shift+F10 where there is none: what a right press would do.
+    Menu,
     Dismiss,
+}
+
+/// The modifiers that change what a press or an arrow means.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub control: bool,
+    pub shift: bool,
 }
 
 /// One press translated from the compositor's keymap.
@@ -568,6 +586,10 @@ impl Keyboard {
             XKB_KEY_HOME => Some(KeyAction::Home { extend: shift }),
             XKB_KEY_END => Some(KeyAction::End { extend: shift }),
             XKB_KEY_RETURN | XKB_KEY_KP_ENTER => Some(KeyAction::Activate),
+            XKB_KEY_F2 => Some(KeyAction::Rename),
+            XKB_KEY_MENU => Some(KeyAction::Menu),
+            XKB_KEY_F10 if shift => Some(KeyAction::Menu),
+            XKB_KEY_N | XKB_KEY_N_UPPER if control && shift => Some(KeyAction::NewFolder),
             XKB_KEY_A | XKB_KEY_A_UPPER if control => Some(KeyAction::SelectAll),
             XKB_KEY_C | XKB_KEY_C_UPPER if control => Some(KeyAction::Copy),
             XKB_KEY_X | XKB_KEY_X_UPPER if control => Some(KeyAction::Cut),
@@ -648,6 +670,13 @@ impl Keyboard {
                     .map(str::to_owned)
             })
             .flatten()
+    }
+
+    pub fn modifiers(&self) -> Modifiers {
+        Modifiers {
+            control: self.control_active(),
+            shift: self.shift_active(),
+        }
     }
 
     fn control_active(&self) -> bool {
