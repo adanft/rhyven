@@ -191,6 +191,16 @@ impl Browser {
         true
     }
 
+    /// Goes somewhere in place of where it has just gone, which turned out to be nowhere. Neither way
+    /// leads there afterwards.
+    pub(super) fn go_instead(&mut self, to: Location) -> bool {
+        if self.back.last() == Some(&to) {
+            self.back.pop();
+        }
+        self.leave_for(to, |_, _| {});
+        true
+    }
+
     pub(super) fn go_back(&mut self) -> bool {
         let Some(to) = self.back.pop() else {
             return false;

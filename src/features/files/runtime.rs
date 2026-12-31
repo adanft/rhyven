@@ -769,19 +769,11 @@ impl FilesFeature {
         effect
     }
 
-    /// The path that was typed is a file's: shows its folder with it picked, as if that had been
-    /// typed. None when it has no folder.
+    /// The path that was typed is a file's: shows its folder, with the file picked for having just
+    /// been left. None when it has no folder.
     fn show_sought(&mut self) -> Option<OverlayEffect> {
-        let file = self.browser.folder()?.to_owned();
-        let folder = Location::Folder(file.parent()?.to_owned());
-        let effect = self.navigate(|browser| {
-            // The file was never a place to come back to.
-            browser.go_back();
-            browser.go(folder);
-            true
-        });
-        self.browser.expect([file]);
-        Some(effect)
+        let folder = Location::Folder(self.browser.folder()?.parent()?.to_owned());
+        Some(self.navigate(|browser| browser.go_instead(folder)))
     }
 
     /// While a path is being typed the keys are for it, and so is the pointer over its field. None
@@ -2978,6 +2970,17 @@ mod tests {
         assert_eq!(picks(&feature), ["notes.txt"]);
         press_key(&mut feature, KeyAction::Back);
         assert_eq!(feature.browser.folder(), Some(inner.as_path()));
+
+        // Typed from the folder it is in, there is nowhere to go: neither way leads to the file.
+        press_key(&mut feature, KeyAction::TypePath);
+        send(&mut feature, KeyInput::Text("deep.txt".into()));
+        enter(&mut feature);
+        settle(&mut feature, |feature| {
+            !feature.browser.selection.is_empty()
+        });
+        assert_eq!(feature.browser.folder(), Some(inner.as_path()));
+        assert_eq!(picks(&feature), ["deep.txt"]);
+        assert!(!feature.browser.can_go_forward(), "not to a file");
 
         press_key(&mut feature, KeyAction::TypePath);
         send(&mut feature, KeyInput::Text("nowhere".into()));
