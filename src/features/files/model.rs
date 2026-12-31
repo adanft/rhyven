@@ -80,7 +80,7 @@ impl Browser {
             show_hidden: false,
             sort: SortKey::Name,
             descending: false,
-            view: ViewMode::List,
+            view: ViewMode::Grid,
             selection: Selection::default(),
             scroll: 0,
             arriving: HashSet::new(),

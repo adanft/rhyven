@@ -38,6 +38,10 @@ const SESSION_FILE: &str = "rhyven.toml";
 /// machines: the shell ships its own and nobody has to write one.
 const THEMES_FILE: &str = "themes.json";
 const WALLPAPER_FILE: &str = "wallpaper";
+/// How the file manager was last left: `list` or `grid`.
+const FILES_VIEW_FILE: &str = "files-view";
+const FILES_AS_LIST: &str = "list";
+const FILES_AS_GRID: &str = "grid";
 /// A preference is short — a theme key, a path. The cap exists so a file replaced by something
 /// enormous cannot be read into memory before being rejected.
 const MAX_BYTES: usize = 4096;
@@ -379,6 +383,16 @@ pub(crate) fn set_wallpaper(path: &Path) -> Option<()> {
     set_wallpaper_in(&open_writable_directory()?, path)
 }
 
+/// Whether the file manager was last left as a list. Nobody having chosen is a grid.
+pub(crate) fn files_as_list() -> bool {
+    open_existing_directory().is_some_and(|directory| files_as_list_in(&directory))
+}
+
+/// Remembers how the file manager was left, for the next window.
+pub(crate) fn set_files_as_list(list: bool) -> Option<()> {
+    set_files_as_list_in(&open_writable_directory()?, list)
+}
+
 // Each preference is read and written against a directory it is handed, and only the public
 // functions above go looking for the user's real one — which a test build never finds, because
 // `config_root` resolves nothing there. That is what lets the tests below exercise the atomic
@@ -395,6 +409,15 @@ fn theme_in(directory: &Directory) -> Option<String> {
 
 fn set_theme_in(directory: &Directory, theme: &CatalogueTheme) -> Option<()> {
     write(directory, THEME_FILE, theme.key())
+}
+
+fn files_as_list_in(directory: &Directory) -> bool {
+    read(directory, FILES_VIEW_FILE).as_deref() == Some(FILES_AS_LIST)
+}
+
+fn set_files_as_list_in(directory: &Directory, list: bool) -> Option<()> {
+    let view = if list { FILES_AS_LIST } else { FILES_AS_GRID };
+    write(directory, FILES_VIEW_FILE, view)
 }
 
 fn wallpaper_in(directory: &Directory) -> Option<PathBuf> {
@@ -631,6 +654,18 @@ mod tests {
             assert_eq!(catalogue.find(theme.key()), Some(theme));
             assert_eq!(catalogue.find(&format!("{}\n", theme.key())), Some(theme));
         }
+    }
+
+    #[test]
+    fn the_file_manager_is_a_grid_until_it_is_left_as_a_list() {
+        let (_scratch, directory) = scratch_directory("files-view");
+        assert!(!files_as_list_in(&directory));
+        assert!(set_files_as_list_in(&directory, true).is_some());
+        assert!(files_as_list_in(&directory));
+        assert!(set_files_as_list_in(&directory, false).is_some());
+        assert!(!files_as_list_in(&directory));
+        assert!(write(&directory, FILES_VIEW_FILE, "mosaic").is_some());
+        assert!(!files_as_list_in(&directory), "anything else is no choice");
     }
 
     #[test]

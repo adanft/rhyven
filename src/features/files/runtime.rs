@@ -160,6 +160,9 @@ impl FilesFeature {
             leaving: false,
             started: Instant::now(),
         };
+        if preferences::files_as_list() {
+            feature.browser.view = ViewMode::List;
+        }
         feature.arrive();
         Ok(feature)
     }
@@ -833,6 +836,9 @@ impl FilesFeature {
             Some(Target::Hidden) => self.toggle_hidden(),
             Some(Target::View) => {
                 self.browser.toggle_view();
+                // The next window opens the way this one was left. If that cannot be written down,
+                // this one has changed all the same.
+                let _ = preferences::set_files_as_list(self.browser.view == ViewMode::List);
                 self.after_reorder()
             }
             Some(Target::Column(key)) => self.sort(key),
@@ -1353,6 +1359,8 @@ mod tests {
 
     fn opened(folder: &Folder) -> FilesFeature {
         let mut feature = FilesFeature::new(folder.0.clone()).unwrap();
+        // Up and down go by one, which is what most of these are written in.
+        feature.browser.view = ViewMode::List;
         feature.resized(960, 620);
         settle(&mut feature, |feature| feature.browser.count() == 3);
         feature
@@ -1961,5 +1969,16 @@ mod tests {
         press_key(&mut feature, KeyAction::ToggleHidden);
         assert_eq!(feature.browser.count(), 1);
         assert_eq!(feature.browser.query.text(), "notes");
+    }
+
+    #[test]
+    fn a_window_is_a_grid_until_somebody_prefers_a_list() {
+        let folder = Folder::new("view");
+        let mut feature = FilesFeature::new(folder.0.clone()).unwrap();
+        assert_eq!(feature.browser.view, ViewMode::Grid);
+        feature.resized(960, 620);
+        let (_, button) = feature.layout().buttons()[5];
+        feature.press(button.x as i32 + 5, button.y as i32 + 5, 0);
+        assert_eq!(feature.browser.view, ViewMode::List);
     }
 }
