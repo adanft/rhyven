@@ -9,9 +9,14 @@ use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const THUMBNAIL_CACHE_DIRECTORY: &str = "rhyven/wallpaper-thumbnails";
-const THUMBNAIL_CACHE_BUDGET: u64 = 16 * 1024 * 1024;
+/// Around six hundred pictures at the sizes this shell asks for: a folder of holiday photographs
+/// fits, and browsing a second one does not throw the first away.
+const THUMBNAIL_CACHE_BUDGET: u64 = 128 * 1024 * 1024;
+/// What a trim leaves, so a full cache is not trimmed again by the very next picture.
+const THUMBNAIL_CACHE_TRIMMED: u64 = THUMBNAIL_CACHE_BUDGET / 4 * 3;
 const THUMBNAIL_CACHE_MAX_DIMENSION: u32 = 512;
 const THUMBNAIL_CACHE_MAX_PIXELS: u32 = 262_144;
 const THUMBNAIL_CACHE_MAX_BYTES: usize = THUMBNAIL_CACHE_MAX_PIXELS as usize * 4;
@@ -120,8 +125,13 @@ impl SourceSignature {
 }
 
 /// Decoded previews kept on disk between runs, private to this user and bounded in bytes.
+///
+/// Shared between threads: every entry is written under a name of its own and renamed into place.
 pub(crate) struct ThumbnailCache {
     directory: PathBuf,
+    /// What the directory held when it was last read, plus everything stored since. An estimate —
+    /// another process stores here too — that only decides when reading it again is worth it.
+    held: AtomicU64,
 }
 
 impl ThumbnailCache {
@@ -135,8 +145,11 @@ impl ThumbnailCache {
         let directory = base.join(THUMBNAIL_CACHE_DIRECTORY);
         ensure_cache_directory(&rhyven).ok()?;
         ensure_cache_directory(&directory).ok()?;
-        let cache = Self { directory };
-        cache.trim();
+        let cache = Self {
+            directory,
+            held: AtomicU64::new(0),
+        };
+        cache.trim_to(THUMBNAIL_CACHE_BUDGET);
         Some(cache)
     }
 
@@ -187,14 +200,18 @@ impl ThumbnailCache {
                 .open(&temporary)?;
             file.write_all(&header)?;
             file.write_all(&pixels.pixels)?;
-            file.sync_all()?;
+            // Not flushed to the disk: this can be made again, and an entry a crash left short or
+            // empty fails the checks every read makes and is replaced.
             fs::rename(&temporary, &path)
         })();
         if write_result.is_err() {
             let _ = fs::remove_file(&temporary);
             return;
         }
-        self.trim();
+        let stored = (header.len() + pixels.pixels.len()) as u64;
+        if self.held.fetch_add(stored, Ordering::Relaxed) + stored > THUMBNAIL_CACHE_BUDGET {
+            self.trim_to(THUMBNAIL_CACHE_TRIMMED);
+        }
     }
 
     fn entry_path(
@@ -252,10 +269,7 @@ impl ThumbnailCache {
         })
     }
 
-    fn trim(&self) {
-        self.trim_to(THUMBNAIL_CACHE_BUDGET);
-    }
-
+    /// Reads what is really there, and removes the oldest entries until `budget` holds the rest.
     fn trim_to(&self, budget: u64) {
         let Ok(entries) = fs::read_dir(&self.directory) else {
             return;
@@ -284,6 +298,7 @@ impl ThumbnailCache {
                 total = total.saturating_sub(bytes);
             }
         }
+        self.held.store(total, Ordering::Relaxed);
     }
 }
 
@@ -518,6 +533,7 @@ mod tests {
         let directory = temporary_directory("cache-header");
         let cache = ThumbnailCache {
             directory: directory.clone(),
+            held: AtomicU64::new(0),
         };
         let current = signature("/wallpapers/one.png");
         let stale = SourceSignature {
@@ -540,6 +556,7 @@ mod tests {
         let directory = temporary_directory("cache-budget");
         let cache = ThumbnailCache {
             directory: directory.clone(),
+            held: AtomicU64::new(0),
         };
         let thumbnail = pixels();
         for name in [
@@ -565,11 +582,13 @@ mod tests {
         let directory = base.join(THUMBNAIL_CACHE_DIRECTORY);
         fs::create_dir_all(&directory).unwrap();
         for name in ["old.rgba", "new.rgba"] {
-            fs::write(directory.join(name), vec![0; 9 * 1024 * 1024]).unwrap();
+            // Sparse: only the length counts, and the budget is far more than a test should write.
+            let file = File::create(directory.join(name)).unwrap();
+            file.set_len(THUMBNAIL_CACHE_BUDGET / 8 * 5).unwrap();
         }
 
         let cache = ThumbnailCache::open_in(&base).expect("cache opens");
-        let total = fs::read_dir(cache.directory)
+        let total = fs::read_dir(&cache.directory)
             .unwrap()
             .flatten()
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".rgba"))
@@ -577,7 +596,61 @@ mod tests {
                 total.saturating_add(entry.metadata().map_or(0, |metadata| metadata.len()))
             });
 
-        assert!(total <= THUMBNAIL_CACHE_BUDGET);
+        assert_eq!(total, THUMBNAIL_CACHE_BUDGET / 8 * 5, "one of the two went");
+        assert_eq!(cache.held.load(Ordering::Relaxed), total);
         fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Reading the directory for every picture stored is what made a first visit to a large folder
+    /// slower the fuller the cache was.
+    #[test]
+    fn storing_reads_the_directory_again_only_once_the_budget_is_passed() {
+        let directory = temporary_directory("cache-count");
+        let cache = ThumbnailCache {
+            directory: directory.clone(),
+            held: AtomicU64::new(0),
+        };
+        let thumbnail = pixels();
+        let each = (THUMBNAIL_CACHE_HEADER_BYTES + thumbnail.pixels.len()) as u64;
+        cache.store(signature("/a.png"), 32, 32, &thumbnail);
+        // Something this process did not store is not noticed while there is room.
+        fs::write(directory.join("other.rgba"), [0; 10]).unwrap();
+        cache.store(signature("/b.png"), 32, 32, &thumbnail);
+        assert_eq!(cache.held.load(Ordering::Relaxed), each * 2);
+
+        cache.held.store(THUMBNAIL_CACHE_BUDGET, Ordering::Relaxed);
+        cache.store(signature("/c.png"), 32, 32, &thumbnail);
+        assert_eq!(
+            cache.held.load(Ordering::Relaxed),
+            each * 3 + 10,
+            "counted afresh, and nothing removed while it all fits"
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn an_entry_a_crash_left_short_is_dropped_and_made_again() {
+        let directory = temporary_directory("cache-short");
+        let cache = ThumbnailCache {
+            directory: directory.clone(),
+            held: AtomicU64::new(0),
+        };
+        let source = signature("/a.png");
+        cache.store(source, 32, 32, &pixels());
+        let path = cache.entry_path(source, 32, 32).unwrap();
+        for length in [THUMBNAIL_CACHE_HEADER_BYTES as u64 + 3, 0] {
+            cache.store(source, 32, 32, &pixels());
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(length)
+                .unwrap();
+            assert!(cache.load(source, 32, 32).is_none());
+            assert!(!path.exists());
+        }
+        cache.store(source, 32, 32, &pixels());
+        assert_eq!(cache.load(source, 32, 32), Some(pixels()));
+        fs::remove_dir_all(directory).unwrap();
     }
 }

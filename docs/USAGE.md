@@ -508,7 +508,7 @@ The resident watches selection changes. An invalid or relative directory
 override falls back to `~/Wallpapers` when `HOME` is usable.
 
 Thumbnails, not source images, are cached under
-`$XDG_CACHE_HOME/rhyven/wallpaper-thumbnails`, capped at 16 MiB. Invalid or stale
+`$XDG_CACHE_HOME/rhyven/wallpaper-thumbnails`, capped at 128 MiB. Invalid or stale
 entries are discarded. A wallpaper file may be up to 64 MiB; application icons
 keep their own 8 MiB limit. A file over that limit shows "Too large" in place of
 its preview, and choosing it is refused with a desktop notification naming the
