@@ -471,7 +471,8 @@ hl.exec_cmd("rhyven polkit")
 
 Enter accepts and Escape cancels. The request is also cancelled if the dialog loses focus.
 
-> It has not been validated yet with real requests. Keep your usual agent if you depend on it.
+> It has been tried by hand with `pkexec` on Hyprland, with the right password and with a wrong
+> one. Other applications have had little use yet: please report what fails.
 
 ## Where things are kept
 

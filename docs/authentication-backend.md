@@ -4,8 +4,12 @@
 It registers through native libpolkit for this process's Unix session. It is not part
 of the resident service, does not claim an overlay control slot, and does not replace
 another agent. Nothing starts it automatically; no installer, service unit, policy,
-or lock-screen PAM stack is changed. Runtime authentication and compositor behavior
-have **not** been verified against a live authority or GUI session.
+or lock-screen PAM stack is changed.
+
+It has been tried by hand in one live session, on 2026-12-31 with polkit 128 and Hyprland
+0.57.2: `pkexec true` with the right password was authorized, and a wrong one cleared the
+field and showed the error. Nothing else here has been verified against a live authority or
+GUI session, cancelling included.
 
 The polkit DSOs are eagerly linked. They must be installed for **every** command in
 this binary to load, even if the optional agent command is never invoked. Optional
