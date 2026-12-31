@@ -1000,8 +1000,7 @@ Render entry is `render_bar(index)` (`:2066`) → `bar_layout` (`:2052`),
 
 ### 7. Docs and tests
 
-- [USAGE.md](USAGE.md#the-eighteen-modules) and the README both list the module
-  names. AGENTS.md's "Current scope" describes the file grammar.
+- [USAGE.md](USAGE.md#the-modules) lists the module names. AGENTS.md's "Current scope" describes the file grammar.
 - Tests you will trip:
   `features/bar/model.rs::readings_are_not_controls_and_everything_else_is`
   (`model.rs:378` — two exhaustive arrays), and the `config.rs` tests around

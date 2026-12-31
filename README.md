@@ -1,74 +1,65 @@
 # Rhyven
 
-A Wayland desktop shell for Hyprland, written in Rust 2024 without third-party
-Rust crates. It runs inside your compositor, not in place of it.
+A desktop shell for Hyprland, written in Rust without third-party crates. It runs
+inside your compositor, not in place of it.
 
-Rhyven provides a status bar, notifications, an application launcher, a control
-center, a system tray, Bluetooth pairing, a lock screen, wallpapers, screenshots,
-a power menu, themes, and an optional polkit authentication agent.
+- **Bar** with workspaces, system readings, media and tray
+- **Notifications** with history and do-not-disturb
+- **Launcher**, **control center** and **calendar**
+- **File manager** with trash, drives, archives and undo
+- **Lock screen**, power menu and Bluetooth pairing
+- **Wallpapers**, **screenshots** and **themes**
+- **Settings** for the bar, the lock and your default applications
+- Optional **polkit** authentication agent
 
-**Hyprland on Arch Linux is the current target.** Other distributions and
-compositors are not validated. Rhyven uses system libraries and desktop services;
-it is not dependency-free.
-
----
+Hyprland on Arch Linux is the target. Other compositors and distributions have not
+been tested.
 
 ## Install
 
-On Arch Linux, install Hyprland and the linked libraries:
+Libraries, tools and the icon font:
 
 ```sh
-sudo pacman -S hyprland wayland libglvnd pango cairo libxkbcommon glib2 \
-               librsvg libpng libjpeg-turbo libwebp libwireplumber pam polkit
+sudo pacman -S hyprland wayland libglvnd pango cairo libxkbcommon glib2 librsvg \
+               libpng libjpeg-turbo libwebp libwireplumber pam polkit \
+               ttf-nerd-fonts-symbols rust gcc binutils pkgconf git
 ```
 
-For audio controls and screenshots, also install:
+Optional, for what each one does:
 
 ```sh
-sudo pacman -S pipewire wireplumber grim slurp wl-clipboard
+sudo pacman -S pipewire wireplumber        # sound
+sudo pacman -S networkmanager              # Wi-Fi and Ethernet
+sudo pacman -S bluez                       # Bluetooth
+sudo pacman -S power-profiles-daemon       # power profiles
+sudo pacman -S grim slurp wl-clipboard     # screenshots
+sudo pacman -S gvfs udisks2                # mounting drives in the file manager
 ```
 
-Additional services for networking, Bluetooth and other controls are listed in
-[Usage](docs/USAGE.md#requirements). Install **Symbols Nerd Font** for the shell's
-icon glyphs; text uses system font fallback.
-
-Download and install the x86-64 release:
+Build and install:
 
 ```sh
-curl -fsSL https://github.com/adanft/rhyven/releases/latest/download/rhyven-x86_64.tar.gz | tar xz
-sudo install -m 755 rhyven /usr/local/bin/rhyven
-sudo install -m 644 -o root -g root pam/rhyven /etc/pam.d/rhyven
-```
-
-This installs the program and its lock-screen PAM stack. Repeat these steps to
-upgrade. All linked libraries, including polkit, are needed to load the binary;
-running the authentication agent is optional.
-
-### Build from source
-
-After installing the libraries above:
-
-```sh
-sudo pacman -S rust gcc binutils pkgconf git
 git clone https://github.com/adanft/rhyven.git
 cd rhyven
 ./install.sh
 ```
 
-Run `install.sh` as your regular user; it uses `sudo` only for installation.
-It replaces `/usr/local/bin/rhyven` and `/etc/pam.d/rhyven`, and puts the file manager's
-desktop entry and D-Bus service under `/usr/local/share`.
-To build without installing, use `cargo build --release`; the binary is
-`target/release/rhyven`.
+Run it as your user, without `sudo`: it asks for your password when it needs it. To
+update, run `git pull` and `./install.sh` again.
 
----
+| Installed | What it is |
+| --- | --- |
+| `/usr/local/bin/rhyven` | The program |
+| `/etc/pam.d/rhyven` | Password check for the lock screen |
+| `/usr/local/share/applications/rhyven-files.desktop` | The file manager in your launcher |
+| `/usr/local/share/dbus-1/services/rhyven.FileManager1.service` | "Show in folder" from other programs |
+
+To uninstall, delete those four files. Your settings stay in `~/.config/rhyven/`.
 
 ## Start
 
-Run `rhyven` once in your Wayland session for the bar, notification server,
-wallpaper and tray. Rhyven ships no autostart file or systemd unit.
-
-For a Hyprland version using `hyprland.lua`:
+`rhyven` with no command runs the bar, notifications, wallpaper and tray. Start it with
+your session and bind the rest to keys, in `hyprland.lua`:
 
 ```lua
 hl.on("hyprland.start", function()
@@ -76,40 +67,56 @@ hl.on("hyprland.start", function()
 end)
 
 hl.bind("SUPER + D", hl.dsp.exec_cmd("rhyven launcher"))
-hl.bind("SUPER + B", hl.dsp.exec_cmd("rhyven wallpaper"))
-hl.bind("SUPER + T", hl.dsp.exec_cmd("rhyven theme"))
+hl.bind("SUPER + E", hl.dsp.exec_cmd("rhyven files"))
+hl.bind("SUPER + L", hl.dsp.exec_cmd("rhyven lock"))
 hl.bind("SUPER + X", hl.dsp.exec_cmd("rhyven powermenu"))
 hl.bind("Print", hl.dsp.exec_cmd("rhyven screenshot"))
 ```
 
-The bar opens the control center, notification center and tray menus. Overlay
-commands toggle their own panels. `rhyven lock` locks directly; automatic locking
-depends on session services and your configuration.
+Do not run another notification server next to it.
 
-If you want Rhyven to handle polkit prompts, start `rhyven polkit` separately
-instead of another authentication agent. It is not a session lock, and its
-live authentication integration has not yet been validated.
+| Command | Opens |
+| --- | --- |
+| `rhyven launcher` | Applications |
+| `rhyven files` | File manager |
+| `rhyven controlcenter` | Network, Bluetooth, sound, brightness and media |
+| `rhyven notifications` | Notification history |
+| `rhyven calendar` | Calendar |
+| `rhyven settings` | Settings |
+| `rhyven wallpaper` | Wallpapers, from `~/Wallpapers` |
+| `rhyven theme` | Themes |
+| `rhyven screenshot` | Screenshot options |
+| `rhyven powermenu` | Suspend, log out, reboot or power off |
+| `rhyven lock` | Lock screen |
 
----
+`rhyven polkit` is separate and optional: start it with your session only if you want it in
+place of another authentication agent.
 
-## Usage
+## Configure
 
-**[Usage](docs/USAGE.md)** covers commands, features, configuration files,
-themes, keyboard controls and troubleshooting. Start with the defaults;
-the optional files in `~/.config/rhyven/` let you arrange the bar and set idle
-and suspend locking policy.
+Use `rhyven settings` for the language, font, bar, automatic lock and default applications.
+Changes apply at once. The same settings are in these files, all of them optional:
 
----
+| File in `~/.config/rhyven/` | What it sets |
+| --- | --- |
+| `bar.toml` | Modules, groups and shape of the bar |
+| `rhyven.toml` | Language, font and automatic lock |
+| `themes.json` | Your own themes, in place of the built-in ones |
+
+## Documentation
+
+- [Usage](docs/USAGE.md): every feature, setting and key, and what to check when
+  something is missing
+- [Developing](docs/DEVELOPING.md): how the code is organized
 
 ## Credits
 
-Shell inspiration: [Noctalia](https://github.com/noctalia-dev/noctalia),
-[DankMaterialShell](https://github.com/AvengeMedia/DankMaterialShell), and
-[myrk](https://github.com/adanft/myrk).
+Shell inspiration: [Noctalia](https://github.com/noctalia-dev/noctalia) and
+[DankMaterialShell](https://github.com/AvengeMedia/DankMaterialShell).
 
 Lock-screen inspiration: [swaylock](https://github.com/swaywm/swaylock) and
 [hyprlock](https://github.com/hyprwm/hyprlock).
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+[MIT](LICENSE)

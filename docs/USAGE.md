@@ -16,6 +16,7 @@ other compositors. The examples below use Hyprland's Lua configuration.
 | Required protocol | Used by | Without it |
 | --- | --- | --- |
 | `zwlr_layer_shell_v1` | Bar, wallpaper, overlays and polkit dialog | Those surfaces are unavailable |
+| `xdg_wm_base` | File manager window | The file manager does not open |
 | `ext-session-lock-v1` | Lock screen | The command reports the problem and covers nothing |
 
 The lock does not fall back to a layer-shell picture of a lock screen.
@@ -43,6 +44,8 @@ Runtime services and helpers are separate from those library requirements:
 | logind | Session lock/power actions, brightness changes and automatic idle/suspend lock supervision |
 | Hyprland IPC sockets | Workspaces, window title, theme reload, active-window capture and log-out dispatch |
 | `grim`, `slurp`, `wl-copy` | Screenshots; helpers needed depend on capture target |
+| `gvfs` and `udisks2` | Listing, mounting and ejecting drives in the file manager |
+| `bsdtar` | Opening and making archives in the file manager |
 | Polkit authority | Optional `rhyven polkit` authentication agent |
 | AccountsService | Optional account names and portraits |
 | `xdg-open` | Opening notification links |
@@ -80,16 +83,15 @@ by `XDG_CONFIG_HOME`. Icon data uses the XDG data locations.
 
 ## Building and installing
 
-The [README installation steps](../README.md#install) cover release downloads and
-source builds. In a source checkout, `./install.sh` builds a release and installs
-`/usr/local/bin/rhyven` and `/etc/pam.d/rhyven`, and the file manager's desktop entry and
-D-Bus service under `/usr/local/share`. It replaces them on upgrades;
-it does not install a unit, autostart entry or personal configuration.
+The [README](../README.md#install) has the steps and lists the four files `./install.sh`
+puts in place, which it replaces on every update. It installs no unit, autostart entry or
+personal configuration. To build without installing, run `cargo build --release`; the binary
+is `target/release/rhyven`.
 
 ### The PAM stack
 
 The shipped `pam/rhyven` contains `auth include login`. To install it manually
-from the checkout or extracted release:
+from the checkout:
 
 ```sh
 sudo install -m 644 -o root -g root pam/rhyven /etc/pam.d/rhyven
@@ -127,6 +129,7 @@ bare `rhyven`.
 | `rhyven notifications` | Open the unified control center on the Notifications tab |
 | `rhyven wallpaper` | Wallpaper gallery |
 | `rhyven files [FOLDER]` | File manager window, on your home folder unless one is named |
+| `rhyven files --select FILE...` | The folder of those files, with them picked |
 | `rhyven screenshot` | Screenshot options |
 | `rhyven powermenu` | Lock, suspend, log out, reboot or power off |
 | `rhyven lock` | Lock the session directly |
@@ -174,8 +177,9 @@ For `Terminal=true` entries, set `TERMINAL` to **one executable**, not a command
 with flags, for example `TERMINAL=foot rhyven launcher`. It must be executable
 on `PATH` or an executable absolute path. Otherwise Rhyven tries
 `xdg-terminal-exec`, then the first installed terminal in `xdg-terminals.list`, which is
-where [Settings](#default-applications) keeps the one you choose, then `x-terminal-emulator`, `ghostty`, `kitty`, `alacritty`,
-`wezterm`, `foot`, `konsole`, `gnome-terminal`, `ptyxis`, `kgx`, and `xterm`.
+where [Settings](#default-applications) keeps the one you choose, then `x-terminal-emulator`,
+`ghostty`, `kitty`, `alacritty`, `wezterm`, `foot`, `konsole`, `gnome-terminal`, `ptyxis`,
+`kgx`, and `xterm`.
 Export the variable in the environment that starts the launcher to keep the choice.
 
 ---
@@ -183,8 +187,8 @@ Export the variable in the environment that starts the launcher to keep the choi
 ## Default applications
 
 The Apps tab of `rhyven settings` says what opens web pages, mail links, images, videos,
-music, PDF documents, text files and folders, and which terminal is yours. Press one to see
-the installed applications that can, and press another to change it. It is saved at once.
+music, PDF documents, text files and folders, and which terminal is yours. Press one to
+choose among the installed applications that can. It is saved at once.
 
 The choice is yours on every desktop, not only here: it goes to `~/.config/mimeapps.list`,
 which GNOME, KDE, Xfce and the rest share. Choosing for images, videos or music covers every
@@ -214,8 +218,8 @@ TOML. Use double-quoted module names, arrays, numbers, `true`/`false` and `#`
 comments. Each file is limited to **4 KiB**. Unknown names and invalid settings
 are logged and skipped; oversized or unreadable files use startup defaults.
 
-`theme` and `wallpaper` in the same directory are **saved selections**, written
-by the choosers. They are not additional TOML settings. See
+`theme`, `wallpaper`, `files-view` and `files-order` in the same directory are **saved
+selections**, written as you choose. They are not additional TOML settings. See
 [file locations](#where-rhyven-keeps-things) for state, cache and generated output.
 
 ## The bar
@@ -230,7 +234,7 @@ configurable. Hardware-dependent modules may be absent on your machine.
 The center lane is centered on the bar itself. In limited space, modules are
 dropped or shortened; the last module in each lane is its positional anchor.
 
-### The eighteen modules
+### The modules
 
 | Name | Shows | Left click |
 | --- | --- | --- |
@@ -529,8 +533,8 @@ The resident watches selection changes. An invalid or relative directory
 override falls back to `~/Wallpapers` when `HOME` is usable.
 
 Thumbnails, not source images, are cached under
-`$XDG_CACHE_HOME/rhyven/wallpaper-thumbnails`, shared with the file manager and capped at 128 MiB. Invalid or stale
-entries are discarded. A wallpaper file may be up to 64 MiB; application icons
+`$XDG_CACHE_HOME/rhyven/wallpaper-thumbnails`, shared with the file manager and
+capped at 128 MiB. Invalid or stale entries are discarded. A wallpaper file may be up to 64 MiB; application icons
 keep their own 8 MiB limit. A file over that limit shows "Too large" in place of
 its preview, and choosing it is refused with a desktop notification naming the
 limit: the saved choice and the current wallpaper are kept. Unsupported images
@@ -539,123 +543,79 @@ recognized.
 
 ## Files
 
-`rhyven files` opens an ordinary window: the compositor tiles, moves, resizes and
-closes it like any other, and running it again opens another. It needs
-`xdg-shell`, not `wlr-layer-shell`. Its class is `rhyven-files`, for window rules:
+`rhyven files` opens an ordinary window, and running it again opens another. Its class
+is `rhyven-files`, for window rules.
 
-```lua
-hl.bind("SUPER + E", hl.dsp.exec_cmd("rhyven files"))
-```
+**Nothing it does overwrites a file, and only emptying the trash deletes one for good.**
+Delete moves to the trash, and so does whatever Replace puts something else in the place
+of. Where a disk has no trash the operation is refused.
 
-Nothing it does overwrites a file, and only emptying the trash deletes one for good. Delete goes to the trash,
-and so does whatever Replace puts something else in the place of; where a disk has no
-trash the operation is refused. A copy appears under its name once it is complete, and
-one that is cancelled leaves nothing behind. Moving to another disk removes the
-original only after its copy is written down. A folder that meets another of its name can be
-merged into it: what is new is added, and each file both have is asked about.
-
-Trash, in the sidebar, shows what is in it: the trash at home and the one each mounted
-disk keeps, hidden files included. Right click restores what is picked to where it was,
-making that folder again if it is gone and asking if the name is taken. The first button
-beside the search field, or a right click on empty space, empties it after asking, and
-deletes exactly the items it counted. Files there can be looked at and not opened. A disk
-on the network is not looked through.
+### Keys
 
 | Key | Action |
 | --- | --- |
-| Letters | Filter this folder; the first match is picked |
-| Up, Down | Previous or next row |
-| Left, Right | In a list, out of or into a folder; in a grid or a preview, previous or next |
-| Home, End | First or last entry |
+| Letters | Filter this folder, ignoring case and accents; the first match is picked |
+| Arrows, Home, End | Move; in a list, Left and Right go out of and into folders |
 | Enter, double click | Open the folder, or the file with its default application |
 | Space | Preview an image or a text file; again to close |
 | Backspace | Up one folder, when the filter is empty |
-| Alt+Left, Alt+Right, the side buttons of a mouse | Back and forward through where you have been |
-| Ctrl, Shift + click, Shift + arrows, Ctrl+A | Pick several; so does dragging a box from empty space |
-| Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste, here or with another application |
-| Drag | Onto a folder, a place in the sidebar, a step of the path, the trash or another application |
+| Alt+Left, Alt+Right, the side buttons of a mouse | Back and forward |
+| Ctrl+L | Type or paste a path: from `/`, from `~` or from this folder. A file is shown in its folder |
+| Ctrl or Shift + click, Shift + arrows, Ctrl+A | Pick several; so does dragging a box from empty space |
+| Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut and paste, here or with another application |
 | F2 | Rename |
 | Ctrl+Shift+N | New folder |
-| Ctrl+H | Show or hide hidden files |
-| Ctrl+L | Type or paste a path to go to: from `/`, from `~` or from this folder. A file is shown in its folder |
 | Delete | Move to the trash |
-| Ctrl+Z | Undo the last operation, up to twenty back |
-| Right click, Menu, Shift+F10 | What can be done here |
+| Ctrl+Z | Undo, up to twenty back, until the window closes. There is no redo |
+| Ctrl+H | Show or hide hidden files |
+| Right click, Menu, Shift+F10 | Everything else that can be done here |
 | Escape | Close the preview, then clear the filter; never the window |
 
-`./install.sh` also installs what other programs find a file manager by. "Files" is in the
-launcher, and "Show in folder" in a browser opens the folder with the file picked, unless
-another file manager answers for that first. Folders open here once you choose it, as with
-any other application:
+### Copying and moving
 
-```sh
-xdg-mime default rhyven-files.desktop inode/directory
-```
+Dragging moves within a disk and copies to another; hold Ctrl to copy either way. Drop on a
+folder, a place in the sidebar, a step of the path, the trash or another application.
 
-`rhyven files --select FILE...` opens a folder with those files picked.
+When a name is taken the window asks: replace, keep both or skip. Two folders can also be
+merged, asking about each file both have. The status line shows the progress and can stop
+it. A copy appears once it is complete, so a cancelled one leaves nothing behind, and
+moving to another disk removes the original only after its copy is written.
 
-What is dragged is moved within a disk and copied to another; hold Ctrl to copy either way.
-What another application only lets be copied is never moved. Holding something at the top or
-the bottom of the listing scrolls it. Dragging needs version 3 of `wl_data_device_manager`.
+What a window copied is gone when that window closes, unless a clipboard manager keeps it.
+Only files on this computer can be pasted.
 
-Files are copied through the desktop's clipboard, in the forms Nautilus, Nemo, Thunar,
-PCManFM and Dolphin share, and as plain paths for a terminal. What was cut leaves the
-clipboard once it is pasted. As with any Wayland application, what a window copied is
-gone when that window closes, unless a clipboard manager keeps it. Only files on this
-computer can be pasted, and a sandboxed application may not be allowed to open what it is
-given.
+### Right-click menu
 
-Extract Here and Compress, in the right-click menu, need `bsdtar`, from libarchive, which
-`pacman` already depends on. It opens zip, 7z, rar and the kinds of tar, and makes zip. What an
-archive holds arrives whole, as the one thing in it or in a folder of its name, beside what is
-already there and never over it. One that is protected with a password is refused.
+- **Extract Here** and **Compress** need `bsdtar`, from `libarchive`, which `pacman` already
+  depends on. They open zip, 7z, rar and tar, and make zip. Archives with a password are
+  refused.
+- **Properties** shows kind, dates and size, and lets the owner change permissions.
+- **Open Terminal Here** opens [your terminal](#default-applications) in the folder.
+- On empty space, it also sorts. The same order again turns it round.
 
-Properties, in the right-click menu, says what the picked files are and how much they hold,
-or the folder itself with nothing picked. A folder is counted in the background. Whoever owns
-a file can change who may read, write and execute it there, and Ctrl+Z takes it back.
+### Trash and drives
 
-Open Terminal Here, in the right-click menu, opens your terminal in the folder you are in,
-or in the one folder you picked. It is the terminal the launcher uses for `Terminal=true`
-applications, and the one a file opens in when its application is one of those.
+**Trash**, in the sidebar, gathers the one at home and the one of each mounted disk. Right
+click puts things back where they were. Emptying asks first, and deletes exactly what it
+counted.
 
-The sidebar lists your folders and the trash under Places and your drives under Devices, and
-is hidden in a narrow window.
-A drive that is not mounted is listed too, dimmed; pressing it mounts and opens it, and the
-button at the end of a mounted one lets it go once everything is written to it. Drives come
-and go by themselves. GIO reports them, through udisks where gvfs is installed. Without it
-only what is already mounted is listed. An encrypted drive has to be unlocked elsewhere.
-Anything mounted under `/run/media`, `/media` or `/mnt` is listed either way.
-They are the desktop, downloads, documents, pictures, music and videos folders
-`~/.config/user-dirs.dirs` names, under the names they really have;
-`xdg-user-dirs-update` writes that file when a session starts, in the system's
-language. One that points at your home directory is turned off, and one that is not
-there is left out: nothing is ever created.
+**Devices** lists every drive. Pressing a dimmed one mounts it, and the button at the end of
+a mounted one ejects it once everything is written. This needs `gvfs` and `udisks2`; without
+them only what is already mounted is listed. Encrypted drives have to be unlocked elsewhere.
 
-The buttons beside the search field make a folder, show hidden files, and switch
-between list and grid. A window opens as a grid, or as a list if that is how one was last
-left. Column titles sort, and so does a right click on empty space; the same one again turns it
-round. Folders stay on top, and the next window
-keeps the order. What lights up is what a click lands on: the
-space between entries is the folder itself.
+**Places** are the folders in `~/.config/user-dirs.dirs`, which `xdg-user-dirs-update`
+writes. One that is missing is left out, never created.
 
-Files and folders wear the active icon theme. GIO says what each one is, as it does for
-Nautilus, with a particular name and a general one (`application-pdf`, then
-`x-office-document`; `folder-download`, then `folder`), and the first theme that has
-either draws it. It goes by the name, and looks inside a file only when the name says
-too little. The sidebar and the buttons use Rhyven's own glyphs.
+### As your file manager
 
-Search ignores case and accents, so `musica` finds `Música`. Names sort by the
-system's language (`LC_COLLATE`), and the interface speaks the `language` in
-`rhyven.toml`.
+"Files" is in the launcher, and "Show in folder" in a browser opens here unless another file
+manager answers first. To open folders with it, choose it under **Folders** in
+[Settings](#default-applications). `rhyven files --select FILE...` opens a folder with those
+files picked.
 
-While a name is being typed in the search field, the editing keys are the field's.
-When a name is already taken the window asks whether to replace, keep both or skip.
-The status line shows how far a copy is and can stop it; closing the window in the
-middle asks first. Undo is forgotten when the window closes, and there is no redo.
-
-The default application is the one your MIME configuration names (`xdg-mime`), and
-opening a file never runs it. A folder shows at most 50,000 entries, and its count
-gains a `+` when there are more. Text previews read the first 64 KiB.
+A window opens as a grid or a list, and in the order, the last one was left in. Icons are the
+ones of your icon theme. A folder shows at most 50,000 entries, and text previews read the
+first 64 KiB.
 
 ## Themes
 
@@ -854,10 +814,12 @@ have not been validated; local tests do not establish end-to-end compatibility.
 | Location | Kind / contents |
 | --- | --- |
 | `$XDG_CONFIG_HOME/rhyven/bar.toml` | User configuration: bar |
-| `$XDG_CONFIG_HOME/rhyven/rhyven.toml` | User configuration: locking policy |
+| `$XDG_CONFIG_HOME/rhyven/rhyven.toml` | User configuration: language, font and locking policy |
 | `$XDG_CONFIG_HOME/rhyven/themes.json` | User configuration: theme catalogue |
 | `$XDG_CONFIG_HOME/rhyven/theme` | Saved selection: theme key |
 | `$XDG_CONFIG_HOME/rhyven/wallpaper` | Saved selection: absolute image path |
+| `$XDG_CONFIG_HOME/rhyven/files-view`, `files-order` | Saved selection: grid or list, and order, of the file manager |
+| `$XDG_CONFIG_HOME/mimeapps.list`, `xdg-terminals.list` | Default applications, shared with every desktop |
 | `$XDG_CONFIG_HOME/hypr/rhyven.lua` | Generated Hyprland colors; overwritten |
 | `$XDG_STATE_HOME/rhyven/notifications` | Persistent bounded notification history and DND |
 | `$XDG_STATE_HOME/rhyven/rhyven.log` | Diagnostic log; previous file is `rhyven.log.1` |
@@ -912,6 +874,8 @@ initialization because those diagnostics can expose authentication data.
 | Password rejected | System PAM/account policy; look for the `login` fallback, which is not itself a rejection |
 | No automatic lock | Resident, logind, session settings and idle protocol/inhibitors for idle locking |
 | Polkit agent will not start | Existing agent, polkit authority, linked libraries and display requirements |
+| Drive not listed or not mounting | `gvfs` and `udisks2`; encrypted drives are unlocked elsewhere |
+| Chosen application not used | The notice at the top of Settings: a desktop's own list or `TERMINAL` comes first |
 | Custom theme missing | Catalogue replacement semantics, exact key, schema/contrast diagnostics |
 
 For application/icon diagnostics, the legacy utilities are
