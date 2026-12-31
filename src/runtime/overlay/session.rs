@@ -1701,6 +1701,7 @@ fn icon_bitmap_key(bitmap: &BitmapIconSlot, width: f32, height: f32) -> IconBitm
     IconBitmapKey {
         desktop_entry: bitmap.desktop_entry.clone(),
         icon_name: bitmap.icon_name.clone(),
+        generic_icon_name: bitmap.generic_icon_name.clone(),
         fallback_app_name: bitmap.fallback_app_name.clone(),
         theme_dir: String::new(),
         width: icon_dimension(width),

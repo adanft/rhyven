@@ -512,6 +512,7 @@ fn file_icon(scene: &mut OverlayScene, entry: &FileEntry, bounds: Rect, ink: Col
     let bitmap = BitmapIconSlot {
         desktop_entry: String::new(),
         icon_name: entry.icon.to_string(),
+        generic_icon_name: String::new(),
         fallback_app_name: String::new(),
     };
     let request = BitmapIconRequest {

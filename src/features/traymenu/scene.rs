@@ -417,6 +417,7 @@ pub(crate) fn compose_in(
                     // the whole of what there is to look up.
                     desktop_entry: String::new(),
                     icon_name: icon.to_owned(),
+                    generic_icon_name: String::new(),
                     fallback_app_name: String::new(),
                 }),
                 pixels: None,
@@ -432,6 +433,7 @@ pub(crate) fn compose_in(
                 bitmap: BitmapIconSlot {
                     desktop_entry: String::new(),
                     icon_name: icon.to_owned(),
+                    generic_icon_name: String::new(),
                     fallback_app_name: String::new(),
                 },
                 width: LEADING_SLOT,

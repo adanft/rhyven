@@ -76,6 +76,19 @@ fn theme_state() -> &'static Mutex<IconThemeState> {
 
 /// Resolves a local icon path with Noctalia's active-theme policy.
 pub fn resolve(name: &str, requested_size: i32) -> Result<Option<PathBuf>, String> {
+    resolve_first(&[name], requested_size)
+}
+
+/// Resolves the first of `names` the user's themes have, given most particular first.
+///
+/// An absolute path is only ever the first name, and stands alone.
+pub(crate) fn resolve_first(
+    names: &[&str],
+    requested_size: i32,
+) -> Result<Option<PathBuf>, String> {
+    let Some(name) = names.first() else {
+        return Ok(None);
+    };
     if name.is_empty() {
         return Ok(None);
     }
@@ -86,15 +99,51 @@ pub fn resolve(name: &str, requested_size: i32) -> Result<Option<PathBuf>, Strin
         return Err("icon theme state lock is poisoned".into());
     };
     ensure_theme_state(&mut state);
-    let key = (name.to_owned(), requested_size.max(0));
+    let key = (names.join("\n"), requested_size.max(0));
     if let Some(path) = state.cache.get(&key) {
         return Ok(Some(path.clone()));
     }
-    let path = find_icon(&state.plan, name, requested_size, |_| true);
+    let path = match names {
+        [name] => find_icon(&state.plan, name, requested_size, |_| true),
+        _ => find_in_theme_order(&state.plan, names, requested_size),
+    };
     if let Some(path) = &path {
         state.cache.insert(key, path.clone());
     }
     Ok(path)
+}
+
+/// The first theme that has any of `names`, and in it the first of them it has.
+///
+/// Theme before name, which is GTK's rule: what the user's theme draws for the general case belongs
+/// beside its other icons, and the particular one of a theme it merely inherits from does not.
+fn find_in_theme_order(plan: &IconThemePlan, names: &[&str], size: i32) -> Option<PathBuf> {
+    let theme_of = |dir: &IconSearchDir| {
+        plan.base_dirs
+            .iter()
+            .find_map(|base| dir.path.strip_prefix(base).ok())
+            .and_then(|inside| inside.components().next())
+            .map(|theme| theme.as_os_str().to_owned())
+    };
+    let mut themes = Vec::new();
+    for dir in &plan.search_dirs {
+        push_unique(&mut themes, theme_of(dir));
+    }
+    themes.into_iter().find_map(|theme| {
+        let only = IconThemePlan {
+            search_dirs: plan
+                .search_dirs
+                .iter()
+                .filter(|dir| theme_of(dir) == theme)
+                .cloned()
+                .collect(),
+            pixmap_dirs: Vec::new(),
+            ..plan.clone()
+        };
+        names
+            .iter()
+            .find_map(|name| find_icon(&only, name, size, |_| true))
+    })
 }
 
 /// Resolves a named icon inside one caller-supplied directory, flat files only.
@@ -820,6 +869,48 @@ mod tests {
             find_icon(&png_plan, "name", 48, |_| true),
             Some(small.join("name.svg"))
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_general_icon_of_the_active_theme_beats_a_particular_one_it_inherits() {
+        let root = temporary_directory("theme-order");
+        for (theme, icons, index) in [
+            (
+                "Active",
+                &["folder", "folder-music"][..],
+                "[Icon Theme]\nDirectories=48/places\nInherits=Parent\n[48/places]\nSize=48\n",
+            ),
+            (
+                "Parent",
+                &["folder", "folder-music", "folder-projects"][..],
+                "[Icon Theme]\nDirectories=48/places\n[48/places]\nSize=48\n",
+            ),
+        ] {
+            write_index(&root.join(theme), index);
+            fs::create_dir_all(root.join(theme).join("48/places")).unwrap();
+            for icon in icons {
+                let path = root.join(theme).join(format!("48/places/{icon}.svg"));
+                fs::write(path, "<svg/>").unwrap();
+            }
+        }
+        let mut dirs = Vec::new();
+        build_theme_search_paths(
+            "Active",
+            std::slice::from_ref(&root),
+            &mut HashSet::new(),
+            &mut dirs,
+        );
+        let mut plan = plan(dirs);
+        plan.base_dirs = vec![root.clone()];
+        let found = |name| {
+            find_in_theme_order(&plan, &[name, "folder"], 48)
+                .map(|path| path.strip_prefix(&root).unwrap().to_owned())
+        };
+
+        let active = |icon: &str| Some(PathBuf::from(format!("Active/48/places/{icon}.svg")));
+        assert_eq!(found("folder-music"), active("folder-music"));
+        assert_eq!(found("folder-projects"), active("folder"));
         fs::remove_dir_all(root).unwrap();
     }
 

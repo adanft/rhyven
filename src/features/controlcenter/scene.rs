@@ -2604,6 +2604,7 @@ fn draw_app_level(
     let bitmap = app.icon.as_ref().map(|icon| BitmapIconSlot {
         desktop_entry: icon.desktop_entry.clone(),
         icon_name: icon.icon_name.clone(),
+        generic_icon_name: String::new(),
         fallback_app_name: String::new(),
     });
     if let Some(bitmap) = bitmap.clone() {

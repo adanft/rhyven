@@ -6552,6 +6552,7 @@ fn card_icons(
             let key = IconBitmapKey {
                 desktop_entry: record.desktop_entry.to_owned(),
                 icon_name: record.icon_name.to_owned(),
+                generic_icon_name: String::new(),
                 fallback_app_name: record.app_name.to_owned(),
                 theme_dir: String::new(),
                 width: size,
@@ -11808,6 +11809,7 @@ mod tests {
         let key = IconBitmapKey {
             desktop_entry: "org.example.App".into(),
             icon_name: "example".into(),
+            generic_icon_name: String::new(),
             fallback_app_name: "Example App".into(),
             theme_dir: String::new(),
             width: 24,
@@ -11861,6 +11863,7 @@ mod tests {
         let key = IconBitmapKey {
             desktop_entry: "org.example.App".into(),
             icon_name: "example".into(),
+            generic_icon_name: String::new(),
             fallback_app_name: "Example App".into(),
             theme_dir: String::new(),
             width: 24,

@@ -79,6 +79,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
             bitmap: app.icon.as_ref().map(|icon_name| BitmapIconSlot {
                 desktop_entry: app.id.clone(),
                 icon_name: icon_name.clone(),
+                generic_icon_name: String::new(),
                 fallback_app_name: String::new(),
             }),
             pixels: None,
@@ -120,6 +121,7 @@ pub(super) fn scene(view: LauncherView<'_>, caret_visible: bool) -> OverlayScene
             bitmap: BitmapIconSlot {
                 desktop_entry: app.id.clone(),
                 icon_name: icon_name.clone(),
+                generic_icon_name: String::new(),
                 fallback_app_name: String::new(),
             },
             width: theme::APP_CARD_ICON_SIZE,

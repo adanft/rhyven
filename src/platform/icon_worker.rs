@@ -7,7 +7,7 @@
 //! decoded results.
 
 use crate::platform::apps;
-use crate::platform::icon::{IconPixels, decode, resolve, resolve_in_dir};
+use crate::platform::icon::{IconPixels, decode, resolve, resolve_first, resolve_in_dir};
 use crate::platform::wake::WakeChannel;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,9 @@ const RESULT_CAPACITY: usize = 8;
 pub struct IconBitmapKey {
     pub desktop_entry: String,
     pub icon_name: String,
+    /// What the icon is of in general, for a theme that has nothing so particular: the document a
+    /// PDF is, the folder a music folder is. Empty where there is no such thing to say.
+    pub generic_icon_name: String,
     /// Only notifications opt into matching the sender against desktop `Name`.
     pub fallback_app_name: String,
     /// A directory searched before any installed theme, or empty for none. Tray items publish
@@ -189,6 +192,10 @@ fn resolve_key(
             {
                 return Ok(Some(path));
             }
+            // Only the asked-for icon has a generic one; an application's is its own.
+            if sender_owned && !key.generic_icon_name.is_empty() {
+                return resolve_first(&[name, &key.generic_icon_name], size);
+            }
             resolve(name, size)
         },
         |name, path| crate::platform::icon::alternatives(name, size, path),
@@ -206,6 +213,8 @@ fn resolve_key_with<'a>(
 ) -> (Option<PathBuf>, Result<IconPixels, String>) {
     let candidates = [
         (!key.icon_name.is_empty()).then_some((key.icon_name.as_str(), true)),
+        // Again on its own, for a particular icon that is there and will not decode.
+        (!key.generic_icon_name.is_empty()).then_some((key.generic_icon_name.as_str(), false)),
         desktop_icon
             .filter(|name| !name.is_empty() && *name != key.icon_name.as_str())
             .map(|name| (name, false)),
@@ -308,6 +317,7 @@ mod tests {
             key: IconBitmapKey {
                 desktop_entry: "org.example.App.desktop".into(),
                 icon_name: "example".into(),
+                generic_icon_name: String::new(),
                 fallback_app_name: "Example".into(),
                 theme_dir: String::new(),
                 width: 48,

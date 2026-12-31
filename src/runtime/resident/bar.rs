@@ -2445,6 +2445,7 @@ impl ResidentRuntime {
                 let key = IconBitmapKey {
                     desktop_entry: String::new(),
                     icon_name: name,
+                    generic_icon_name: String::new(),
                     fallback_app_name: String::new(),
                     theme_dir: item.icon_theme_path.clone().unwrap_or_default(),
                     width: size,

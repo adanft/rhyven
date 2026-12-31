@@ -79,6 +79,8 @@ impl OverlayRotatedIconGlyph {
 pub(crate) struct BitmapIconSlot {
     pub(crate) desktop_entry: String,
     pub(crate) icon_name: String,
+    /// What to show in a theme that has nothing so particular. Empty for none.
+    pub(crate) generic_icon_name: String,
     pub(crate) fallback_app_name: String,
 }
 
@@ -248,6 +250,7 @@ mod tests {
                 bitmap: Some(BitmapIconSlot {
                     desktop_entry: "org.example.App.desktop".into(),
                     icon_name: "example".into(),
+                    generic_icon_name: String::new(),
                     fallback_app_name: String::new(),
                 }),
                 pixels: None,
@@ -259,6 +262,7 @@ mod tests {
                 bitmap: BitmapIconSlot {
                     desktop_entry: "org.example.App.desktop".into(),
                     icon_name: "example".into(),
+                    generic_icon_name: String::new(),
                     fallback_app_name: String::new(),
                 },
                 width: 32.0,

@@ -9,6 +9,7 @@ pub use decode::{
     decode, decode_local_image, decode_wallpaper_thumbnail, fit_rgba, probe_dimensions,
 };
 pub(crate) use theme::alternatives;
+pub(crate) use theme::resolve_first;
 pub use theme::{check_theme_changed, resolve, resolve_in_dir};
 
 /// MPRIS artwork is untrusted, often extensionless. Admit raster bytes only.

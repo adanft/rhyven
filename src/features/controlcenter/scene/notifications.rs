@@ -609,6 +609,7 @@ pub(super) fn draw(
             let slot = BitmapIconSlot {
                 desktop_entry: record.desktop_entry.to_owned(),
                 icon_name: record.icon_name.to_owned(),
+                generic_icon_name: String::new(),
                 fallback_app_name: record.app_name.to_owned(),
             };
             scene.icon_requests.push(BitmapIconRequest {
