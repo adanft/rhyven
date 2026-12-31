@@ -224,6 +224,8 @@ unsafe extern "C" {
     pub static wl_data_device_manager_interface: wl_interface;
     pub static wl_data_device_interface: wl_interface;
     pub static wl_data_source_interface: wl_interface;
+    #[cfg(test)]
+    static wl_data_offer_interface: wl_interface;
 }
 
 /// An isolated dispatch queue for a bounded protocol transaction.
@@ -1918,7 +1920,7 @@ pub unsafe fn data_device_manager_get_data_device(
             manager.cast(),
             1,
             &raw const wl_data_device_interface,
-            1,
+            wl_proxy_get_version(manager.cast()),
             &mut [
                 wl_argument { o: ptr::null_mut() },
                 wl_argument { o: seat.cast() },
@@ -1935,7 +1937,7 @@ pub unsafe fn data_device_manager_create_data_source(
             manager.cast(),
             0,
             &raw const wl_data_source_interface,
-            1,
+            wl_proxy_get_version(manager.cast()),
             &mut [wl_argument { o: ptr::null_mut() }],
         )
         .cast()
@@ -1977,6 +1979,87 @@ pub unsafe fn data_source_offer(source: *mut wl_data_source, mime: *const c_char
             &mut [wl_argument { s: mime }],
         );
     }
+}
+/// `wl_data_device_manager.dnd_action`.
+pub const WL_DND_ACTION_COPY: u32 = 1;
+pub const WL_DND_ACTION_MOVE: u32 = 2;
+
+/// Sends a request of a data object that takes no new object.
+///
+/// # Safety
+/// `proxy` must be live, of the interface `opcode` belongs to and of a version that has it, with
+/// `args` as the protocol lists them.
+unsafe fn data_request(proxy: *mut c_void, opcode: u32, args: &mut [wl_argument]) {
+    unsafe {
+        marshal(
+            proxy,
+            opcode,
+            ptr::null(),
+            wl_proxy_get_version(proxy.cast()),
+            args,
+        )
+    };
+}
+
+/// Tells the compositor an offer is done with, and frees its proxy. Null is ignored.
+pub unsafe fn data_offer_destroy(offer: *mut wl_data_offer) {
+    if !offer.is_null() {
+        // SAFETY: opcode 2 is `destroy`; the caller owns this live offer.
+        unsafe { marshal_destroy(offer.cast(), 2, wl_proxy_get_version(offer.cast())) };
+    }
+}
+/// As [`data_offer_destroy`], for a source.
+pub unsafe fn data_source_destroy(source: *mut wl_data_source) {
+    if !source.is_null() {
+        // SAFETY: opcode 1 is `destroy`; the caller owns this live source.
+        unsafe { marshal_destroy(source.cast(), 1, wl_proxy_get_version(source.cast())) };
+    }
+}
+/// As [`data_offer_destroy`], for a device, which could not say so before version 2.
+pub unsafe fn data_device_release(device: *mut wl_data_device) {
+    if device.is_null() {
+        return;
+    }
+    // SAFETY: the caller owns this live device; opcode 2 is `release` since version 2.
+    unsafe {
+        match wl_proxy_get_version(device.cast()) {
+            version if version >= 2 => marshal_destroy(device.cast(), 2, version),
+            _ => proxy_destroy(device.cast()),
+        }
+    }
+}
+/// Says in which format a dragged offer would be taken here; null for not at all.
+pub unsafe fn data_offer_accept(offer: *mut wl_data_offer, serial: u32, mime: *const c_char) {
+    let args = &mut [wl_argument { u: serial }, wl_argument { s: mime }];
+    unsafe { data_request(offer.cast(), 0, args) };
+}
+/// Since version 3, once a dropped offer was read.
+pub unsafe fn data_offer_finish(offer: *mut wl_data_offer) {
+    unsafe { data_request(offer.cast(), 3, &mut []) };
+}
+/// Since version 3.
+pub unsafe fn data_offer_set_actions(offer: *mut wl_data_offer, actions: u32, preferred: u32) {
+    let args = &mut [wl_argument { u: actions }, wl_argument { u: preferred }];
+    unsafe { data_request(offer.cast(), 4, args) };
+}
+/// Since version 3, once and before the source is dragged.
+pub unsafe fn data_source_set_actions(source: *mut wl_data_source, actions: u32) {
+    unsafe { data_request(source.cast(), 2, &mut [wl_argument { u: actions }]) };
+}
+/// Starts a drag from the press `serial` names, with no icon of its own.
+pub unsafe fn data_device_start_drag(
+    device: *mut wl_data_device,
+    source: *mut wl_data_source,
+    origin: *mut wl_surface,
+    serial: u32,
+) {
+    let args = &mut [
+        wl_argument { o: source.cast() },
+        wl_argument { o: origin.cast() },
+        wl_argument { o: ptr::null_mut() },
+        wl_argument { u: serial },
+    ];
+    unsafe { data_request(device.cast(), 0, args) };
 }
 #[repr(C)]
 pub struct RegistryListener {
@@ -2068,12 +2151,17 @@ pub struct DataDeviceListener {
 #[repr(C)]
 pub struct DataOfferListener {
     pub offer: unsafe extern "C" fn(*mut c_void, *mut wl_data_offer, *const c_char),
+    pub source_actions: unsafe extern "C" fn(*mut c_void, *mut wl_data_offer, u32),
+    pub action: unsafe extern "C" fn(*mut c_void, *mut wl_data_offer, u32),
 }
 #[repr(C)]
 pub struct DataSourceListener {
     pub target: unsafe extern "C" fn(*mut c_void, *mut wl_data_source, *const c_char),
     pub send: unsafe extern "C" fn(*mut c_void, *mut wl_data_source, *const c_char, i32),
     pub cancelled: unsafe extern "C" fn(*mut c_void, *mut wl_data_source),
+    pub dnd_drop_performed: unsafe extern "C" fn(*mut c_void, *mut wl_data_source),
+    pub dnd_finished: unsafe extern "C" fn(*mut c_void, *mut wl_data_source),
+    pub action: unsafe extern "C" fn(*mut c_void, *mut wl_data_source, u32),
 }
 pub unsafe fn add_listener<T>(
     proxy: *mut c_void,
@@ -2438,6 +2526,59 @@ mod tests {
     /// Positional opcodes are the whole risk of hand-written metadata, so the comparison is the
     /// ordered list, not a set; and the file travels with the repository so the comparison runs
     /// on every machine rather than only where wayland-protocols happens to be installed.
+    /// The numbers written here against the table libwayland itself marshals by.
+    #[test]
+    fn data_device_requests_and_events_are_where_the_library_has_them() {
+        let names = |messages: *const wl_message, count: i32| -> Vec<String> {
+            (0..count as usize)
+                // SAFETY: libwayland's own static table, of the length it declares.
+                .map(|at| unsafe { CStr::from_ptr((*messages.add(at)).name) })
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect()
+        };
+        let table = |interface: &wl_interface| {
+            (
+                names(interface.methods, interface.method_count),
+                names(interface.events, interface.event_count),
+            )
+        };
+        // SAFETY: immutable statics of the library this links.
+        let (offer, source, device) = unsafe {
+            (
+                table(&wl_data_offer_interface),
+                table(&wl_data_source_interface),
+                table(&wl_data_device_interface),
+            )
+        };
+        let requests = ["accept", "receive", "destroy", "finish", "set_actions"];
+        assert_eq!(offer.0, requests);
+        assert_eq!(offer.1, ["offer", "source_actions", "action"]);
+        assert_eq!(source.0, ["offer", "destroy", "set_actions"]);
+        let events = [
+            "target",
+            "send",
+            "cancelled",
+            "dnd_drop_performed",
+            "dnd_finished",
+            "action",
+        ];
+        assert_eq!(source.1, events);
+        assert_eq!(device.0, ["start_drag", "set_selection", "release"]);
+        let events = [
+            "data_offer",
+            "enter",
+            "leave",
+            "motion",
+            "drop",
+            "selection",
+        ];
+        assert_eq!(device.1, events);
+        let events = |size: usize| size / size_of::<usize>();
+        assert_eq!(events(size_of::<DataOfferListener>()), offer.1.len());
+        assert_eq!(events(size_of::<DataSourceListener>()), source.1.len());
+        assert_eq!(events(size_of::<DataDeviceListener>()), device.1.len());
+    }
+
     #[test]
     fn session_lock_protocol_metadata_matches_the_vendored_xml() {
         const XML: &str = include_str!("../../protocols/ext-session-lock-v1.xml");

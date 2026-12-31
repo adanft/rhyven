@@ -35,6 +35,10 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::time::Duration;
 
+mod drag;
+use drag::Drag;
+pub(crate) use drag::DragOver;
+
 const ICON_THEME_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_ICON_DIMENSION: u32 = 512;
 /// The only interaction results an overlay feature may request from its session.
@@ -65,6 +69,8 @@ pub(crate) enum OverlayClipboardIntent {
     Fetch(&'static CStr),
     /// Leaves nothing there: what was cut has been pasted.
     Clear,
+    /// Drags this from the press being held, until [`OverlayFeature::drag_ended`].
+    Drag(ClipboardContent),
 }
 
 /// Completion reported only for clipboard work requested by the active feature.
@@ -77,6 +83,8 @@ pub(crate) enum OverlayClipboardCompletion {
     Read(Option<String>),
     /// What [`OverlayClipboardIntent::Fetch`] brought. Nothing if it could not be read whole.
     Fetched(Option<Vec<u8>>),
+    /// What was dropped here, in the format the feature asked for it in.
+    Dropped(Option<Vec<u8>>),
 }
 
 /// What a feature reports being under the pointer, mapped to a protocol shape only at the one
@@ -179,6 +187,28 @@ pub(crate) trait OverlayFeature: 'static {
         OverlayEffect::None
     }
 
+    /// Something is being dragged over this surface. Answers with the format it would be taken in
+    /// where it is now, or none where it would not.
+    fn drag_moved(&mut self, _: &DragOver<'_>) -> (OverlayEffect, Option<&'static CStr>) {
+        (OverlayEffect::None, None)
+    }
+
+    /// It went elsewhere, or was given up.
+    fn drag_left(&mut self) -> OverlayEffect {
+        OverlayEffect::None
+    }
+
+    /// It was let go here, where it last moved. What it was follows as
+    /// [`OverlayClipboardCompletion::Dropped`].
+    fn drag_released(&mut self) -> OverlayEffect {
+        OverlayEffect::None
+    }
+
+    /// What this feature dragged is over, wherever it went.
+    fn drag_ended(&mut self) -> OverlayEffect {
+        OverlayEffect::None
+    }
+
     /// Stages feature-local work after the input handler has requested it.
     /// Returning `Hide` waits for the committed unmap synchronization barrier.
     fn start_background(&mut self, _: Option<&str>) -> OverlayBackgroundStart {
@@ -261,6 +291,9 @@ pub(crate) struct FeatureSources {
 struct ClipboardOffer {
     proxy: *mut wl_data_offer,
     formats: OfferedFormats,
+    /// What whoever drags it allows, and what the compositor made of that.
+    source_actions: u32,
+    action: u32,
 }
 
 struct ClipboardSource {
@@ -274,7 +307,17 @@ struct ClipboardSource {
 struct ClipboardTransfer {
     generation: u64,
     read: ClipboardRead,
-    text: bool,
+    kind: TransferKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferKind {
+    /// For a field, while it is being typed in.
+    Text,
+    /// For the feature, which asked by name.
+    Format,
+    /// Dropped on it.
+    Drop,
 }
 
 struct Output {
@@ -355,7 +398,8 @@ pub(crate) struct OverlaySession<F> {
     retired_clipboard_sources: Vec<ClipboardSource>,
     clipboard_offers: Vec<ClipboardOffer>,
     selection_offer: *mut wl_data_offer,
-    drag_offer: *mut wl_data_offer,
+    data_device_version: u32,
+    drag: Drag,
     clipboard_read: Option<ClipboardTransfer>,
     clipboard_writes: Vec<ClipboardWrite>,
     viewporter: Bound<wp_viewporter>,
@@ -452,7 +496,8 @@ impl<F: OverlayFeature> OverlaySession<F> {
             retired_clipboard_sources: Vec::new(),
             clipboard_offers: Vec::new(),
             selection_offer: ptr::null_mut(),
-            drag_offer: ptr::null_mut(),
+            data_device_version: 0,
+            drag: Drag::idle(),
             clipboard_read: None,
             clipboard_writes: Vec::new(),
             viewporter: Bound::absent(),
@@ -545,19 +590,24 @@ impl<F: OverlayFeature> OverlaySession<F> {
             },
             data_device_listener: DataDeviceListener {
                 data_offer: data_device_offer::<F>,
-                enter: data_device_enter::<F>,
-                leave: data_device_leave::<F>,
-                motion: data_device_motion,
-                drop: data_device_drop,
+                enter: drag::enter::<F>,
+                leave: drag::leave::<F>,
+                motion: drag::motion::<F>,
+                drop: drag::dropped::<F>,
                 selection: data_device_selection::<F>,
             },
             data_offer_listener: DataOfferListener {
                 offer: data_offer_mime::<F>,
+                source_actions: drag::offered_actions::<F>,
+                action: drag::settled_action::<F>,
             },
             data_source_listener: DataSourceListener {
                 target: data_source_target,
                 send: data_source_send::<F>,
                 cancelled: data_source_cancelled::<F>,
+                dnd_drop_performed: drag::drop_performed,
+                dnd_finished: drag::finished::<F>,
+                action: drag::source_action,
             },
             exit_deadline: None,
         }
@@ -624,11 +674,17 @@ impl<F: OverlayFeature> OverlaySession<F> {
         }
     }
 
+    /// Asked for by a field that is gone. A drop was let go here, and no field asked for it.
+    fn is_stale(&self, transfer: &ClipboardTransfer) -> bool {
+        transfer.kind != TransferKind::Drop
+            && transfer.generation != self.feature.paste_generation()
+    }
+
     fn apply_effect(&mut self, effect: OverlayEffect) {
         if self
             .clipboard_read
             .as_ref()
-            .is_some_and(|transfer| transfer.generation != self.feature.paste_generation())
+            .is_some_and(|transfer| self.is_stale(transfer))
         {
             self.clipboard_read = None;
         }
@@ -668,13 +724,21 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 if matches!(event, SessionInputEvent::KeyboardUnfocused) {
                     // Text was for a field that is no longer being typed in. Anything else was
                     // asked for by name, and looking at another window does not take that back.
-                    self.clipboard_read.take_if(|transfer| transfer.text);
+                    self.clipboard_read
+                        .take_if(|transfer| transfer.kind == TransferKind::Text);
                     if let Some(editor) = self.feature.editor() {
                         editor.cancel();
                     }
                 }
                 self.clipboard
                     .transition_serial(ClipboardSerialTransition::FocusLost);
+            }
+            _ => {}
+        }
+        match &event {
+            SessionInputEvent::PointerPressed { serial, .. } => self.drag.pressed(*serial),
+            SessionInputEvent::PointerReleased { .. } | SessionInputEvent::PointerLeft => {
+                self.drag.released();
             }
             _ => {}
         }
@@ -1282,10 +1346,11 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     self.offer_selection(content, true);
                 }
                 OverlayClipboardIntent::Fetch(format) => {
-                    self.clipboard_read = None;
-                    self.begin_clipboard_read(format, false);
+                    self.abandon_read();
+                    self.begin_clipboard_read(format, TransferKind::Format);
                 }
                 OverlayClipboardIntent::Clear => self.clear_selection(),
+                OverlayClipboardIntent::Drag(content) => self.start_drag(content),
             }
         }
     }
@@ -1304,21 +1369,9 @@ impl<F: OverlayFeature> OverlaySession<F> {
         {
             return false;
         }
-        // SAFETY: the manager and data device belong to the active seat for this session.
-        let source =
-            unsafe { data_device_manager_create_data_source(self.data_device_manager.proxy()) };
-        let data = (self as *mut Self).cast();
-        if source.is_null()
-            || unsafe { add_listener(source.cast(), &self.data_source_listener, data) }.is_err()
-        {
-            // SAFETY: a listener-less source is locally owned.
-            unsafe { proxy_destroy(source.cast()) };
+        let Some(source) = self.create_source(&content) else {
             return false;
-        }
-        for format in content.formats() {
-            // SAFETY: the source is live, and only offers formats its content is found by.
-            unsafe { data_source_offer(source, format.as_ptr()) };
-        }
+        };
         // SAFETY: the device, the source and the serial all belong to this seat.
         unsafe { data_device_set_selection(self.data_device, source, serial) };
         let source = ClipboardSource {
@@ -1330,6 +1383,29 @@ impl<F: OverlayFeature> OverlaySession<F> {
             self.retired_clipboard_sources.push(previous);
         }
         true
+    }
+
+    /// A source offering every format of `content`.
+    fn create_source(&mut self, content: &ClipboardContent) -> Option<*mut wl_data_source> {
+        if !self.data_device_manager.is_bound() {
+            return None;
+        }
+        // SAFETY: the manager is live, and belongs to this session.
+        let source =
+            unsafe { data_device_manager_create_data_source(self.data_device_manager.proxy()) };
+        let data = (self as *mut Self).cast();
+        if source.is_null()
+            || unsafe { add_listener(source.cast(), &self.data_source_listener, data) }.is_err()
+        {
+            // SAFETY: a listener-less source is locally owned.
+            unsafe { data_source_destroy(source) };
+            return None;
+        }
+        for format in content.formats() {
+            // SAFETY: the source is live, and only offers formats its content is found by.
+            unsafe { data_source_offer(source, format.as_ptr()) };
+        }
+        Some(source)
     }
 
     fn clear_selection(&mut self) {
@@ -1356,28 +1432,47 @@ impl<F: OverlayFeature> OverlaySession<F> {
         let formats = [c"text/plain;charset=utf-8", c"text/plain"];
         let offered = |format: &&CStr| self.selection().is_some_and(|it| it.formats.has(format));
         if let Some(format) = formats.into_iter().find(offered) {
-            self.begin_clipboard_read(format, true);
+            self.begin_clipboard_read(format, TransferKind::Text);
         }
     }
 
-    fn begin_clipboard_read(&mut self, format: &CStr, text: bool) {
-        if self.clipboard_read.is_some()
-            || !self.selection().is_some_and(|it| it.formats.has(format))
-        {
+    fn begin_clipboard_read(&mut self, format: &CStr, kind: TransferKind) {
+        let offered = self.selection().is_some_and(|it| it.formats.has(format));
+        if self.clipboard_read.is_some() || !offered {
             return;
         }
+        let text = kind == TransferKind::Text;
+        if let Some(read) = self.receive(self.selection_offer, format, text) {
+            self.clipboard_read = Some(ClipboardTransfer {
+                generation: self.feature.paste_generation(),
+                read,
+                kind,
+            });
+        }
+    }
+
+    /// Asks whoever made an offer to write it, and gives the end it is read from.
+    fn receive(
+        &self,
+        offer: *mut wl_data_offer,
+        format: &CStr,
+        text: bool,
+    ) -> Option<ClipboardRead> {
         let limit = if text { CLIPBOARD_LIMIT } else { CONTENT_LIMIT };
-        let Ok((read, write)) = ClipboardRead::new(limit) else {
-            return;
-        };
-        // SAFETY: Wayland duplicates the descriptor; dropping our copy closes it locally.
-        unsafe { data_offer_receive(self.selection_offer, format.as_ptr(), write.as_raw_fd()) };
-        drop(write);
-        self.clipboard_read = Some(ClipboardTransfer {
-            generation: self.feature.paste_generation(),
-            read,
-            text,
-        });
+        let (read, write) = ClipboardRead::new(limit).ok()?;
+        if !offer.is_null() {
+            // SAFETY: Wayland duplicates the descriptor; dropping our copy closes it locally.
+            unsafe { data_offer_receive(offer, format.as_ptr(), write.as_raw_fd()) };
+        }
+        Some(read)
+    }
+
+    /// Gives up on whatever is being read, letting go of what it was read from.
+    fn abandon_read(&mut self) {
+        let abandoned = self.clipboard_read.take();
+        if abandoned.is_some_and(|transfer| transfer.kind == TransferKind::Drop) {
+            self.end_drop(None);
+        }
     }
 
     /// Tells the feature what the clipboard holds.
@@ -1406,14 +1501,17 @@ impl<F: OverlayFeature> OverlaySession<F> {
         {
             return;
         }
+        if self
+            .clipboard_read
+            .as_ref()
+            .is_some_and(|transfer| self.is_stale(transfer))
+        {
+            self.clipboard_read = None;
+        }
         let Some(transfer) = self.clipboard_read.as_mut() else {
             return;
         };
-        if transfer.generation != self.feature.paste_generation() {
-            self.clipboard_read = None;
-            return;
-        }
-        let text = transfer.text;
+        let kind = transfer.kind;
         let bytes = match transfer.read.consume() {
             ReadProgress::Pending => return,
             ReadProgress::Complete(bytes) => Some(bytes),
@@ -1421,8 +1519,15 @@ impl<F: OverlayFeature> OverlaySession<F> {
         };
         self.clipboard_read = None;
         let completion = match bytes {
-            Some(bytes) if text => OverlayClipboardCompletion::Read(String::from_utf8(bytes).ok()),
-            None if text => return,
+            bytes if kind == TransferKind::Drop => {
+                self.end_drop(bytes);
+                self.service_clipboard_intents();
+                return;
+            }
+            Some(bytes) if kind == TransferKind::Text => {
+                OverlayClipboardCompletion::Read(String::from_utf8(bytes).ok())
+            }
+            None if kind == TransferKind::Text => return,
             bytes => OverlayClipboardCompletion::Fetched(bytes),
         };
         let effect = self.feature.clipboard_completed(completion);
@@ -1764,14 +1869,15 @@ impl<F> OverlaySession<F> {
         self.clipboard_read = None;
         self.clipboard_writes.clear();
         if let Some(source) = self.clipboard_source.take() {
-            unsafe { proxy_destroy(source.proxy.cast()) };
+            unsafe { data_source_destroy(source.proxy) };
         }
         for source in self.retired_clipboard_sources.drain(..) {
-            unsafe { proxy_destroy(source.proxy.cast()) };
+            unsafe { data_source_destroy(source.proxy) };
         }
-        unsafe { proxy_destroy(self.data_device.cast()) };
+        self.destroy_drag();
+        unsafe { data_device_release(self.data_device) };
         for offer in self.clipboard_offers.drain(..) {
-            unsafe { proxy_destroy(offer.proxy.cast()) };
+            unsafe { data_offer_destroy(offer.proxy) };
         }
         self.clear_clipboard_bookkeeping(transition);
     }
@@ -1780,7 +1886,6 @@ impl<F> OverlaySession<F> {
     fn clear_clipboard_bookkeeping(&mut self, transition: ClipboardSerialTransition) {
         self.data_device = ptr::null_mut();
         self.selection_offer = ptr::null_mut();
-        self.drag_offer = ptr::null_mut();
         self.clipboard.transition_serial(transition);
     }
 
@@ -2005,7 +2110,8 @@ impl<F> Drop for OverlaySession<F> {
             deadline.arm_teardown();
         }
         self.shutdown_icon_worker();
-        // SAFETY: all proxies are owned by this client; local destruction sends no requests.
+        // SAFETY: all proxies are owned by this client and destroyed once. What requests this queues
+        // go nowhere if the connection is already gone.
         unsafe {
             self.renderer.take();
             self.destroy_clipboard(ClipboardSerialTransition::SeatLost);
@@ -2105,13 +2211,14 @@ unsafe extern "C" fn registry_global<F: OverlayFeature>(
                     registry,
                     name,
                     c"wl_data_device_manager".as_ptr(),
-                    version.min(1),
+                    version.min(drag::DRAG_VERSION),
                     &raw const wl_data_device_manager_interface,
                 )
                 .cast(),
                 name,
             );
             if app.data_device_manager.is_bound() {
+                app.data_device_version = version.min(drag::DRAG_VERSION);
                 app.ensure_data_device(data);
             } else {
                 app.fail("unable to bind wl_data_device_manager");
@@ -2227,6 +2334,7 @@ unsafe extern "C" fn registry_remove<F: OverlayFeature>(
             app.fail(format!("{} was removed", app.role.protocol()));
         } else if app.seat.is(name) {
             app.destroy_clipboard(ClipboardSerialTransition::SeatLost);
+            app.drag_lost();
             proxy_destroy(app.cursor_shape_device.cast());
             proxy_destroy(app.pointer.cast());
             proxy_destroy(app.keyboard.cast());
@@ -2237,6 +2345,7 @@ unsafe extern "C" fn registry_remove<F: OverlayFeature>(
             app.fail("wl_seat was removed");
         } else if app.data_device_manager.is(name) {
             app.destroy_clipboard(ClipboardSerialTransition::ManagerRemoved);
+            app.drag_lost();
             proxy_destroy(app.data_device_manager.release_raw());
         } else if app.cursor_shape_manager.is(name) {
             proxy_destroy(app.cursor_shape_device.cast());
@@ -2757,12 +2866,14 @@ unsafe extern "C" fn data_device_offer<F: OverlayFeature>(
     if offer.is_null()
         || unsafe { add_listener(offer.cast(), &session.data_offer_listener, data) }.is_err()
     {
-        unsafe { proxy_destroy(offer.cast()) };
+        unsafe { data_offer_destroy(offer) };
         return;
     }
     session.clipboard_offers.push(ClipboardOffer {
         proxy: offer,
         formats: OfferedFormats::default(),
+        source_actions: 0,
+        action: 0,
     });
 }
 
@@ -2788,51 +2899,6 @@ unsafe extern "C" fn data_offer_mime<F: OverlayFeature>(
     }
 }
 
-unsafe extern "C" fn data_device_enter<F: OverlayFeature>(
-    data: *mut c_void,
-    _: *mut wl_data_device,
-    _: u32,
-    _: *mut wl_surface,
-    _: i32,
-    _: i32,
-    offer: *mut wl_data_offer,
-) {
-    if let Some(session) = unsafe { app_from_data::<F>(data) } {
-        session.drag_offer = offer;
-    }
-}
-
-unsafe extern "C" fn data_device_leave<F: OverlayFeature>(
-    data: *mut c_void,
-    _: *mut wl_data_device,
-) {
-    let Some(session) = (unsafe { app_from_data::<F>(data) }) else {
-        return;
-    };
-    let offer = std::mem::replace(&mut session.drag_offer, ptr::null_mut());
-    if offer.is_null() || offer == session.selection_offer {
-        return;
-    }
-    if let Some(index) = session
-        .clipboard_offers
-        .iter()
-        .position(|entry| entry.proxy == offer)
-    {
-        let offer = session.clipboard_offers.swap_remove(index);
-        unsafe { proxy_destroy(offer.proxy.cast()) };
-    }
-}
-
-unsafe extern "C" fn data_device_motion(
-    _: *mut c_void,
-    _: *mut wl_data_device,
-    _: u32,
-    _: i32,
-    _: i32,
-) {
-}
-unsafe extern "C" fn data_device_drop(_: *mut c_void, _: *mut wl_data_device) {}
-
 unsafe extern "C" fn data_device_selection<F: OverlayFeature>(
     data: *mut c_void,
     _: *mut wl_data_device,
@@ -2843,16 +2909,8 @@ unsafe extern "C" fn data_device_selection<F: OverlayFeature>(
     };
     let old = std::mem::replace(&mut session.selection_offer, offer);
     session.clipboard_changed();
-    if old.is_null() || old == offer || old == session.drag_offer {
-        return;
-    }
-    if let Some(index) = session
-        .clipboard_offers
-        .iter()
-        .position(|entry| entry.proxy == old)
-    {
-        let old = session.clipboard_offers.swap_remove(index);
-        unsafe { proxy_destroy(old.proxy.cast()) };
+    if old != offer && old != session.drag.offer {
+        session.destroy_offer(old);
     }
 }
 
@@ -2880,6 +2938,7 @@ unsafe extern "C" fn data_source_send<F: OverlayFeature>(
         .clipboard_source
         .iter()
         .chain(session.retired_clipboard_sources.iter())
+        .chain(session.drag.source.iter())
         .find(|entry| entry.proxy == source)
         .and_then(|entry| entry.content.get(mime).cloned())
     else {
@@ -2900,9 +2959,12 @@ unsafe extern "C" fn data_source_cancelled<F: OverlayFeature>(
     let Some(session) = (unsafe { app_from_data::<F>(data) }) else {
         return;
     };
+    if session.end_drag_source(source) {
+        return;
+    }
     let source = session.take_cancelled_clipboard_source(source);
     if let Some(source) = source {
-        unsafe { proxy_destroy(source.proxy.cast()) };
+        unsafe { data_source_destroy(source.proxy) };
         if source.offered {
             session.clipboard_changed();
         }
@@ -2968,8 +3030,8 @@ mod tests {
         ClipboardSerialTransition, ClipboardSource, ClipboardTransfer, OfferedFormats,
         OverlayClipboardCompletion, OverlayEffect, OverlayFeature, OverlayIconGlyph,
         OverlayRotatedIconGlyph, OverlayScene, OverlaySession, OverlayText, SurfaceMapping,
-        bounded_deadline, icon_dimension, physical_images, physical_rotated_icon_glyphs,
-        physical_text, registry_remove,
+        TransferKind, bounded_deadline, icon_dimension, physical_images,
+        physical_rotated_icon_glyphs, physical_text, registry_remove,
     };
     use crate::{
         runtime::overlay::{OverlayImage, PointerButton, SessionInputEvent},
@@ -3061,13 +3123,29 @@ mod tests {
         fetched: Vec<Option<Vec<u8>>>,
         /// Whether the clipboard was still this feature's, and held files, at each change.
         changes: Vec<(bool, bool)>,
+        dropped: Vec<Option<Vec<u8>>>,
+        /// How often a drag was said to have left, and one of its own to be over.
+        left: usize,
+        ended: usize,
     }
 
     impl OverlayFeature for Feature {
         fn clipboard_completed(&mut self, completion: OverlayClipboardCompletion) -> OverlayEffect {
-            if let OverlayClipboardCompletion::Fetched(bytes) = completion {
-                self.fetched.push(bytes);
+            match completion {
+                OverlayClipboardCompletion::Fetched(bytes) => self.fetched.push(bytes),
+                OverlayClipboardCompletion::Dropped(bytes) => self.dropped.push(bytes),
+                _ => {}
             }
+            OverlayEffect::None
+        }
+
+        fn drag_left(&mut self) -> OverlayEffect {
+            self.left += 1;
+            OverlayEffect::None
+        }
+
+        fn drag_ended(&mut self) -> OverlayEffect {
+            self.ended += 1;
             OverlayEffect::None
         }
 
@@ -3480,7 +3558,7 @@ mod tests {
         session.clipboard_read = Some(ClipboardTransfer {
             generation: session.feature.paste_generation(),
             read,
-            text: true,
+            kind: TransferKind::Text,
         });
         session.handle_input(SessionInputEvent::KeyboardUnfocused);
         assert_eq!(session.clipboard.selection_serial(), None);
@@ -3494,7 +3572,7 @@ mod tests {
         session.clipboard_read = Some(ClipboardTransfer {
             generation: session.feature.paste_generation(),
             read,
-            text: true,
+            kind: TransferKind::Text,
         });
         session.apply_effect(OverlayEffect::None);
         assert!(session.clipboard_read.is_some());
@@ -3522,6 +3600,8 @@ mod tests {
         session.clipboard_offers.push(ClipboardOffer {
             proxy: ptr::null_mut(),
             formats: OfferedFormats::default(),
+            source_actions: 0,
+            action: 0,
         });
 
         // SAFETY: this test gives teardown only null proxy values, which `proxy_destroy` ignores.
@@ -3530,7 +3610,7 @@ mod tests {
         assert!(session.retired_clipboard_sources.is_empty());
         assert!(session.clipboard_offers.is_empty());
         assert!(session.selection_offer.is_null());
-        assert!(session.drag_offer.is_null());
+        assert!(session.drag.offer.is_null());
         assert!(session.data_device.is_null());
         assert_eq!(session.clipboard.selection_serial(), None);
 
@@ -3637,7 +3717,7 @@ mod tests {
         ClipboardTransfer {
             generation: 0,
             read,
-            text: false,
+            kind: TransferKind::Format,
         }
     }
 
@@ -3683,7 +3763,11 @@ mod tests {
             session.clipboard_read = Some(ClipboardTransfer {
                 generation: 0,
                 read,
-                text,
+                kind: if text {
+                    TransferKind::Text
+                } else {
+                    TransferKind::Format
+                },
             });
             session.handle_input(SessionInputEvent::KeyboardUnfocused);
             assert_eq!(session.clipboard_read.is_none(), text);
@@ -3747,5 +3831,50 @@ mod tests {
                 .is_some()
         );
         assert!(session.retired_clipboard_sources.is_empty());
+    }
+
+    #[test]
+    fn a_drop_is_read_to_its_end_whatever_happens_to_the_window_meanwhile() {
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+        let mut from = OverlaySession::with_optional_control(Feature::default(), None);
+        from.drag.source = Some(ClipboardSource {
+            proxy: ptr::null_mut(),
+            content: ClipboardContent::default().with(c"text/uri-list", *b"file:///a"),
+            offered: false,
+        });
+        let mut transfer = requested(&mut from, c"text/uri-list", CONTENT_LIMIT);
+        transfer.kind = TransferKind::Drop;
+        session.clipboard_read = Some(transfer);
+        // The compositor says it left as soon as it was let go, and a question opens.
+        let data = (&mut session as *mut OverlaySession<Feature>).cast::<c_void>();
+        // SAFETY: a valid session pointer and no proxies.
+        unsafe { super::drag::leave::<Feature>(data, ptr::null_mut()) };
+        session.feature.paste_generation += 1;
+        session.handle_input(SessionInputEvent::KeyboardUnfocused);
+        assert_eq!(session.feature.left, 0);
+
+        let fd = from.clipboard_writes[0].fd();
+        from.handle_clipboard_writes(&[fd], &[0], &[crate::platform::timer::POLLOUT]);
+        session.handle_clipboard_read_ready(crate::platform::timer::POLLIN);
+        assert_eq!(session.feature.dropped, [Some(b"file:///a".to_vec())]);
+        assert!(session.clipboard_read.is_none());
+    }
+
+    #[test]
+    fn a_drag_that_cannot_start_or_is_over_is_told_once() {
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+        let content = || ClipboardContent::default().with_text(*b"a");
+        // No press is held, so there is nothing to drag from.
+        session.start_drag(content());
+        assert_eq!(session.feature.ended, 1);
+        session.drag.source = Some(ClipboardSource {
+            proxy: ptr::null_mut(),
+            content: content(),
+            offered: false,
+        });
+        assert!(session.end_drag_source(ptr::null_mut()));
+        assert_eq!(session.feature.ended, 2);
+        assert!(!session.end_drag_source(ptr::null_mut()));
+        assert_eq!(session.feature.ended, 2);
     }
 }

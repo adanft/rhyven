@@ -212,7 +212,7 @@ closer to the lock.
 - The contract is `trait OverlayFeature: 'static` (`session.rs:100`).
   - Required: `resized`, `handle_input`, `scene`, `panel_bounds`.
   - Defaulted: `is_modal` (true), `hovered_cursor`, `field_text_size`,
-    `take_clipboard_intent`, `clipboard_completed`, `clipboard_changed`, `start_background`,
+    `take_clipboard_intent`, `clipboard_completed`, `clipboard_changed`, `drag_moved`, `drag_left`, `drag_released`, `drag_ended`, `start_background`,
     `overlay_unmapped`, `background_{active,polling,fd,ready}`,
     `poll_background`, `cancel_background`, `prepare_sources`, `sources_ready`.
 
