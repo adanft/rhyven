@@ -14,6 +14,7 @@ pub mod dbusmenu;
 mod descriptor;
 pub mod directory_watch;
 pub mod error_notification;
+pub(crate) mod file_manager1;
 pub(crate) mod file_ops;
 pub(crate) mod files;
 pub mod font;

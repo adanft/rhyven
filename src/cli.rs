@@ -23,6 +23,8 @@ pub(crate) enum Command {
     FilesSelect {
         files: Vec<PathBuf>,
     },
+    /// Answers applications that want a file shown. Internal: started by the bus.
+    FilesService,
     Calendar {
         anchor: Option<(i32, i32)>,
     },
@@ -145,6 +147,7 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         [command] if command == "powermenu" => Ok(Command::PowerMenu),
         [command] if command == "settings" => Ok(Command::Settings),
         [command] if command == "files" => Ok(Command::Files { folder: None }),
+        [command, flag] if command == "files" && flag == "--service" => Ok(Command::FilesService),
         [command, flag, files @ ..]
             if command == "files" && flag == "--select" && !files.is_empty() =>
         {
@@ -423,6 +426,7 @@ mod tests {
             let arguments = arguments.iter().map(|argument| (*argument).to_owned());
             parse(std::iter::once("files".to_owned()).chain(arguments))
         };
+        assert_eq!(files(&["--service"]), Ok(Command::FilesService));
         assert_eq!(
             files(&["--select", "/a", "/b"]),
             Ok(Command::FilesSelect {
