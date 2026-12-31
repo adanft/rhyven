@@ -325,6 +325,45 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
         "No application is set to open this kind of file" => {
             "Ninguna aplicación está configurada para abrir este tipo de archivo"
         }
+        "Cut" => "Cortar",
+        "Copy" => "Copiar",
+        "Paste" => "Pegar",
+        "Rename" => "Renombrar",
+        "Move to Trash" => "Mover a la papelera",
+        "New Folder" => "Nueva carpeta",
+        "Select All" => "Seleccionar todo",
+        "Undo" => "Deshacer",
+        "Create" => "Crear",
+        "Skip" => "Omitir",
+        "Replace" => "Reemplazar",
+        "Keep Both" => "Guardar ambos",
+        "Stop and Close" => "Detener y cerrar",
+        "Keep Working" => "Seguir",
+        "selected" => "seleccionados",
+        "Working…" => "Trabajando…",
+        "This name is already taken" => "Ya existe algo con ese nombre",
+        "This name cannot be used" => "Ese nombre no se puede usar",
+        "Replacing it moves the one already there to the trash." => {
+            "Al reemplazarlo, el que ya está va a la papelera."
+        }
+        "Do this for all of them" => "Hacer lo mismo con todos",
+        "Files are still being copied or moved" => "Todavía se están copiando o moviendo archivos",
+        "What is unfinished is discarded. Nothing is lost." => {
+            "Lo que quede a medias se descarta. No se pierde nada."
+        }
+        "You do not have permission to change this" => "No tienes permiso para cambiarlo",
+        "It is no longer there" => "Ya no está",
+        "There is not enough space" => "No hay espacio suficiente",
+        "This disk cannot be written to" => "No se puede escribir en este disco",
+        "The folder is no longer empty" => "La carpeta ya no está vacía",
+        "A folder cannot go inside itself" => "Una carpeta no puede ir dentro de sí misma",
+        "There is no trash here, so nothing was removed" => {
+            "Aquí no hay papelera, así que no se quitó nada"
+        }
+        "This is not a file that can be copied" => "No es un archivo que se pueda copiar",
+        "It changed meanwhile, so the original was kept" => {
+            "Cambió mientras tanto, así que se conservó el original"
+        }
         "No preview for this file" => "Este archivo no tiene vista previa",
         _ => return None,
     })

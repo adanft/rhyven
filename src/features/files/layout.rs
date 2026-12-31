@@ -45,6 +45,8 @@ pub(super) enum Target {
     Column(SortKey),
     Entry(usize),
     ClosePreview,
+    /// Stops what is being copied or moved.
+    CancelJob,
 }
 
 /// One step of the path, from the root or the home folder down to where the window is.
@@ -299,6 +301,60 @@ impl Layout {
         }
     }
 
+    /// Where a box dragged over the listing can start: the listing, an entry or not.
+    pub(super) fn in_listing(&self, x: f32, y: f32) -> bool {
+        self.listing.contains(x, y)
+    }
+
+    fn row_height(&self) -> f32 {
+        match self.view {
+            ViewMode::List => ROW_HEIGHT,
+            ViewMode::Grid => TILE_HEIGHT,
+        }
+    }
+
+    /// A point on screen as a place in the whole listing, which scrolling does not move.
+    pub(super) fn in_content(&self, (x, y): (f32, f32), scroll: usize) -> (f32, f32) {
+        (x, y + scroll as f32 * self.row_height())
+    }
+
+    /// The part of a box in the whole listing that is on screen.
+    pub(super) fn on_screen(&self, content: Rect, scroll: usize) -> Rect {
+        let top = content.y - scroll as f32 * self.row_height();
+        let y = top.max(self.listing.y);
+        let x = content.x.max(self.listing.x);
+        let right = (content.x + content.width).min(self.listing.x + self.listing.width);
+        let bottom = (top + content.height).min(self.listing.y + self.listing.height);
+        Rect::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
+    }
+
+    /// Every entry a box in the whole listing touches. A slot counted from the very first entry is
+    /// already in those coordinates.
+    pub(super) fn touched(&self, content: Rect, entries: usize) -> Vec<usize> {
+        let row = |y: f32| ((y - self.listing.y) / self.row_height()).max(0.0) as usize;
+        let first = row(content.y) * self.grid.columns;
+        let last = (row(content.y + content.height) + 1) * self.grid.columns;
+        (first..last.min(entries))
+            .filter(|index| {
+                let slot = self.slot(*index);
+                slot.x < content.x + content.width
+                    && content.x < slot.x + slot.width
+                    && slot.y < content.y + content.height
+                    && content.y < slot.y + slot.height
+            })
+            .collect()
+    }
+
+    /// At the end of the status line, while something is being done.
+    pub(super) fn cancel_job(&self) -> Rect {
+        Rect::new(
+            self.status.x + self.status.width - control::SIZE,
+            self.status.y + (self.status.height - control::SIZE) * 0.5,
+            control::SIZE,
+            control::SIZE,
+        )
+    }
+
     pub(super) fn close_preview(&self) -> Rect {
         Rect::new(
             self.content.x + self.content.width - control::SIZE,
@@ -514,6 +570,25 @@ mod tests {
                 assert_eq!(hit(false), Some(Target::Entry(index)));
                 assert_eq!(hit(true), None, "a preview covers the listing");
             }
+        }
+    }
+
+    #[test]
+    fn a_dragged_box_picks_what_it_touches_however_far_it_is_scrolled() {
+        for view in [ViewMode::List, ViewMode::Grid] {
+            let layout = Layout::new(960, 620, view);
+            let scroll = 3;
+            let columns = layout.grid.columns;
+            let slot = layout.slot(columns);
+            let corner = layout.in_content((slot.x + 4.0, slot.y + 4.0), scroll);
+            let content = Rect::new(corner.0, corner.1, 10.0, layout.row_height());
+            let first = (scroll + 1) * columns;
+            assert_eq!(layout.touched(content, 500), [first, first + columns]);
+            assert_eq!(layout.touched(content, first + 1), [first]);
+            assert!(layout.touched(content, 0).is_empty());
+            let drawn = layout.on_screen(content, scroll);
+            assert_eq!((drawn.x, drawn.y), (slot.x + 4.0, slot.y + 4.0));
+            assert_eq!(layout.on_screen(content, 400).height, 0.0, "scrolled away");
         }
     }
 

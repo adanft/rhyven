@@ -16,8 +16,8 @@ use crate::runtime::overlay::{
 use crate::shared::i18n::{Language, tr};
 use crate::shared::ui::role::{self, ChoiceColors};
 use crate::shared::ui::{
-    Color, ControlColors, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment, TextConstraint,
-    TextOverflow, TextStyle, control,
+    Border, Color, ControlColors, CornerRadii, FontStack, Rect, RoundedRect, TextAlignment,
+    TextConstraint, TextOverflow, TextStyle, control, field,
 };
 use crate::theme::{Palette, Theme};
 use std::collections::HashMap;
@@ -59,6 +59,19 @@ pub(super) struct View<'a> {
     pub(super) hovered: Option<Target>,
     pub(super) filter: Line<'a>,
     pub(super) filter_focused: bool,
+    /// Nothing under a question takes keys, so the filter is drawn as it stands.
+    pub(super) asking: bool,
+    /// The box being dragged over the listing, where it is on screen.
+    pub(super) band: Option<Rect>,
+    pub(super) job: Option<Job>,
+    /// Which entries are waiting to be moved.
+    pub(super) cut: &'a dyn Fn(&FileEntry) -> bool,
+}
+
+/// What the status line says about something being done.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Job {
+    pub(super) fraction: Option<f32>,
 }
 
 /// The style a step of the path is drawn in, for whoever measures it first.
@@ -80,8 +93,89 @@ pub(super) fn compose(view: &View<'_>) -> OverlayScene {
         Some(shown) => preview(&mut scene, view, shown),
         None => listing(&mut scene, view),
     }
-    status(&mut scene, view);
+    if let Some(band) = view.band {
+        let accent = ChoiceColors::resolve(palette).selected;
+        let mut shape = plate(band, 2.0, accent.multiplied_alpha(0.2));
+        shape.border = Some(Border {
+            width: 1.0,
+            color: accent,
+        });
+        scene.overlays.push(shape);
+    }
+    match view.job {
+        Some(job) => progress(&mut scene, view, job),
+        None => status(&mut scene, view),
+    }
     scene
+}
+
+/// Text over everything else, cut to its own box: what a menu and a question are written in.
+pub(super) fn over(
+    scene: &mut OverlayScene,
+    content: &str,
+    bounds: Rect,
+    size: f32,
+    ink: Color,
+    alignment: TextAlignment,
+) {
+    let text = line(content.to_owned(), bounds, size, ink, alignment);
+    // The box is as tall as its line; a letter that hangs below it must not be cut.
+    let clip = Rect::new(bounds.x, bounds.y - 4.0, bounds.width, bounds.height + 8.0);
+    scene.scissored_text.push((clip, text));
+}
+
+pub(super) fn over_glyph(
+    scene: &mut OverlayScene,
+    content: &str,
+    bounds: Rect,
+    size: f32,
+    ink: Color,
+) {
+    let mut text = line(content.to_owned(), bounds, size, ink, TextAlignment::Center);
+    text.style = TextStyle::new(FontStack::SYMBOLS, size, ink);
+    text.baseline.1 = bounds.glyph_baseline(size);
+    scene.scissored_text.push((bounds, text));
+}
+
+fn progress(scene: &mut OverlayScene, view: &View<'_>, job: Job) {
+    let palette = &view.theme.palette;
+    let (status, cancel) = (view.layout.status, view.layout.cancel_job());
+    let label = tr(view.language, "Working…");
+    let text = match job.fraction {
+        Some(fraction) => format!("{label} {} %", (fraction * 100.0) as u32),
+        None => label.to_owned(),
+    };
+    let words = Rect::new(status.x, status.y, 130.0, status.height);
+    scene.text.push(line(
+        text,
+        words,
+        DETAIL_SIZE,
+        palette.text,
+        TextAlignment::Start,
+    ));
+    let left = words.x + words.width;
+    let track = Rect::new(
+        left,
+        status.y + status.height * 0.5 - 2.0,
+        (cancel.x - PADDING - left).max(0.0),
+        4.0,
+    );
+    scene.shapes.push(plate(track, 2.0, palette.surface_raised));
+    if let Some(fraction) = job.fraction {
+        let done = Rect::new(track.x, track.y, track.width * fraction, track.height);
+        scene.shapes.push(plate(done, 2.0, palette.primary));
+    }
+    let colors = ControlColors::resolve(palette);
+    let hovered = view.hovered == Some(Target::CancelJob);
+    scene
+        .shapes
+        .push(control::circle(cancel, colors.fill(hovered)));
+    scene.icon_glyphs.push(glyph(
+        control::DISMISS_GLYPH,
+        cancel,
+        control::GLYPH_SIZE,
+        colors.mark(hovered),
+    ));
 }
 
 fn sidebar(scene: &mut OverlayScene, view: &View<'_>) {
@@ -214,13 +308,24 @@ fn toolbar(scene: &mut OverlayScene, view: &View<'_>) {
             TextAlignment::Start,
         ));
     }
-    view.filter.search(
-        scene,
-        view.layout.filter().focused(view.filter_focused),
-        palette,
-        tr(view.language, "Search..."),
-        false,
-    );
+    let field = view.layout.filter().focused(view.filter_focused);
+    if !view.asking {
+        view.filter
+            .search(scene, field, palette, tr(view.language, "Search..."), false);
+        return;
+    }
+    scene.shapes.push(field.rounded_rect(palette));
+    let (typed, ink) = match browser.query.text() {
+        "" => (tr(view.language, "Search..."), palette.text_muted),
+        typed => (typed, palette.text),
+    };
+    scene.text.push(line(
+        typed.to_owned(),
+        field.layout().text_bounds(),
+        field::TEXT_SIZE,
+        ink,
+        TextAlignment::Start,
+    ));
 }
 
 fn listing(scene: &mut OverlayScene, view: &View<'_>) {
@@ -253,7 +358,7 @@ fn listing(scene: &mut OverlayScene, view: &View<'_>) {
             continue;
         };
         let bounds = view.layout.slot(slot);
-        let picked = browser.selected == Some(index);
+        let picked = browser.selection.contains(index);
         let hovered = view.hovered == Some(Target::Entry(index));
         match browser.view {
             ViewMode::List => row(scene, view, entry, bounds, picked, hovered),
@@ -309,6 +414,7 @@ fn row(
     let palette = &view.theme.palette;
     let ink = row_plate(scene, bounds, ROW_RADIUS, picked, hovered, palette);
     let quiet = if picked { ink } else { palette.text_muted };
+    let ink = if (view.cut)(entry) { quiet } else { ink };
     let (name, rest) = view.layout.columns(bounds);
     let icon = Rect::new(
         name.x,
@@ -364,6 +470,11 @@ fn card(
         (bounds.height - 6.0).max(0.0),
     );
     let ink = row_plate(scene, inset, TILE_RADIUS, picked, hovered, palette);
+    let ink = if !picked && (view.cut)(entry) {
+        palette.text_muted
+    } else {
+        ink
+    };
     let (picture, label) = tile(bounds);
     match view.thumbnails.get(&entry.path) {
         Some(Some(pixels)) => scene.images.push(image(entry, pixels, picture)),
@@ -457,6 +568,20 @@ fn status(scene: &mut OverlayScene, view: &View<'_>) {
     let text = match (&browser.contents, browser.selected_entry()) {
         (Contents::Loading, _) => tr(view.language, "Loading...").to_owned(),
         (Contents::Failed(_), _) => return,
+        (Contents::Ready, Some(_)) if browser.selection.len() > 1 => {
+            // Folders are counted and not measured: what is in them has not been looked at.
+            let bytes: u64 = browser
+                .picked()
+                .filter(|entry| !entry.is_directory())
+                .map(|entry| entry.bytes)
+                .sum();
+            format!(
+                "{} {} \u{b7} {}",
+                browser.selection.len(),
+                tr(view.language, "selected"),
+                human_size(bytes)
+            )
+        }
         (Contents::Ready, Some(entry)) if entry.is_directory() => entry.name.clone(),
         (Contents::Ready, Some(entry)) => {
             format!("{} \u{b7} {}", entry.name, human_size(entry.bytes))

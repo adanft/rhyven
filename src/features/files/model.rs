@@ -1,5 +1,6 @@
 //! Where the window is, what it shows of it, and what is picked. No files, no Wayland, no clock.
 
+use super::selection::Selection;
 use crate::platform::files::{FileEntry, FolderError, Listing};
 use crate::platform::names::search_key;
 use crate::shared::ui::{GridWindow, TextInput};
@@ -56,10 +57,11 @@ pub(super) struct Browser {
     pub(super) sort: SortKey,
     pub(super) descending: bool,
     pub(super) view: ViewMode,
-    pub(super) selected: Option<usize>,
+    pub(super) selection: Selection,
     pub(super) scroll: usize,
-    /// What to pick once the folder being read arrives: the folder just left, when going up.
-    arriving_at: Option<PathBuf>,
+    /// What to pick once the folder is read and holds it: the folder just left, when going up, or
+    /// what was just made here.
+    arriving: Vec<PathBuf>,
 }
 
 impl Browser {
@@ -77,9 +79,9 @@ impl Browser {
             sort: SortKey::Name,
             descending: false,
             view: ViewMode::List,
-            selected: None,
+            selection: Selection::default(),
             scroll: 0,
-            arriving_at: None,
+            arriving: Vec::new(),
         }
     }
 
@@ -104,7 +106,21 @@ impl Browser {
     }
 
     pub(super) fn selected_entry(&self) -> Option<&FileEntry> {
-        self.entry(self.selected?)
+        self.entry(self.selection.cursor()?)
+    }
+
+    pub(super) fn picked(&self) -> impl Iterator<Item = &FileEntry> {
+        self.selection.iter().filter_map(|index| self.entry(index))
+    }
+
+    /// Whether the folder holds this, shown or not.
+    pub(super) fn holds(&self, path: &Path) -> bool {
+        self.entries.iter().any(|entry| entry.path == path)
+    }
+
+    /// Picks these as soon as the folder is seen to hold them.
+    pub(super) fn expect(&mut self, paths: Vec<PathBuf>) {
+        self.arriving = paths;
     }
 
     pub(super) fn can_go_back(&self) -> bool {
@@ -155,28 +171,26 @@ impl Browser {
     fn leave_for(&mut self, to: PathBuf, remember: impl FnOnce(&mut Self, PathBuf)) {
         let left = std::mem::replace(&mut self.location, to);
         // Coming out of a folder lands on it, so going up and down again is one key each.
-        self.arriving_at = left.starts_with(&self.location).then(|| {
-            let below = left.strip_prefix(&self.location).ok();
-            below
-                .and_then(|below| below.components().next())
-                .map_or_else(|| left.clone(), |child| self.location.join(child))
-        });
+        self.arriving = left
+            .strip_prefix(&self.location)
+            .ok()
+            .and_then(|below| below.components().next())
+            .map(|child| self.location.join(child))
+            .into_iter()
+            .collect();
         remember(self, left);
         self.entries.clear();
         self.visible.clear();
         self.query.clear();
         self.contents = Contents::Loading;
         self.truncated = false;
-        self.selected = None;
+        self.selection.clear();
         self.scroll = 0;
     }
 
     /// Takes what was read. The same folder read again keeps what was picked, by path.
     pub(super) fn adopt(&mut self, listing: Result<Listing, FolderError>) {
-        let keep = self
-            .arriving_at
-            .take()
-            .or_else(|| self.selected_entry().map(|entry| entry.path.clone()));
+        let kept = self.kept();
         match listing {
             Ok(listing) => {
                 self.entries = listing.entries;
@@ -189,7 +203,17 @@ impl Browser {
                 self.contents = Contents::Failed(error);
             }
         }
-        self.arrange(keep);
+        self.arrange(&kept);
+        let arrived: Vec<usize> = (0..self.count())
+            .filter(|index| {
+                let path = self.entry(*index).map(|entry| &entry.path);
+                !self.arriving.is_empty() && path.is_some_and(|path| self.arriving.contains(path))
+            })
+            .collect();
+        if !arrived.is_empty() {
+            self.arriving.clear();
+            self.selection.set(arrived, None);
+        }
     }
 
     /// Which of `listing`'s files are the very ones already here, by name, length and date.
@@ -224,17 +248,27 @@ impl Browser {
 
     /// The filter changed. Its first match is picked, so typing a name and pressing Enter opens it.
     pub(super) fn filter_changed(&mut self) {
-        self.arrange(None);
-        self.selected = (!self.query.text().is_empty() && !self.visible.is_empty()).then_some(0);
+        self.arrange(&Kept::default());
+        if !self.query.text().is_empty() && !self.visible.is_empty() {
+            self.selection.only(0);
+        }
         self.scroll = 0;
     }
 
     fn rearrange(&mut self) {
-        let keep = self.selected_entry().map(|entry| entry.path.clone());
-        self.arrange(keep);
+        let kept = self.kept();
+        self.arrange(&kept);
     }
 
-    fn arrange(&mut self, keep: Option<PathBuf>) {
+    /// The picks by path, to find them again wherever a new order puts them.
+    fn kept(&self) -> Kept {
+        Kept {
+            picked: self.picked().map(|entry| entry.path.clone()).collect(),
+            cursor: self.selected_entry().map(|entry| entry.path.clone()),
+        }
+    }
+
+    fn arrange(&mut self, kept: &Kept) {
         let needle = search_key(self.query.text());
         let entries = &self.entries;
         self.visible = (0..entries.len())
@@ -244,23 +278,34 @@ impl Browser {
         let (sort, descending) = (self.sort, self.descending);
         self.visible
             .sort_by(|&left, &right| compare(&entries[left], &entries[right], sort, descending));
-        self.selected = keep.and_then(|path| {
-            self.visible
-                .iter()
-                .position(|&index| entries[index].path == path)
-        });
+        let path = |index: usize| &entries[self.visible[index]].path;
+        let picked: Vec<usize> = if kept.picked.is_empty() {
+            Vec::new()
+        } else {
+            (0..self.visible.len())
+                .filter(|index| kept.picked.contains(path(*index)))
+                .collect()
+        };
+        let cursor = picked
+            .iter()
+            .copied()
+            .find(|index| kept.cursor.as_ref() == Some(path(*index)));
+        self.selection.set(picked, cursor);
     }
 
-    pub(super) fn select(&mut self, index: usize) {
-        self.selected = (index < self.count()).then_some(index);
+    pub(super) fn select_all(&mut self) {
+        self.selection
+            .set(0..self.visible.len(), self.selection.cursor());
     }
 
-    /// Moves the pick and says whether it moved. With nothing picked, any step picks an end.
-    pub(super) fn step(&mut self, step: Step, columns: usize) -> bool {
+    /// Moves the cursor and says whether it moved. With nothing picked, any step picks an end.
+    /// `extend` picks everything on the way.
+    pub(super) fn step(&mut self, step: Step, columns: usize, extend: bool) -> bool {
         let Some(last) = self.count().checked_sub(1) else {
             return false;
         };
-        let next = match (self.selected, step) {
+        let before = self.selection.cursor();
+        let next = match (before, step) {
             (_, Step::First) => 0,
             (_, Step::Last) => last,
             (None, _) => 0,
@@ -271,9 +316,12 @@ impl Browser {
             (Some(at), Step::RowDown) if at / columns < last / columns => (at + columns).min(last),
             (Some(at), Step::RowDown) => at,
         };
-        let moved = self.selected != Some(next);
-        self.selected = Some(next);
-        moved
+        if extend {
+            self.selection.extend_to(next);
+        } else {
+            self.selection.only(next);
+        }
+        before != Some(next)
     }
 
     pub(super) fn scroll_by(&mut self, rows: i32, window: GridWindow) -> bool {
@@ -287,10 +335,16 @@ impl Browser {
     /// Keeps the scroll inside the listing and the pick on screen.
     pub(super) fn settle(&mut self, window: GridWindow, reveal: bool) {
         self.scroll = window.clamp_scroll(self.scroll, self.count());
-        if let Some(selected) = self.selected.filter(|_| reveal) {
+        if let Some(selected) = self.selection.cursor().filter(|_| reveal) {
             self.scroll = window.reveal(self.scroll, selected);
         }
     }
+}
+
+#[derive(Default)]
+struct Kept {
+    picked: HashSet<PathBuf>,
+    cursor: Option<PathBuf>,
 }
 
 fn stamp(entry: &FileEntry) -> (&Path, u64, Option<SystemTime>) {
@@ -414,11 +468,11 @@ pub(super) mod tests {
         browser.query.insert("IMG1");
         browser.filter_changed();
         assert_eq!(names(&browser), ["img10.png"]);
-        assert_eq!(browser.selected, Some(0));
+        assert_eq!(browser.selection.cursor(), Some(0));
         assert_eq!(browser.total(), 4);
         browser.query.clear();
         browser.filter_changed();
-        assert_eq!(browser.selected, None);
+        assert_eq!(browser.selection.cursor(), None);
     }
 
     #[test]
@@ -474,7 +528,7 @@ pub(super) mod tests {
     #[test]
     fn reading_the_same_folder_again_keeps_the_pick_by_name_not_by_place() {
         let mut browser = browser();
-        browser.select(3);
+        browser.selection.only(3);
         browser.adopt(listing(
             "/home/me",
             &[
@@ -482,9 +536,9 @@ pub(super) mod tests {
                 ("aaa.txt", FileKind::File, 1),
             ],
         ));
-        assert_eq!(browser.selected, Some(1));
+        assert_eq!(browser.selection.cursor(), Some(1));
         browser.adopt(listing("/home/me", &[("aaa.txt", FileKind::File, 1)]));
-        assert_eq!(browser.selected, None, "what was picked is gone");
+        assert_eq!(browser.selection.cursor(), None, "what was picked is gone");
         browser.adopt(Err(FolderError::Denied));
         assert_eq!(browser.contents, Contents::Failed(FolderError::Denied));
         assert_eq!(browser.count(), 0);
@@ -509,19 +563,52 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn every_pick_survives_a_new_order_and_what_was_made_is_picked_once_it_is_there() {
+        let mut browser = browser();
+        browser.selection.only(0);
+        browser.selection.toggle(3);
+        browser.sort_by(SortKey::Name);
+        let picked: Vec<_> = browser.picked().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(picked.len(), 2);
+        assert!(picked.contains(&"alpha") && picked.contains(&"img10.png"));
+        assert_eq!(browser.selected_entry().unwrap().name, "img10.png");
+
+        browser.expect(vec!["/home/me/new".into()]);
+        let again = |names: &[(&str, FileKind, u64)]| listing("/home/me", names);
+        browser.adopt(again(&[("alpha", FileKind::Directory, 3)]));
+        assert_eq!(
+            browser.selected_entry().unwrap().name,
+            "alpha",
+            "not there yet"
+        );
+        browser.adopt(again(&[
+            ("alpha", FileKind::Directory, 3),
+            ("new", FileKind::Directory, 0),
+        ]));
+        assert_eq!(browser.selected_entry().unwrap().name, "new");
+    }
+
+    #[test]
     fn steps_stay_inside_the_listing() {
         let mut browser = browser();
-        assert!(browser.step(Step::Next, 3), "nothing picked: the first");
-        assert_eq!(browser.selected, Some(0));
-        assert!(!browser.step(Step::RowUp, 3));
-        assert!(browser.step(Step::RowDown, 3));
-        assert_eq!(browser.selected, Some(3));
-        assert!(!browser.step(Step::RowDown, 3) && !browser.step(Step::Next, 3));
-        browser.select(1);
-        browser.step(Step::RowDown, 3);
-        assert_eq!(browser.selected, Some(3), "a shorter last row ends early");
+        assert!(
+            browser.step(Step::Next, 3, false),
+            "nothing picked: the first"
+        );
+        assert_eq!(browser.selection.cursor(), Some(0));
+        assert!(!browser.step(Step::RowUp, 3, false));
+        assert!(browser.step(Step::RowDown, 3, false));
+        assert_eq!(browser.selection.cursor(), Some(3));
+        assert!(!browser.step(Step::RowDown, 3, false) && !browser.step(Step::Next, 3, false));
+        browser.selection.only(1);
+        browser.step(Step::RowDown, 3, false);
+        assert_eq!(
+            browser.selection.cursor(),
+            Some(3),
+            "a shorter last row ends early"
+        );
         let mut empty = Browser::new("/".into());
-        assert!(!empty.step(Step::Last, 1));
+        assert!(!empty.step(Step::Last, 1, false));
     }
 
     #[test]
@@ -531,7 +618,7 @@ pub(super) mod tests {
         assert!(browser.scroll_by(10, window));
         assert_eq!(browser.scroll, 1);
         assert!(!browser.scroll_by(1, window));
-        browser.select(0);
+        browser.selection.only(0);
         browser.settle(window, false);
         assert_eq!(browser.scroll, 1, "the wheel may leave the pick behind");
         browser.settle(window, true);

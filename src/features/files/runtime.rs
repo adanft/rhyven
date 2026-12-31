@@ -1,14 +1,18 @@
 //! Connects the window's state to the world: input in, reads and launches out.
 
+use super::dialog::{Choice, Dialog};
+use super::jobs::{Jobs, News};
 use super::layout::{Crumb, Layout, Target, crumbs};
+use super::menu::{Command, Menu, Situation};
 use super::model::{Browser, SortKey, Step, ViewMode};
-use super::scene::{self, Shown, Thumbnails, View, preview_lines};
+use super::scene::{self, Job, Shown, Thumbnails, View, preview_lines};
 use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
-use crate::platform::files::{FilesUpdate, FilesWorker, Preview};
+use crate::platform::file_ops::{Conflict, Outcome, Problem, Reason, Request, valid_name};
+use crate::platform::files::{FileEntry, FilesUpdate, FilesWorker, Preview};
 use crate::platform::gio::{self, OpenError};
 use crate::platform::places::{self, Place};
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL};
-use crate::platform::xkb::{KeyAction, KeyInput};
+use crate::platform::xkb::{KeyAction, KeyInput, Modifiers};
 use crate::platform::{error_notification, preferences};
 use crate::runtime::overlay::{
     FeatureSources, OverlayClipboardCompletion, OverlayEffect, OverlayFeature, OverlayScene,
@@ -32,6 +36,8 @@ const THUMBNAIL_SIZE: u32 = 176;
 const MAX_THUMBNAILS: usize = 400;
 /// The most a preview is decoded at, whatever the window's size.
 const MAX_PREVIEW: f32 = 2048.0;
+/// Opening more files than this at once is taken for a slip.
+const MAX_OPENED: usize = 10;
 
 pub(super) struct FilesFeature {
     theme: Theme,
@@ -52,6 +58,21 @@ pub(super) struct FilesFeature {
     pointer: Option<(f32, f32)>,
     hovered: Option<Target>,
     last_press: Option<(usize, u32)>,
+    modifiers: Modifiers,
+    menu: Option<Menu>,
+    dialog: Option<Dialog>,
+    /// For the field of a question, apart from the filter's: each keeps its own caret and clicks.
+    dialog_editor: editor::Interaction,
+    dialog_hover: Option<Choice>,
+    /// Asked by the work while another question was open, and waiting its turn.
+    waiting: Option<Conflict>,
+    /// Counts questions, so a paste asked for in one never lands in the next.
+    questions: u64,
+    /// Where a box being dragged started, as a place in the whole listing.
+    band: Option<(f32, f32)>,
+    jobs: Jobs,
+    /// The window closes as soon as what is being done has stopped.
+    leaving: bool,
     started: Instant,
 }
 
@@ -123,6 +144,16 @@ impl FilesFeature {
             pointer: None,
             hovered: None,
             last_press: None,
+            modifiers: Modifiers::default(),
+            menu: None,
+            dialog: None,
+            dialog_editor: editor::Interaction::default(),
+            dialog_hover: None,
+            waiting: None,
+            questions: 0,
+            band: None,
+            jobs: Jobs::start()?,
+            leaving: false,
             started: Instant::now(),
         };
         feature.arrive();
@@ -136,6 +167,8 @@ impl FilesFeature {
     /// The window is on another folder: read it, and forget everything about the last one.
     fn arrive(&mut self) {
         self.preview = None;
+        self.menu = None;
+        self.band = None;
         self.thumbnails.clear();
         self.last_press = None;
         self.filter_focused = false;
@@ -201,7 +234,12 @@ impl FilesFeature {
         if entry.is_directory() {
             return self.navigate(|browser| browser.go(path));
         }
-        if let Err(error) = gio::open_with_default(&path) {
+        self.open_file(&path);
+        OverlayEffect::None
+    }
+
+    fn open_file(&self, path: &Path) {
+        if let Err(error) = gio::open_with_default(path) {
             let detail = match &error {
                 OpenError::NoApplication => tr(
                     self.language,
@@ -211,21 +249,371 @@ impl FilesFeature {
             };
             error_notification::notify(tr(self.language, "Files"), detail);
         }
+    }
+
+    /// One entry opens whatever it is. Several open as files; a window can only be in one folder.
+    fn open_selected(&mut self) -> OverlayEffect {
+        if self.browser.selection.len() < 2 {
+            let cursor = self.browser.selection.cursor();
+            return cursor.map_or(OverlayEffect::None, |index| self.open(index));
+        }
+        let files: Vec<PathBuf> = self
+            .browser
+            .picked()
+            .filter(|entry| !entry.is_directory())
+            .map(|entry| entry.path.clone())
+            .collect();
+        if files.len() <= MAX_OPENED {
+            for path in &files {
+                self.open_file(path);
+            }
+        }
         OverlayEffect::None
     }
 
-    fn open_selected(&mut self) -> OverlayEffect {
-        self.browser
-            .selected
-            .map_or(OverlayEffect::None, |index| self.open(index))
+    fn picked_paths(&self) -> Vec<PathBuf> {
+        let picked = self.browser.picked();
+        picked.map(|entry| entry.path.clone()).collect()
+    }
+
+    fn run(&mut self, command: Command) -> OverlayEffect {
+        match command {
+            Command::Open => return self.open_selected(),
+            Command::Cut => self.jobs.take(self.picked_paths(), true),
+            Command::Copy => self.jobs.take(self.picked_paths(), false),
+            Command::Paste => self.jobs.paste(self.browser.location().to_owned()),
+            Command::Trash => {
+                let paths = self.picked_paths();
+                if !paths.is_empty() {
+                    self.preview = None;
+                    self.jobs.submit(Request::Trash { paths });
+                }
+            }
+            Command::Undo => self.jobs.undo(),
+            Command::SelectAll => self.browser.select_all(),
+            Command::NewFolder => self.ask(Dialog::new_folder(self.language)),
+            Command::Rename => {
+                if let (Some(entry), 1) =
+                    (self.browser.selected_entry(), self.browser.selection.len())
+                {
+                    let dialog =
+                        Dialog::rename(entry.path.clone(), &entry.name, entry.is_directory());
+                    self.ask(dialog);
+                }
+            }
+        }
+        OverlayEffect::Redraw
+    }
+
+    fn ask(&mut self, dialog: Dialog) {
+        self.menu = None;
+        self.band = None;
+        self.questions += 1;
+        self.dialog_editor = editor::Interaction::default();
+        self.dialog = Some(dialog);
+        self.dialog_hover = None;
+        self.hovered = None;
+    }
+
+    fn close_dialog(&mut self) {
+        self.dialog = None;
+        self.dialog_hover = None;
+        self.questions += 1;
+        self.refresh_hover();
+        if let Some(conflict) = self.waiting.take().filter(|_| !self.leaving) {
+            self.ask(Dialog::Conflict {
+                conflict,
+                always: false,
+            });
+        }
+    }
+
+    fn choose(&mut self, choice: Choice) -> OverlayEffect {
+        match (choice, &mut self.dialog) {
+            (_, None) => return OverlayEffect::None,
+            (Choice::Always, Some(Dialog::Conflict { always, .. })) => *always = !*always,
+            (Choice::Answer(answer), Some(Dialog::Conflict { always, .. })) => {
+                let always = *always;
+                self.jobs.answer(answer, always);
+                self.close_dialog();
+            }
+            (Choice::Leave, _) => {
+                self.leaving = true;
+                self.close_dialog();
+                self.jobs.cancel();
+                // It may have finished while the question was open, and will not say so again.
+                if !self.jobs.busy() {
+                    return OverlayEffect::Dismiss;
+                }
+            }
+            (
+                Choice::Confirm,
+                Some(Dialog::Name {
+                    renaming,
+                    input,
+                    original,
+                    error,
+                }),
+            ) => {
+                let name = input.text().to_owned();
+                if renaming.is_some() && name == *original {
+                    self.close_dialog();
+                    return OverlayEffect::Redraw;
+                }
+                let folder = renaming
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .unwrap_or(self.browser.location());
+                if valid_name(&name).is_err() {
+                    *error = Some("This name cannot be used");
+                    return OverlayEffect::Redraw;
+                }
+                // Said here where it can still be changed. The operation makes sure of it again.
+                if self.browser.holds(&folder.join(&name)) {
+                    *error = Some("This name is already taken");
+                    return OverlayEffect::Redraw;
+                }
+                let request = match renaming.take() {
+                    Some(path) => Request::Rename { path, name },
+                    None => Request::NewFolder {
+                        parent: self.browser.location().to_owned(),
+                        name,
+                    },
+                };
+                self.jobs.submit(request);
+                self.close_dialog();
+            }
+            _ => self.close_dialog(),
+        }
+        OverlayEffect::Redraw
+    }
+
+    /// While a question is open every input is for it.
+    fn dialog_input(&mut self, event: &SessionInputEvent) -> OverlayEffect {
+        let (size, language) = (self.size, self.language);
+        let Some(dialog) = &mut self.dialog else {
+            return OverlayEffect::None;
+        };
+        let field = dialog.field(size);
+        let boundary = |dialog: &Dialog, editor: &editor::Interaction, x, y| match dialog {
+            Dialog::Name { input, .. } => editor.boundary(input, field?, x, y),
+            Dialog::Conflict { .. } | Dialog::Leaving => None,
+        };
+        match event {
+            SessionInputEvent::PointerMoved { x, y } => {
+                self.pointer = Some((*x as f32, *y as f32));
+                let at = boundary(dialog, &self.dialog_editor, *x, *y);
+                let dragged = match dialog {
+                    Dialog::Name { input, .. } => self.dialog_editor.pointer.moved(input, at),
+                    Dialog::Conflict { .. } | Dialog::Leaving => false,
+                };
+                let hovered = dialog.at(*x as f32, *y as f32, size, language);
+                if std::mem::replace(&mut self.dialog_hover, hovered) != hovered || dragged {
+                    return OverlayEffect::Redraw;
+                }
+                OverlayEffect::None
+            }
+            SessionInputEvent::PointerPressed {
+                x,
+                y,
+                time_millis,
+                button: PointerButton::Left,
+                ..
+            } => {
+                let at = boundary(dialog, &self.dialog_editor, *x, *y);
+                if let (Some(at), Dialog::Name { input, .. }) = (at, &mut *dialog) {
+                    self.dialog_editor.press(input, at, *time_millis, *x, *y);
+                    return OverlayEffect::Redraw;
+                }
+                let choice = dialog.at(*x as f32, *y as f32, size, language);
+                choice.map_or(OverlayEffect::None, |choice| self.choose(choice))
+            }
+            SessionInputEvent::PointerReleased { .. } => {
+                self.dialog_editor.pointer.released();
+                OverlayEffect::None
+            }
+            SessionInputEvent::Key { input, serial, .. } => match input {
+                KeyInput::Action(KeyAction::Dismiss) => {
+                    let choice = dialog.dismissal();
+                    self.choose(choice)
+                }
+                // A key still held from what opened the question does not answer it.
+                KeyInput::Action(KeyAction::Activate) if *serial == 0 => OverlayEffect::None,
+                KeyInput::Action(KeyAction::Activate) => {
+                    let choice = dialog.default_choice();
+                    self.choose(choice)
+                }
+                key => {
+                    if let Dialog::Name { input, error, .. } = dialog
+                        && self.dialog_editor.handle_key(input, key) == editor::Change::Value
+                    {
+                        *error = None;
+                    }
+                    OverlayEffect::Redraw
+                }
+            },
+            _ => OverlayEffect::Redraw,
+        }
+    }
+
+    /// While the menu is open a press picks from it or puts it away, and nothing else.
+    fn menu_input(&mut self, event: &SessionInputEvent) -> OverlayEffect {
+        let Some(menu) = &mut self.menu else {
+            return OverlayEffect::None;
+        };
+        let chosen = match event {
+            SessionInputEvent::PointerMoved { x, y } => {
+                self.pointer = Some((*x as f32, *y as f32));
+                let over = menu.at(*x as f32, *y as f32);
+                if over.is_none() || over == menu.highlighted {
+                    return OverlayEffect::None;
+                }
+                menu.highlighted = over;
+                return OverlayEffect::Redraw;
+            }
+            SessionInputEvent::PointerPressed { x, y, .. } => menu.at(*x as f32, *y as f32),
+            SessionInputEvent::Key { input, serial, .. } => match input {
+                KeyInput::Action(action @ (KeyAction::Up | KeyAction::Down)) => {
+                    menu.step(*action == KeyAction::Down);
+                    return OverlayEffect::Redraw;
+                }
+                KeyInput::Action(KeyAction::Activate) if *serial != 0 => menu.highlighted,
+                _ => None,
+            },
+            SessionInputEvent::PointerScrolled { .. } | SessionInputEvent::KeyboardUnfocused => {
+                None
+            }
+            _ => return OverlayEffect::None,
+        };
+        let command = chosen.and_then(|index| menu.command(index));
+        self.menu = None;
+        self.refresh_hover();
+        match command {
+            Some(command) => {
+                self.run(command);
+                OverlayEffect::Redraw
+            }
+            None => OverlayEffect::Redraw,
+        }
+    }
+
+    /// A right press picks what it is on, unless that is already among the picks.
+    fn open_menu(&mut self, x: i32, y: i32) -> OverlayEffect {
+        let point = (x as f32, y as f32);
+        let layout = self.layout();
+        if self.preview.is_some() || !layout.in_listing(point.0, point.1) {
+            return OverlayEffect::None;
+        }
+        self.filter_focused = false;
+        self.editor.cancel();
+        match self.target_at(point) {
+            Some(Target::Entry(index)) if !self.browser.selection.contains(index) => {
+                self.browser.selection.only(index);
+            }
+            Some(Target::Entry(_)) => {}
+            _ => self.browser.selection.clear(),
+        }
+        self.show_menu(point)
+    }
+
+    /// Beside what the keyboard is on, or at the top of the listing with nothing picked.
+    fn open_menu_from_keyboard(&mut self) -> OverlayEffect {
+        self.rearranged(true);
+        let layout = self.layout();
+        let slot = self
+            .browser
+            .selection
+            .cursor()
+            .map_or(0, |index| index - self.browser.scroll * layout.grid.columns);
+        let bounds = layout.slot(slot);
+        self.show_menu((bounds.x + 40.0, bounds.y + bounds.height * 0.5))
+    }
+
+    fn show_menu(&mut self, point: (f32, f32)) -> OverlayEffect {
+        let layout = self.layout();
+        let situation = Situation {
+            picked: self.browser.selection.len(),
+            can_paste: self.jobs.can_paste(),
+            can_undo: self.jobs.can_undo(),
+        };
+        self.menu = Some(Menu::open(situation, point, layout.window));
+        self.hovered = None;
+        OverlayEffect::Redraw
+    }
+
+    /// The box being dragged, as a part of the whole listing.
+    fn band_bounds(&self) -> Option<Rect> {
+        let (from, pointer) = (self.band?, self.pointer?);
+        let to = self.layout().in_content(pointer, self.browser.scroll);
+        Some(Rect::new(
+            from.0.min(to.0),
+            from.1.min(to.1),
+            (to.0 - from.0).abs(),
+            (to.1 - from.1).abs(),
+        ))
+    }
+
+    fn pick_banded(&mut self) {
+        if let Some(bounds) = self.band_bounds() {
+            let touched = self.layout().touched(bounds, self.browser.count());
+            self.browser.selection.set(touched, None);
+        }
+    }
+
+    /// Takes what the operations have to say.
+    fn collect_jobs(&mut self) -> OverlayEffect {
+        let mut effect = OverlayEffect::None;
+        for news in self.jobs.collect() {
+            effect = OverlayEffect::Redraw;
+            match news {
+                News::Moved => {}
+                News::Question(_) if self.leaving => self.jobs.cancel(),
+                News::Question(conflict) if self.dialog.is_some() => {
+                    self.waiting = Some(conflict);
+                }
+                News::Question(conflict) => self.ask(Dialog::Conflict {
+                    conflict,
+                    always: false,
+                }),
+                News::Finished(outcome) => {
+                    self.waiting = None;
+                    if self.leaving && !self.jobs.busy() {
+                        return OverlayEffect::Dismiss;
+                    }
+                    if matches!(self.dialog, Some(Dialog::Conflict { .. } | Dialog::Leaving)) {
+                        self.close_dialog();
+                    }
+                    self.finished(outcome);
+                }
+            }
+        }
+        effect
+    }
+
+    fn finished(&mut self, outcome: Outcome) {
+        if let Some(first) = outcome.problems.first() {
+            let text = describe(first, outcome.problems.len(), self.language);
+            error_notification::notify(tr(self.language, "Files"), &text);
+        }
+        let here: Vec<PathBuf> = outcome
+            .made
+            .into_iter()
+            .filter(|path| path.parent() == Some(self.browser.location()))
+            .collect();
+        if !here.is_empty() {
+            self.browser.expect(here);
+        }
+        // Not left to the watcher, which a folder on some file systems does not have.
+        self.worker.list(self.browser.location().to_owned());
     }
 
     fn step(&mut self, step: Step) -> OverlayEffect {
         self.filter_focused = false;
         self.editor.cancel();
         let columns = self.layout().grid.columns;
+        let extend = self.modifiers.shift && self.preview.is_none();
         // The caret goes even where the pick stays, so either way there is something to draw.
-        if self.browser.step(step, columns) && self.preview.is_some() {
+        if self.browser.step(step, columns, extend) && self.preview.is_some() {
             self.show_preview();
         }
         self.rearranged(true)
@@ -297,6 +685,19 @@ impl FilesFeature {
             }
             // Escape closes a panel. A window is closed by whoever manages windows.
             KeyAction::Dismiss => OverlayEffect::None,
+            // Each of these is the field's while a name is being typed in it.
+            KeyAction::Copy if !editing => self.run(Command::Copy),
+            KeyAction::Cut if !editing => self.run(Command::Cut),
+            KeyAction::SelectAll if !editing => self.run(Command::SelectAll),
+            KeyAction::Paste | KeyAction::Undo | KeyAction::Delete { .. } if held && !editing => {
+                OverlayEffect::None
+            }
+            KeyAction::Paste if !editing => self.run(Command::Paste),
+            KeyAction::Undo if !editing => self.run(Command::Undo),
+            KeyAction::Delete { .. } if !editing => self.run(Command::Trash),
+            KeyAction::Rename => self.run(Command::Rename),
+            KeyAction::NewFolder => self.run(Command::NewFolder),
+            KeyAction::Menu if self.preview.is_none() => self.open_menu_from_keyboard(),
             KeyAction::Activate if held => OverlayEffect::None,
             KeyAction::Activate => self.open_selected(),
             KeyAction::Up => self.step(Step::RowUp),
@@ -341,7 +742,19 @@ impl FilesFeature {
         self.editor.cancel();
         let previous = self.last_press.take();
         match self.target_at((x as f32, y as f32)) {
-            None => OverlayEffect::Redraw,
+            None => {
+                let point = (x as f32, y as f32);
+                if self.preview.is_none() && layout.in_listing(point.0, point.1) {
+                    self.browser.selection.clear();
+                    self.pointer = Some(point);
+                    self.band = Some(layout.in_content(point, self.browser.scroll));
+                }
+                OverlayEffect::Redraw
+            }
+            Some(Target::CancelJob) => {
+                self.jobs.cancel();
+                OverlayEffect::Redraw
+            }
             Some(Target::Back) => self.navigate(Browser::go_back),
             Some(Target::Forward) => self.navigate(Browser::go_forward),
             Some(Target::Up) => self.navigate(Browser::go_up),
@@ -367,7 +780,15 @@ impl FilesFeature {
                 let again = previous.is_some_and(|(before, at)| {
                     before == index && time.wrapping_sub(at) <= DOUBLE_CLICK_MILLIS
                 });
-                self.browser.select(index);
+                if self.modifiers.shift {
+                    self.browser.selection.extend_to(index);
+                    return OverlayEffect::Redraw;
+                }
+                if self.modifiers.control {
+                    self.browser.selection.toggle(index);
+                    return OverlayEffect::Redraw;
+                }
+                self.browser.selection.only(index);
                 if again {
                     self.open(index);
                 } else {
@@ -385,7 +806,7 @@ impl FilesFeature {
 
     /// The listing changed under an open preview, whose file may no longer be in it.
     fn after_reorder(&mut self) -> OverlayEffect {
-        if self.browser.selected.is_none() {
+        if self.browser.selection.is_empty() {
             self.preview = None;
         }
         self.rearranged(true)
@@ -415,6 +836,7 @@ impl FilesFeature {
             }
         };
         if moved {
+            self.pick_banded();
             self.rearranged(false)
         } else {
             OverlayEffect::None
@@ -422,6 +844,9 @@ impl FilesFeature {
     }
 
     fn target_at(&self, point: (f32, f32)) -> Option<Target> {
+        if self.jobs.busy() && self.layout().cancel_job().contains(point.0, point.1) {
+            return Some(Target::CancelJob);
+        }
         self.layout().hit(
             point,
             &self.crumbs,
@@ -433,7 +858,11 @@ impl FilesFeature {
     }
 
     fn refresh_hover(&mut self) -> bool {
-        let hovered = self.pointer.and_then(|point| self.target_at(point));
+        let free = self.menu.is_none() && self.dialog.is_none() && self.band.is_none();
+        let hovered = self
+            .pointer
+            .filter(|_| free)
+            .and_then(|point| self.target_at(point));
         std::mem::replace(&mut self.hovered, hovered) != hovered
     }
 
@@ -513,9 +942,19 @@ impl OverlayFeature for FilesFeature {
     }
 
     fn handle_input(&mut self, event: SessionInputEvent) -> OverlayEffect {
+        if self.dialog.is_some() {
+            return self.dialog_input(&event);
+        }
+        if self.menu.is_some() {
+            return self.menu_input(&event);
+        }
         match event {
             SessionInputEvent::PointerMoved { x, y } => {
                 self.pointer = Some((x as f32, y as f32));
+                if self.band.is_some() {
+                    self.pick_banded();
+                    return OverlayEffect::Redraw;
+                }
                 let boundary =
                     self.editor
                         .boundary(&self.browser.query, self.layout().filter(), x, y);
@@ -542,9 +981,19 @@ impl OverlayFeature for FilesFeature {
                 button: PointerButton::Left,
                 ..
             } => self.press(x, y, time_millis),
+            SessionInputEvent::PointerPressed {
+                x,
+                y,
+                button: PointerButton::Right,
+                ..
+            } => self.open_menu(x, y),
             SessionInputEvent::PointerReleased { .. } => {
                 self.editor.pointer.released();
-                OverlayEffect::None
+                if self.band.take().is_none() {
+                    return OverlayEffect::None;
+                }
+                self.refresh_hover();
+                OverlayEffect::Redraw
             }
             SessionInputEvent::PointerScrolled { rows } => self.wheel(rows),
             // Only a real press carries a serial; the session repeats held keys without one.
@@ -559,7 +1008,9 @@ impl OverlayFeature for FilesFeature {
     }
 
     fn scene(&self, _: i32, _: i32, caret_visible: bool) -> OverlayScene {
-        scene::compose(&View {
+        let cut = |entry: &FileEntry| self.jobs.is_cut(&entry.path);
+        let band = self.band_bounds();
+        let mut scene = scene::compose(&View {
             theme: &self.theme,
             language: self.language,
             layout: self.layout(),
@@ -573,7 +1024,32 @@ impl OverlayFeature for FilesFeature {
                 .editor
                 .line(&self.browser.query, caret_visible && self.filter_focused),
             filter_focused: self.filter_focused,
-        })
+            asking: self.dialog.is_some(),
+            band: band.map(|band| self.layout().on_screen(band, self.browser.scroll)),
+            job: self.jobs.busy().then(|| Job {
+                fraction: self.jobs.fraction(),
+            }),
+            cut: &cut,
+        });
+        let palette = &self.theme.palette;
+        if let Some(menu) = &self.menu {
+            menu.compose(&mut scene, palette, self.language);
+        }
+        if let Some(dialog) = &self.dialog {
+            let line = match dialog {
+                Dialog::Name { input, .. } => Some(self.dialog_editor.line(input, caret_visible)),
+                Dialog::Conflict { .. } | Dialog::Leaving => None,
+            };
+            dialog.compose(
+                &mut scene,
+                self.size,
+                line,
+                self.dialog_hover,
+                palette,
+                self.language,
+            );
+        }
+        scene
     }
 
     /// All of it: a window has no outside of its own to press.
@@ -587,6 +1063,17 @@ impl OverlayFeature for FilesFeature {
 
     fn hovered_cursor(&self) -> Option<PointerCursor> {
         let (x, y) = self.pointer?;
+        if let Some(dialog) = &self.dialog {
+            let field = dialog.field(self.size);
+            return if field.is_some_and(|field| field.bounds.contains(x, y)) {
+                Some(PointerCursor::Text)
+            } else {
+                self.dialog_hover.map(|_| PointerCursor::Pointer)
+            };
+        }
+        if let Some(menu) = &self.menu {
+            return menu.at(x, y).map(|_| PointerCursor::Pointer);
+        }
         if self.layout().filter().bounds.contains(x, y) {
             return Some(PointerCursor::Text);
         }
@@ -600,8 +1087,31 @@ impl OverlayFeature for FilesFeature {
         }
     }
 
+    /// The one whose text the scene asks to have measured: a question's over the filter's.
     fn editor(&mut self) -> Option<&mut editor::Interaction> {
-        Some(&mut self.editor)
+        Some(match self.dialog {
+            Some(_) => &mut self.dialog_editor,
+            None => &mut self.editor,
+        })
+    }
+
+    fn paste_generation(&self) -> u64 {
+        self.questions
+    }
+
+    fn modifiers_changed(&mut self, modifiers: Modifiers) {
+        self.modifiers = modifiers;
+    }
+
+    fn close_requested(&mut self) -> OverlayEffect {
+        if !self.jobs.busy() {
+            return OverlayEffect::Dismiss;
+        }
+        // Whatever is being asked about the names comes first: it is what is holding the work up.
+        if self.dialog.is_none() {
+            self.ask(Dialog::Leaving);
+        }
+        OverlayEffect::Redraw
     }
 
     fn measure_text(&mut self, width: &mut dyn FnMut(&str, TextStyle) -> Option<f32>) {
@@ -616,10 +1126,18 @@ impl OverlayFeature for FilesFeature {
     }
 
     fn shows_caret(&self) -> bool {
-        self.filter_focused
+        self.filter_focused || matches!(self.dialog, Some(Dialog::Name { .. }))
     }
 
     fn clipboard_completed(&mut self, completion: OverlayClipboardCompletion) -> OverlayEffect {
+        if let Some(dialog) = &mut self.dialog {
+            if let Dialog::Name { input, error, .. } = dialog
+                && editor::complete(input, completion)
+            {
+                *error = None;
+            }
+            return OverlayEffect::Redraw;
+        }
         if editor::complete(&mut self.browser.query, completion) {
             self.filter_changed()
         } else {
@@ -631,7 +1149,8 @@ impl OverlayFeature for FilesFeature {
         let now = self.started.elapsed();
         let watches = [&self.folder_watch, &self.theme_watch];
         FeatureSources {
-            fds: std::iter::once((self.worker.fd(), POLLIN))
+            fds: [(self.worker.fd(), POLLIN), (self.jobs.fd(), POLLIN)]
+                .into_iter()
                 .chain(watches.iter().filter_map(|watch| {
                     watch.watcher.as_ref().map(|watcher| (watcher.fd(), POLLIN))
                 }))
@@ -647,6 +1166,7 @@ impl OverlayFeature for FilesFeature {
         let now = self.started.elapsed();
         let mut ready = ready.iter().copied();
         let worker = ready.next().unwrap_or_default();
+        let jobs = ready.next().unwrap_or_default();
         // In the order they were handed over, skipping whichever had nothing to watch.
         let mut turn = |watch: &mut Watch| {
             let ready = watch.watcher.as_ref().and_then(|_| ready.next());
@@ -664,7 +1184,41 @@ impl OverlayFeature for FilesFeature {
         if worker != 0 && self.collect() == OverlayEffect::Redraw {
             effect = OverlayEffect::Redraw;
         }
+        if jobs != 0 {
+            match self.collect_jobs() {
+                OverlayEffect::None => {}
+                told => effect = told,
+            }
+        }
         effect
+    }
+}
+
+/// What went wrong, in one line: the first thing, and how many more there were.
+fn describe(first: &Problem, count: usize, language: Language) -> String {
+    let reason = match &first.reason {
+        Reason::Denied => "You do not have permission to change this",
+        Reason::Missing => "It is no longer there",
+        Reason::Exists => "This name is already taken",
+        Reason::NoSpace => "There is not enough space",
+        Reason::ReadOnly => "This disk cannot be written to",
+        Reason::BadName => "This name cannot be used",
+        Reason::NotEmpty => "The folder is no longer empty",
+        Reason::IntoItself => "A folder cannot go inside itself",
+        Reason::NoTrash => "There is no trash here, so nothing was removed",
+        Reason::Special => "This is not a file that can be copied",
+        Reason::Changed => "It changed meanwhile, so the original was kept",
+        Reason::Other(message) => message,
+    };
+    let reason = match &first.reason {
+        Reason::Other(message) => message.as_str(),
+        _ => crate::shared::i18n::tr_str(language, reason).unwrap_or(reason),
+    };
+    let more = count - 1;
+    if more == 0 {
+        format!("{}: {reason}", first.name)
+    } else {
+        format!("{}: {reason} (+{more})", first.name)
     }
 }
 
@@ -785,7 +1339,7 @@ mod tests {
     fn a_preview_follows_the_pick_and_a_held_space_does_not_flicker_it() {
         let folder = Folder::new("preview");
         let mut feature = opened(&folder);
-        feature.browser.select(1);
+        feature.browser.selection.only(1);
         type_text(&mut feature, " ");
         settle(&mut feature, |feature| {
             matches!(&feature.preview, Some(OpenPreview { shown: Shown::Text { lines, .. }, .. })
@@ -825,7 +1379,7 @@ mod tests {
     fn a_file_appearing_shows_up_and_the_pick_stays_where_it_was() {
         let folder = Folder::new("watch");
         let mut feature = opened(&folder);
-        feature.browser.select(2);
+        feature.browser.selection.only(2);
         assert!(feature.folder_watch.watcher.is_some(), "followed once read");
         fs::write(folder.0.join("a-new-one.txt"), "").unwrap();
 
@@ -875,5 +1429,222 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Runs the turns a real session would, until `done` or a few seconds.
+    fn work(feature: &mut FilesFeature, done: impl Fn(&FilesFeature) -> bool) -> OverlayEffect {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last = OverlayEffect::None;
+        while !done(feature) {
+            assert!(Instant::now() < deadline, "it never happened");
+            std::thread::sleep(Duration::from_millis(2));
+            feature.collect();
+            last = feature.collect_jobs();
+            if last == OverlayEffect::Dismiss {
+                break;
+            }
+        }
+        last
+    }
+
+    fn click(feature: &mut FilesFeature, index: usize, control: bool, shift: bool) {
+        let bounds = feature.layout().slot(index);
+        feature.modifiers_changed(Modifiers { control, shift });
+        feature.press(bounds.x as i32 + 40, bounds.y as i32 + 10, 0);
+        feature.last_press = None;
+        feature.modifiers_changed(Modifiers::default());
+    }
+
+    fn picks(feature: &FilesFeature) -> Vec<&str> {
+        let picked = feature.browser.picked();
+        picked.map(|entry| entry.name.as_str()).collect()
+    }
+
+    fn enter(feature: &mut FilesFeature) {
+        send(feature, KeyInput::Action(KeyAction::Activate));
+    }
+
+    fn send(feature: &mut FilesFeature, input: KeyInput) -> OverlayEffect {
+        feature.handle_input(SessionInputEvent::Key {
+            serial: 1,
+            input,
+            reset_caret: false,
+        })
+    }
+
+    #[test]
+    fn ctrl_and_shift_pick_several_and_a_plain_press_goes_back_to_one() {
+        let folder = Folder::new("several");
+        let mut feature = opened(&folder);
+        click(&mut feature, 0, false, false);
+        click(&mut feature, 2, true, false);
+        assert_eq!(picks(&feature), ["inner", "readme.txt"]);
+        click(&mut feature, 1, false, true);
+        assert_eq!(picks(&feature), ["notes.txt", "readme.txt"]);
+        press_key(&mut feature, KeyAction::SelectAll);
+        assert_eq!(picks(&feature).len(), 3);
+        click(&mut feature, 1, false, false);
+        assert_eq!(picks(&feature), ["notes.txt"]);
+    }
+
+    #[test]
+    fn a_box_dragged_from_empty_space_picks_what_it_reaches() {
+        let folder = Folder::new("band");
+        let mut feature = opened(&folder);
+        let below = feature.layout().slot(5);
+        let (x, y) = (below.x as i32 + 300, below.y as i32);
+        feature.press(x, y, 0);
+        let first = feature.layout().slot(1);
+        feature.handle_input(SessionInputEvent::PointerMoved {
+            x: x - 100,
+            y: first.y as i32 + 5,
+        });
+        assert_eq!(picks(&feature), ["notes.txt", "readme.txt"]);
+        assert!(!feature.scene(960, 620, false).overlays.is_empty());
+        feature.handle_input(SessionInputEvent::PointerReleased {
+            serial: 1,
+            time_millis: 0,
+            x,
+            y,
+            button: PointerButton::Left,
+        });
+        assert!(feature.band.is_none());
+        assert_eq!(picks(&feature).len(), 2, "letting go keeps them");
+    }
+
+    #[test]
+    fn what_is_cut_moves_and_comes_back_and_what_is_copied_stays() {
+        let folder = Folder::new("paste");
+        let mut feature = opened(&folder);
+        feature.browser.selection.only(1);
+        press_key(&mut feature, KeyAction::Cut);
+        assert!(feature.jobs.is_cut(&folder.0.join("notes.txt")));
+        feature.navigate(|browser| browser.go(folder.0.join("inner")));
+        press_key(&mut feature, KeyAction::Paste);
+        work(&mut feature, |feature| picks(feature) == ["notes.txt"]);
+        assert!(!folder.0.join("notes.txt").exists());
+        assert!(!feature.jobs.can_paste(), "it is not there to be cut again");
+
+        press_key(&mut feature, KeyAction::Undo);
+        work(&mut feature, |feature| !feature.jobs.busy());
+        assert!(folder.0.join("notes.txt").exists());
+
+        settle(&mut feature, |feature| feature.browser.count() == 1);
+        feature.browser.selection.only(0);
+        press_key(&mut feature, KeyAction::Copy);
+        feature.navigate(Browser::go_up);
+        for expected in ["deep.txt", "deep (2).txt"] {
+            // The second finds the first in its way, and is asked about.
+            press_key(&mut feature, KeyAction::Paste);
+            work(&mut feature, |feature| {
+                feature.dialog.is_some() || folder.0.join(expected).exists()
+            });
+            if feature.dialog.is_some() {
+                enter(&mut feature);
+            }
+            work(&mut feature, |feature| picks(feature) == [expected]);
+        }
+        assert!(folder.0.join("inner/deep.txt").exists());
+    }
+
+    #[test]
+    fn a_name_is_changed_in_place_and_a_taken_one_is_said_so_before_anything_happens() {
+        let folder = Folder::new("rename");
+        let mut feature = opened(&folder);
+        feature.browser.selection.only(1);
+        press_key(&mut feature, KeyAction::Rename);
+        // Only the name is picked, so what is typed leaves the extension.
+        send(&mut feature, KeyInput::Text("readme".into()));
+        enter(&mut feature);
+        assert!(matches!(
+            feature.dialog,
+            Some(Dialog::Name { error: Some(_), .. })
+        ));
+        send(&mut feature, KeyInput::Text("2".into()));
+        assert!(matches!(
+            feature.dialog,
+            Some(Dialog::Name { error: None, .. })
+        ));
+        enter(&mut feature);
+        assert!(feature.dialog.is_none());
+        work(&mut feature, |feature| picks(feature) == ["readme2.txt"]);
+        assert!(!folder.0.join("notes.txt").exists());
+
+        press_key(&mut feature, KeyAction::NewFolder);
+        assert!(feature.shows_caret());
+        enter(&mut feature);
+        work(&mut feature, |feature| picks(feature) == ["New Folder"]);
+        press_key(&mut feature, KeyAction::NewFolder);
+        send(&mut feature, KeyInput::Action(KeyAction::Dismiss));
+        assert!(feature.dialog.is_none() && !feature.jobs.busy());
+    }
+
+    #[test]
+    fn keys_that_edit_the_filter_do_nothing_to_files() {
+        let folder = Folder::new("guard");
+        let mut feature = opened(&folder);
+        type_text(&mut feature, "notes");
+        for action in [
+            KeyAction::Delete { by_word: false },
+            KeyAction::Cut,
+            KeyAction::SelectAll,
+            KeyAction::Undo,
+        ] {
+            press_key(&mut feature, action);
+        }
+        assert!(!feature.jobs.busy() && !feature.jobs.can_paste());
+        assert!(folder.0.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn a_right_press_picks_what_it_is_on_and_its_menu_acts_on_every_pick() {
+        let folder = Folder::new("menu");
+        let mut feature = opened(&folder);
+        let at = |feature: &FilesFeature, index: usize| {
+            let bounds = feature.layout().slot(index);
+            (bounds.x as i32 + 40, bounds.y as i32 + 10)
+        };
+        click(&mut feature, 1, false, false);
+        click(&mut feature, 2, true, false);
+        let (x, y) = at(&feature, 1);
+        feature.open_menu(x, y);
+        assert_eq!(picks(&feature).len(), 2, "already picked, so both stay");
+        send(&mut feature, KeyInput::Action(KeyAction::Dismiss));
+        assert!(feature.menu.is_none());
+
+        let (x, y) = at(&feature, 0);
+        feature.open_menu(x, y);
+        assert_eq!(picks(&feature), ["inner"]);
+        // Open, cut, copy.
+        for _ in 0..3 {
+            send(&mut feature, KeyInput::Action(KeyAction::Down));
+        }
+        enter(&mut feature);
+        assert!(feature.menu.is_none() && feature.jobs.can_paste());
+        assert!(!feature.jobs.is_cut(&folder.0.join("inner")));
+    }
+
+    #[test]
+    fn closing_in_the_middle_asks_first_and_then_leaves_everything_where_it_was() {
+        let folder = Folder::new("leaving");
+        fs::write(folder.0.join("inner/notes.txt"), "already there").unwrap();
+        let mut feature = opened(&folder);
+        assert_eq!(feature.close_requested(), OverlayEffect::Dismiss);
+        feature.browser.selection.only(1);
+        press_key(&mut feature, KeyAction::Cut);
+        feature.navigate(|browser| browser.go(folder.0.join("inner")));
+        // A question is as much in the middle as a long copy is.
+        press_key(&mut feature, KeyAction::Paste);
+        work(&mut feature, |feature| feature.dialog.is_some());
+        assert_eq!(feature.close_requested(), OverlayEffect::Redraw);
+        feature.dialog = None;
+        assert_eq!(feature.close_requested(), OverlayEffect::Redraw);
+        assert!(matches!(feature.dialog, Some(Dialog::Leaving)));
+
+        assert_eq!(feature.choose(Choice::Leave), OverlayEffect::Redraw);
+        assert_eq!(work(&mut feature, |_| false), OverlayEffect::Dismiss);
+        let read = |path: &str| fs::read_to_string(folder.0.join(path)).unwrap();
+        assert_eq!(read("notes.txt"), "one\ntwo");
+        assert_eq!(read("inner/notes.txt"), "already there");
     }
 }

@@ -527,7 +527,11 @@ closes it like any other, and running it again opens another. It needs
 hl.bind("SUPER + E", hl.dsp.exec_cmd("rhyven files"))
 ```
 
-It only looks and opens. It does not create, rename, copy, move or delete.
+Nothing it does deletes a file for good or overwrites one. Delete goes to the trash,
+and so does whatever Replace puts something else in the place of; where a disk has no
+trash the operation is refused. A copy appears under its name once it is complete, and
+one that is cancelled leaves nothing behind. Moving to another disk removes the
+original only after its copy is written down.
 
 | Key | Action |
 | --- | --- |
@@ -538,6 +542,13 @@ It only looks and opens. It does not create, rename, copy, move or delete.
 | Enter, double click | Open the folder, or the file with its default application |
 | Space | Preview an image or a text file; again to close |
 | Backspace | Up one folder, when the filter is empty |
+| Ctrl, Shift + click, Shift + arrows, Ctrl+A | Pick several; so does dragging a box from empty space |
+| Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste, within this window |
+| F2 | Rename |
+| Ctrl+Shift+N | New folder |
+| Delete | Move to the trash |
+| Ctrl+Z | Undo the last operation, up to twenty back |
+| Right click, Menu, Shift+F10 | What can be done here |
 | Escape | Close the preview, then clear the filter; never the window |
 
 The sidebar lists your folders and anything mounted under `/run/media`, `/media` or
@@ -560,6 +571,11 @@ too little. The sidebar and the buttons use Rhyven's own glyphs.
 Search ignores case and accents, so `musica` finds `Música`. Names sort by the
 system's language (`LC_COLLATE`), and the interface speaks the `language` in
 `rhyven.toml`.
+
+While a name is being typed in the search field, the editing keys are the field's.
+When a name is already taken the window asks whether to replace, keep both or skip.
+The status line shows how far a copy is and can stop it; closing the window in the
+middle asks first. Undo is forgotten when the window closes, and there is no redo.
 
 The default application is the one your MIME configuration names (`xdg-mime`), and
 opening a file never runs it. A folder shows at most 50,000 entries, and its count
