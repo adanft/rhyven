@@ -236,11 +236,11 @@ impl FilesWorker {
         self.shared.wake.as_raw_fd()
     }
 
-    /// Lists `directory`, dropping whatever the previous folder still wanted.
+    /// Lists `directory`. The pictures wanted before are asked for again once it is known what is in
+    /// it; a preview somebody is waiting for is not, and stays wanted.
     pub(crate) fn list(&self, directory: PathBuf) {
         self.ask(|demand| {
             demand.listing = Some(directory);
-            demand.preview = None;
             demand.thumbnails = None;
         });
     }
@@ -685,5 +685,22 @@ mod tests {
     #[test]
     fn a_pipe_is_not_waited_on() {
         assert_eq!(text(Path::new("/dev/null")), None, "not a regular file");
+    }
+
+    #[test]
+    fn reading_the_folder_again_does_not_forget_the_preview_somebody_is_waiting_for() {
+        let worker = FilesWorker {
+            shared: Arc::new(Shared {
+                demand: Mutex::default(),
+                ready: Condvar::new(),
+                results: Mutex::default(),
+                wake: WakeChannel::new().unwrap(),
+            }),
+        };
+        worker.preview("/folder/file".into(), (1, 1));
+        worker.list("/folder".into());
+        let mut demand = worker.shared.demand.lock().unwrap();
+        assert!(matches!(demand.take_reading(), Some(Reading::List(_))));
+        assert!(matches!(demand.take_reading(), Some(Reading::Preview(_))));
     }
 }
