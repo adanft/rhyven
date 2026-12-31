@@ -7,6 +7,7 @@ use super::input::{PointerButton, SessionInput};
 use super::pacing::RenderPacing;
 use super::pump::{PumpSource, SessionPump};
 use super::registry::Bound;
+use super::role::{RoleListeners, SurfaceRole, WindowSpec};
 use super::scene::{
     BitmapIconSlot, OverlayIconGlyph, OverlayImage, OverlayRotatedIconGlyph, OverlayScene,
     OverlayText,
@@ -112,6 +113,12 @@ pub(crate) trait OverlayFeature: 'static {
 
     fn editor(&mut self) -> Option<&mut Interaction> {
         None
+    }
+
+    /// Whether a caret is on screen to blink. A panel is gone in seconds and can repaint for it
+    /// regardless; a window that stays open all day must stand still while nothing changes.
+    fn shows_caret(&self) -> bool {
+        true
     }
 
     fn take_clipboard_intent(&mut self) -> Option<OverlayClipboardIntent> {
@@ -230,7 +237,7 @@ struct Output {
     output_name: Option<String>,
 }
 
-/// Whether a layer-surface configure currently authorizes buffer attachment.
+/// Whether a configure currently authorizes buffer attachment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SurfaceMapping {
     #[default]
@@ -267,7 +274,7 @@ impl SurfaceMapping {
     }
 }
 
-/// Owns the complete transient layer-shell lifecycle for one pure overlay feature.
+/// Owns the complete Wayland lifecycle of one surface for one pure feature.
 pub(crate) struct OverlaySession<F> {
     feature: F,
     display: *mut wl_display,
@@ -275,10 +282,8 @@ pub(crate) struct OverlaySession<F> {
     registry: *mut wl_registry,
     compositor: Bound<wl_compositor>,
     compositor_version: u32,
-    layer_shell: Bound<zwlr_layer_shell_v1>,
-    layer_shell_version: u32,
     surface: *mut wl_surface,
-    layer: *mut zwlr_layer_surface_v1,
+    role: SurfaceRole,
     seat: Bound<wl_seat>,
     pointer: *mut wl_pointer,
     keyboard: *mut wl_keyboard,
@@ -336,7 +341,7 @@ pub(crate) struct OverlaySession<F> {
     running: bool,
     failure: Option<String>,
     registry_listener: RegistryListener,
-    layer_listener: LayerListener,
+    role_listeners: RoleListeners,
     surface_listener: SurfaceListener,
     seat_listener: SeatListener,
     pointer_listener: PointerListener,
@@ -357,6 +362,14 @@ impl<F: OverlayFeature> OverlaySession<F> {
         Self::with_optional_control(feature, Some(control))
     }
 
+    /// An ordinary window rather than a panel. It holds no control slot, so opening another one
+    /// neither closes nor waits for this.
+    pub(crate) fn window(feature: F, spec: WindowSpec) -> Self {
+        let mut session = Self::with_optional_control(feature, None);
+        session.role = SurfaceRole::window(spec);
+        session
+    }
+
     fn with_optional_control(feature: F, control: Option<ControlServer>) -> Self {
         let mut egl = crate::render::EglSession::default();
         egl.set_ui_font_family(
@@ -371,10 +384,8 @@ impl<F: OverlayFeature> OverlaySession<F> {
             registry: ptr::null_mut(),
             compositor: Bound::absent(),
             compositor_version: 0,
-            layer_shell: Bound::absent(),
-            layer_shell_version: 0,
             surface: ptr::null_mut(),
-            layer: ptr::null_mut(),
+            role: SurfaceRole::panel(),
             seat: Bound::absent(),
             pointer: ptr::null_mut(),
             keyboard: ptr::null_mut(),
@@ -428,9 +439,18 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 global: registry_global::<F>,
                 global_remove: registry_remove::<F>,
             },
-            layer_listener: LayerListener {
-                configure: layer_configure::<F>,
-                closed: layer_closed::<F>,
+            role_listeners: RoleListeners {
+                layer: LayerListener {
+                    configure: layer_configure::<F>,
+                    closed: layer_closed::<F>,
+                },
+                window_surface: XdgSurfaceListener {
+                    configure: window_configured::<F>,
+                },
+                window: XdgToplevelListener {
+                    configure: window_size_requested::<F>,
+                    close: window_closed::<F>,
+                },
             },
             surface_listener: SurfaceListener {
                 enter: surface_enter::<F>,
@@ -519,39 +539,22 @@ impl<F: OverlayFeature> OverlaySession<F> {
             }
             if !self.compositor.is_bound()
                 || self.compositor_version < 3
-                || !self.layer_shell.is_bound()
+                || !self.role.is_available()
                 || !self.seat.is_bound()
             {
-                return Err(
-                    "the compositor does not offer wl_compositor v3, wlr-layer-shell, or wl_seat"
-                        .into(),
-                );
+                return Err(format!(
+                    "the compositor does not offer wl_compositor v3, {}, or wl_seat",
+                    self.role.protocol()
+                ));
             }
             self.icon_worker = Some(IconWorker::new()?);
             self.surface = compositor_create_surface(self.compositor.proxy());
             if self.surface.is_null() {
-                return Err("unable to create the layer-shell surface".into());
-            }
-            self.layer = layer_shell_get_surface(
-                self.layer_shell.proxy(),
-                self.surface,
-                ptr::null_mut(),
-                3,
-                self.layer_shell_version,
-            );
-            if self.layer.is_null() {
-                return Err("unable to create the layer-shell surface".into());
+                return Err("unable to create the session surface".into());
             }
             let data = (&mut self as *mut Self).cast();
             add_listener(self.surface.cast(), &self.surface_listener, data)?;
-            layer_set_size(self.layer, 0, 0);
-            layer_set_anchor(
-                self.layer,
-                ANCHOR_TOP | ANCHOR_BOTTOM | ANCHOR_LEFT | ANCHOR_RIGHT,
-            );
-            layer_set_exclusive_zone(self.layer, -1);
-            layer_set_keyboard_interactivity(self.layer, KEYBOARD_EXCLUSIVE);
-            add_listener(self.layer.cast(), &self.layer_listener, data)?;
+            self.role.assign(self.surface, &self.role_listeners, data)?;
             self.sync_fractional_surface(data);
             self.apply_buffer_scale();
             // This null-buffer commit requests the initial configure; rendering starts only after it.
@@ -600,7 +603,9 @@ impl<F: OverlayFeature> OverlaySession<F> {
         // event goes no further. Handed to the features instead, every panel had to remember the
         // same redraw arm — and three of the four forgot, leaving their carets frozen.
         if matches!(event, SessionInputEvent::CaretVisibilityChanged) {
-            self.apply_effect(OverlayEffect::Redraw);
+            if self.feature.shows_caret() {
+                self.apply_effect(OverlayEffect::Redraw);
+            }
             return;
         }
         match &event {
@@ -933,9 +938,10 @@ impl<F: OverlayFeature> OverlaySession<F> {
     }
 
     unsafe fn configure(&mut self, serial: u32, width: u32, height: u32) {
-        unsafe { layer_ack_configure(self.layer, serial) };
+        // SAFETY: only the assigned role delivers a configure.
+        unsafe { self.role.acknowledge(serial) };
         let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height)) else {
-            self.fail("layer configure size exceeds the supported i32 range");
+            self.fail("configure size exceeds the supported i32 range");
             return;
         };
         self.width = width;
@@ -1604,7 +1610,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
             proxy_destroy(self.unmap_callback.cast());
             proxy_destroy(self.fractional_scale.cast());
             proxy_destroy(self.viewport.cast());
-            proxy_destroy(self.layer.cast());
+            self.role.destroy_surface();
             proxy_destroy(self.surface.cast());
         }
         self.focus_grab = ptr::null_mut();
@@ -1612,7 +1618,6 @@ impl<F: OverlayFeature> OverlaySession<F> {
         self.unmap_callback = ptr::null_mut();
         self.fractional_scale = ptr::null_mut();
         self.viewport = ptr::null_mut();
-        self.layer = ptr::null_mut();
         self.surface = ptr::null_mut();
     }
 }
@@ -1901,7 +1906,7 @@ impl<F> Drop for OverlaySession<F> {
             proxy_destroy(self.unmap_callback.cast());
             proxy_destroy(self.fractional_scale.cast());
             proxy_destroy(self.viewport.cast());
-            proxy_destroy(self.layer.cast());
+            self.role.destroy_surface();
             proxy_destroy(self.surface.cast());
             proxy_destroy(self.cursor_shape_device.cast());
             proxy_destroy(self.focus_grab.cast());
@@ -1916,7 +1921,7 @@ impl<F> Drop for OverlaySession<F> {
             proxy_destroy(self.focus_grab_manager.release_raw());
             proxy_destroy(self.fractional_scale_manager.release_raw());
             proxy_destroy(self.viewporter.release_raw());
-            proxy_destroy(self.layer_shell.proxy().cast());
+            self.role.release();
             proxy_destroy(self.compositor.proxy().cast());
             proxy_destroy(self.registry.cast());
             self.egl.shutdown();
@@ -1948,6 +1953,12 @@ unsafe extern "C" fn registry_global<F: OverlayFeature>(
         return;
     }
     let interface = unsafe { CStr::from_ptr(interface) }.to_bytes();
+    // SAFETY: the registry is live and this is a global it is announcing.
+    match unsafe { app.role.bind(registry, name, interface, version) } {
+        Ok(false) => {}
+        Ok(true) => return,
+        Err(error) => return app.fail(error),
+    }
     unsafe {
         if interface == b"wl_compositor" && !app.compositor.is_bound() {
             app.compositor.bind(
@@ -1962,19 +1973,6 @@ unsafe extern "C" fn registry_global<F: OverlayFeature>(
                 name,
             );
             app.compositor_version = version.min(4);
-        } else if interface == b"zwlr_layer_shell_v1" && !app.layer_shell.is_bound() {
-            app.layer_shell.bind(
-                registry_bind(
-                    registry,
-                    name,
-                    c"zwlr_layer_shell_v1".as_ptr(),
-                    version.min(4),
-                    &raw const ZWLR_LAYER_SHELL_V1_INTERFACE,
-                )
-                .cast(),
-                name,
-            );
-            app.layer_shell_version = version.min(4);
         } else if interface == b"wl_seat" && !app.seat.is_bound() {
             app.seat.bind(
                 registry_bind(
@@ -2116,10 +2114,10 @@ unsafe extern "C" fn registry_remove<F: OverlayFeature>(
             app.destroy_surface();
             proxy_destroy(app.compositor.release_raw());
             app.fail("wl_compositor was removed");
-        } else if app.layer_shell.is(name) {
+        } else if app.role.is(name) {
             app.destroy_surface();
-            proxy_destroy(app.layer_shell.release_raw());
-            app.fail("wlr-layer-shell was removed");
+            app.role.release();
+            app.fail(format!("{} was removed", app.role.protocol()));
         } else if app.seat.is(name) {
             app.destroy_clipboard(ClipboardSerialTransition::SeatLost);
             proxy_destroy(app.cursor_shape_device.cast());
@@ -2174,6 +2172,36 @@ unsafe extern "C" fn layer_closed<F: OverlayFeature>(
     data: *mut c_void,
     _: *mut zwlr_layer_surface_v1,
 ) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) } {
+        app.running = false;
+    }
+}
+
+/// The first half of a window configure: a size, in force only once the surface's own arrives.
+unsafe extern "C" fn window_size_requested<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut xdg_toplevel,
+    width: i32,
+    height: i32,
+    _: *mut c_void,
+) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) } {
+        app.role.request_size(width, height);
+    }
+}
+
+unsafe extern "C" fn window_configured<F: OverlayFeature>(
+    data: *mut c_void,
+    _: *mut xdg_surface,
+    serial: u32,
+) {
+    if let Some(app) = unsafe { app_from_data::<F>(data) } {
+        let (width, height) = app.role.window_size((app.width, app.height));
+        unsafe { app.configure(serial, width.unsigned_abs(), height.unsigned_abs()) };
+    }
+}
+
+unsafe extern "C" fn window_closed<F: OverlayFeature>(data: *mut c_void, _: *mut xdg_toplevel) {
     if let Some(app) = unsafe { app_from_data::<F>(data) } {
         app.running = false;
     }

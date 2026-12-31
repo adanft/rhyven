@@ -1,4 +1,5 @@
-//! Shared ownership boundary for transient layer-shell overlays.
+//! Shared ownership boundary for the sessions that own one surface: transient layer-shell overlays,
+//! and the ordinary windows that need everything an overlay does except its role.
 //!
 //! Four of these modules describe a Wayland session rather than an overlay — the keyboard and its
 //! repeat, the poll transaction, render eligibility, and a bound global beside the registry name
@@ -12,10 +13,12 @@ pub(crate) mod input;
 pub(crate) mod pacing;
 pub(crate) mod pump;
 pub(crate) mod registry;
+mod role;
 mod scene;
 mod session;
 
 pub(crate) use input::{PointerButton, SessionInputEvent};
+pub(crate) use role::WindowSpec;
 pub(crate) use scene::OverlayImage;
 pub(crate) use scene::{
     BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayRotatedIconGlyph,

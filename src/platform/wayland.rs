@@ -2,7 +2,7 @@
 //! Protocol opcodes come from wayland.xml, wlr-layer-shell-unstable-v1.xml,
 //! fractional-scale-v1.xml, viewporter.xml, and cursor-shape-v1.xml.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 
 #[repr(C)]
@@ -119,6 +119,18 @@ pub struct ext_session_lock_v1 {
 }
 #[repr(C)]
 pub struct ext_session_lock_surface_v1 {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct xdg_wm_base {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct xdg_surface {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct xdg_toplevel {
     _private: [u8; 0],
 }
 #[repr(C)]
@@ -779,6 +791,248 @@ pub struct SessionLockListener {
 pub struct SessionLockSurfaceListener {
     pub configure:
         unsafe extern "C" fn(*mut c_void, *mut ext_session_lock_surface_v1, u32, u32, u32),
+}
+
+// xdg-shell, the one protocol under which a client is an ordinary window.
+//
+// The compositor places it, sizes it, focuses it and closes it like any other application's, which
+// is what the panels above are not and must not pretend to be. The opcodes below are positional in
+// the upstream XML, vendored under `protocols/` and read back by a test at the bottom of this file,
+// the same way the session-lock tables are. Popups and positioners are listed because an opcode is
+// a position, and have no wrapper because nothing here opens one.
+//
+// Bound at version 1. Every later event is one a client opts into by binding higher, and a window
+// that only needs its size and its close button has nothing to learn from them.
+const XDG_WM_BASE_GET_XDG_SURFACE_OPCODE: u32 = 2;
+const XDG_WM_BASE_PONG_OPCODE: u32 = 3;
+const XDG_SURFACE_GET_TOPLEVEL_OPCODE: u32 = 1;
+const XDG_SURFACE_ACK_CONFIGURE_OPCODE: u32 = 4;
+const XDG_TOPLEVEL_SET_TITLE_OPCODE: u32 = 2;
+const XDG_TOPLEVEL_SET_APP_ID_OPCODE: u32 = 3;
+const XDG_TOPLEVEL_SET_MIN_SIZE_OPCODE: u32 = 8;
+const XDG_WM_BASE_VERSION: u32 = 1;
+static XDG_WM_BASE_GET_XDG_SURFACE_TYPES: InterfaceTypes<2> = InterfaceTypes([
+    &raw const XDG_SURFACE_INTERFACE,
+    &raw const wl_surface_interface,
+]);
+static XDG_SURFACE_GET_TOPLEVEL_TYPES: InterfaceTypes<1> =
+    InterfaceTypes([&raw const XDG_TOPLEVEL_INTERFACE]);
+static XDG_TOPLEVEL_SET_PARENT_TYPES: InterfaceTypes<1> =
+    InterfaceTypes([&raw const XDG_TOPLEVEL_INTERFACE]);
+static XDG_TOPLEVEL_SEAT_TYPES: InterfaceTypes<4> = InterfaceTypes([
+    &raw const wl_seat_interface,
+    ptr::null(),
+    ptr::null(),
+    ptr::null(),
+]);
+static XDG_TOPLEVEL_SET_FULLSCREEN_TYPES: InterfaceTypes<1> =
+    InterfaceTypes([&raw const wl_output_interface]);
+/// Null slots in a non-null table: valid in libwayland for a request that is never sent.
+static XDG_UNUSED_TYPES: InterfaceTypes<3> =
+    InterfaceTypes([ptr::null(), ptr::null(), ptr::null()]);
+static XDG_WM_BASE_METHODS: [wl_message; 4] = [
+    primitive_message(b"destroy\0", b"\0"),
+    message(b"create_positioner\0", b"n\0", &XDG_UNUSED_TYPES),
+    message(
+        b"get_xdg_surface\0",
+        b"no\0",
+        &XDG_WM_BASE_GET_XDG_SURFACE_TYPES,
+    ),
+    primitive_message(b"pong\0", b"u\0"),
+];
+static XDG_WM_BASE_EVENTS: [wl_message; 1] = [primitive_message(b"ping\0", b"u\0")];
+static XDG_SURFACE_METHODS: [wl_message; 5] = [
+    primitive_message(b"destroy\0", b"\0"),
+    message(b"get_toplevel\0", b"n\0", &XDG_SURFACE_GET_TOPLEVEL_TYPES),
+    message(b"get_popup\0", b"n?oo\0", &XDG_UNUSED_TYPES),
+    primitive_message(b"set_window_geometry\0", b"iiii\0"),
+    primitive_message(b"ack_configure\0", b"u\0"),
+];
+static XDG_SURFACE_EVENTS: [wl_message; 1] = [primitive_message(b"configure\0", b"u\0")];
+static XDG_TOPLEVEL_METHODS: [wl_message; 14] = [
+    primitive_message(b"destroy\0", b"\0"),
+    message(b"set_parent\0", b"?o\0", &XDG_TOPLEVEL_SET_PARENT_TYPES),
+    primitive_message(b"set_title\0", b"s\0"),
+    primitive_message(b"set_app_id\0", b"s\0"),
+    message(b"show_window_menu\0", b"ouii\0", &XDG_TOPLEVEL_SEAT_TYPES),
+    message(b"move\0", b"ou\0", &XDG_TOPLEVEL_SEAT_TYPES),
+    message(b"resize\0", b"ouu\0", &XDG_TOPLEVEL_SEAT_TYPES),
+    primitive_message(b"set_max_size\0", b"ii\0"),
+    primitive_message(b"set_min_size\0", b"ii\0"),
+    primitive_message(b"set_maximized\0", b"\0"),
+    primitive_message(b"unset_maximized\0", b"\0"),
+    message(
+        b"set_fullscreen\0",
+        b"?o\0",
+        &XDG_TOPLEVEL_SET_FULLSCREEN_TYPES,
+    ),
+    primitive_message(b"unset_fullscreen\0", b"\0"),
+    primitive_message(b"set_minimized\0", b"\0"),
+];
+static XDG_TOPLEVEL_EVENTS: [wl_message; 4] = [
+    primitive_message(b"configure\0", b"iia\0"),
+    primitive_message(b"close\0", b"\0"),
+    primitive_message(b"configure_bounds\0", b"ii\0"),
+    primitive_message(b"wm_capabilities\0", b"a\0"),
+];
+pub static XDG_WM_BASE_INTERFACE: wl_interface = wl_interface {
+    name: c"xdg_wm_base".as_ptr(),
+    version: 7,
+    method_count: 4,
+    methods: XDG_WM_BASE_METHODS.as_ptr(),
+    event_count: 1,
+    events: XDG_WM_BASE_EVENTS.as_ptr(),
+};
+pub static XDG_SURFACE_INTERFACE: wl_interface = wl_interface {
+    name: c"xdg_surface".as_ptr(),
+    version: 7,
+    method_count: 5,
+    methods: XDG_SURFACE_METHODS.as_ptr(),
+    event_count: 1,
+    events: XDG_SURFACE_EVENTS.as_ptr(),
+};
+pub static XDG_TOPLEVEL_INTERFACE: wl_interface = wl_interface {
+    name: c"xdg_toplevel".as_ptr(),
+    version: 7,
+    method_count: 14,
+    methods: XDG_TOPLEVEL_METHODS.as_ptr(),
+    event_count: 4,
+    events: XDG_TOPLEVEL_EVENTS.as_ptr(),
+};
+
+/// Binds xdg-shell at version 1, which every compositor offering it has.
+///
+/// # Safety
+/// `registry` must be a live registry and `name` a global it announced with this interface.
+pub unsafe fn xdg_wm_base_bind(registry: *mut wl_registry, name: u32) -> *mut xdg_wm_base {
+    unsafe {
+        registry_bind(
+            registry,
+            name,
+            c"xdg_wm_base".as_ptr(),
+            XDG_WM_BASE_VERSION,
+            &raw const XDG_WM_BASE_INTERFACE,
+        )
+        .cast()
+    }
+}
+/// Answers a ping. A client that does not is shown to its user as one that stopped responding.
+///
+/// # Safety
+/// `base` must be a live xdg-shell global owned by this client.
+pub unsafe fn xdg_wm_base_pong(base: *mut xdg_wm_base, serial: u32) {
+    unsafe {
+        marshal(
+            base.cast(),
+            XDG_WM_BASE_PONG_OPCODE,
+            ptr::null(),
+            XDG_WM_BASE_VERSION,
+            &mut [wl_argument { u: serial }],
+        );
+    }
+}
+/// # Safety
+/// Both proxies must be live and owned by this client, and `surface` must have no role.
+pub unsafe fn xdg_wm_base_get_xdg_surface(
+    base: *mut xdg_wm_base,
+    surface: *mut wl_surface,
+) -> *mut xdg_surface {
+    unsafe {
+        marshal(
+            base.cast(),
+            XDG_WM_BASE_GET_XDG_SURFACE_OPCODE,
+            &raw const XDG_SURFACE_INTERFACE,
+            XDG_WM_BASE_VERSION,
+            &mut [
+                wl_argument { o: ptr::null_mut() },
+                wl_argument { o: surface.cast() },
+            ],
+        )
+        .cast()
+    }
+}
+/// # Safety
+/// `surface` must be a live xdg surface owned by this client that has no role object yet.
+pub unsafe fn xdg_surface_get_toplevel(surface: *mut xdg_surface) -> *mut xdg_toplevel {
+    unsafe {
+        marshal(
+            surface.cast(),
+            XDG_SURFACE_GET_TOPLEVEL_OPCODE,
+            &raw const XDG_TOPLEVEL_INTERFACE,
+            XDG_WM_BASE_VERSION,
+            &mut [wl_argument { o: ptr::null_mut() }],
+        )
+        .cast()
+    }
+}
+/// # Safety
+/// `surface` must be a live xdg surface and `serial` one of its configures.
+pub unsafe fn xdg_surface_ack_configure(surface: *mut xdg_surface, serial: u32) {
+    unsafe {
+        marshal(
+            surface.cast(),
+            XDG_SURFACE_ACK_CONFIGURE_OPCODE,
+            ptr::null(),
+            XDG_WM_BASE_VERSION,
+            &mut [wl_argument { u: serial }],
+        );
+    }
+}
+/// # Safety
+/// `toplevel` must be a live toplevel owned by this client.
+pub unsafe fn xdg_toplevel_set_title(toplevel: *mut xdg_toplevel, title: &CStr) {
+    unsafe {
+        marshal(
+            toplevel.cast(),
+            XDG_TOPLEVEL_SET_TITLE_OPCODE,
+            ptr::null(),
+            XDG_WM_BASE_VERSION,
+            &mut [wl_argument { s: title.as_ptr() }],
+        );
+    }
+}
+/// The name window rules, docks and the desktop file match on.
+///
+/// # Safety
+/// `toplevel` must be a live toplevel owned by this client.
+pub unsafe fn xdg_toplevel_set_app_id(toplevel: *mut xdg_toplevel, app_id: &CStr) {
+    unsafe {
+        marshal(
+            toplevel.cast(),
+            XDG_TOPLEVEL_SET_APP_ID_OPCODE,
+            ptr::null(),
+            XDG_WM_BASE_VERSION,
+            &mut [wl_argument { s: app_id.as_ptr() }],
+        );
+    }
+}
+/// # Safety
+/// `toplevel` must be a live toplevel owned by this client.
+pub unsafe fn xdg_toplevel_set_min_size(toplevel: *mut xdg_toplevel, width: i32, height: i32) {
+    unsafe {
+        marshal(
+            toplevel.cast(),
+            XDG_TOPLEVEL_SET_MIN_SIZE_OPCODE,
+            ptr::null(),
+            XDG_WM_BASE_VERSION,
+            &mut [wl_argument { i: width }, wl_argument { i: height }],
+        );
+    }
+}
+
+#[repr(C)]
+pub struct XdgWmBaseListener {
+    pub ping: unsafe extern "C" fn(*mut c_void, *mut xdg_wm_base, u32),
+}
+#[repr(C)]
+pub struct XdgSurfaceListener {
+    pub configure: unsafe extern "C" fn(*mut c_void, *mut xdg_surface, u32),
+}
+/// The two events a toplevel bound at version 1 can be sent.
+#[repr(C)]
+pub struct XdgToplevelListener {
+    pub configure: unsafe extern "C" fn(*mut c_void, *mut xdg_toplevel, i32, i32, *mut c_void),
+    pub close: unsafe extern "C" fn(*mut c_void, *mut xdg_toplevel),
 }
 
 // ext-idle-notify-v1, which is how a client learns that nobody has touched the seat for a while.
@@ -1844,7 +2098,6 @@ mod tests {
     use super::*;
     use crate::platform::timer::{POLLIN, PollFd, poll};
     use std::cell::Cell;
-    use std::ffi::CStr;
     use std::io::{Read, Write};
     use std::os::fd::IntoRawFd;
     use std::os::unix::net::UnixStream;
@@ -2250,6 +2503,51 @@ mod tests {
             surface_events[0],
             ("configure".to_owned(), "uuu".to_owned())
         );
+    }
+
+    /// The three xdg-shell interfaces against the upstream XML vendored under `protocols/`.
+    #[test]
+    fn xdg_shell_protocol_metadata_matches_the_vendored_xml() {
+        const XML: &str = include_str!("../../protocols/xdg-shell.xml");
+        for (interface, metadata) in [
+            ("xdg_wm_base", &XDG_WM_BASE_INTERFACE),
+            ("xdg_surface", &XDG_SURFACE_INTERFACE),
+            ("xdg_toplevel", &XDG_TOPLEVEL_INTERFACE),
+        ] {
+            // SAFETY: interface names are static NUL-terminated protocol strings.
+            let name = unsafe { CStr::from_ptr(metadata.name) };
+            assert_eq!(name.to_bytes(), interface.as_bytes());
+            assert_eq!(metadata.version, 7);
+            assert_eq!(
+                metadata_messages(metadata),
+                protocol_messages(XML, interface),
+                "{interface}"
+            );
+        }
+    }
+
+    /// The tables indexed by the constants the wrappers send, as the session-lock test does.
+    #[test]
+    fn xdg_shell_wrappers_send_the_opcodes_the_tables_name() {
+        let (base, base_events) = metadata_messages(&XDG_WM_BASE_INTERFACE);
+        let (surface, surface_events) = metadata_messages(&XDG_SURFACE_INTERFACE);
+        let (toplevel, toplevel_events) = metadata_messages(&XDG_TOPLEVEL_INTERFACE);
+        for (messages, opcode, name) in [
+            (&base, XDG_WM_BASE_GET_XDG_SURFACE_OPCODE, "get_xdg_surface"),
+            (&base, XDG_WM_BASE_PONG_OPCODE, "pong"),
+            (&surface, XDG_SURFACE_GET_TOPLEVEL_OPCODE, "get_toplevel"),
+            (&surface, XDG_SURFACE_ACK_CONFIGURE_OPCODE, "ack_configure"),
+            (&toplevel, XDG_TOPLEVEL_SET_TITLE_OPCODE, "set_title"),
+            (&toplevel, XDG_TOPLEVEL_SET_APP_ID_OPCODE, "set_app_id"),
+            (&toplevel, XDG_TOPLEVEL_SET_MIN_SIZE_OPCODE, "set_min_size"),
+        ] {
+            assert_eq!(messages[opcode as usize].0, name);
+        }
+        // The listener structs are positional too, and hold only what version 1 sends.
+        assert_eq!(base_events[0].0, "ping");
+        assert_eq!(surface_events[0].0, "configure");
+        assert_eq!(toplevel_events[0].0, "configure");
+        assert_eq!(toplevel_events[1].0, "close");
     }
 
     /// The two idle-notify interfaces against the upstream XML vendored under `protocols/`.
