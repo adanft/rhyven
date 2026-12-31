@@ -47,6 +47,8 @@ pub(crate) fn unescape(escaped: &[u8]) -> OsString {
         let byte = (escaped[at] == b'%')
             .then(|| escaped.get(at + 1..at + 3))
             .flatten()
+            // A number may start with a sign, and an escape may not.
+            .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))
             .and_then(|digits| std::str::from_utf8(digits).ok())
             .and_then(|digits| u8::from_str_radix(digits, 16).ok());
         out.push(byte.unwrap_or(escaped[at]));
@@ -100,5 +102,10 @@ mod tests {
     #[test]
     fn escapes_that_are_not_escapes_are_left_alone() {
         assert_eq!(unescape(b"a%2Fb%zz%4"), "a/b%zz%4");
+    }
+
+    #[test]
+    fn a_sign_is_no_part_of_an_escape() {
+        assert_eq!(unescape(b"%+5%-5%5"), "%+5%-5%5");
     }
 }
