@@ -125,6 +125,11 @@ enum Step {
     /// since.
     Discard(PathBuf),
     Restore(Trashed),
+    /// A folder was emptied into another and removed, and is there again to be filled.
+    Remake {
+        path: PathBuf,
+        permissions: u32,
+    },
     /// Its permissions were changed, and these are the ones it had.
     Permit {
         path: PathBuf,
@@ -138,12 +143,16 @@ pub(crate) struct Conflict {
     pub(crate) name: String,
     /// Whether one answer could also settle the entries still to come.
     pub(crate) more: bool,
+    /// Both are folders, which can be made into one.
+    pub(crate) folders: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answer {
     /// What is there goes to the trash.
     Replace,
+    /// What is in one folder goes into the other. What both have is asked about in its turn.
+    Merge,
     KeepBoth,
     Skip,
     Stop,
@@ -241,6 +250,7 @@ fn perform(request: Request, host: &mut dyn Host) -> Outcome {
     let mut job = Job {
         host,
         standing: None,
+        standing_folders: None,
         progress: Progress::default(),
         stopped: false,
         outcome: Outcome::default(),
@@ -287,6 +297,8 @@ struct Job<'a> {
     host: &'a mut dyn Host,
     /// An answer given for everything still to come.
     standing: Option<Answer>,
+    /// The same for two folders, which is another question.
+    standing_folders: Option<Answer>,
     progress: Progress,
     stopped: bool,
     outcome: Outcome,
@@ -430,10 +442,13 @@ impl Job<'_> {
     fn arrive_beside(&mut self, from: &Path, target: PathBuf, more: bool) -> Result<(), Halt> {
         let mut place = Place {
             target,
+            folder: false,
             replace: false,
             keep_both: true,
         };
-        if self.settle(&mut place, from, more)? && self.put(from, &mut place, from, more)? {
+        if self.settle(&mut place, from, more)? == Settled::Free
+            && self.put(from, &mut place, from, more)? == Settled::Free
+        {
             self.step(Step::Discard(place.target.clone()));
             self.outcome.made.push(place.target);
         }
@@ -489,12 +504,13 @@ impl Job<'_> {
         let folder = original.parent().ok_or(Reason::BadName)?;
         // The folder it was in may be gone, or in the trash itself.
         fs::create_dir_all(folder)?;
+        let metadata = fs::symlink_metadata(&item.file)?;
         let place = Place {
             target: original.to_owned(),
+            folder: metadata.is_dir(),
             replace: false,
             keep_both: false,
         };
-        let metadata = fs::symlink_metadata(&item.file)?;
         let real = fs::canonicalize(item.file.parent().ok_or(Reason::BadName)?)?
             .join(item.file.file_name().ok_or(Reason::BadName)?);
         self.deliver(&item.file, &metadata, place, &real, Errand::Restore, more)?;
@@ -591,6 +607,7 @@ impl Job<'_> {
         let place = Place {
             target: into.join(name),
             replace: false,
+            folder: metadata.is_dir(),
             // A copy beside its original can only mean another one.
             keep_both: here,
         };
@@ -608,8 +625,10 @@ impl Job<'_> {
         errand: Errand,
         more: bool,
     ) -> Result<(), Halt> {
-        if !self.settle(&mut place, real, more)? {
-            return Ok(());
+        match self.settle(&mut place, real, more)? {
+            Settled::Free => {}
+            Settled::Skipped => return Ok(()),
+            Settled::Merged => return self.merge(source, metadata, &place.target, errand, more),
         }
         let moving = errand != Errand::Copy;
         let folder = place.target.parent().ok_or(Reason::BadName)?.to_owned();
@@ -620,10 +639,16 @@ impl Job<'_> {
                 match self.put(source, &mut place, real, more) {
                     Err(Halt::OtherDisk) => {}
                     other => {
-                        if other? {
-                            self.arrived(errand, source, place.target);
-                        }
-                        return Ok(());
+                        return match other? {
+                            Settled::Free => {
+                                self.arrived(errand, source, place.target);
+                                Ok(())
+                            }
+                            Settled::Skipped => Ok(()),
+                            Settled::Merged => {
+                                self.merge(source, metadata, &place.target, errand, more)
+                            }
+                        };
                     }
                 }
             }
@@ -632,8 +657,11 @@ impl Job<'_> {
         let mut copied = Vec::new();
         let staged = Staged::beside(&place.target);
         self.copy_tree(source, &staged.0, metadata, moving, &mut copied)?;
-        if !self.put(&staged.0, &mut place, real, more)? {
-            return Ok(());
+        match self.put(&staged.0, &mut place, real, more)? {
+            Settled::Free => {}
+            Settled::Skipped => return Ok(()),
+            // A folder of its name turned up while it was being copied.
+            Settled::Merged => return self.merge(source, metadata, &place.target, errand, more),
         }
         self.arrived(errand, source, place.target);
         if !moving {
@@ -644,6 +672,37 @@ impl Job<'_> {
         if !remove_copied(&copied) {
             self.problem(source, Reason::Changed);
         }
+        Ok(())
+    }
+
+    /// Puts what is in one folder into another, each thing as if it had been picked itself. What was
+    /// moved leaves its folder behind only if something in it did not go.
+    fn merge(
+        &mut self,
+        source: &Path,
+        metadata: &Metadata,
+        target: &Path,
+        errand: Errand,
+        more: bool,
+    ) -> Result<(), Halt> {
+        // Read whole before anything leaves it.
+        let mut inside = fs::read_dir(source)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<io::Result<Vec<PathBuf>>>()?;
+        inside.sort();
+        self.each(&inside, PathBuf::as_path, |job, child, another| {
+            job.transfer(child, target, errand, more || another)
+        });
+        if self.stopped || self.host.cancelled() {
+            return Err(Halt::Stopped);
+        }
+        if errand != Errand::Copy && fs::remove_dir(source).is_ok() && errand == Errand::Move {
+            self.step(Step::Remake {
+                path: source.to_owned(),
+                permissions: metadata.permissions().mode() & 0o7777,
+            });
+        }
+        self.outcome.made.push(target.to_owned());
         Ok(())
     }
 
@@ -658,37 +717,50 @@ impl Job<'_> {
         self.outcome.made.push(to);
     }
 
-    /// Decides where an entry goes, asking when its name is taken. False means it does not go.
-    fn settle(&mut self, place: &mut Place, source: &Path, more: bool) -> Result<bool, Halt> {
+    /// Decides where an entry goes, asking when its name is taken.
+    fn settle(&mut self, place: &mut Place, source: &Path, more: bool) -> Result<Settled, Halt> {
         place.replace = false;
         if !is_there(&place.target) {
-            return Ok(true);
+            return Ok(Settled::Free);
         }
+        let folders =
+            place.folder && fs::symlink_metadata(&place.target).is_ok_and(|there| there.is_dir());
+        let standing = if folders {
+            self.standing_folders
+        } else {
+            self.standing
+        };
         let answer = if place.keep_both {
             Answer::KeepBoth
-        } else if let Some(answer) = self.standing {
+        } else if let Some(answer) = standing {
             answer
         } else {
             let name = place.target.file_name().unwrap_or_default();
             let (answer, always) = self.host.ask(Conflict {
                 name: name.to_string_lossy().into_owned(),
                 more,
+                folders,
             });
-            if always {
-                self.standing = Some(answer);
+            match always {
+                true if folders => self.standing_folders = Some(answer),
+                true => self.standing = Some(answer),
+                false => {}
             }
             answer
         };
         match answer {
-            Answer::Skip => Ok(false),
+            Answer::Skip => Ok(Settled::Skipped),
+            Answer::Merge if folders => Ok(Settled::Merged),
             Answer::Stop => {
                 self.stopped = true;
                 Err(Halt::Stopped)
             }
             Answer::KeepBoth => {
                 place.target = free_name(&place.target);
-                Ok(true)
+                Ok(Settled::Free)
             }
+            // Only two folders are made into one, and nobody is asked for anything else.
+            Answer::Merge => Err(Reason::Exists.into()),
             Answer::Replace => {
                 // Replacing a folder with something from inside it would take that along.
                 let target = fs::canonicalize(place.target.parent().unwrap_or(&place.target))?
@@ -697,29 +769,30 @@ impl Job<'_> {
                     return Err(Reason::IntoItself.into());
                 }
                 place.replace = true;
-                Ok(true)
+                Ok(Settled::Free)
             }
         }
     }
 
     /// Gives something its final name, by a rename that cannot overwrite. If the name was taken since
-    /// it was settled, it is settled again. False means it ended up not going.
+    /// it was settled, it is settled again.
     fn put(
         &mut self,
         from: &Path,
         place: &mut Place,
         source: &Path,
         more: bool,
-    ) -> Result<bool, Halt> {
+    ) -> Result<Settled, Halt> {
         loop {
             if place.replace && is_there(&place.target) {
                 self.trash(&place.target.clone())?;
             }
             match rename_new(from, &place.target) {
-                Ok(()) => return Ok(true),
+                Ok(()) => return Ok(Settled::Free),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                    if !self.settle(place, source, more)? {
-                        return Ok(false);
+                    match self.settle(place, source, more)? {
+                        Settled::Free => {}
+                        settled => return Ok(settled),
                     }
                 }
                 Err(error) if error.kind() == ErrorKind::CrossesDevices => {
@@ -839,6 +912,7 @@ impl Job<'_> {
                         Step::RemoveEmpty(path)
                         | Step::MoveBack { from: path, .. }
                         | Step::Discard(path)
+                        | Step::Remake { path, .. }
                         | Step::Permit { path, .. } => path,
                         Step::Restore(trashed) => trashed.known_as(),
                     };
@@ -869,6 +943,12 @@ impl Job<'_> {
                 trashed.forget();
                 self.outcome.made.push(original.to_owned());
                 Ok(())
+            }
+            Step::Remake { path, permissions } => {
+                fs::create_dir(path)?;
+                // Its owner has to be able to fill it, whatever it allowed before.
+                let mode = permissions | 0o700;
+                Ok(fs::set_permissions(path, Permissions::from_mode(mode))?)
             }
             Step::Permit { path, permissions } => {
                 let link = fs::symlink_metadata(path)?.is_symlink();
@@ -910,8 +990,20 @@ impl Job<'_> {
 
 struct Place {
     target: PathBuf,
+    /// Whether what goes there is a folder.
+    folder: bool,
     replace: bool,
     keep_both: bool,
+}
+
+/// What became of a name that was wanted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    Free,
+    /// It does not go.
+    Skipped,
+    /// A folder is there, and takes what is in this one.
+    Merged,
 }
 
 /// An unfinished copy, under a name of its own. Gone when dropped, unless it was given its real name.

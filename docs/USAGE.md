@@ -532,7 +532,8 @@ Nothing it does overwrites a file, and only emptying the trash deletes one for g
 and so does whatever Replace puts something else in the place of; where a disk has no
 trash the operation is refused. A copy appears under its name once it is complete, and
 one that is cancelled leaves nothing behind. Moving to another disk removes the
-original only after its copy is written down.
+original only after its copy is written down. A folder that meets another of its name can be
+merged into it: what is new is added, and each file both have is asked about.
 
 Trash, in the sidebar, shows what is in it: the trash at home and the one each mounted
 disk keeps, hidden files included. Right click restores what is picked to where it was,

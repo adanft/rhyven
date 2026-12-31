@@ -101,6 +101,13 @@ impl Dialog {
                     },
                 ),
             ],
+            // Nothing is lost by it either: each file both have is asked about.
+            Self::Conflict { conflict, .. } if conflict.folders => vec![
+                (Choice::Answer(Answer::Stop), "Cancel"),
+                (Choice::Answer(Answer::Skip), "Skip"),
+                (Choice::Answer(Answer::KeepBoth), "Keep Both"),
+                (Choice::Answer(Answer::Merge), "Merge"),
+            ],
             // What Enter does here is the one that loses nothing.
             Self::Conflict { .. } => vec![
                 (Choice::Answer(Answer::Stop), "Cancel"),
@@ -263,13 +270,20 @@ impl Dialog {
                 }
             }
             Self::Conflict { conflict, always } => {
-                let title = tr(language, "This name is already taken");
-                say(0, title, modal::TITLE_SIZE, palette.text);
+                let (title, note) = if conflict.folders {
+                    (
+                        "There is a folder with this name",
+                        "Merging adds what is new and asks about each file both have.",
+                    )
+                } else {
+                    (
+                        "This name is already taken",
+                        "Replacing it moves the one already there to the trash.",
+                    )
+                };
+                say(0, tr(language, title), modal::TITLE_SIZE, palette.text);
                 say(1, &conflict.name, TEXT_SIZE, palette.text);
-                let note = tr(
-                    language,
-                    "Replacing it moves the one already there to the trash.",
-                );
+                let note = tr(language, note);
                 say(2, note, TEXT_SIZE, palette.text_muted);
                 if conflict.more {
                     let mark = if *always { "\u{2611}" } else { "\u{2610}" };
@@ -344,6 +358,18 @@ mod tests {
             conflict: Conflict {
                 name: "a.txt".into(),
                 more,
+                folders: false,
+            },
+            always: false,
+        }
+    }
+
+    fn folders() -> Dialog {
+        Dialog::Conflict {
+            conflict: Conflict {
+                name: "photos".into(),
+                more: true,
+                folders: true,
             },
             always: false,
         }
@@ -375,6 +401,13 @@ mod tests {
             Choice::Answer(Answer::KeepBoth)
         );
         assert_eq!(conflict(true).dismissal(), Choice::Answer(Answer::Stop));
+        assert_eq!(folders().default_choice(), Choice::Answer(Answer::Merge));
+        let offered = folders().buttons();
+        assert!(
+            offered
+                .iter()
+                .all(|(choice, _)| *choice != Choice::Answer(Answer::Replace))
+        );
         for dialog in [
             Dialog::Emptying(Vec::new()),
             Dialog::Leaving { emptying: true },
@@ -392,6 +425,7 @@ mod tests {
                     Dialog::new_folder(language),
                     conflict(false),
                     conflict(true),
+                    folders(),
                     Dialog::Emptying(Vec::new()),
                     Dialog::Properties(Box::new(super::super::properties::tests::one(0o644, true))),
                     Dialog::Leaving { emptying: false },

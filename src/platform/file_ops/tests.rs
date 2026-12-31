@@ -192,7 +192,8 @@ fn nothing_is_overwritten_and_what_was_replaced_can_come_back() {
         bench.asked,
         [Conflict {
             name: "a.txt".into(),
-            more: false
+            more: false,
+            folders: false,
         }]
     );
 
@@ -950,5 +951,103 @@ fn an_archive_that_cannot_be_opened_says_why_and_leaves_nothing() {
         name: "work.zip".into(),
     };
     assert_eq!(perform(request, &mut bench), Outcome::default());
+    assert_eq!(bench.everything(), before);
+}
+
+#[test]
+fn two_folders_become_one_and_each_file_both_have_is_asked_about() {
+    for moving in [false, true] {
+        let name = if moving { "merge-move" } else { "merge-copy" };
+        let mut bench = Bench::new(name).answering(&[
+            (Answer::Merge, true),
+            (Answer::Skip, false),
+            (Answer::Replace, false),
+        ]);
+        bench.write("photos/a", "new a");
+        bench.write("photos/b", "new b");
+        bench.write("photos/c", "new c");
+        bench.write("photos/trip/d", "new d");
+        bench.write("into/photos/a", "old a");
+        bench.write("into/photos/b", "old b");
+        bench.write("into/photos/trip/e", "old e");
+        let before = bench.everything();
+        let outcome = if moving {
+            bench.moved(&["photos"])
+        } else {
+            bench.copy(&["photos"])
+        };
+        assert_eq!(problems(&outcome), []);
+        let asked: Vec<_> = bench
+            .asked
+            .iter()
+            .map(|it| (&*it.name, it.folders))
+            .collect();
+        // The folder inside went by the answer given for all of them, which is not one for files.
+        assert_eq!(asked, [("photos", true), ("a", false), ("b", false)]);
+        assert!(bench.asked[1].more, "there was more to come");
+        let there = |bench: &Bench, name: &str| bench.read(&format!("into/photos/{name}"));
+        assert_eq!(there(&bench, "a").as_deref(), Some("old a"), "skipped");
+        assert_eq!(there(&bench, "b").as_deref(), Some("new b"));
+        assert_eq!(there(&bench, "c").as_deref(), Some("new c"));
+        assert_eq!(there(&bench, "trip/d").as_deref(), Some("new d"));
+        assert_eq!(there(&bench, "trip/e").as_deref(), Some("old e"));
+        assert!(outcome.made.contains(&bench.at("into/photos")));
+        // What was skipped stays, and what was emptied goes.
+        assert_eq!(bench.read("photos/a").as_deref(), Some("new a"));
+        assert_eq!(bench.at("photos/c").exists(), !moving);
+        assert_eq!(bench.at("photos/trip").exists(), !moving);
+
+        let undone = perform(Request::Undo(outcome.reversal), &mut bench);
+        assert_eq!(problems(&undone), []);
+        assert_eq!(bench.everything(), before, "moving: {moving}");
+    }
+}
+
+#[test]
+fn a_folder_moved_whole_into_another_is_gone_and_comes_back_as_it_was() {
+    let mut bench = Bench::new("merge-whole").answering(&[(Answer::Merge, false)]);
+    bench.write("photos/a", "a");
+    fs::set_permissions(bench.at("photos"), Permissions::from_mode(0o750)).unwrap();
+    bench.write("into/photos/b", "b");
+    let outcome = bench.moved(&["photos"]);
+    assert!(!bench.at("photos").exists());
+    perform(Request::Undo(outcome.reversal), &mut bench);
+    assert_eq!(bench.read("photos/a").as_deref(), Some("a"));
+    assert!(!bench.at("into/photos/a").exists());
+    let mode = fs::metadata(bench.at("photos"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o750);
+}
+
+#[test]
+fn a_folder_and_a_file_of_one_name_are_never_merged() {
+    let mut bench = Bench::new("merge-not").answering(&[(Answer::Skip, false); 2]);
+    bench.write("x/inside", "x");
+    bench.write("into/x", "a file");
+    bench.copy(&["x"]);
+    bench.write("real/y/inside", "y");
+    symlink(bench.at("real/y"), bench.at("into/y")).unwrap();
+    bench.write("y/other", "y");
+    bench.copy(&["y"]);
+    assert!(bench.asked.iter().all(|conflict| !conflict.folders));
+    assert!(!bench.at("real/y/other").exists(), "nor through a link");
+}
+
+#[test]
+fn stopping_half_way_through_a_merge_keeps_what_had_not_gone() {
+    let mut bench =
+        Bench::new("merge-stop").answering(&[(Answer::Merge, false), (Answer::Stop, false)]);
+    bench.write("photos/a", "new a");
+    bench.write("photos/b", "new b");
+    bench.write("photos/c", "new c");
+    bench.write("into/photos/b", "old b");
+    let before = bench.everything();
+    let outcome = bench.moved(&["photos"]);
+    assert_eq!(bench.read("into/photos/a").as_deref(), Some("new a"));
+    assert_eq!(bench.read("into/photos/b").as_deref(), Some("old b"));
+    assert_eq!(bench.read("photos/c").as_deref(), Some("new c"));
+    perform(Request::Undo(outcome.reversal), &mut bench);
     assert_eq!(bench.everything(), before);
 }

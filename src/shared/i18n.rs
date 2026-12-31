@@ -348,6 +348,11 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
         "You do not have permission to do this" => "No tienes permiso para hacer esto",
         "Places" => "Lugares",
         "Devices" => "Dispositivos",
+        "Merge" => "Juntar",
+        "There is a folder with this name" => "Ya hay una carpeta con ese nombre",
+        "Merging adds what is new and asks about each file both have." => {
+            "Al juntarlas se añade lo nuevo y se pregunta por lo repetido."
+        }
         "Extract Here" => "Extraer aquí",
         "Compress" => "Comprimir",
         "Archive" => "Archivo",
