@@ -56,7 +56,7 @@ end)
 hl.bind("SUPER + D", hl.dsp.exec_cmd("rhyven launcher"))
 hl.bind("SUPER + E", hl.dsp.exec_cmd("rhyven files"))
 hl.bind("SUPER + T", hl.dsp.exec_cmd("rhyven theme"))
-hl.bind("SUPER + W", hl.dsp.exec_cmd("rhyven wallpaper"))
+hl.bind("SUPER + B", hl.dsp.exec_cmd("rhyven wallpaper"))
 hl.bind("SUPER + X", hl.dsp.exec_cmd("rhyven powermenu"))
 hl.bind("Print", hl.dsp.exec_cmd("rhyven screenshot"))
 ```
