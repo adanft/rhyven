@@ -558,6 +558,7 @@ on the network is not looked through.
 | F2 | Rename |
 | Ctrl+Shift+N | New folder |
 | Ctrl+H | Show or hide hidden files |
+| Ctrl+L | Type or paste a path to go to: from `/`, from `~` or from this folder. A file is shown in its folder |
 | Delete | Move to the trash |
 | Ctrl+Z | Undo the last operation, up to twenty back |
 | Right click, Menu, Shift+F10 | What can be done here |

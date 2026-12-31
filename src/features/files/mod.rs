@@ -6,7 +6,7 @@
 //! [`jobs`] is what has been asked to be done to files and how to take it back; doing it is
 //! `platform::file_ops`'s. [`clipboard`] is what has been copied or cut, here or in another
 //! application, and [`drag`] what is on its way with the pointer. [`runtime`] is the only part that touches the workers, the watchers and
-//! the applications a file is opened with. [`service`] opens windows for other applications.
+//! the applications a file is opened with. [`typed_path`] is a place asked for by its path. [`service`] opens windows for other applications.
 
 mod clipboard;
 mod dialog;
@@ -21,6 +21,7 @@ mod scene;
 mod selection;
 pub(crate) mod service;
 mod sidebar;
+mod typed_path;
 
 use crate::runtime::overlay::{OverlaySession, WindowSpec};
 use std::ffi::CString;

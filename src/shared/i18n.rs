@@ -320,7 +320,7 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
         "You do not have permission to open this folder" => {
             "No tienes permiso para abrir esta carpeta"
         }
-        "This folder no longer exists" => "Esta carpeta ya no existe",
+        "This folder does not exist" => "Esta carpeta no existe",
         "This is not a folder" => "Esto no es una carpeta",
         "No application is set to open this kind of file" => {
             "Ninguna aplicación está configurada para abrir este tipo de archivo"
@@ -353,6 +353,7 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
         "Merging adds what is new and asks about each file both have." => {
             "Al juntarlas se añade lo nuevo y se pregunta por lo repetido."
         }
+        "Path" => "Ruta",
         "Extract Here" => "Extraer aquí",
         "Compress" => "Comprimir",
         "Archive" => "Archivo",

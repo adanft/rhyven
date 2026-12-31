@@ -61,6 +61,8 @@ pub(super) struct View<'a> {
     pub(super) thumbnails: &'a Thumbnails,
     pub(super) preview: Option<&'a Shown>,
     pub(super) hovered: Option<Target>,
+    /// The path being typed, in place of its steps.
+    pub(super) typed_path: Option<Line<'a>>,
     pub(super) filter: Line<'a>,
     pub(super) filter_focused: bool,
     /// Nothing under a question takes keys, so the filter is drawn as it stands.
@@ -344,7 +346,7 @@ const fn place_glyph(kind: PlaceKind) -> &'static str {
 fn refusal(error: &FolderError, language: Language) -> String {
     let reason = match error {
         FolderError::Denied => "You do not have permission to open this folder",
-        FolderError::Missing => "This folder no longer exists",
+        FolderError::Missing => "This folder does not exist",
         FolderError::NotAFolder => "This is not a folder",
         FolderError::Other(message) => {
             return format!(
@@ -382,8 +384,17 @@ fn toolbar(scene: &mut OverlayScene, view: &View<'_>) {
             .icon_glyphs
             .push(glyph(mark, bounds, control::GLYPH_SIZE, ink));
     }
+    if let Some(typed) = view.typed_path {
+        let field = view.layout.path_field();
+        scene.shapes.push(field.rounded_rect(palette));
+        typed.draw(scene, field, palette, tr(view.language, "Path"));
+    }
+    let crumbs = match view.typed_path {
+        Some(_) => Vec::new(),
+        None => view.layout.crumbs(view.crumbs),
+    };
     let last = view.crumbs.len().saturating_sub(1);
-    for (place, (index, bounds)) in view.layout.crumbs(view.crumbs).into_iter().enumerate() {
+    for (place, (index, bounds)) in crumbs.into_iter().enumerate() {
         if place > 0 {
             scene.icon_glyphs.push(glyph(
                 "\u{f054}",

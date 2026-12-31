@@ -57,6 +57,8 @@ const XKB_KEY_V: u32 = 0x0076;
 const XKB_KEY_V_UPPER: u32 = 0x0056;
 const XKB_KEY_H: u32 = 0x0068;
 const XKB_KEY_H_UPPER: u32 = 0x0048;
+const XKB_KEY_L: u32 = 0x006c;
+const XKB_KEY_L_UPPER: u32 = 0x004c;
 const XKB_KEY_N: u32 = 0x006e;
 const XKB_KEY_N_UPPER: u32 = 0x004e;
 const XKB_KEY_F2: u32 = 0xffbf;
@@ -203,6 +205,8 @@ pub enum KeyAction {
     NewFolder,
     /// Shows or puts away hidden files.
     ToggleHidden,
+    /// Asks for a path to go to.
+    TypePath,
     /// To where one was before, and from there again.
     Back,
     Forward,
@@ -600,6 +604,7 @@ impl Keyboard {
             XKB_KEY_F10 if shift => Some(KeyAction::Menu),
             XKB_KEY_N | XKB_KEY_N_UPPER if control && shift => Some(KeyAction::NewFolder),
             XKB_KEY_H | XKB_KEY_H_UPPER if control => Some(KeyAction::ToggleHidden),
+            XKB_KEY_L | XKB_KEY_L_UPPER if control => Some(KeyAction::TypePath),
             XKB_KEY_A | XKB_KEY_A_UPPER if control => Some(KeyAction::SelectAll),
             XKB_KEY_C | XKB_KEY_C_UPPER if control => Some(KeyAction::Copy),
             XKB_KEY_X | XKB_KEY_X_UPPER if control => Some(KeyAction::Cut),

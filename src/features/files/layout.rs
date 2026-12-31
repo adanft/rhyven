@@ -224,6 +224,14 @@ impl Layout {
         )
     }
 
+    /// The field a path is typed in, where the steps of the path are.
+    pub(super) fn path_field(&self) -> Field {
+        let left = self.button(3).x;
+        let right = self.buttons()[3].1.x - BUTTON_GAP;
+        let bounds = Rect::new(left, PADDING, (right - left).max(0.0), field::HEIGHT);
+        Field::new(bounds, FieldLead::Plain).focused(true)
+    }
+
     /// Where each step of the path goes, as wide as its own name and evenly spaced. The steps that do
     /// not fit are the ones furthest up.
     pub(super) fn crumbs(&self, crumbs: &[Crumb]) -> Vec<(usize, Rect)> {

@@ -10,12 +10,13 @@ use super::model::{Browser, Contents, SortKey, Step, ViewMode, order_from_words,
 use super::properties::Properties;
 use super::scene::{self, Job, Shown, Thumbnails, View, preview_lines};
 use super::sidebar::{self, Leads, Row};
+use super::typed_path::{self, TypedPath};
 use crate::platform::archive;
 use crate::platform::details::{Inspection, Totals};
 use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::drives::{Drive, DriveError, DriveId, DrivesUpdate, DrivesWorker};
 use crate::platform::file_ops::{Conflict, Outcome, Problem, Reason, Request, valid_name};
-use crate::platform::files::{FileEntry, FilesUpdate, FilesWorker, Preview};
+use crate::platform::files::{FileEntry, FilesUpdate, FilesWorker, FolderError, Preview};
 use crate::platform::gio::{self, OpenError};
 use crate::platform::places::{self, Location, Place};
 use crate::platform::process::{self, ProcessError};
@@ -68,6 +69,9 @@ pub(super) struct FilesFeature {
     /// The drive to go to once it is mounted.
     opening: Option<DriveId>,
     editor: editor::Interaction,
+    typed_path: Option<TypedPath>,
+    /// The window went to a path somebody typed, which may turn out to be a file.
+    seeking: bool,
     /// Whether keys that could mean either go to the filter rather than to the listing.
     filter_focused: bool,
     preview: Option<OpenPreview>,
@@ -174,6 +178,8 @@ impl FilesFeature {
             busy_drives: Vec::new(),
             opening: None,
             editor: editor::Interaction::default(),
+            typed_path: None,
+            seeking: false,
             filter_focused: false,
             preview: None,
             thumbnails: Thumbnails::new(),
@@ -235,6 +241,8 @@ impl FilesFeature {
         self.thumbnails.clear();
         self.last_press = None;
         self.filter_focused = false;
+        self.typed_path = None;
+        self.seeking = false;
         self.editor.cancel();
         // Followed again once it has been read, so a mount that is stuck stalls the worker alone.
         self.folder_watch.follow(None);
@@ -622,6 +630,7 @@ impl FilesFeature {
     }
 
     fn ask(&mut self, dialog: Dialog) {
+        self.typed_path = None;
         self.menu = None;
         self.band = None;
         self.questions += 1;
@@ -726,6 +735,104 @@ impl FilesFeature {
             _ => self.close_dialog(),
         }
         OverlayEffect::Redraw
+    }
+
+    fn type_path(&mut self) -> OverlayEffect {
+        // A new field, so that nothing on its way to the last one lands in it.
+        self.questions += 1;
+        self.preview = None;
+        self.filter_focused = false;
+        self.editor.cancel();
+        self.typed_path = Some(TypedPath::from(self.browser.folder()));
+        self.refresh_hover();
+        OverlayEffect::Redraw
+    }
+
+    fn leave_path(&mut self) -> OverlayEffect {
+        self.questions += 1;
+        self.typed_path = None;
+        self.refresh_hover();
+        OverlayEffect::Redraw
+    }
+
+    /// Goes to a path as it was typed. Whether it is there is found out by reading it, away from
+    /// this thread, and a file shows the folder it is in.
+    fn seek(&mut self, typed: &str) -> OverlayEffect {
+        let Some(path) = typed_path::meant(typed, self.browser.folder(), &self.home) else {
+            return self.leave_path();
+        };
+        let effect = self.navigate(|browser| browser.go(Location::Folder(path)));
+        if effect == OverlayEffect::None {
+            return self.leave_path();
+        }
+        self.seeking = true;
+        effect
+    }
+
+    /// The path that was typed is a file's: shows its folder with it picked, as if that had been
+    /// typed. None when it has no folder.
+    fn show_sought(&mut self) -> Option<OverlayEffect> {
+        let file = self.browser.folder()?.to_owned();
+        let folder = Location::Folder(file.parent()?.to_owned());
+        let effect = self.navigate(|browser| {
+            // The file was never a place to come back to.
+            browser.go_back();
+            browser.go(folder);
+            true
+        });
+        self.browser.expect([file]);
+        Some(effect)
+    }
+
+    /// While a path is being typed the keys are for it, and so is the pointer over its field. None
+    /// leaves the event to the rest of the window.
+    fn path_input(&mut self, event: &SessionInputEvent) -> Option<OverlayEffect> {
+        let field = self.layout().path_field();
+        let typed = self.typed_path.as_mut()?;
+        match event {
+            SessionInputEvent::Key { input, serial, .. } => Some(match input {
+                KeyInput::Action(KeyAction::Dismiss) => self.leave_path(),
+                KeyInput::Action(KeyAction::Activate) if *serial == 0 => OverlayEffect::None,
+                KeyInput::Action(KeyAction::Activate) => {
+                    let path = typed.input.text().to_owned();
+                    self.seek(&path)
+                }
+                key => {
+                    typed.editor.handle_key(&mut typed.input, key);
+                    OverlayEffect::Redraw
+                }
+            }),
+            SessionInputEvent::PointerPressed {
+                x,
+                y,
+                time_millis,
+                button,
+                ..
+            } => {
+                let at = typed.editor.boundary(&typed.input, field, *x, *y);
+                if let Some(at) = at.filter(|_| *button == PointerButton::Left) {
+                    let time = *time_millis;
+                    typed.editor.press(&mut typed.input, at, time, *x, *y);
+                    return Some(OverlayEffect::Redraw);
+                }
+                // A press anywhere else is for what it is on.
+                self.leave_path();
+                None
+            }
+            SessionInputEvent::PointerMoved { x, y } => {
+                let at = typed.editor.boundary(&typed.input, field, *x, *y);
+                let dragged = typed.editor.pointer.moved(&mut typed.input, at);
+                dragged.then(|| {
+                    self.pointer = Some((*x as f32, *y as f32));
+                    OverlayEffect::Redraw
+                })
+            }
+            SessionInputEvent::PointerReleased { .. } => {
+                typed.editor.pointer.released();
+                None
+            }
+            _ => None,
+        }
     }
 
     /// While a question is open every input is for it.
@@ -1156,6 +1263,7 @@ impl FilesFeature {
             KeyAction::Delete { .. } if !editing => self.run(Command::Trash),
             KeyAction::Rename => self.run(Command::Rename),
             KeyAction::NewFolder => self.run(Command::NewFolder),
+            KeyAction::TypePath => self.type_path(),
             KeyAction::Back => self.navigate(Browser::go_back),
             KeyAction::Forward => self.navigate(Browser::go_forward),
             KeyAction::ToggleHidden if held => OverlayEffect::None,
@@ -1332,9 +1440,14 @@ impl FilesFeature {
         if self.jobs.busy() && self.layout().cancel_job().contains(point.0, point.1) {
             return Some(Target::CancelJob);
         }
+        // While a path is typed there are no steps to press.
+        let crumbs = match self.typed_path {
+            Some(_) => &[][..],
+            None => &self.crumbs,
+        };
         self.layout().hit(
             point,
-            &self.crumbs,
+            crumbs,
             &self.rows,
             self.browser.count(),
             self.browser.scroll,
@@ -1359,6 +1472,13 @@ impl FilesFeature {
                 FilesUpdate::Listed { location, listing }
                     if location == *self.browser.location() =>
                 {
+                    if self.seeking
+                        && listing == Err(FolderError::NotAFolder)
+                        && let Some(shown) = self.show_sought()
+                    {
+                        effect = shown;
+                        continue;
+                    }
                     let readable = listing.is_ok();
                     let before = self
                         .browser
@@ -1435,6 +1555,9 @@ impl OverlayFeature for FilesFeature {
         }
         if self.menu.is_some() {
             return self.menu_input(&event);
+        }
+        if let Some(effect) = self.path_input(&event) {
+            return effect;
         }
         match event {
             SessionInputEvent::PointerMoved { x, y } => {
@@ -1533,7 +1656,11 @@ impl OverlayFeature for FilesFeature {
                 .editor
                 .line(&self.browser.query, caret_visible && self.filter_focused),
             filter_focused: self.filter_focused,
-            asking: self.dialog.is_some(),
+            typed_path: self
+                .typed_path
+                .as_ref()
+                .map(|typed| typed.editor.line(&typed.input, caret_visible)),
+            asking: self.dialog.is_some() || self.typed_path.is_some(),
             band: band.map(|band| self.layout().on_screen(band, self.browser.scroll)),
             drop: self.spot.as_ref().map(|spot| spot.mark),
             dragged: self.over.zip(self.dragging.as_ref()).map(|(over, paths)| {
@@ -1588,7 +1715,8 @@ impl OverlayFeature for FilesFeature {
         if let Some(menu) = &self.menu {
             return menu.at(x, y).map(|_| PointerCursor::Pointer);
         }
-        if self.layout().filter().bounds.contains(x, y) {
+        let on_path = self.typed_path.is_some() && self.layout().path_field().bounds.contains(x, y);
+        if on_path || self.layout().filter().bounds.contains(x, y) {
             return Some(PointerCursor::Text);
         }
         // Rows keep the arrow, as they do in every file manager: one press only picks.
@@ -1603,11 +1731,15 @@ impl OverlayFeature for FilesFeature {
         }
     }
 
-    /// The one whose text the scene asks to have measured: a question's over the filter's.
+    /// The one whose text the scene asks to have measured: a question's, or a path's, over the
+    /// filter's.
     fn editor(&mut self) -> Option<&mut editor::Interaction> {
         Some(match self.dialog {
             Some(_) => &mut self.dialog_editor,
-            None => &mut self.editor,
+            None => match &mut self.typed_path {
+                Some(typed) => &mut typed.editor,
+                None => &mut self.editor,
+            },
         })
     }
 
@@ -1645,7 +1777,9 @@ impl OverlayFeature for FilesFeature {
     }
 
     fn shows_caret(&self) -> bool {
-        self.filter_focused || matches!(self.dialog, Some(Dialog::Name { .. }))
+        self.filter_focused
+            || self.typed_path.is_some()
+            || matches!(self.dialog, Some(Dialog::Name { .. }))
     }
 
     fn take_clipboard_intent(&mut self) -> Option<OverlayClipboardIntent> {
@@ -1719,6 +1853,27 @@ impl OverlayFeature for FilesFeature {
                 *error = None;
             }
             return OverlayEffect::Redraw;
+        }
+        if let Some(typed) = &mut self.typed_path {
+            let text = match completion {
+                OverlayClipboardCompletion::Read(Some(text)) => text,
+                other => {
+                    editor::complete(&mut typed.input, other);
+                    return OverlayEffect::Redraw;
+                }
+            };
+            // What is copied elsewhere often ends its line.
+            let path = text.trim();
+            if typed.input.insert(path) {
+                return OverlayEffect::Redraw;
+            }
+            // Too long for the field, it is gone to as it is: the only other thing is to refuse it.
+            let is_path = !path.is_empty() && !path.contains(char::is_control);
+            return if is_path {
+                self.seek(path)
+            } else {
+                OverlayEffect::None
+            };
         }
         if editor::complete(&mut self.browser.query, completion) {
             self.filter_changed()
@@ -2795,5 +2950,56 @@ mod tests {
         assert_eq!(feature.browser.folder(), Some(folder.0.as_path()));
         press_key(&mut feature, KeyAction::Forward);
         assert_eq!(feature.browser.folder(), Some(inner.as_path()));
+    }
+
+    #[test]
+    fn a_typed_path_is_gone_to_and_a_files_shows_it_in_its_folder() {
+        let folder = Folder::new("typed");
+        let mut feature = opened(&folder);
+        press_key(&mut feature, KeyAction::TypePath);
+        assert!(feature.shows_caret());
+        for text in ["in", "ner"] {
+            send(&mut feature, KeyInput::Text(text.into()));
+        }
+        assert_eq!(feature.browser.query.text(), "", "not the filter's");
+        enter(&mut feature);
+        settle(&mut feature, |feature| feature.browser.count() == 1);
+        let inner = folder.0.join("inner");
+        assert_eq!(feature.browser.folder(), Some(inner.as_path()));
+        assert!(feature.typed_path.is_none());
+
+        // A file is not a place, and leaves no trace of having been taken for one.
+        press_key(&mut feature, KeyAction::TypePath);
+        let file = folder.0.join("notes.txt").display().to_string();
+        let pasted = OverlayClipboardCompletion::Read(Some(format!("{file}\n")));
+        feature.clipboard_completed(pasted);
+        enter(&mut feature);
+        settle(&mut feature, |feature| feature.browser.count() == 3);
+        assert_eq!(picks(&feature), ["notes.txt"]);
+        press_key(&mut feature, KeyAction::Back);
+        assert_eq!(feature.browser.folder(), Some(inner.as_path()));
+
+        press_key(&mut feature, KeyAction::TypePath);
+        send(&mut feature, KeyInput::Text("nowhere".into()));
+        send(&mut feature, KeyInput::Action(KeyAction::Dismiss));
+        assert!(feature.typed_path.is_none());
+        assert_eq!(feature.browser.folder(), Some(inner.as_path()));
+    }
+
+    #[test]
+    fn a_path_too_long_to_type_is_gone_to_when_pasted() {
+        let folder = Folder::new("typed-long");
+        let deep = folder.0.join("d".repeat(100)).join("e".repeat(100));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("found"), "").unwrap();
+        let mut feature = FilesFeature::new(folder.0.clone()).unwrap();
+        feature.resized(960, 620);
+        press_key(&mut feature, KeyAction::TypePath);
+        let paste = |text: String| OverlayClipboardCompletion::Read(Some(text));
+        feature.clipboard_completed(paste(format!("{}\nsecond line", deep.display())));
+        assert!(feature.typed_path.is_some(), "two lines are no path");
+        feature.clipboard_completed(paste(deep.display().to_string()));
+        settle(&mut feature, |feature| feature.browser.count() == 1);
+        assert_eq!(feature.browser.folder(), Some(deep.as_path()));
     }
 }
