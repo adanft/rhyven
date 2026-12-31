@@ -9,7 +9,7 @@ use super::gio;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -91,9 +91,16 @@ impl Places {
     /// The newest thing put in any of them since `after` that came from `original`.
     fn find(&self, original: &Path, after: SystemTime) -> Option<Trashed> {
         let mut found: Option<(SystemTime, Trashed)> = None;
+        // GIO keeps the name up to its first dot and numbers what follows, so only notes that start
+        // like it can be its own. Looking at every one, for every file put in a full trash, is slow.
+        let name = original.file_name()?.as_bytes();
+        let start = name.split(|byte| *byte == b'.').next().unwrap_or(name);
         for (folder, top) in &self.folders {
             let notes = fs::read_dir(folder.join("info")).into_iter().flatten();
-            for note in notes.flatten().map(|entry| entry.path()) {
+            let notes = notes
+                .flatten()
+                .filter(|note| note.file_name().as_bytes().starts_with(start));
+            for note in notes.map(|entry| entry.path()) {
                 let Some(written) = fs::symlink_metadata(&note)
                     .and_then(|metadata| metadata.modified())
                     .ok()
