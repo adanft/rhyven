@@ -362,6 +362,7 @@ fn take_digits<'a>(text: &mut &'a str) -> &'a str {
 pub(super) mod tests {
     use super::*;
     use crate::platform::files::FileKind;
+    use crate::platform::icon::ThemedIcon;
     use std::time::Duration;
 
     pub(crate) fn entry(directory: &str, name: &str, kind: FileKind, bytes: u64) -> FileEntry {
@@ -371,7 +372,7 @@ pub(super) mod tests {
             kind,
             bytes,
             modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(bytes)),
-            icon: "text-x-generic".into(),
+            icon: ThemedIcon::new("text-plain", "text-x-generic"),
             pictured: name.ends_with(".png"),
         }
     }

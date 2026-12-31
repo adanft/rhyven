@@ -507,12 +507,18 @@ fn ground(bounds: Rect, fill: Color) -> RoundedRect {
     )
 }
 
-/// The theme's icon for this kind of file, with a plain mark standing in until it arrives.
+/// The icon the user's theme has for an entry, with a mark of this shell's own standing in until it
+/// arrives, and for good where the theme has none.
 fn file_icon(scene: &mut OverlayScene, entry: &FileEntry, bounds: Rect, ink: Color) {
+    let mark = if entry.is_directory() {
+        GLYPH_FOLDER
+    } else {
+        GLYPH_FILE
+    };
     let bitmap = BitmapIconSlot {
         desktop_entry: String::new(),
-        icon_name: entry.icon.to_string(),
-        generic_icon_name: String::new(),
+        icon_name: entry.icon.name.to_string(),
+        generic_icon_name: entry.icon.generic.to_string(),
         fallback_app_name: String::new(),
     };
     let request = BitmapIconRequest {
@@ -524,11 +530,6 @@ fn file_icon(scene: &mut OverlayScene, entry: &FileEntry, bounds: Rect, ink: Col
     if !scene.icon_requests.contains(&request) {
         scene.icon_requests.push(request);
     }
-    let mark = if entry.is_directory() {
-        GLYPH_FOLDER
-    } else {
-        GLYPH_FILE
-    };
     scene.icons.push(OverlayIcon {
         bitmap: Some(bitmap),
         pixels: None,

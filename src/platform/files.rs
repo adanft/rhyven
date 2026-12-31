@@ -10,11 +10,11 @@
 //! Results name the path they answer for, which is what lets the owner recognise a late one.
 
 use super::gio;
-use super::icon::{IconPixels, InputLimit, decode_wallpaper_bytes, probe_dimensions, read_bounded};
+use super::icon::{
+    IconPixels, InputLimit, ThemedIcon, decode_wallpaper_bytes, probe_dimensions, read_bounded,
+};
 use super::thumbnail::{ImageFormat, ThumbnailCache, thumbnail_from_cache_or_decode};
 use super::wake::WakeChannel;
-use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::fd::RawFd;
@@ -28,8 +28,6 @@ use std::time::SystemTime;
 const MAX_ENTRIES: usize = 50_000;
 /// How often a long listing looks up to see whether anybody still wants it.
 const CANCEL_CHECK_INTERVAL: usize = 256;
-const FOLDER_ICON: &str = "folder";
-const UNKNOWN_ICON: &str = "text-x-generic";
 /// How much of a text file a preview reads, and how much of one line it keeps.
 const TEXT_PREVIEW_BYTES: u64 = 64 * 1024;
 const TEXT_PREVIEW_COLUMNS: usize = 400;
@@ -54,7 +52,7 @@ pub(crate) struct FileEntry {
     pub(crate) kind: FileKind,
     pub(crate) bytes: u64,
     pub(crate) modified: Option<SystemTime>,
-    pub(crate) icon: Arc<str>,
+    pub(crate) icon: ThemedIcon,
     /// Whether this is a picture the decoders can make a thumbnail of.
     pub(crate) pictured: bool,
 }
@@ -353,7 +351,6 @@ fn list(directory: &Path, mut superseded: impl FnMut() -> bool) -> Option<Result
         Ok(reader) => reader,
         Err(error) => return Some(Err(error.to_string())),
     };
-    let mut icons = IconNames::default();
     let mut listing = Listing::default();
     for (index, entry) in reader.enumerate() {
         if index % CANCEL_CHECK_INTERVAL == 0 && superseded() {
@@ -365,12 +362,12 @@ fn list(directory: &Path, mut superseded: impl FnMut() -> bool) -> Option<Result
             listing.truncated = true;
             break;
         }
-        listing.entries.push(describe(&entry, &mut icons));
+        listing.entries.push(describe(&entry));
     }
     Some(Ok(listing))
 }
 
-fn describe(entry: &fs::DirEntry, icons: &mut IconNames) -> FileEntry {
+fn describe(entry: &fs::DirEntry) -> FileEntry {
     let path = entry.path();
     // Followed, so a link to a folder opens like one. A link to nothing is still listed, as itself.
     let metadata = fs::metadata(&path).or_else(|_| entry.metadata()).ok();
@@ -386,42 +383,9 @@ fn describe(entry: &fs::DirEntry, icons: &mut IconNames) -> FileEntry {
         },
         bytes: metadata.as_ref().map_or(0, fs::Metadata::len),
         modified: metadata.and_then(|metadata| metadata.modified().ok()),
-        icon: if directory {
-            icons.folder()
-        } else {
-            icons.file(&file_name)
-        },
+        icon: gio::icon(&path).unwrap_or_else(|| ThemedIcon::new("text-x-generic", "")),
         pictured: regular && ImageFormat::from_path(&path).is_some(),
         path,
-    }
-}
-
-/// One shared name per extension. A folder of ten thousand photographs asks the MIME database once.
-#[derive(Default)]
-struct IconNames {
-    folder: Option<Arc<str>>,
-    by_extension: HashMap<String, Arc<str>>,
-}
-
-impl IconNames {
-    fn folder(&mut self) -> Arc<str> {
-        Arc::clone(self.folder.get_or_insert_with(|| FOLDER_ICON.into()))
-    }
-
-    fn file(&mut self, name: &OsStr) -> Arc<str> {
-        let look_up = || -> Arc<str> {
-            gio::generic_icon_name(name)
-                .map_or_else(|| UNKNOWN_ICON.into(), |icon| icon.as_str().into())
-        };
-        match Path::new(name).extension().and_then(OsStr::to_str) {
-            Some(extension) => Arc::clone(
-                self.by_extension
-                    .entry(extension.to_lowercase())
-                    .or_insert_with(look_up),
-            ),
-            // `Makefile`, `README`: the name is the type.
-            None => look_up(),
-        }
     }
 }
 

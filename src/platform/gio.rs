@@ -3,7 +3,8 @@
 //! What a file is, which icon stands for it and which application opens it are the user's own MIME
 //! configuration, and GIO is the reader of it every other program on the desktop already trusts.
 
-use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
+use super::icon::ThemedIcon;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
 use std::ptr;
 
@@ -29,13 +30,17 @@ unsafe extern "C" {
         context: *mut c_void,
         error: *mut *mut GError,
     ) -> c_int;
-    fn g_content_type_guess(
-        filename: *const c_char,
-        data: *const u8,
-        data_size: usize,
-        result_uncertain: *mut c_int,
-    ) -> *mut c_char;
-    fn g_content_type_get_generic_icon_name(content_type: *const c_char) -> *mut c_char;
+    fn g_themed_icon_get_type() -> usize;
+    fn g_themed_icon_get_names(icon: *mut c_void) -> *const *const c_char;
+    fn g_file_new_for_path(path: *const c_char) -> *mut c_void;
+    fn g_file_query_info(
+        file: *mut c_void,
+        attributes: *const c_char,
+        flags: u32,
+        cancellable: *mut c_void,
+        error: *mut *mut GError,
+    ) -> *mut c_void;
+    fn g_file_info_get_icon(info: *mut c_void) -> *mut c_void;
 }
 
 #[link(name = "glib-2.0")]
@@ -51,6 +56,7 @@ unsafe extern "C" {
 #[link(name = "gobject-2.0")]
 unsafe extern "C" {
     fn g_object_unref(object: *mut c_void);
+    fn g_type_check_instance_is_a(instance: *mut c_void, kind: usize) -> c_int;
 }
 
 pub(crate) fn activate_desktop_entry(path: &Path) -> Result<(), String> {
@@ -102,24 +108,57 @@ pub(crate) fn open_with_default(path: &Path) -> Result<(), String> {
     }
 }
 
-/// The icon-theme name for a file's general kind — text, image, archive — judged by its name.
-pub(crate) fn generic_icon_name(file_name: &OsStr) -> Option<String> {
-    let file_name = CString::new(file_name.as_encoded_bytes()).ok()?;
-    // SAFETY: a null buffer of length zero asks for a guess by name alone, and both returned
-    // strings are owned, copied and freed here.
+/// The icon the desktop gives whatever is at `path`, which is the question every file manager built
+/// on GIO asks of every entry it shows. The user's own folders, a link and a script with no
+/// extension are all its business: it reads the start of a file only when the name says too little.
+pub(crate) fn icon(path: &Path) -> Option<ThemedIcon> {
+    let path = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: the file and the info are owned and released here, and the icon is borrowed from the
+    // info only while the info lives. A null error pointer asks GIO to report none.
     unsafe {
-        let kind = g_content_type_guess(file_name.as_ptr(), ptr::null(), 0, ptr::null_mut());
-        if kind.is_null() {
+        let file = g_file_new_for_path(path.as_ptr());
+        let info = g_file_query_info(
+            file,
+            c"standard::icon".as_ptr(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        g_object_unref(file);
+        if info.is_null() {
             return None;
         }
-        let icon = g_content_type_get_generic_icon_name(kind);
-        g_free(kind.cast());
-        if icon.is_null() {
+        let named = themed(g_file_info_get_icon(info));
+        g_object_unref(info);
+        named
+    }
+}
+
+/// The names of an icon, most particular first. The symbolic ones GIO adds after them are another
+/// drawing of the same thing, in one color, and are left out.
+///
+/// # Safety
+/// `icon` must be null or a live `GIcon`.
+unsafe fn themed(icon: *mut c_void) -> Option<ThemedIcon> {
+    // SAFETY: the type is checked before the names are read; they are a null-terminated array the
+    // icon owns, copied before this returns.
+    unsafe {
+        if icon.is_null() || g_type_check_instance_is_a(icon, g_themed_icon_get_type()) == 0 {
             return None;
         }
-        let name = CStr::from_ptr(icon).to_str().ok().map(str::to_owned);
-        g_free(icon.cast());
-        name
+        let mut names = Vec::new();
+        let mut next = g_themed_icon_get_names(icon);
+        while !next.is_null() && !(*next).is_null() {
+            if let Ok(name) = CStr::from_ptr(*next).to_str()
+                && !name.ends_with("-symbolic")
+            {
+                names.push(name.to_owned());
+            }
+            next = next.add(1);
+        }
+        let particular = names.first()?;
+        let generic = names.get(1).map_or("", String::as_str);
+        Some(ThemedIcon::new(particular, generic))
     }
 }
 
@@ -150,14 +189,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_file_name_decides_its_general_icon() {
-        assert_eq!(
-            generic_icon_name(OsStr::new("photo.png")).as_deref(),
-            Some("image-x-generic")
-        );
-        assert_eq!(
-            generic_icon_name(OsStr::new("notes.txt")).as_deref(),
-            Some("text-x-generic")
-        );
+    fn an_entry_is_named_for_what_it_is_and_for_what_that_is_in_general() {
+        let folder = std::env::temp_dir().join(format!("rhyven-gio-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for (file, contents, name, generic) in [
+            ("photo.png", "x", "image-png", "image-x-generic"),
+            ("notes.txt", "x", "text-plain", "text-x-generic"),
+            ("paper.pdf", "x", "application-pdf", "x-office-document"),
+            // An empty file is a kind of its own, and no extension leaves it to what is inside.
+            (
+                "empty.png",
+                "",
+                "application-x-zerosize",
+                "application-x-generic",
+            ),
+            (
+                "paper",
+                "%PDF-1.4\n",
+                "application-pdf",
+                "x-office-document",
+            ),
+        ] {
+            let path = folder.join(file);
+            std::fs::write(&path, contents).unwrap();
+            assert_eq!(icon(&path), Some(ThemedIcon::new(name, generic)), "{file}");
+        }
+        assert_eq!(&*icon(&folder).unwrap().generic, "folder");
+        assert_eq!(icon(&folder.join("missing")), None);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

@@ -548,6 +548,12 @@ They are the desktop, downloads, documents, pictures, music and videos folders
 language. One that points at your home directory is turned off, and one that is not
 there is left out: nothing is ever created.
 
+Files and folders wear the active icon theme. GIO says what each one is, as it does for
+Nautilus, with a particular name and a general one (`application-pdf`, then
+`x-office-document`; `folder-download`, then `folder`), and the first theme that has
+either draws it. It goes by the name, and looks inside a file only when the name says
+too little. The sidebar and the buttons use Rhyven's own glyphs.
+
 The two buttons beside the search field show hidden files and switch between list and
 grid. Column titles sort; folders stay on top.
 
