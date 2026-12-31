@@ -1,7 +1,8 @@
 //! The folders worth keeping one press away: the user's own, and the drives plugged in.
 //!
-//! The user's folders are named by `user-dirs.dirs`, read through GLib so a renamed or translated
-//! one is found where the rest of the desktop finds it. Drives are read from the kernel's own mount
+//! The user's folders are the ones `user-dirs.dirs` names, read through GLib so a renamed or
+//! translated one is found where the rest of the desktop finds it. One that points at the home
+//! directory is one the user does without. Drives are read from the kernel's own mount
 //! table, narrowed to the places a desktop mounts removable media.
 
 use std::ffi::{CStr, OsStr, OsString, c_char, c_int};
@@ -14,6 +15,17 @@ const DRIVE_ROOTS: [&str; 3] = ["/run/media", "/media", "/mnt"];
 /// A sidebar is a short list. Past this it is a second file listing.
 const MAX_DRIVES: usize = 12;
 
+/// The folders people go to, in the order they are listed, with their `GUserDirectory` values, which
+/// are part of GLib's stable ABI.
+const LISTED_FOLDERS: [(PlaceKind, c_int); 6] = [
+    (PlaceKind::Desktop, 0),
+    (PlaceKind::Downloads, 2),
+    (PlaceKind::Documents, 1),
+    (PlaceKind::Pictures, 4),
+    (PlaceKind::Music, 3),
+    (PlaceKind::Videos, 7),
+];
+
 #[link(name = "glib-2.0")]
 unsafe extern "C" {
     /// Returns a string GLib owns, or null for a folder the user has not configured.
@@ -24,10 +36,10 @@ unsafe extern "C" {
 pub(crate) enum PlaceKind {
     Home,
     Desktop,
-    Documents,
     Downloads,
-    Music,
+    Documents,
     Pictures,
+    Music,
     Videos,
     Drive,
 }
@@ -46,40 +58,36 @@ pub(crate) fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// The sidebar: home, the user's folders that are there, and the drives.
 pub(crate) fn discover() -> Vec<Place> {
     let home = home();
-    let mut places = vec![Place {
-        kind: PlaceKind::Home,
-        path: home.clone(),
-    }];
-    // `GUserDirectory` values, which are part of GLib's stable ABI.
-    for (directory, kind) in [
-        (0, PlaceKind::Desktop),
-        (2, PlaceKind::Downloads),
-        (1, PlaceKind::Documents),
-        (4, PlaceKind::Pictures),
-        (3, PlaceKind::Music),
-        (7, PlaceKind::Videos),
-    ] {
-        // SAFETY: the value is one GLib defines, and the borrowed string is copied at once.
-        let path = unsafe {
-            let path = g_get_user_special_dir(directory);
-            if path.is_null() {
-                continue;
-            }
-            PathBuf::from(OsStr::from_bytes(CStr::from_ptr(path).to_bytes()))
-        };
-        // A folder the user turned off is configured as the home directory itself.
-        if path != home && path.is_dir() {
-            places.push(Place { kind, path });
-        }
-    }
+    let folders = LISTED_FOLDERS
+        .into_iter()
+        .filter_map(|(kind, directory)| Some((kind, configured(directory)?)))
+        .filter(|(_, path)| is_in_use(path, &home));
     let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    places.extend(drives(&mounts).into_iter().map(|path| Place {
-        kind: PlaceKind::Drive,
-        path,
-    }));
-    places
+    let drives = drives(&mounts)
+        .into_iter()
+        .map(|path| (PlaceKind::Drive, path));
+    std::iter::once((PlaceKind::Home, home.clone()))
+        .chain(folders)
+        .chain(drives)
+        .map(|(kind, path)| Place { kind, path })
+        .collect()
+}
+
+/// The path the user's configuration gives a folder, if it gives one.
+fn configured(directory: c_int) -> Option<PathBuf> {
+    // SAFETY: every value passed is one GLib defines, and the borrowed string is copied at once.
+    unsafe {
+        let path = g_get_user_special_dir(directory);
+        (!path.is_null()).then(|| PathBuf::from(OsStr::from_bytes(CStr::from_ptr(path).to_bytes())))
+    }
+}
+
+/// Neither turned off nor gone. A missing folder is left out, never made.
+fn is_in_use(folder: &Path, home: &Path) -> bool {
+    folder != home && folder.is_dir()
 }
 
 /// Mount points under [`DRIVE_ROOTS`], in the order the kernel lists them.
@@ -149,6 +157,17 @@ broken line
                 PathBuf::from("/mnt/backup"),
             ]
         );
+    }
+
+    #[test]
+    fn a_folder_turned_off_or_gone_is_left_out_and_never_made() {
+        let home = std::env::temp_dir().join(format!("rhyven-places-{}", std::process::id()));
+        fs::create_dir_all(home.join("Descargas")).unwrap();
+        assert!(is_in_use(&home.join("Descargas"), &home));
+        assert!(!is_in_use(&home, &home), "pointed at home is turned off");
+        assert!(!is_in_use(&home.join("Vídeos"), &home));
+        assert!(!home.join("Vídeos").exists());
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

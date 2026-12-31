@@ -540,10 +540,16 @@ It only looks and opens. It does not create, rename, copy, move or delete.
 | Backspace | Up one folder, when the filter is empty |
 | Escape | Close the preview, then clear the filter; never the window |
 
-The sidebar lists the folders in `user-dirs.dirs` and anything mounted under
-`/run/media`, `/media` or `/mnt`. It is read again when you change folder, and is
-hidden in a narrow window. The two buttons beside the search field show hidden
-files and switch between list and grid. Column titles sort; folders stay on top.
+The sidebar lists your folders and anything mounted under `/run/media`, `/media` or
+`/mnt`. It is read again when you change folder, and is hidden in a narrow window.
+They are the desktop, downloads, documents, pictures, music and videos folders
+`~/.config/user-dirs.dirs` names, under the names they really have;
+`xdg-user-dirs-update` writes that file when a session starts, in the system's
+language. One that points at your home directory is turned off, and one that is not
+there is left out: nothing is ever created.
+
+The two buttons beside the search field show hidden files and switch between list and
+grid. Column titles sort; folders stay on top.
 
 The default application is the one your MIME configuration names (`xdg-mime`), and
 opening a file never runs it. A folder shows at most 50,000 entries, and its count

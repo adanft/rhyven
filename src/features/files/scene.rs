@@ -104,9 +104,10 @@ fn sidebar(scene: &mut OverlayScene, view: &View<'_>) {
         scene
             .icon_glyphs
             .push(glyph(place_glyph(place.kind), icon, 16.0, ink));
-        let label = match (place.kind, place.path.file_name()) {
-            (PlaceKind::Home, _) | (_, None) => tr(view.language, "Home").to_owned(),
-            (_, Some(name)) => name.to_string_lossy().into_owned(),
+        let label = match place.path.file_name() {
+            _ if place.kind == PlaceKind::Home => tr(view.language, "Home").to_owned(),
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => place.path.to_string_lossy().into_owned(),
         };
         let left = icon.x + icon.width + 10.0;
         let room = Rect::new(
@@ -121,14 +122,16 @@ fn sidebar(scene: &mut OverlayScene, view: &View<'_>) {
     }
 }
 
+/// The sidebar is this shell's own furniture and wears its glyphs, like the bar and the panels. The
+/// icon theme is for what is being looked at.
 const fn place_glyph(kind: PlaceKind) -> &'static str {
     match kind {
         PlaceKind::Home => "\u{f015}",
         PlaceKind::Desktop => "\u{f108}",
-        PlaceKind::Documents => "\u{f15c}",
         PlaceKind::Downloads => "\u{f019}",
-        PlaceKind::Music => "\u{f001}",
+        PlaceKind::Documents => "\u{f15c}",
         PlaceKind::Pictures => "\u{f03e}",
+        PlaceKind::Music => "\u{f001}",
         PlaceKind::Videos => "\u{f008}",
         PlaceKind::Drive => "\u{f0a0}",
     }
