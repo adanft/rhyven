@@ -105,31 +105,32 @@ they are not compiled.
 
 | Path | Lines | What it owns |
 | --- | --- | --- |
-| `src/platform/` | 38,491 | Every OS and C-library adapter. Technical ownership boundary |
-| `src/features/` | 56,374 | Model, policy, pure layout. One directory per behaviour |
-| `src/runtime/` | 27,950 | The three process shapes and the session machinery they share |
-| `src/render.rs` | 2,959 | EGL / wayland-egl / GLESv2. Consumes UI primitives, mutates no state |
-| `src/shared/ui/` | 4,068 | Pure geometry and style. No Wayland, no GL |
-| `src/theme/` | 1,630 | Palettes, metrics, and the catalogue file parser |
-| `src/cli.rs` + `src/main.rs` | 643 | Parse and dispatch |
+| `src/platform/` | 61,968 | Every OS and C-library adapter. Technical ownership boundary |
+| `src/features/` | 76,509 | Model, policy, pure layout. One directory per behaviour |
+| `src/runtime/` | 39,446 | The three process shapes and the session machinery they share |
+| `src/render.rs` | 4,069 | EGL / wayland-egl / GLESv2. Consumes UI primitives, mutates no state |
+| `src/shared/ui/` | 4,503 | Pure geometry and style. No Wayland, no GL |
+| `src/theme/` | 1,716 | Palettes, metrics, and the catalogue file parser |
+| `src/cli.rs` + `src/main.rs` | 917 | Parse and dispatch |
 
 The heaviest files, so you know where the weight is:
 
 ```
-13,165  src/runtime/resident/mod.rs
- 7,636  src/features/controlcenter/scene.rs
- 5,867  src/features/controlcenter/runtime.rs
- 4,506  src/features/controlcenter/model.rs
- 3,938  src/features/bar/layout.rs
- 3,282  src/features/notifications/card.rs
- 3,188  src/runtime/overlay/session.rs
+13,417  src/runtime/resident/mod.rs
+ 8,820  src/features/controlcenter/scene.rs
+ 7,615  src/features/controlcenter/runtime.rs
+ 4,841  src/features/controlcenter/model.rs
+ 4,241  src/features/bar/layout.rs
+ 4,143  src/platform/icon/decode.rs
+ 4,069  src/render.rs
+ 3,878  src/runtime/overlay/session.rs
 ```
 
-### `src/platform/` — 59 modules, flat
+### `src/platform/` — 78 modules, flat
 
-Only five are private (`cairo`, `descriptor`, `screenshot_notification`,
-`settings`, `terminal`), and `machine_writes` is `#[cfg(test)]`-gated
-(`platform/mod.rs:28`).
+Only six are private (`cairo`, `descriptor`, `desktop_lists`,
+`screenshot_notification`, `settings`, `terminal`), and `machine_writes` is
+`#[cfg(test)]`-gated (`platform/mod.rs:37`).
 
 | Group | Modules |
 | --- | --- |
@@ -137,8 +138,10 @@ Only five are private (`cairo`, `descriptor`, `screenshot_notification`,
 | Linux syscall ABI | `descriptor` (open flags, `set_nonblocking`), `timer` (timerfd/poll), `wake` (eventfd), `directory_watch` (inotify), `process`, `secure_dir`, `state_dir` |
 | Bus and services | `system_bus`, `gvariant`, `gio`, `glib_context`, `logind`, `system_services`, `tray_watcher`, `dbusmenu`, `secret_agent`, `bluetooth*`, `network*`, `wifi` |
 | Media and decode | `icon/` (`mod`, `decode`, `theme`, `bmp`, `png_rows.c`), `wallpaper`, `screenshot`, `wireplumber`, `audio` |
+| Files | `files` (listings, previews), `file_ops` (every change), `trash`, `archive` (`bsdtar`), `details`, `drives` (GIO volume monitor), `places`, `names`, `thumbnail`, `uri`, `file_manager1` |
+| Default applications | `default_apps`, `terminal`, `desktop_lists` |
 | Workers | `audio_worker`, `backlight_worker`, `hyprland_snapshot_worker`, `icon_worker`, `system_services_worker`, `tray_worker`, `wallpaper_worker` |
-| Everything else | `log`, `retry` (`ServiceRetry` backoff), `preferences`, `local_time`, `pam`, `control`, `notification_ipc`, `default_apps`, `terminal` |
+| Everything else | `log`, `retry` (`ServiceRetry` backoff), `preferences`, `local_time`, `pam`, `control`, `notification_ipc` |
 
 Each worker pairs with a non-worker sibling. The sibling knows the domain; the
 worker only knows how to get off the thread and back.
@@ -147,18 +150,19 @@ worker only knows how to get off the thread and back.
 
 | Dir | Lines | |
 | --- | --- | --- |
-| `controlcenter/` | 20,698 | `model` / `scene` / `runtime` / `prompt` / `scan` / `worker` |
-| `notifications/` | 11,667 | D-Bus server, state machine, card/toast/center layout, markup |
-| `bar/` | 7,012 | `config` (TOML), `layout` (pure geometry), `model` (value types), `modules/` (15 files) |
-| `traymenu/` | 2,906 | DBusMenu popup |
-| `wallpaper/` | 2,625 | Gallery overlay |
-| `launcher/` | 2,481 | XDG desktop entries |
-| `files/` | 2,300 | File manager window: `model`, `layout`, `scene`, `runtime` |
-| `screenshot/` | 2,068 | Capture overlay |
-| `lockscreen/` | 2,024 | Lock model, layout, scene, and `[session]` config |
-| `themeselector/` | 1,840 | |
-| `powermenu/` | 1,636 | |
-| `pairing/` | 1,392 | BlueZ pairing dialog |
+| `controlcenter/` | 25,023 | `model` / `scene` / `runtime` / `prompt` / `scan` / `worker` |
+| `notifications/` | 10,566 | D-Bus server, state machine, card/toast/center layout, markup |
+| `bar/` | 7,705 | `config` (TOML), `layout` (pure geometry), `model` (value types), `modules/` (15 files) |
+| `files/` | 7,921 | File manager window: `model`, `layout`, `scene`, `runtime`, and one module for each thing done in it |
+| `settings/` | 6,012 | Settings panel, with the default applications in `app_list` |
+| `traymenu/` | 2,963 | DBusMenu popup |
+| `wallpaper/` | 2,862 | Gallery overlay |
+| `launcher/` | 2,319 | XDG desktop entries |
+| `screenshot/` | 2,127 | Capture overlay |
+| `lockscreen/` | 2,280 | Lock model, layout, scene, and `[session]` config |
+| `themeselector/` | 1,774 | |
+| `powermenu/` | 1,698 | |
+| `pairing/` | 1,326 | BlueZ pairing dialog |
 
 Named for the behaviour, never the technology. The pairing dialog is
 `pairing/`, not `bluetooth/`.
@@ -835,7 +839,7 @@ Each is a bare `#[link(name = "...")] unsafe extern
 | `c` (timerfd, poll) | `platform/timer.rs:46` |
 | `wireplumber-0.5` | `platform/wireplumber.rs:103` |
 | `png16`, `rsvg-2`, `turbojpeg`, `webp` | `platform/icon/decode.rs:66, 94, 109, 140` |
-| `gio-2.0` | `platform/gio.rs:14` |
+| `gio-2.0` | `platform/gio.rs:25` |
 | `glib-2.0`, `gobject-2.0` | see [Known gaps](#known-gaps) — no single owner |
 
 A further 25 files declare `unsafe extern "C"` **without** `#[link]`, relying
@@ -1078,7 +1082,7 @@ skips the `proxy_destroy`. Effects that would reach the compositor are diverted
 into vectors like `bar_buffer_scale_requests` (`resident/bar.rs:1787`).
 
 **4. Machine-write recording** — `platform/machine_writes.rs`, declared
-`#[cfg(test)]` at `platform/mod.rs:28`. A `thread_local! RefCell<Vec<String>>`
+`#[cfg(test)]` at `platform/mod.rs:37`. A `thread_local! RefCell<Vec<String>>`
 with `record(line)` and `taken()`. Under `cfg(test)` every mutating shell-out
 (`pactl`, `brightnessctl`, `nmcli`) records the line it *would* have run
 instead of running it. Reads stay real. Per-thread is per-test, since the
@@ -1160,7 +1164,7 @@ tree. Vendoring its XML and extending `metadata_messages` would close it.
 
 **2. GLib, GObject and GIO have no single owner.** `gobject-2.0` is `#[link]`ed
 from five files (`settings.rs`, `font.rs`, `wireplumber.rs`,
-`icon/decode.rs`, `gio.rs`), `glib-2.0` from four, `gio-2.0` from two.
+`icon/decode.rs`, `gio.rs`), `glib-2.0` from four, `gio-2.0` from four.
 AGENTS.md names an owner for wayland, font, cairo, xkb, pam, descriptor, timer,
 wake, gvariant and logind, and assigns none for these. The code reflects that
 gap rather than violating a rule — but it is the one C boundary here without
