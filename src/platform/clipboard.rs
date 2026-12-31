@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::Arc;
 
 use super::descriptor::{self, CLOEXEC};
 
@@ -14,12 +15,12 @@ unsafe extern "C" {
 /// A bounded clipboard source transfer advanced from the Wayland poll loop.
 pub struct ClipboardWrite {
     write: OwnedFd,
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     offset: usize,
 }
 
 impl ClipboardWrite {
-    pub fn new(write: OwnedFd, bytes: Vec<u8>) -> Result<Self, String> {
+    pub fn new(write: OwnedFd, bytes: Arc<[u8]>) -> Result<Self, String> {
         // SAFETY: `write` remains live. We only add nonblocking mode to its status flags.
         if !descriptor::set_nonblocking(write.as_raw_fd()) {
             return Err("unable to configure the clipboard source descriptor".into());

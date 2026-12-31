@@ -17,6 +17,7 @@ mod role;
 mod scene;
 mod session;
 
+pub(crate) use clipboard_state::ClipboardContent;
 pub(crate) use input::{PointerButton, SessionInputEvent};
 pub(crate) use role::WindowSpec;
 pub(crate) use scene::OverlayImage;

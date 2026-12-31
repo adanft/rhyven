@@ -68,7 +68,7 @@ impl Interaction {
         self.pending = None;
     }
 
-    pub(super) fn take_clipboard(&mut self) -> Option<OverlayClipboardIntent> {
+    pub(crate) fn take_clipboard(&mut self) -> Option<OverlayClipboardIntent> {
         self.pending.take()
     }
 }

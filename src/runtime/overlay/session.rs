@@ -1,6 +1,7 @@
 use super::clipboard_state::{
-    CLIPBOARD_LIMIT, ClipboardSerialTransition, ClipboardState, bounded_clipboard_text,
-    can_replace_clipboard_source, can_start_clipboard_write,
+    CLIPBOARD_LIMIT, CONTENT_LIMIT, ClipboardContent, ClipboardSerialTransition, ClipboardState,
+    OfferedFormats, bounded_clipboard_text, can_replace_clipboard_source,
+    can_start_clipboard_write,
 };
 use super::editor::Interaction;
 use super::input::{PointerButton, SessionInput};
@@ -53,15 +54,29 @@ pub(crate) enum OverlayBackgroundStart {
 /// A clipboard operation requested by an overlay feature and performed by its session.
 #[derive(Debug, Clone)]
 pub(crate) enum OverlayClipboardIntent {
-    Write { text: String, cut: bool },
+    Write {
+        text: String,
+        cut: bool,
+    },
     Read,
+    /// Puts something other than text there, and has the feature told once it no longer is.
+    Offer(ClipboardContent),
+    /// Asks for what is there in one format, in place of anything still being read.
+    Fetch(&'static CStr),
+    /// Leaves nothing there: what was cut has been pasted.
+    Clear,
 }
 
 /// Completion reported only for clipboard work requested by the active feature.
 #[derive(Debug)]
 pub(crate) enum OverlayClipboardCompletion {
-    Write { cut: bool, succeeded: bool },
+    Write {
+        cut: bool,
+        succeeded: bool,
+    },
     Read(Option<String>),
+    /// What [`OverlayClipboardIntent::Fetch`] brought. Nothing if it could not be read whole.
+    Fetched(Option<Vec<u8>>),
 }
 
 /// What a feature reports being under the pointer, mapped to a protocol shape only at the one
@@ -156,6 +171,14 @@ pub(crate) trait OverlayFeature: 'static {
         OverlayEffect::None
     }
 
+    /// The clipboard holds something else now. `ours` is whether that is what this feature last
+    /// offered, and `holds` answers whether it can be had in a format.
+    ///
+    /// Told while this surface has the keyboard, and whenever an offer of its own is replaced.
+    fn clipboard_changed(&mut self, _ours: bool, _holds: &dyn Fn(&CStr) -> bool) -> OverlayEffect {
+        OverlayEffect::None
+    }
+
     /// Stages feature-local work after the input handler has requested it.
     /// Returning `Hide` waits for the committed unmap synchronization barrier.
     fn start_background(&mut self, _: Option<&str>) -> OverlayBackgroundStart {
@@ -237,13 +260,21 @@ pub(crate) struct FeatureSources {
 
 struct ClipboardOffer {
     proxy: *mut wl_data_offer,
-    utf8: bool,
-    plain: bool,
+    formats: OfferedFormats,
 }
 
 struct ClipboardSource {
     proxy: *mut wl_data_source,
-    text: Vec<u8>,
+    content: ClipboardContent,
+    /// Whether the feature offered it as its own, rather than as text out of a field.
+    offered: bool,
+}
+
+/// One read in progress, for the field or the question it was asked for.
+struct ClipboardTransfer {
+    generation: u64,
+    read: ClipboardRead,
+    text: bool,
 }
 
 struct Output {
@@ -325,7 +356,7 @@ pub(crate) struct OverlaySession<F> {
     clipboard_offers: Vec<ClipboardOffer>,
     selection_offer: *mut wl_data_offer,
     drag_offer: *mut wl_data_offer,
-    clipboard_read: Option<(u64, ClipboardRead)>,
+    clipboard_read: Option<ClipboardTransfer>,
     clipboard_writes: Vec<ClipboardWrite>,
     viewporter: Bound<wp_viewporter>,
     fractional_scale_manager: Bound<wp_fractional_scale_manager_v1>,
@@ -597,7 +628,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
         if self
             .clipboard_read
             .as_ref()
-            .is_some_and(|(target, _)| *target != self.feature.paste_generation())
+            .is_some_and(|transfer| transfer.generation != self.feature.paste_generation())
         {
             self.clipboard_read = None;
         }
@@ -635,7 +666,9 @@ impl<F: OverlayFeature> OverlaySession<F> {
             }
             SessionInputEvent::PointerLeft | SessionInputEvent::KeyboardUnfocused => {
                 if matches!(event, SessionInputEvent::KeyboardUnfocused) {
-                    self.clipboard_read = None;
+                    // Text was for a field that is no longer being typed in. Anything else was
+                    // asked for by name, and looking at another window does not take that back.
+                    self.clipboard_read.take_if(|transfer| transfer.text);
                     if let Some(editor) = self.feature.editor() {
                         editor.cancel();
                     }
@@ -848,10 +881,10 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 });
                 index
             });
-            let clipboard_read_index = self.clipboard_read.as_ref().map(|(_, read)| {
+            let clipboard_read_index = self.clipboard_read.as_ref().map(|transfer| {
                 let index = sources.len();
                 sources.push(PumpSource {
-                    fd: read.fd(),
+                    fd: transfer.read.fd(),
                     events: crate::platform::timer::POLLIN,
                 });
                 index
@@ -1236,25 +1269,33 @@ impl<F: OverlayFeature> OverlaySession<F> {
         while let Some(intent) = self.feature.take_clipboard_intent() {
             match intent {
                 OverlayClipboardIntent::Write { text, cut } => {
-                    let succeeded = self.write_clipboard_selection(text);
+                    let succeeded = bounded_clipboard_text(&text).is_some_and(|text| {
+                        self.offer_selection(ClipboardContent::default().with_text(text), false)
+                    });
                     let effect = self
                         .feature
                         .clipboard_completed(OverlayClipboardCompletion::Write { cut, succeeded });
                     self.apply_effect(effect);
                 }
-                OverlayClipboardIntent::Read => self.begin_clipboard_read(),
+                OverlayClipboardIntent::Read => self.begin_text_read(),
+                OverlayClipboardIntent::Offer(content) => {
+                    self.offer_selection(content, true);
+                }
+                OverlayClipboardIntent::Fetch(format) => {
+                    self.clipboard_read = None;
+                    self.begin_clipboard_read(format, false);
+                }
+                OverlayClipboardIntent::Clear => self.clear_selection(),
             }
         }
     }
 
-    fn write_clipboard_selection(&mut self, text: String) -> bool {
+    fn offer_selection(&mut self, content: ClipboardContent, offered: bool) -> bool {
         let Some(serial) = self.clipboard.selection_serial() else {
             return false;
         };
-        let Some(text) = bounded_clipboard_text(&text) else {
-            return false;
-        };
-        if !self.data_device_manager.is_bound()
+        if !content.fits()
+            || !self.data_device_manager.is_bound()
             || self.data_device.is_null()
             || !can_replace_clipboard_source(
                 self.clipboard_source.is_some(),
@@ -1274,15 +1315,16 @@ impl<F: OverlayFeature> OverlaySession<F> {
             unsafe { proxy_destroy(source.cast()) };
             return false;
         }
-        // SAFETY: the source is live and only offers MIME types served below.
-        unsafe {
-            data_source_offer(source, c"text/plain;charset=utf-8".as_ptr());
-            data_source_offer(source, c"text/plain".as_ptr());
-            data_device_set_selection(self.data_device, source, serial);
+        for format in content.formats() {
+            // SAFETY: the source is live, and only offers formats its content is found by.
+            unsafe { data_source_offer(source, format.as_ptr()) };
         }
+        // SAFETY: the device, the source and the serial all belong to this seat.
+        unsafe { data_device_set_selection(self.data_device, source, serial) };
         let source = ClipboardSource {
             proxy: source,
-            text,
+            content,
+            offered,
         };
         if let Some(previous) = self.clipboard_source.replace(source) {
             self.retired_clipboard_sources.push(previous);
@@ -1290,31 +1332,68 @@ impl<F: OverlayFeature> OverlaySession<F> {
         true
     }
 
-    fn begin_clipboard_read(&mut self) {
-        if self.clipboard_read.is_some() || self.selection_offer.is_null() {
+    fn clear_selection(&mut self) {
+        let Some(serial) = self.clipboard.selection_serial() else {
+            return;
+        };
+        if self.data_device.is_null() {
             return;
         }
-        let Some(offer) = self
-            .clipboard_offers
-            .iter()
-            .find(|offer| offer.proxy == self.selection_offer)
-        else {
+        // SAFETY: the device and the serial belong to this seat, and no source means none.
+        unsafe { data_device_set_selection(self.data_device, ptr::null_mut(), serial) };
+        // It is cancelled like any other that was replaced, and destroyed then.
+        self.retired_clipboard_sources
+            .extend(self.clipboard_source.take());
+    }
+
+    fn selection(&self) -> Option<&ClipboardOffer> {
+        let selection = self.selection_offer;
+        let mut offers = self.clipboard_offers.iter();
+        offers.find(|offer| !selection.is_null() && offer.proxy == selection)
+    }
+
+    fn begin_text_read(&mut self) {
+        let formats = [c"text/plain;charset=utf-8", c"text/plain"];
+        let offered = |format: &&CStr| self.selection().is_some_and(|it| it.formats.has(format));
+        if let Some(format) = formats.into_iter().find(offered) {
+            self.begin_clipboard_read(format, true);
+        }
+    }
+
+    fn begin_clipboard_read(&mut self, format: &CStr, text: bool) {
+        if self.clipboard_read.is_some()
+            || !self.selection().is_some_and(|it| it.formats.has(format))
+        {
             return;
-        };
-        let mime = if offer.utf8 {
-            c"text/plain;charset=utf-8"
-        } else if offer.plain {
-            c"text/plain"
-        } else {
-            return;
-        };
-        let Ok((read, write)) = ClipboardRead::new(CLIPBOARD_LIMIT) else {
+        }
+        let limit = if text { CLIPBOARD_LIMIT } else { CONTENT_LIMIT };
+        let Ok((read, write)) = ClipboardRead::new(limit) else {
             return;
         };
         // SAFETY: Wayland duplicates the descriptor; dropping our copy closes it locally.
-        unsafe { data_offer_receive(self.selection_offer, mime.as_ptr(), write.as_raw_fd()) };
+        unsafe { data_offer_receive(self.selection_offer, format.as_ptr(), write.as_raw_fd()) };
         drop(write);
-        self.clipboard_read = Some((self.feature.paste_generation(), read));
+        self.clipboard_read = Some(ClipboardTransfer {
+            generation: self.feature.paste_generation(),
+            read,
+            text,
+        });
+    }
+
+    /// Tells the feature what the clipboard holds.
+    fn clipboard_changed(&mut self) {
+        let ours = self
+            .clipboard_source
+            .as_ref()
+            .is_some_and(|source| source.offered);
+        let selection = self.selection_offer;
+        let offer = self
+            .clipboard_offers
+            .iter()
+            .find(|offer| !selection.is_null() && offer.proxy == selection);
+        let holds = |format: &CStr| offer.is_some_and(|offer| offer.formats.has(format));
+        let effect = self.feature.clipboard_changed(ours, &holds);
+        self.apply_effect(effect);
     }
 
     fn handle_clipboard_read_ready(&mut self, events: i16) {
@@ -1327,26 +1406,29 @@ impl<F: OverlayFeature> OverlaySession<F> {
         {
             return;
         }
-        let Some((target, read)) = self.clipboard_read.as_mut() else {
+        let Some(transfer) = self.clipboard_read.as_mut() else {
             return;
         };
-        if *target != self.feature.paste_generation() {
+        if transfer.generation != self.feature.paste_generation() {
             self.clipboard_read = None;
             return;
         }
-        match read.consume() {
-            ReadProgress::Pending => {}
-            ReadProgress::Complete(bytes) => {
-                self.clipboard_read = None;
-                let effect = self
-                    .feature
-                    .clipboard_completed(OverlayClipboardCompletion::Read(
-                        String::from_utf8(bytes).ok(),
-                    ));
-                self.apply_effect(effect);
-            }
-            ReadProgress::TooLarge | ReadProgress::Failed => self.clipboard_read = None,
-        }
+        let text = transfer.text;
+        let bytes = match transfer.read.consume() {
+            ReadProgress::Pending => return,
+            ReadProgress::Complete(bytes) => Some(bytes),
+            ReadProgress::TooLarge | ReadProgress::Failed => None,
+        };
+        self.clipboard_read = None;
+        let completion = match bytes {
+            Some(bytes) if text => OverlayClipboardCompletion::Read(String::from_utf8(bytes).ok()),
+            None if text => return,
+            bytes => OverlayClipboardCompletion::Fetched(bytes),
+        };
+        let effect = self.feature.clipboard_completed(completion);
+        self.apply_effect(effect);
+        // One format can be the reason to ask for another.
+        self.service_clipboard_intents();
     }
 
     fn handle_clipboard_writes(&mut self, fds: &[i32], indices: &[usize], ready: &[i16]) {
@@ -2680,8 +2762,7 @@ unsafe extern "C" fn data_device_offer<F: OverlayFeature>(
     }
     session.clipboard_offers.push(ClipboardOffer {
         proxy: offer,
-        utf8: false,
-        plain: false,
+        formats: OfferedFormats::default(),
     });
 }
 
@@ -2696,14 +2777,14 @@ unsafe extern "C" fn data_offer_mime<F: OverlayFeature>(
     if mime.is_null() {
         return;
     }
-    let mime = unsafe { CStr::from_ptr(mime) }.to_bytes();
+    // SAFETY: Wayland owns this NUL-terminated event string for the callback duration.
+    let mime = unsafe { CStr::from_ptr(mime) };
     if let Some(entry) = session
         .clipboard_offers
         .iter_mut()
         .find(|entry| entry.proxy == offer)
     {
-        entry.utf8 |= mime == b"text/plain;charset=utf-8";
-        entry.plain |= mime == b"text/plain";
+        entry.formats.add(mime);
     }
 }
 
@@ -2761,6 +2842,7 @@ unsafe extern "C" fn data_device_selection<F: OverlayFeature>(
         return;
     };
     let old = std::mem::replace(&mut session.selection_offer, offer);
+    session.clipboard_changed();
     if old.is_null() || old == offer || old == session.drag_offer {
         return;
     }
@@ -2792,23 +2874,21 @@ unsafe extern "C" fn data_source_send<F: OverlayFeature>(
     if mime.is_null() {
         return;
     }
-    let mime = unsafe { CStr::from_ptr(mime) }.to_bytes();
-    if mime != b"text/plain;charset=utf-8" && mime != b"text/plain" {
-        return;
-    }
-    let Some(text) = session
+    // SAFETY: Wayland owns this NUL-terminated event string for the callback duration.
+    let mime = unsafe { CStr::from_ptr(mime) };
+    let Some(bytes) = session
         .clipboard_source
         .iter()
         .chain(session.retired_clipboard_sources.iter())
         .find(|entry| entry.proxy == source)
-        .map(|entry| entry.text.clone())
+        .and_then(|entry| entry.content.get(mime).cloned())
     else {
         return;
     };
     if !can_start_clipboard_write(session.clipboard_writes.len()) {
         return;
     }
-    if let Ok(write) = ClipboardWrite::new(fd, text) {
+    if let Ok(write) = ClipboardWrite::new(fd, bytes) {
         session.clipboard_writes.push(write);
     }
 }
@@ -2823,6 +2903,9 @@ unsafe extern "C" fn data_source_cancelled<F: OverlayFeature>(
     let source = session.take_cancelled_clipboard_source(source);
     if let Some(source) = source {
         unsafe { proxy_destroy(source.proxy.cast()) };
+        if source.offered {
+            session.clipboard_changed();
+        }
     }
 }
 
@@ -2881,15 +2964,19 @@ mod tests {
 
     use super::super::registry::Bound;
     use super::{
-        CLIPBOARD_LIMIT, ClipboardOffer, ClipboardRead, ClipboardSerialTransition, ClipboardSource,
-        OverlayEffect, OverlayFeature, OverlayIconGlyph, OverlayRotatedIconGlyph, OverlayScene,
-        OverlaySession, OverlayText, SurfaceMapping, bounded_deadline, icon_dimension,
-        physical_images, physical_rotated_icon_glyphs, physical_text, registry_remove,
+        CLIPBOARD_LIMIT, CONTENT_LIMIT, ClipboardContent, ClipboardOffer, ClipboardRead,
+        ClipboardSerialTransition, ClipboardSource, ClipboardTransfer, OfferedFormats,
+        OverlayClipboardCompletion, OverlayEffect, OverlayFeature, OverlayIconGlyph,
+        OverlayRotatedIconGlyph, OverlayScene, OverlaySession, OverlayText, SurfaceMapping,
+        bounded_deadline, icon_dimension, physical_images, physical_rotated_icon_glyphs,
+        physical_text, registry_remove,
     };
     use crate::{
         runtime::overlay::{OverlayImage, PointerButton, SessionInputEvent},
         shared::ui::{Color, FontStack, Rect, TextStyle},
     };
+    use std::ffi::{CStr, c_void};
+    use std::os::fd::IntoRawFd;
     use std::ptr;
     use std::time::Duration;
 
@@ -2971,9 +3058,28 @@ mod tests {
         panel: Option<Rect>,
         non_modal: bool,
         background_active: bool,
+        fetched: Vec<Option<Vec<u8>>>,
+        /// Whether the clipboard was still this feature's, and held files, at each change.
+        changes: Vec<(bool, bool)>,
     }
 
     impl OverlayFeature for Feature {
+        fn clipboard_completed(&mut self, completion: OverlayClipboardCompletion) -> OverlayEffect {
+            if let OverlayClipboardCompletion::Fetched(bytes) = completion {
+                self.fetched.push(bytes);
+            }
+            OverlayEffect::None
+        }
+
+        fn clipboard_changed(
+            &mut self,
+            ours: bool,
+            holds: &dyn Fn(&CStr) -> bool,
+        ) -> OverlayEffect {
+            self.changes.push((ours, holds(c"text/uri-list")));
+            OverlayEffect::None
+        }
+
         fn paste_generation(&self) -> u64 {
             self.paste_generation
         }
@@ -3371,7 +3477,11 @@ mod tests {
         assert_eq!(session.clipboard.selection_serial(), Some(17));
 
         let (read, _write) = ClipboardRead::new(CLIPBOARD_LIMIT).unwrap();
-        session.clipboard_read = Some((session.feature.paste_generation(), read));
+        session.clipboard_read = Some(ClipboardTransfer {
+            generation: session.feature.paste_generation(),
+            read,
+            text: true,
+        });
         session.handle_input(SessionInputEvent::KeyboardUnfocused);
         assert_eq!(session.clipboard.selection_serial(), None);
         assert!(session.clipboard_read.is_none());
@@ -3381,7 +3491,11 @@ mod tests {
     fn changing_fields_cancels_an_unfinished_paste_even_before_the_writer_responds() {
         let mut session = OverlaySession::with_optional_control(Feature::default(), None);
         let (read, _write) = ClipboardRead::new(CLIPBOARD_LIMIT).unwrap();
-        session.clipboard_read = Some((session.feature.paste_generation(), read));
+        session.clipboard_read = Some(ClipboardTransfer {
+            generation: session.feature.paste_generation(),
+            read,
+            text: true,
+        });
         session.apply_effect(OverlayEffect::None);
         assert!(session.clipboard_read.is_some());
         session.feature.paste_generation += 1;
@@ -3397,16 +3511,17 @@ mod tests {
             .transition_serial(ClipboardSerialTransition::Authorized(17));
         session.clipboard_source = Some(ClipboardSource {
             proxy: ptr::null_mut(),
-            text: b"active".to_vec(),
+            content: ClipboardContent::default().with_text(*b"active"),
+            offered: false,
         });
         session.retired_clipboard_sources.push(ClipboardSource {
             proxy: ptr::null_mut(),
-            text: b"retired".to_vec(),
+            content: ClipboardContent::default().with_text(*b"retired"),
+            offered: false,
         });
         session.clipboard_offers.push(ClipboardOffer {
             proxy: ptr::null_mut(),
-            utf8: true,
-            plain: true,
+            formats: OfferedFormats::default(),
         });
 
         // SAFETY: this test gives teardown only null proxy values, which `proxy_destroy` ignores.
@@ -3434,7 +3549,8 @@ mod tests {
             .transition_serial(ClipboardSerialTransition::Authorized(17));
         session.clipboard_source = Some(ClipboardSource {
             proxy: ptr::null_mut(),
-            text: b"active".to_vec(),
+            content: ClipboardContent::default().with_text(*b"active"),
+            offered: false,
         });
 
         // SAFETY: this invokes the callback with a valid session pointer and no Wayland proxies.
@@ -3501,12 +3617,117 @@ mod tests {
         }
     }
 
+    /// Asks a session for its clipboard the way the compositor does, into a read of `limit` bytes.
+    fn requested(
+        session: &mut OverlaySession<Feature>,
+        format: &CStr,
+        limit: usize,
+    ) -> ClipboardTransfer {
+        let (read, write) = ClipboardRead::new(limit).unwrap();
+        // SAFETY: a valid session pointer, a null proxy that is only compared, and a descriptor
+        // given away as the protocol does.
+        unsafe {
+            super::data_source_send::<Feature>(
+                (session as *mut OverlaySession<Feature>).cast::<c_void>(),
+                ptr::null_mut(),
+                format.as_ptr(),
+                write.into_raw_fd(),
+            )
+        };
+        ClipboardTransfer {
+            generation: 0,
+            read,
+            text: false,
+        }
+    }
+
+    #[test]
+    fn what_one_session_offers_another_fetches_whole_through_a_real_pipe() {
+        use crate::platform::timer::{POLLIN, POLLOUT};
+        // More than a pipe holds, so both ends have to take turns.
+        let list: Vec<u8> = (0..300_000_u32).map(|byte| byte as u8).collect();
+        let mut from = OverlaySession::with_optional_control(Feature::default(), None);
+        from.clipboard_source = Some(ClipboardSource {
+            proxy: ptr::null_mut(),
+            content: ClipboardContent::default().with(c"text/uri-list", list.clone()),
+            offered: true,
+        });
+        let turns = |from: &mut OverlaySession<Feature>, limit| {
+            let mut to = OverlaySession::with_optional_control(Feature::default(), None);
+            to.clipboard_read = Some(requested(from, c"text/uri-list", limit));
+            for _ in 0..1000 {
+                if let Some(fd) = from.clipboard_writes.first().map(|write| write.fd()) {
+                    from.handle_clipboard_writes(&[fd], &[0], &[POLLOUT]);
+                }
+                to.handle_clipboard_read_ready(POLLIN);
+                if to.clipboard_read.is_none() {
+                    break;
+                }
+            }
+            std::mem::take(&mut to.feature.fetched)
+        };
+        assert_eq!(turns(&mut from, CONTENT_LIMIT), [Some(list)]);
+        assert!(from.clipboard_writes.is_empty());
+        assert_eq!(turns(&mut from, 1000), [None], "all of it or none");
+        from.clipboard_writes.clear();
+
+        requested(&mut from, c"image/png", 10);
+        assert!(from.clipboard_writes.is_empty(), "never offered");
+    }
+
+    #[test]
+    fn a_fetch_outlives_the_keyboard_leaving_and_text_for_a_field_does_not() {
+        for text in [true, false] {
+            let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+            let (read, _write) = ClipboardRead::new(CLIPBOARD_LIMIT).unwrap();
+            session.clipboard_read = Some(ClipboardTransfer {
+                generation: 0,
+                read,
+                text,
+            });
+            session.handle_input(SessionInputEvent::KeyboardUnfocused);
+            assert_eq!(session.clipboard_read.is_none(), text);
+        }
+    }
+
+    #[test]
+    fn a_feature_hears_when_its_files_leave_the_clipboard_and_not_when_it_replaces_them() {
+        let mut session = OverlaySession::with_optional_control(Feature::default(), None);
+        let cancel = |session: &mut OverlaySession<Feature>| {
+            // SAFETY: a valid session pointer and a null proxy, which is only compared.
+            unsafe {
+                super::data_source_cancelled::<Feature>(
+                    (session as *mut OverlaySession<Feature>).cast::<c_void>(),
+                    ptr::null_mut(),
+                )
+            };
+        };
+        let source = |offered| ClipboardSource {
+            proxy: ptr::null_mut(),
+            content: ClipboardContent::default(),
+            offered,
+        };
+        session.clipboard_source = Some(source(true));
+        cancel(&mut session);
+        assert_eq!(session.feature.changes, [(false, false)]);
+
+        // Text copied out of a field was never the feature's to lose.
+        session.clipboard_source = Some(source(false));
+        cancel(&mut session);
+        assert_eq!(session.feature.changes.len(), 1);
+
+        session.clipboard_source = Some(source(true));
+        session.clipboard_changed();
+        assert_eq!(session.feature.changes[1], (true, false));
+    }
+
     #[test]
     fn cancelled_sources_are_removed_before_they_can_be_reused() {
         let mut session = OverlaySession::with_optional_control(Feature::default(), None);
         session.clipboard_source = Some(ClipboardSource {
             proxy: ptr::null_mut(),
-            text: b"active".to_vec(),
+            content: ClipboardContent::default().with_text(*b"active"),
+            offered: false,
         });
         assert!(
             session
@@ -3517,7 +3738,8 @@ mod tests {
 
         session.retired_clipboard_sources.push(ClipboardSource {
             proxy: ptr::null_mut(),
-            text: b"retired".to_vec(),
+            content: ClipboardContent::default().with_text(*b"retired"),
+            offered: false,
         });
         assert!(
             session
