@@ -1,4 +1,5 @@
 use super::*;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::os::unix::fs::symlink;
 
@@ -10,6 +11,8 @@ struct Bench {
     /// Cancels once this much has been copied.
     cancel_at: Option<u64>,
     copied: u64,
+    /// Cancels once it has been asked this many times.
+    patience: Option<Cell<usize>>,
     trash_works: bool,
     trashed: usize,
 }
@@ -26,6 +29,7 @@ impl Bench {
             asked: Vec::new(),
             cancel_at: None,
             copied: 0,
+            patience: None,
             trash_works: true,
             trashed: 0,
         }
@@ -119,7 +123,11 @@ impl Host for Bench {
     }
 
     fn cancelled(&self) -> bool {
-        self.cancel_at.is_some_and(|limit| self.copied >= limit)
+        let tired = self.patience.as_ref().is_some_and(|left| {
+            left.set(left.get().saturating_sub(1));
+            left.get() == 0
+        });
+        tired || self.cancel_at.is_some_and(|limit| self.copied >= limit)
     }
 }
 
@@ -264,6 +272,38 @@ fn a_cancelled_copy_leaves_no_trace() {
 }
 
 #[test]
+fn a_folder_with_nothing_to_copy_in_it_can_be_cancelled_too() {
+    let mut bench = Bench::new("cancel-folders");
+    for index in 0..20 {
+        fs::create_dir_all(bench.at(&format!("from/{index}"))).unwrap();
+    }
+    let before = bench.everything();
+    bench.patience = Some(Cell::new(8));
+    assert_eq!(bench.copy(&["from"]), Outcome::default());
+    assert_eq!(bench.everything(), before);
+}
+
+#[test]
+fn undoing_a_copy_keeps_it_in_the_trash_and_without_one_keeps_it_where_it_is() {
+    let mut bench = Bench::new("undo-copy");
+    bench.write("a.txt", "a");
+    let outcome = bench.copy(&["a.txt"]);
+    // Worked on since: undoing must not be what loses it.
+    bench.write("into/a.txt", "a day of work");
+
+    bench.trash_works = false;
+    let undone = perform(Request::Undo(outcome.reversal), &mut bench);
+    assert_eq!(problems(&undone), [("a.txt", &Reason::NoTrash)]);
+    assert_eq!(bench.read("into/a.txt").as_deref(), Some("a day of work"));
+
+    bench.trash_works = true;
+    let undone = perform(Request::Undo(undone.reversal), &mut bench);
+    assert_eq!(problems(&undone), []);
+    assert!(!bench.at("into/a.txt").exists());
+    assert_eq!(bench.read("trash/1").as_deref(), Some("a day of work"));
+}
+
+#[test]
 fn a_folder_cannot_go_into_itself_or_replace_the_one_it_is_in() {
     let mut bench = Bench::new("itself").answering(&[(Answer::Replace, false); 2]);
     bench.write("into/sub/x", "x");
@@ -376,6 +416,18 @@ fn moving_to_another_disk_takes_the_original_only_when_it_is_all_there() {
         assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
 
         bench.cancel_at = None;
+
+        // Something in it that cannot go: then none of it does.
+        let socket = from.join("deep/socket");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let outcome = perform(request.clone(), &mut bench);
+        assert_eq!(outcome.problems.len(), 1);
+        assert_eq!(outcome.problems[0].reason, Reason::Special);
+        assert!(outcome.made.is_empty() && from.join("deep/x").exists());
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+        drop(listener);
+        fs::remove_file(socket).unwrap();
+
         let outcome = perform(request, &mut bench);
         assert_eq!(problems(&outcome), []);
         assert!(!is_there(&from));
