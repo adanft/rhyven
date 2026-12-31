@@ -260,7 +260,7 @@ unsafe extern "C" fn on_method_call(
     let show: fn(Vec<PathBuf>) -> Request = match method.to_bytes() {
         b"ShowFolders" => Request::Folders,
         b"ShowItems" => Request::Items,
-        _ => return refuse(NOT_SUPPORTED, c"rhyven has no properties to show"),
+        _ => return refuse(NOT_SUPPORTED, c"rhyven only shows files in their folder"),
     };
     let paths = parameters.as_ref().map(paths).unwrap_or_default();
     if paths.is_empty() {

@@ -11,6 +11,7 @@
 //! lets the one operation that deletes for good take nothing else.
 
 use super::file_ops::Reason;
+use super::secure_dir::effective_uid;
 use super::{descriptor, gio, places, uri};
 use std::collections::HashSet;
 use std::fs;
@@ -124,7 +125,7 @@ pub(crate) fn folders() -> Vec<Folder> {
         return Vec::new();
     }
     let mut folders: Vec<Folder> = at_home().into_iter().collect();
-    folders.extend(on_disks(&places::disks(), user()));
+    folders.extend(on_disks(&places::disks(), effective_uid()));
     folders
 }
 
@@ -201,7 +202,7 @@ impl Places {
             .take_while(|above| fs::metadata(above).is_ok_and(|above| above.dev() == device))
             .last()?
             .to_owned();
-        folders.extend(names_on_disk(user()).map(|name| Folder {
+        folders.extend(names_on_disk(effective_uid()).map(|name| Folder {
             path: top.join(name),
             top: Some(top.clone()),
         }));
@@ -249,15 +250,6 @@ impl Places {
         }
         found.map(|(_, trashed)| trashed)
     }
-}
-
-fn user() -> u32 {
-    // SAFETY: takes nothing and cannot fail.
-    unsafe { getuid() }
-}
-
-unsafe extern "C" {
-    fn getuid() -> u32;
 }
 
 /// `XDG_DATA_HOME` as GLib reads it.
@@ -346,7 +338,7 @@ mod tests {
     fn a_disk_has_a_trash_only_where_nothing_in_it_leads_elsewhere() {
         let root = std::env::temp_dir().join(format!("rhyven-trash-disks-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let (user, precious) = (user(), root.join("precious"));
+        let (user, precious) = (effective_uid(), root.join("precious"));
         for folder in ["files", "info"] {
             fs::create_dir_all(precious.join(folder)).unwrap();
         }

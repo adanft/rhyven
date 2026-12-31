@@ -1,12 +1,16 @@
 //! A file manager window: look through folders, find a file, look at it, open it.
 //!
-//! [`model`] is where the window is and [`selection`] what is picked in it, [`layout`] is where
-//! everything sits, [`sidebar`] the rows beside the listing, [`scene`] is what it looks like, with the [`menu`] and the [`dialog`] over it, one of which is
-//! [`properties`].
+//! [`model`] is where the window is and [`selection`] what is picked in it. [`layout`] is where
+//! everything sits, [`sidebar`] the rows beside the listing, and [`scene`] what it looks like, with
+//! the [`menu`] and the [`dialog`] over it, one of which is [`properties`].
+//!
 //! [`jobs`] is what has been asked to be done to files and how to take it back; doing it is
 //! `platform::file_ops`'s. [`clipboard`] is what has been copied or cut, here or in another
-//! application, and [`drag`] what is on its way with the pointer. [`runtime`] is the only part that touches the workers, the watchers and
-//! the applications a file is opened with. [`typed_path`] is a place asked for by its path. [`service`] opens windows for other applications.
+//! application, [`drag`] what is on its way with the pointer, and [`typed_path`] a place asked for by
+//! its path.
+//!
+//! [`runtime`] is the only part that touches the workers, the watchers and the applications a file is
+//! opened with. [`service`] opens windows for other applications.
 
 mod clipboard;
 mod dialog;

@@ -3,9 +3,10 @@
 //!
 //! What this module may never do decides its shape. It overwrites nothing, and deletes nothing for
 //! good but what is already in the trash, when told to empty it: whatever is in the way goes to the
-//! trash first, and every final step is a rename the kernel refuses if the name is taken. A copy is made under a hidden name and only then given its
-//! own, so what a folder shows is always whole. An original on another disk goes only once its copy
-//! is complete and written down, and only the parts of it that were copied.
+//! trash first, and every final step is a rename the kernel refuses if the name is taken. A copy is
+//! made under a hidden name and only then given its own, so what a folder shows is always whole. An
+//! original on another disk goes only once its copy is complete and written down, and only the parts
+//! of it that were copied.
 //!
 //! Each finished request hands back the steps that undo it.
 

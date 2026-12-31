@@ -77,9 +77,7 @@ impl Crumb {
         self.width
             .unwrap_or_else(|| self.label.chars().count() as f32 * 8.0)
     }
-}
 
-impl Crumb {
     fn new(label: String, location: Location) -> Self {
         Self {
             label,
@@ -224,10 +222,14 @@ impl Layout {
         )
     }
 
+    /// Where the path starts and ends, between the two groups of buttons.
+    fn path_strip(&self) -> (f32, f32) {
+        (self.button(3).x, self.buttons()[3].1.x - BUTTON_GAP)
+    }
+
     /// The field a path is typed in, where the steps of the path are.
     pub(super) fn path_field(&self) -> Field {
-        let left = self.button(3).x;
-        let right = self.buttons()[3].1.x - BUTTON_GAP;
+        let (left, right) = self.path_strip();
         let bounds = Rect::new(left, PADDING, (right - left).max(0.0), field::HEIGHT);
         Field::new(bounds, FieldLead::Plain).focused(true)
     }
@@ -235,8 +237,7 @@ impl Layout {
     /// Where each step of the path goes, as wide as its own name and evenly spaced. The steps that do
     /// not fit are the ones furthest up.
     pub(super) fn crumbs(&self, crumbs: &[Crumb]) -> Vec<(usize, Rect)> {
-        let left = self.button(3).x;
-        let right = self.buttons()[3].1.x - BUTTON_GAP;
+        let (left, right) = self.path_strip();
         // Rounded up, so a name is never cut for a fraction of a pixel.
         let width = |index: usize| crumbs[index].text_width().ceil() + CRUMB_PADDING * 2.0;
         let Some(last) = crumbs.len().checked_sub(1) else {

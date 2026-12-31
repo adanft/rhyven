@@ -5,15 +5,15 @@
 //! one installed being the one. `xdg-terminal-exec` reads it, and so does this shell.
 
 use super::gio::{self, App};
-use super::preferences;
 use super::secure_dir::atomic_replace_private;
+use super::{desktop_lists, preferences};
+use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::{env, iter};
 
 /// Runs whatever the lists name, by itself.
 pub(super) const LAUNCHER: &str = "xdg-terminal-exec";
@@ -114,37 +114,28 @@ pub(super) fn choose(config: &Path, id: &str) -> Result<Option<String>, String> 
 
 /// The first terminal the lists name that is installed, and which list that was.
 fn listed() -> Option<(String, PathBuf)> {
-    let desktops = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let system = env::var_os("XDG_CONFIG_DIRS").filter(|folders| !folders.is_empty());
     let system = system.unwrap_or_else(|| "/etc/xdg".into());
     let folders = preferences::config_home()
         .into_iter()
         .chain(env::split_paths(&system));
-    lists(folders, &desktops).into_iter().find_map(|list| {
-        let contents = fs::read_to_string(&list).ok()?;
-        let installed = |id: &&str| {
-            gio::program_of(id).is_some_and(|program| executable_on_path(program.as_os_str()))
-        };
-        let id = contents.lines().filter_map(entry).find(installed)?;
-        Some((id.to_owned(), list))
-    })
+    lists(folders, desktop_lists::own_names(LIST))
+        .into_iter()
+        .find_map(|list| {
+            let contents = fs::read_to_string(&list).ok()?;
+            let installed = |id: &&str| {
+                gio::program_of(id).is_some_and(|program| executable_on_path(program.as_os_str()))
+            };
+            let id = contents.lines().filter_map(entry).find(installed)?;
+            Some((id.to_owned(), list))
+        })
 }
 
-/// Every place a list may be, a desktop's own before the common one of the same folder.
-fn lists(folders: impl Iterator<Item = PathBuf>, desktops: &str) -> Vec<PathBuf> {
-    let names: Vec<_> = desktops
-        .split(':')
-        .filter(|desktop| !desktop.is_empty() && !desktop.contains('/'))
-        .map(|desktop| format!("{}-{LIST}", desktop.to_ascii_lowercase()))
-        .chain(iter::once(LIST.to_owned()))
-        .collect();
+/// Every place a list may be: `own` before the common one, in each folder.
+fn lists(folders: impl Iterator<Item = PathBuf>, mut own: Vec<String>) -> Vec<PathBuf> {
+    own.push(LIST.to_owned());
     folders
-        .flat_map(|folder| {
-            names
-                .iter()
-                .map(move |name| folder.join(name))
-                .collect::<Vec<_>>()
-        })
+        .flat_map(|folder| own.iter().map(move |name| folder.join(name)))
         .collect()
 }
 
@@ -253,7 +244,10 @@ mod tests {
     fn a_desktops_own_list_is_read_before_the_common_one() {
         let folders = ["/home/me/.config", "/etc/xdg"].map(PathBuf::from);
         assert_eq!(
-            lists(folders.into_iter(), "Hyprland::../x"),
+            lists(
+                folders.into_iter(),
+                vec!["hyprland-xdg-terminals.list".into()]
+            ),
             [
                 "/home/me/.config/hyprland-xdg-terminals.list",
                 "/home/me/.config/xdg-terminals.list",

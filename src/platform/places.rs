@@ -12,8 +12,6 @@ use std::path::{Path, PathBuf};
 
 /// Where removable media is mounted for a person rather than for the system.
 const DRIVE_ROOTS: [&str; 3] = ["/run/media", "/media", "/mnt"];
-/// A sidebar is a short list. Past this it is a second file listing.
-const MAX_DRIVES: usize = 12;
 
 /// The folders people go to, in the order they are listed, with their `GUserDirectory` values, which
 /// are part of GLib's stable ABI.
@@ -158,9 +156,6 @@ fn drives(mountinfo: &str) -> Vec<PathBuf> {
         if inside && !found.contains(&point) {
             found.push(point);
         }
-        if found.len() == MAX_DRIVES {
-            break;
-        }
     }
     found
 }
@@ -234,13 +229,5 @@ broken line
         assert!(!is_in_use(&home.join("Vídeos"), &home));
         assert!(!home.join("Vídeos").exists());
         fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
-    fn a_sidebar_is_bounded_however_many_mounts_there_are() {
-        let table: String = (0..50)
-            .map(|index| format!("1 1 0:1 / /mnt/d{index} rw - x x rw\n"))
-            .collect();
-        assert_eq!(drives(&table).len(), MAX_DRIVES);
     }
 }

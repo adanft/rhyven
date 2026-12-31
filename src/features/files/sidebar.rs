@@ -147,6 +147,15 @@ mod tests {
     }
 
     #[test]
+    fn a_sidebar_is_bounded_however_many_mounts_there_are() {
+        let mounts = (0..50).map(|index| place(PlaceKind::Drive, &format!("/mnt/d{index}")));
+        let places: Vec<Place> = std::iter::once(place(PlaceKind::Home, "/home/me"))
+            .chain(mounts)
+            .collect();
+        assert_eq!(rows(&places, &[], &[]).len(), 1 + MAX_DRIVES);
+    }
+
+    #[test]
     fn a_folder_is_lost_only_with_the_drive_it_is_on() {
         let before = [
             drive(1, "a", Some("/run/media/me/a")),

@@ -14,6 +14,7 @@ pub mod cpu_temperature;
 pub mod dbusmenu;
 pub(crate) mod default_apps;
 mod descriptor;
+mod desktop_lists;
 pub(crate) mod details;
 pub mod directory_watch;
 pub(crate) mod drives;

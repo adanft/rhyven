@@ -5,10 +5,10 @@
 //! kind of file, and is [`terminal`]'s.
 
 use super::gio::{self, App};
-use super::{preferences, terminal};
+use super::{desktop_lists, preferences, terminal};
 use std::ffi::{CStr, CString};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::{env, fs};
 
 /// What an application is wanted for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,14 +115,14 @@ fn choose_in(config: &Path, role: Role, id: &str) -> Result<Option<Shadow>, Stri
     gio::set_default(id, &kinds)?;
 
     // A desktop's own list is read before the one just written.
-    let desktops = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    let lists = desktop_lists(config, &desktops);
+    let lists = desktop_lists::own_names("mimeapps.list");
     let is_used = |kind: &CStr| gio::default_for(kind).is_some_and(|app| app.id == id);
     for kind in kinds.iter().filter(|kind| !is_used(kind)) {
         let name = kind.to_string_lossy();
-        if let Some(list) = lists.iter().find(|list| decides(list, &name)) {
+        let mut lists = lists.iter();
+        if let Some(list) = lists.find(|list| decides(&config.join(list), &name)) {
             return Ok(Some(Shadow {
-                by: file_name(list),
+                by: list.clone(),
                 kind: Some(name.into_owned()),
             }));
         }
@@ -142,15 +142,6 @@ fn among(kind: &CString, family: &[&str]) -> bool {
     })
 }
 
-/// Where the desktops this session says it is keep answers of their own, first to last.
-fn desktop_lists(config: &Path, desktops: &str) -> Vec<PathBuf> {
-    desktops
-        .split(':')
-        .filter(|desktop| !desktop.is_empty() && !desktop.contains('/'))
-        .map(|desktop| config.join(format!("{}-mimeapps.list", desktop.to_ascii_lowercase())))
-        .collect()
-}
-
 /// Whether a list names an application for a type.
 fn decides(list: &Path, kind: &str) -> bool {
     fs::read_to_string(list).is_ok_and(|contents| {
@@ -161,15 +152,10 @@ fn decides(list: &Path, kind: &str) -> bool {
     })
 }
 
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
     use std::process::Command;
 
     const FIXTURE: &str = "RHYVEN_DEFAULT_APPS_FIXTURE";

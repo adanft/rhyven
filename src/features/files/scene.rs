@@ -35,7 +35,7 @@ const ROW_RADIUS: f32 = Theme::DEFAULT.metrics.radius.md;
 const TILE_RADIUS: f32 = Theme::DEFAULT.metrics.radius.lg;
 const PICTURE_RADIUS: f32 = 6.0;
 const TILE_ICON: f32 = 64.0;
-pub(super) const PREVIEW_LINE: f32 = 20.0;
+const PREVIEW_LINE: f32 = 20.0;
 
 const GLYPH_FOLDER: &str = "\u{f07b}";
 const GLYPH_FILE: &str = "\u{f15b}";
@@ -137,10 +137,8 @@ fn marked(view: &View<'_>, mark: Mark) -> Option<Rect> {
         Mark::Listing => Some(view.layout.content),
         Mark::On(Target::Place(index)) => view.layout.places(view.rows).get(index).copied(),
         Mark::On(Target::Crumb(at)) => {
-            let crumbs = view.layout.crumbs(view.crumbs).into_iter();
-            crumbs
-                .clone()
-                .find_map(|(index, bounds)| (index == at).then_some(bounds))
+            let mut crumbs = view.layout.crumbs(view.crumbs).into_iter();
+            crumbs.find_map(|(index, bounds)| (index == at).then_some(bounds))
         }
         Mark::On(Target::Entry(at)) => {
             let window = view
