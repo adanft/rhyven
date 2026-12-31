@@ -203,6 +203,9 @@ pub enum KeyAction {
     NewFolder,
     /// Shows or puts away hidden files.
     ToggleHidden,
+    /// To where one was before, and from there again.
+    Back,
+    Forward,
     /// The Menu key, and Shift+F10 where there is none: what a right press would do.
     Menu,
     Dismiss,
@@ -577,6 +580,8 @@ impl Keyboard {
             XKB_KEY_ISO_LEFT_TAB => Some(KeyAction::Backtab),
             XKB_KEY_BACKSPACE => Some(KeyAction::Backspace { by_word: control }),
             XKB_KEY_DELETE => Some(KeyAction::Delete { by_word: control }),
+            XKB_KEY_LEFT if self.alt_active() => Some(KeyAction::Back),
+            XKB_KEY_RIGHT if self.alt_active() => Some(KeyAction::Forward),
             XKB_KEY_LEFT => Some(KeyAction::Left {
                 extend: shift,
                 by_word: control,
@@ -686,6 +691,11 @@ impl Keyboard {
 
     fn control_active(&self) -> bool {
         self.modifier_active(c"Control")
+    }
+
+    /// Alt goes by the number of its modifier, being called other things by other keymaps.
+    fn alt_active(&self) -> bool {
+        self.modifier_active(c"Mod1")
     }
 
     fn shift_active(&self) -> bool {
@@ -1032,6 +1042,24 @@ mod tests {
         assert_eq!(
             keyboard.input_for_key(Z),
             Some(KeyInput::Action(KeyAction::Redo))
+        );
+    }
+
+    #[test]
+    fn alt_and_an_arrow_go_back_and_the_arrow_alone_moves() {
+        let mut keyboard = keyboard_with_named_layout("Back");
+        // `Mod1` is the fourth real modifier in every keymap xkbcommon compiles: bit 3.
+        const ALT: u32 = 1 << 3;
+        const LEFT: u32 = 113 - XKB_EVDEV_OFFSET;
+        let arrow = KeyAction::Left {
+            extend: false,
+            by_word: false,
+        };
+        assert_eq!(keyboard.input_for_key(LEFT), Some(KeyInput::Action(arrow)));
+        keyboard.update_modifiers(ALT, 0, 0, 0);
+        assert_eq!(
+            keyboard.input_for_key(LEFT),
+            Some(KeyInput::Action(KeyAction::Back))
         );
     }
 

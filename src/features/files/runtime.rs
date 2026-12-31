@@ -1156,6 +1156,8 @@ impl FilesFeature {
             KeyAction::Delete { .. } if !editing => self.run(Command::Trash),
             KeyAction::Rename => self.run(Command::Rename),
             KeyAction::NewFolder => self.run(Command::NewFolder),
+            KeyAction::Back => self.navigate(Browser::go_back),
+            KeyAction::Forward => self.navigate(Browser::go_forward),
             KeyAction::ToggleHidden if held => OverlayEffect::None,
             KeyAction::ToggleHidden => self.toggle_hidden(),
             KeyAction::Menu if self.preview.is_none() => self.open_menu_from_keyboard(),
@@ -1480,6 +1482,14 @@ impl OverlayFeature for FilesFeature {
                 button: PointerButton::Right,
                 ..
             } => self.open_menu(x, y),
+            SessionInputEvent::PointerPressed {
+                button: PointerButton::Back,
+                ..
+            } => self.navigate(Browser::go_back),
+            SessionInputEvent::PointerPressed {
+                button: PointerButton::Forward,
+                ..
+            } => self.navigate(Browser::go_forward),
             SessionInputEvent::PointerReleased { .. } => {
                 self.editor.pointer.released();
                 if let Some(grab) = self.grab.take()
@@ -2758,5 +2768,32 @@ mod tests {
         feature.open_menu_from_keyboard();
         let menu = feature.menu.take().unwrap();
         assert!((0..9).any(|at| menu.command(at) == Some(Command::Extract)));
+    }
+
+    #[test]
+    fn the_thumb_and_alt_with_an_arrow_go_back_and_forward() {
+        let folder = Folder::new("thumb");
+        let mut feature = opened(&folder);
+        let inner = folder.0.join("inner");
+        feature.navigate(|browser| browser.go(Location::Folder(inner.clone())));
+        let mut thumb = |button| {
+            feature.handle_input(SessionInputEvent::PointerPressed {
+                serial: 1,
+                time_millis: 0,
+                x: 400,
+                y: 300,
+                button,
+            });
+            feature.browser.folder().unwrap().to_owned()
+        };
+        assert_eq!(thumb(PointerButton::Back), folder.0);
+        assert_eq!(thumb(PointerButton::Back), folder.0, "nowhere before that");
+        assert_eq!(thumb(PointerButton::Forward), inner);
+        // While a name is being looked for too, where the arrows alone move the caret.
+        type_text(&mut feature, "deep");
+        press_key(&mut feature, KeyAction::Back);
+        assert_eq!(feature.browser.folder(), Some(folder.0.as_path()));
+        press_key(&mut feature, KeyAction::Forward);
+        assert_eq!(feature.browser.folder(), Some(inner.as_path()));
     }
 }

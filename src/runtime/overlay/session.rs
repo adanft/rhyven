@@ -2637,6 +2637,8 @@ unsafe extern "C" fn pointer_button<F: OverlayFeature>(
         BTN_LEFT => PointerButton::Left,
         BTN_RIGHT => PointerButton::Right,
         BTN_MIDDLE => PointerButton::Middle,
+        BTN_SIDE | BTN_BACK => PointerButton::Back,
+        BTN_EXTRA | BTN_FORWARD => PointerButton::Forward,
         _ => PointerButton::Other,
     };
     if let Some(app) = unsafe { app_from_data::<F>(data) }

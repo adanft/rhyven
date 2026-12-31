@@ -16,7 +16,10 @@ pub(crate) enum PointerButton {
     Left,
     Right,
     Middle,
-    /// A button this shell assigns no meaning: extra mouse buttons, side keys.
+    /// The two at the thumb, for where one has been.
+    Back,
+    Forward,
+    /// A button this shell assigns no meaning.
     Other,
 }
 

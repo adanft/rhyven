@@ -551,6 +551,7 @@ on the network is not looked through.
 | Enter, double click | Open the folder, or the file with its default application |
 | Space | Preview an image or a text file; again to close |
 | Backspace | Up one folder, when the filter is empty |
+| Alt+Left, Alt+Right, the side buttons of a mouse | Back and forward through where you have been |
 | Ctrl, Shift + click, Shift + arrows, Ctrl+A | Pick several; so does dragging a box from empty space |
 | Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste, here or with another application |
 | Drag | Onto a folder, a place in the sidebar, a step of the path, the trash or another application |
