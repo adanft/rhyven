@@ -68,6 +68,10 @@ pub(crate) struct RefreshDebounce {
 }
 
 impl RefreshDebounce {
+    pub(crate) const fn new() -> Self {
+        Self { deadline: None }
+    }
+
     pub(crate) fn hint(&mut self, now: Duration, delay: Duration) {
         if self.deadline.is_none() {
             self.deadline = Some(now.saturating_add(delay));
