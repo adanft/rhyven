@@ -115,6 +115,12 @@ pub(crate) trait OverlayFeature: 'static {
         None
     }
 
+    /// Takes the real widths of whatever text the feature places things by, just before a frame is
+    /// composed. `width` answers in logical pixels for a string in a style, as it will be drawn.
+    ///
+    /// Each answer shapes the text, so a feature keeps the ones it has and asks only for new ones.
+    fn measure_text(&mut self, _: &mut dyn FnMut(&str, TextStyle) -> Option<f32>) {}
+
     /// Whether a caret is on screen to blink. A panel is gone in seconds and can repaint for it
     /// regardless; a window that stays open all day must stand still while nothing changes.
     fn shows_caret(&self) -> bool {
@@ -1004,6 +1010,13 @@ impl<F: OverlayFeature> OverlaySession<F> {
             && let Some(renderer) = self.renderer.as_mut()
         {
             editor.metrics = field_metrics(renderer, scale);
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
+            self.feature.measure_text(&mut |content, mut style| {
+                style.size *= scale;
+                let width = renderer.text_width(content, style).ok()?;
+                Some(width / scale)
+            });
         }
         let mut scene = self
             .feature

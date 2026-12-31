@@ -15,7 +15,7 @@ use crate::runtime::overlay::{
     PointerButton, PointerCursor, SessionInputEvent, editor,
 };
 use crate::shared::i18n::{Language, tr};
-use crate::shared::ui::Rect;
+use crate::shared::ui::{Rect, TextStyle};
 use crate::theme::Theme;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -602,6 +602,17 @@ impl OverlayFeature for FilesFeature {
 
     fn editor(&mut self) -> Option<&mut editor::Interaction> {
         Some(&mut self.editor)
+    }
+
+    fn measure_text(&mut self, width: &mut dyn FnMut(&str, TextStyle) -> Option<f32>) {
+        let mut placed = false;
+        for crumb in self.crumbs.iter_mut().filter(|crumb| crumb.width.is_none()) {
+            crumb.width = width(&crumb.label, scene::crumb_style());
+            placed |= crumb.width.is_some();
+        }
+        if placed {
+            self.refresh_hover();
+        }
     }
 
     fn shows_caret(&self) -> bool {

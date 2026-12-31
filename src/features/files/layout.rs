@@ -27,8 +27,10 @@ const TILE_HEIGHT: f32 = 128.0;
 const TILE_PICTURE: f32 = 88.0;
 const TILE_LABEL: f32 = 24.0;
 const CRUMB_HEIGHT: f32 = 28.0;
-const CRUMB_MAX_WIDTH: f32 = 180.0;
-const CRUMB_PADDING: f32 = 10.0;
+/// Around a name, inside what lights up under the pointer.
+const CRUMB_PADDING: f32 = 8.0;
+/// Between two names, for the mark that parts them.
+const CRUMB_GAP: f32 = 14.0;
 
 /// Everything a press can land on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,10 +48,20 @@ pub(super) enum Target {
 }
 
 /// One step of the path, from the root or the home folder down to where the window is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct Crumb {
     pub(super) label: String,
     pub(super) path: PathBuf,
+    /// How wide the label is drawn. Absent until the renderer has been asked.
+    pub(super) width: Option<f32>,
+}
+
+impl Crumb {
+    /// The width to place it by. The guess stands for one frame at most.
+    fn text_width(&self) -> f32 {
+        self.width
+            .unwrap_or_else(|| self.label.chars().count() as f32 * 8.0)
+    }
 }
 
 /// The path as steps. Everything above the home folder is left out while inside it.
@@ -65,6 +77,7 @@ pub(super) fn crumbs(location: &Path, home: &Path, home_label: &str) -> Vec<Crum
                 None => "/".to_owned(),
             },
             path: path.to_owned(),
+            width: None,
         })
         .collect();
     crumbs.reverse();
@@ -181,44 +194,33 @@ impl Layout {
         )
     }
 
-    /// Where each step of the path goes. The steps that do not fit are the ones furthest up.
-    ///
-    /// A width is budgeted from the letters rather than measured, because a layout has no
-    /// rasterizer; the label is centered in it and cut with an ellipsis, so a wrong guess costs air.
+    /// Where each step of the path goes, as wide as its own name and evenly spaced. The steps that do
+    /// not fit are the ones furthest up.
     pub(super) fn crumbs(&self, crumbs: &[Crumb]) -> Vec<(usize, Rect)> {
         let left = self.button(3).x;
         let right = self.buttons()[3].1.x - BUTTON_GAP;
-        let widths: Vec<f32> = crumbs
-            .iter()
-            .map(|crumb| {
-                let text: f32 = crumb
-                    .label
-                    .chars()
-                    .map(|letter| if letter.is_ascii() { 8.0 } else { 14.0 })
-                    .sum();
-                (text + CRUMB_PADDING * 2.0).min(CRUMB_MAX_WIDTH)
-            })
-            .collect();
-        let room = (right - left).max(0.0);
-        let mut first = crumbs.len();
-        let mut used = 0.0;
-        while first > 0 && used + widths[first - 1] <= room {
-            first -= 1;
-            used += widths[first];
-        }
+        // Rounded up, so a name is never cut for a fraction of a pixel.
+        let width = |index: usize| crumbs[index].text_width().ceil() + CRUMB_PADDING * 2.0;
+        let Some(last) = crumbs.len().checked_sub(1) else {
+            return Vec::new();
+        };
         // Where the window is always shows, cut to whatever there is.
-        let first = first.min(crumbs.len().saturating_sub(1));
+        let mut first = last;
+        let mut used = width(last);
+        while first > 0 && left + used + CRUMB_GAP + width(first - 1) <= right {
+            first -= 1;
+            used += CRUMB_GAP + width(first);
+        }
         let mut x = left;
-        (first..crumbs.len())
+        (first..=last)
             .map(|index| {
-                let width = widths[index].min((right - x).max(0.0));
                 let bounds = Rect::new(
                     x,
                     (TOOLBAR_HEIGHT - CRUMB_HEIGHT) * 0.5,
-                    width,
+                    width(index).min((right - x).max(0.0)),
                     CRUMB_HEIGHT,
                 );
-                x += width;
+                x += bounds.width + CRUMB_GAP;
                 (index, bounds)
             })
             .collect()
@@ -359,6 +361,21 @@ impl Layout {
     }
 }
 
+/// Where a step's name goes inside it.
+pub(super) fn crumb_label(bounds: Rect) -> Rect {
+    Rect::new(
+        bounds.x + CRUMB_PADDING,
+        bounds.y,
+        (bounds.width - CRUMB_PADDING * 2.0).max(0.0),
+        bounds.height,
+    )
+}
+
+/// Between a step and the one before it, for the mark that parts them.
+pub(super) fn crumb_gap(bounds: Rect) -> Rect {
+    Rect::new(bounds.x - CRUMB_GAP, bounds.y, CRUMB_GAP, bounds.height)
+}
+
 /// The picture and the label inside a tile.
 pub(super) fn tile(bounds: Rect) -> (Rect, Rect) {
     let picture = Rect::new(
@@ -431,6 +448,36 @@ mod tests {
             let end = placed.last().unwrap().1;
             assert!(end.x + end.width <= layout.buttons()[3].1.x, "at {width}");
         }
+    }
+
+    #[test]
+    fn names_of_any_width_are_the_same_distance_apart() {
+        let mut steps = crumbs(Path::new("/home/me/iii/WWW"), Path::new("/home/me"), "Home");
+        // The same three letters, and nothing alike in width: what a guess per letter gets wrong.
+        for (step, width) in steps.iter_mut().zip([38.0, 9.4, 47.2]) {
+            step.width = Some(width);
+        }
+        let placed = Layout::new(960, 600, ViewMode::List).crumbs(&steps);
+        assert_eq!(placed.len(), 3);
+        for pair in placed.windows(2) {
+            assert_eq!(pair[1].1.x - (pair[0].1.x + pair[0].1.width), CRUMB_GAP);
+        }
+        for ((_, bounds), step) in placed.iter().zip(&steps) {
+            let air = crumb_label(*bounds).width - step.width.unwrap();
+            assert!((0.0..1.0).contains(&air), "hugs its name: {air}");
+        }
+    }
+
+    #[test]
+    fn a_long_name_is_whole_wherever_there_is_room_for_it() {
+        let mut steps = crumbs(Path::new("/home/me/long"), Path::new("/home/me"), "Home");
+        steps[0].width = Some(38.0);
+        steps[1].width = Some(420.0);
+        let shown = |width| Layout::new(width, 600, ViewMode::List).crumbs(&steps);
+        assert!(crumb_label(shown(1600).last().unwrap().1).width >= 420.0);
+        let narrow = shown(700);
+        assert_eq!(narrow.len(), 1, "only where the window is");
+        assert!(crumb_label(narrow[0].1).width < 420.0);
     }
 
     #[test]

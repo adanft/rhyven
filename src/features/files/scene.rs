@@ -1,6 +1,8 @@
 //! What the window looks like, from values alone.
 
-use super::layout::{Crumb, Layout, PADDING, ROW_ICON, Target, contained, tile};
+use super::layout::{
+    Crumb, Layout, PADDING, ROW_ICON, Target, contained, crumb_gap, crumb_label, tile,
+};
 use super::model::{Browser, Contents, SortKey, ViewMode};
 use crate::platform::files::{FileEntry, FolderError};
 use crate::platform::icon::IconPixels;
@@ -57,6 +59,11 @@ pub(super) struct View<'a> {
     pub(super) hovered: Option<Target>,
     pub(super) filter: Line<'a>,
     pub(super) filter_focused: bool,
+}
+
+/// The style a step of the path is drawn in, for whoever measures it first.
+pub(super) fn crumb_style() -> TextStyle {
+    TextStyle::new(FontStack::UI, TEXT_SIZE, Color::TRANSPARENT)
 }
 
 pub(super) fn compose(view: &View<'_>) -> OverlayScene {
@@ -179,11 +186,12 @@ fn toolbar(scene: &mut OverlayScene, view: &View<'_>) {
     let last = view.crumbs.len().saturating_sub(1);
     for (place, (index, bounds)) in view.layout.crumbs(view.crumbs).into_iter().enumerate() {
         if place > 0 {
-            // On the seam between two steps, in the air each of them keeps at its ends.
-            let seam = Rect::new(bounds.x - 4.0, bounds.y, 8.0, bounds.height);
-            scene
-                .icon_glyphs
-                .push(glyph("\u{f054}", seam, 8.0, palette.text_subtle));
+            scene.icon_glyphs.push(glyph(
+                "\u{f054}",
+                crumb_gap(bounds),
+                8.0,
+                palette.text_subtle,
+            ));
         }
         let hovered = view.hovered == Some(Target::Crumb(index));
         if hovered {
@@ -200,10 +208,10 @@ fn toolbar(scene: &mut OverlayScene, view: &View<'_>) {
         };
         scene.text.push(line(
             view.crumbs[index].label.clone(),
-            bounds,
+            crumb_label(bounds),
             TEXT_SIZE,
             ink,
-            TextAlignment::Center,
+            TextAlignment::Start,
         ));
     }
     view.filter.search(
