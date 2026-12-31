@@ -25,6 +25,7 @@ pub(super) enum Command {
     Rename,
     Trash,
     NewFolder,
+    Terminal,
     Restore,
     EmptyTrash,
     SelectAll,
@@ -41,6 +42,7 @@ impl Command {
             Self::Rename => "Rename",
             Self::Trash => "Move to Trash",
             Self::NewFolder => "New Folder",
+            Self::Terminal => "Open Terminal Here",
             Self::Restore => "Restore",
             Self::EmptyTrash => "Empty Trash",
             Self::SelectAll => "Select All",
@@ -76,6 +78,7 @@ impl Command {
             Self::Rename => "\u{f044}",
             Self::Trash => "\u{f1f8}",
             Self::NewFolder => "\u{f07b}",
+            Self::Terminal => "\u{f120}",
             Self::Restore => "\u{f0819}",
             Self::EmptyTrash => "\u{f05e9}",
             Self::SelectAll => "\u{f046}",
@@ -91,6 +94,8 @@ pub(super) struct Situation {
     /// Whether there is anything to empty.
     pub(super) holds_any: bool,
     pub(super) picked: usize,
+    /// Whether the one picked is a folder.
+    pub(super) picked_folder: bool,
     pub(super) can_paste: bool,
     pub(super) can_undo: bool,
 }
@@ -111,6 +116,10 @@ impl Situation {
         offer(Command::Paste, self.can_paste);
         offer(Command::Rename, self.picked == 1);
         offer(Command::Trash, some);
+        offer(
+            Command::Terminal,
+            !some || (self.picked == 1 && self.picked_folder),
+        );
         offer(Command::Restore, some);
         offer(Command::EmptyTrash, !some && self.holds_any);
         offer(Command::SelectAll, !some);
@@ -242,13 +251,28 @@ mod tests {
             .commands()
         };
         use Command::*;
-        assert_eq!(offered(0, false, false), [NewFolder, SelectAll]);
-        assert_eq!(offered(0, true, true), [NewFolder, Paste, SelectAll, Undo]);
+        assert_eq!(offered(0, false, false), [NewFolder, Terminal, SelectAll]);
+        assert_eq!(
+            offered(0, true, true),
+            [NewFolder, Paste, Terminal, SelectAll, Undo]
+        );
         assert_eq!(offered(1, false, false), [Open, Cut, Copy, Rename, Trash]);
         assert_eq!(offered(3, false, false), [Open, Cut, Copy, Trash]);
 
+        let folders = |picked| {
+            Situation {
+                picked,
+                picked_folder: true,
+                ..Situation::default()
+            }
+            .commands()
+        };
+        assert_eq!(folders(1), [Open, Cut, Copy, Rename, Trash, Terminal]);
+        assert_eq!(folders(2), [Open, Cut, Copy, Trash], "one place at a time");
+
         let in_trash = |picked, holds_any| {
             Situation {
+                picked_folder: true,
                 in_trash: true,
                 holds_any,
                 picked,
@@ -291,7 +315,7 @@ mod tests {
     fn arrows_go_round_and_a_press_finds_the_row_under_it() {
         let mut menu = Menu::open(Situation::default(), (100.0, 100.0), WINDOW);
         menu.step(false);
-        assert_eq!(menu.highlighted, Some(1));
+        assert_eq!(menu.highlighted, Some(2), "the last of three");
         menu.step(true);
         assert_eq!(menu.highlighted, Some(0));
         let row = menu.row(1);

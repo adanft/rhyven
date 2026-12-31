@@ -566,6 +566,10 @@ gone when that window closes, unless a clipboard manager keeps it. Only files on
 computer can be pasted, and a sandboxed application may not be allowed to open what it is
 given.
 
+Open Terminal Here, in the right-click menu, opens your terminal in the folder you are in,
+or in the one folder you picked. It is the terminal the launcher uses for `Terminal=true`
+applications.
+
 The sidebar lists your folders, the trash, and anything mounted under `/run/media`, `/media` or
 `/mnt`. It is read again when you change folder, and is hidden in a narrow window.
 They are the desktop, downloads, documents, pictures, music and videos folders

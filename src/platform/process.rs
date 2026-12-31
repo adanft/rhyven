@@ -127,6 +127,65 @@ pub(crate) fn command_for(
     command_from_argv(argv, terminal.as_deref(), working_dir)
 }
 
+/// Opens the user's terminal with nothing but their shell in it, standing in `directory`.
+pub(crate) fn open_terminal(directory: &Path) -> Result<(), ProcessError> {
+    let terminal = resolve_terminal().map_err(ProcessError::Command)?;
+    let command = |arguments| DirectCommand {
+        program: terminal.clone(),
+        arguments,
+        working_dir: Some(directory.to_owned()),
+    };
+    let (first, fallback) = folder_arguments(&terminal, directory);
+    match fallback {
+        Some(fallback) => spawn_or(command(first), command(fallback)).map(drop),
+        None => spawn(command(first)),
+    }
+}
+
+/// What tells a terminal the folder, for the ones that do not take it from where they are started,
+/// and what to try if that is refused.
+fn folder_arguments(terminal: &OsStr, directory: &Path) -> (Vec<OsString>, Option<Vec<OsString>>) {
+    let naming = |option: &str| {
+        let mut argument = OsString::from(option);
+        argument.push(directory);
+        argument
+    };
+    match Path::new(terminal).file_name().and_then(OsStr::to_str) {
+        // Asking the one already running is some seven times faster than starting another, and it is
+        // the only way to tell that one the folder. A Ghostty that cannot be asked gets a process of
+        // its own.
+        Some("ghostty") => (
+            vec!["+new-window".into(), naming("--working-directory=")],
+            Some(vec![
+                naming("--working-directory="),
+                "--gtk-single-instance=false".into(),
+            ]),
+        ),
+        Some("xdg-terminal-exec") => (vec![naming("--dir=")], None),
+        _ => (Vec::new(), None),
+    }
+}
+
+/// Runs a command that only delivers a request, and another in its place if it says it could not.
+/// Waited for on a thread of its own, which is handed back for whoever wants to know when.
+fn spawn_or(
+    first: DirectCommand,
+    fallback: DirectCommand,
+) -> Result<std::thread::JoinHandle<()>, ProcessError> {
+    let mut asked = spawn_tracked(first)?;
+    std::thread::Builder::new()
+        .name("rhyven-terminal".into())
+        .spawn(move || {
+            if asked.child.wait().is_ok_and(|status| status.success()) {
+                return;
+            }
+            if let Err(error) = spawn(fallback) {
+                log::line(Level::State, "process.spawn", &error.to_string());
+            }
+        })
+        .map_err(|error| ProcessError::Command(error.to_string()))
+}
+
 /// One child this process launched and has not waited on yet.
 pub(crate) struct RunningProcess {
     program: OsString,
@@ -423,6 +482,45 @@ fn terminal_arguments(terminal: &OsStr, app_argv: &[String]) -> Vec<OsString> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_terminal_is_told_the_folder_where_starting_it_there_is_not_enough() {
+        use std::ffi::{OsStr, OsString};
+        let told = |terminal: &str| {
+            super::folder_arguments(OsStr::new(terminal), std::path::Path::new("/a b/ñ"))
+        };
+        let (asked, apart) = told("/usr/bin/ghostty");
+        assert_eq!(asked, ["+new-window", "--working-directory=/a b/ñ"]);
+        let apart = apart.expect("a way that needs none running");
+        assert_eq!(
+            apart,
+            ["--working-directory=/a b/ñ", "--gtk-single-instance=false"]
+        );
+        assert_eq!(
+            told("xdg-terminal-exec"),
+            (vec![OsString::from("--dir=/a b/ñ")], None)
+        );
+        assert_eq!(told("kitty"), (Vec::new(), None));
+    }
+
+    #[test]
+    fn what_stands_in_for_a_request_runs_only_when_it_is_refused() {
+        use super::{DirectCommand, spawn_or};
+        let marks = std::env::temp_dir().join(format!("rhyven-spawn-or-{}", std::process::id()));
+        std::fs::create_dir_all(&marks).unwrap();
+        for (request, refused) in [("true", false), ("false", true)] {
+            let mark = marks.join(request);
+            let request = DirectCommand::direct(request.into(), Vec::new());
+            let instead = DirectCommand::direct("mkdir".into(), vec![mark.clone().into()]);
+            spawn_or(request, instead).unwrap().join().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while refused && !mark.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(mark.exists(), refused);
+        }
+        std::fs::remove_dir_all(marks).unwrap();
+    }
+
     #[test]
     fn resident_signals_preserve_child_signal_semantics() {
         for signal in ["2", "15"] {

@@ -344,6 +344,8 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
             "Lo que aún no se ha borrado se queda en la papelera."
         }
         "Nothing says where it was" => "No se sabe dónde estaba",
+        "Open Terminal Here" => "Abrir terminal aquí",
+        "No terminal was found" => "No se encontró ninguna terminal",
         "Only files on this computer can be pasted" => {
             "Solo se pueden pegar archivos de este equipo"
         }

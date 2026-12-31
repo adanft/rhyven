@@ -12,6 +12,7 @@ use crate::platform::file_ops::{Conflict, Outcome, Problem, Reason, Request, val
 use crate::platform::files::{FileEntry, FilesUpdate, FilesWorker, Preview};
 use crate::platform::gio::{self, OpenError};
 use crate::platform::places::{self, Location, Place};
+use crate::platform::process::{self, ProcessError};
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL};
 use crate::platform::xkb::{KeyAction, KeyInput, Modifiers};
 use crate::platform::{error_notification, preferences, trash};
@@ -321,6 +322,7 @@ impl FilesFeature {
                     self.ask(Dialog::Emptying(self.browser.trashed()));
                 }
             }
+            Command::Terminal => self.open_terminal(),
             Command::Undo => self.jobs.undo(),
             Command::SelectAll => self.browser.select_all(),
             // Drawn as out of reach in a folder that did not open, and so it is.
@@ -340,6 +342,30 @@ impl FilesFeature {
             }
         }
         OverlayEffect::Redraw
+    }
+
+    /// Where a terminal opened now would stand: in the one folder picked, or in this one.
+    fn terminal_folder(&self) -> Option<&Path> {
+        if self.browser.selection.is_empty() {
+            return self.browser.folder();
+        }
+        let entry = self.browser.selected_entry()?;
+        (self.browser.selection.len() == 1 && entry.is_directory()).then_some(&*entry.path)
+    }
+
+    fn open_terminal(&self) {
+        let Some(folder) = self.terminal_folder() else {
+            return;
+        };
+        // Whichever were opened before and have been closed since.
+        process::reap();
+        if let Err(error) = process::open_terminal(folder) {
+            let detail = match error {
+                ProcessError::Command(_) => tr(self.language, "No terminal was found").to_owned(),
+                error => error.to_string(),
+            };
+            error_notification::notify(tr(self.language, "Files"), &detail);
+        }
     }
 
     fn pasted(&mut self, pasted: Pasted) {
@@ -593,6 +619,10 @@ impl FilesFeature {
             in_trash: self.browser.in_trash(),
             holds_any: self.browser.can_empty(),
             picked: self.browser.selection.len(),
+            picked_folder: self
+                .browser
+                .selected_entry()
+                .is_some_and(FileEntry::is_directory),
             can_paste: self.clipboard.can_paste(),
             can_undo: self.jobs.can_undo(),
         };
@@ -1956,6 +1986,17 @@ mod tests {
     }
 
     #[test]
+    fn a_window_is_a_grid_until_somebody_prefers_a_list() {
+        let folder = Folder::new("view");
+        let mut feature = FilesFeature::new(folder.0.clone()).unwrap();
+        assert_eq!(feature.browser.view, ViewMode::Grid);
+        feature.resized(960, 620);
+        let (_, button) = feature.layout().buttons()[5];
+        feature.press(button.x as i32 + 5, button.y as i32 + 5, 0);
+        assert_eq!(feature.browser.view, ViewMode::List);
+    }
+
+    #[test]
     fn one_key_shows_hidden_files_even_while_a_name_is_being_typed() {
         let folder = Folder::new("hidden-key");
         fs::write(folder.0.join(".notes"), "").unwrap();
@@ -1972,13 +2013,16 @@ mod tests {
     }
 
     #[test]
-    fn a_window_is_a_grid_until_somebody_prefers_a_list() {
-        let folder = Folder::new("view");
-        let mut feature = FilesFeature::new(folder.0.clone()).unwrap();
-        assert_eq!(feature.browser.view, ViewMode::Grid);
-        feature.resized(960, 620);
-        let (_, button) = feature.layout().buttons()[5];
-        feature.press(button.x as i32 + 5, button.y as i32 + 5, 0);
-        assert_eq!(feature.browser.view, ViewMode::List);
+    fn a_terminal_opens_in_the_folder_picked_or_in_this_one() {
+        let folder = Folder::new("terminal");
+        let mut feature = opened(&folder);
+        assert_eq!(feature.terminal_folder(), Some(folder.0.as_path()));
+        feature.browser.selection.only(0);
+        let inner = folder.0.join("inner");
+        assert_eq!(feature.terminal_folder(), Some(inner.as_path()));
+        feature.browser.selection.only(1);
+        assert_eq!(feature.terminal_folder(), None, "a file is not a place");
+        feature.browser.select_all();
+        assert_eq!(feature.terminal_folder(), None);
     }
 }
