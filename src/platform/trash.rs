@@ -11,12 +11,11 @@
 //! lets the one operation that deletes for good take nothing else.
 
 use super::file_ops::Reason;
-use super::{descriptor, gio, places};
+use super::{descriptor, gio, places, uri};
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -288,23 +287,7 @@ fn read_note(note: &Path) -> Option<PathBuf> {
         .ok()?;
     text.split(|byte| *byte == b'\n')
         .find_map(|line| line.strip_prefix(b"Path="))
-        .map(|escaped| PathBuf::from(unescape(escaped)))
-}
-
-/// Undoes the percent-escapes of a trash note.
-fn unescape(escaped: &[u8]) -> OsString {
-    let mut out = Vec::with_capacity(escaped.len());
-    let mut at = 0;
-    while at < escaped.len() {
-        let byte = (escaped[at] == b'%')
-            .then(|| escaped.get(at + 1..at + 3))
-            .flatten()
-            .and_then(|digits| std::str::from_utf8(digits).ok())
-            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
-        out.push(byte.unwrap_or(escaped[at]));
-        at += if byte.is_some() { 3 } else { 1 };
-    }
-    OsString::from_vec(out)
+        .map(|escaped| PathBuf::from(uri::unescape(escaped)))
 }
 
 #[cfg(test)]
@@ -450,10 +433,5 @@ mod tests {
         fs::write(&note, "[Trash Info]\nPath=/y/a.txt\n").unwrap();
         assert!(!first.is_current(), "another file under its name");
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn escapes_that_are_not_escapes_are_left_alone() {
-        assert_eq!(unescape(b"a%2Fb%zz%4"), "a/b%zz%4");
     }
 }

@@ -62,6 +62,7 @@ pub(crate) mod trash;
 pub mod tray;
 pub mod tray_watcher;
 pub mod tray_worker;
+pub(crate) mod uri;
 pub mod wake;
 pub mod wallpaper;
 pub mod wallpaper_worker;
