@@ -31,6 +31,7 @@ pub mod machine_writes;
 pub(crate) mod media_ipc;
 pub(crate) mod memory;
 pub(crate) mod mpris;
+pub(crate) mod names;
 pub mod network;
 pub mod network_devices;
 pub(crate) mod notification_panel_ipc;

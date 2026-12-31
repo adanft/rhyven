@@ -13,6 +13,7 @@ use super::gio;
 use super::icon::{
     IconPixels, InputLimit, ThemedIcon, decode_wallpaper_bytes, probe_dimensions, read_bounded,
 };
+use super::names::{search_key, sort_key};
 use super::thumbnail::{ImageFormat, ThumbnailCache, thumbnail_from_cache_or_decode};
 use super::wake::WakeChannel;
 use std::fs::{self, File};
@@ -49,6 +50,9 @@ pub(crate) struct FileEntry {
     pub(crate) path: PathBuf,
     /// What to show. Lossy only where the file system holds a name that is not UTF-8.
     pub(crate) name: String,
+    /// The name as a search sees it, and as the user's language orders it.
+    pub(crate) search_key: String,
+    pub(crate) sort_key: Vec<u8>,
     pub(crate) kind: FileKind,
     pub(crate) bytes: u64,
     pub(crate) modified: Option<SystemTime>,
@@ -374,8 +378,11 @@ fn describe(entry: &fs::DirEntry) -> FileEntry {
     let directory = metadata.as_ref().is_some_and(fs::Metadata::is_dir);
     let regular = metadata.as_ref().is_some_and(fs::Metadata::is_file);
     let file_name = entry.file_name();
+    let name = file_name.to_string_lossy().into_owned();
     FileEntry {
-        name: file_name.to_string_lossy().into_owned(),
+        search_key: search_key(&name),
+        sort_key: sort_key(&name),
+        name,
         kind: if directory {
             FileKind::Directory
         } else {

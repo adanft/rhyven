@@ -1,6 +1,7 @@
 //! Where the window is, what it shows of it, and what is picked. No files, no Wayland, no clock.
 
 use crate::platform::files::{FileEntry, Listing};
+use crate::platform::names::search_key;
 use crate::shared::ui::{GridWindow, TextInput};
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -234,13 +235,11 @@ impl Browser {
     }
 
     fn arrange(&mut self, keep: Option<PathBuf>) {
-        let needle = self.query.text().to_lowercase();
+        let needle = search_key(self.query.text());
         let entries = &self.entries;
         self.visible = (0..entries.len())
             .filter(|&index| self.show_hidden || !entries[index].is_hidden())
-            .filter(|&index| {
-                needle.is_empty() || entries[index].name.to_lowercase().contains(&needle)
-            })
+            .filter(|&index| needle.is_empty() || entries[index].search_key.contains(&needle))
             .collect();
         let (sort, descending) = (self.sort, self.descending);
         self.visible
@@ -307,7 +306,12 @@ fn push_bounded(history: &mut Vec<PathBuf>, path: PathBuf) {
 
 /// Folders first whichever way the rest is sorted, and names to settle every tie.
 fn compare(left: &FileEntry, right: &FileEntry, key: SortKey, descending: bool) -> Ordering {
-    let names = || natural(&left.name, &right.name);
+    // The name itself last, for two that the language calls equal and the disk does not.
+    let names = || {
+        left.sort_key
+            .cmp(&right.sort_key)
+            .then_with(|| left.name.cmp(&right.name))
+    };
     let order = match key {
         SortKey::Name => names(),
         // A folder's own length says nothing about what is in it.
@@ -323,41 +327,6 @@ fn compare(left: &FileEntry, right: &FileEntry, key: SortKey, descending: bool) 
         .then_with(names)
 }
 
-/// Compares names the way a person reads them: case aside, and `9` before `10`.
-fn natural(left: &str, right: &str) -> Ordering {
-    let (mut a, mut b) = (left, right);
-    loop {
-        let (Some(x), Some(y)) = (a.chars().next(), b.chars().next()) else {
-            // One ran out, or both did and only case or leading zeros tell them apart.
-            return a.len().cmp(&b.len()).then_with(|| left.cmp(right));
-        };
-        let order = if x.is_ascii_digit() && y.is_ascii_digit() {
-            let (first, second) = (take_digits(&mut a), take_digits(&mut b));
-            first
-                .len()
-                .cmp(&second.len())
-                .then_with(|| first.cmp(second))
-        } else {
-            a = &a[x.len_utf8()..];
-            b = &b[y.len_utf8()..];
-            x.to_lowercase().cmp(y.to_lowercase())
-        };
-        if order != Ordering::Equal {
-            return order;
-        }
-    }
-}
-
-/// Takes the run of digits `text` starts with, without its leading zeros.
-fn take_digits<'a>(text: &mut &'a str) -> &'a str {
-    let end = text
-        .find(|character: char| !character.is_ascii_digit())
-        .unwrap_or(text.len());
-    let (digits, rest) = text.split_at(end);
-    *text = rest;
-    digits.trim_start_matches('0')
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -369,6 +338,9 @@ pub(super) mod tests {
         FileEntry {
             path: Path::new(directory).join(name),
             name: name.into(),
+            search_key: search_key(name),
+            // Stands in for the machine's own language, which a test must not depend on.
+            sort_key: name.to_lowercase().replace("g9", "g09").into(),
             kind,
             bytes,
             modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(bytes)),
@@ -409,13 +381,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn folders_come_first_and_numbers_read_as_numbers() {
+    fn folders_come_first_and_names_go_by_their_keys() {
         assert_eq!(
             names(&browser()),
             ["alpha", "Zeta", "img9.png", "img10.png"]
         );
-        assert_eq!(natural("a01", "a1"), "a01".cmp("a1"));
-        assert_eq!(natural("File", "file2"), Ordering::Less);
     }
 
     #[test]
@@ -449,6 +419,25 @@ pub(super) mod tests {
         browser.query.clear();
         browser.filter_changed();
         assert_eq!(browser.selected, None);
+    }
+
+    #[test]
+    fn a_filter_typed_without_accents_finds_the_names_that_have_them() {
+        let mut browser = Browser::new("/home/me".into());
+        browser.adopt(listing(
+            "/home/me",
+            &[
+                ("Mu\u{301}sica", FileKind::Directory, 0),
+                ("Música vieja", FileKind::Directory, 0),
+                ("Museo", FileKind::Directory, 0),
+            ],
+        ));
+        for typed in ["musica", "MÚSICA"] {
+            browser.query.clear();
+            browser.query.insert(typed);
+            browser.filter_changed();
+            assert_eq!(browser.count(), 2, "{typed}");
+        }
     }
 
     #[test]

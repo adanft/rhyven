@@ -554,6 +554,10 @@ Nautilus, with a particular name and a general one (`application-pdf`, then
 either draws it. It goes by the name, and looks inside a file only when the name says
 too little. The sidebar and the buttons use Rhyven's own glyphs.
 
+Search ignores case and accents, so `musica` finds `Música`. Names sort by the
+system's language (`LC_COLLATE`), and the interface speaks the `language` in
+`rhyven.toml`.
+
 The two buttons beside the search field show hidden files and switch between list and
 grid. Column titles sort; folders stay on top.
 
