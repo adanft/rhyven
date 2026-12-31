@@ -389,12 +389,19 @@ impl SettingsFeature {
         OverlayEffect::Redraw
     }
 
+    /// Puts the list away once one is chosen from it. A choice that was not kept leaves it open.
     fn choose_app(&mut self, place: usize) -> OverlayEffect {
         let Some((role, app)) = self.ensure_layout().app_choice(place) else {
             return OverlayEffect::None;
         };
         let id = app.id.clone();
-        self.error = match self.persistence.choose_app(role, &id) {
+        let chosen = self.persistence.choose_app(role, &id);
+        if chosen.is_ok() {
+            self.model.open_role = None;
+            // The keyboard goes back to where it opened the list from.
+            self.focus = self.focus.map(|_| Target::Role(role));
+        }
+        self.error = match chosen {
             Ok(None) => None,
             Ok(Some(shadow)) => Some(format_shadowed(
                 self.model.language(),
@@ -1238,17 +1245,30 @@ mod tests {
 
         feature.activate(Target::Role(Role::Terminal));
         assert_eq!(shown(&mut feature), 2);
+        feature.focus = Some(Target::App(1));
         feature.activate(Target::App(1));
         assert_eq!(current(&feature), "two");
         assert!(feature.error.as_ref().unwrap().contains("$TERMINAL"));
+        assert_eq!(shown(&mut feature), 0, "a chosen one closes the list");
+        assert_eq!(feature.focus, Some(Target::Role(Role::Terminal)));
+        feature.activate(Target::Role(Role::Terminal));
         feature.activate(Target::App(0));
         assert_eq!(feature.error, None);
 
         if let Persistence::Memory { fail_writes, .. } = &mut feature.persistence {
             *fail_writes = true;
         }
+        feature.activate(Target::Role(Role::Terminal));
+        let scene = feature.scene(1920, 1080, false);
+        // The role's own and one for each choice, asked for once and cut where the list ends.
+        assert_eq!(scene.icons.len(), 3);
+        assert!(scene.icons.iter().all(|icon| icon.clip.is_some()));
+        let sizes = scene.icon_requests.iter();
+        let wanted: Vec<_> = sizes.map(|one| one.bitmap.desktop_entry.as_str()).collect();
+        assert_eq!(wanted, ["one", "two"]);
         feature.activate(Target::App(1));
         assert!(feature.error.is_some());
+        assert_eq!(shown(&mut feature), 2);
         assert_eq!(current(&feature), "one", "what is shown is what is so");
 
         // Another role takes the place of the open one, and one nothing fills says so.

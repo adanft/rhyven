@@ -15,7 +15,8 @@ use crate::features::lockscreen::config::MAX_IDLE_MINUTES;
 use crate::platform::default_apps::Role;
 use crate::platform::gio::App;
 use crate::runtime::overlay::{
-    OverlayIconGlyph, OverlayRotatedIconGlyph, OverlayScene, OverlayText, editor,
+    BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayRotatedIconGlyph,
+    OverlayScene, OverlayText, editor,
 };
 use crate::shared::i18n::{Language, format_locks_after, tr};
 use crate::shared::ui::role;
@@ -50,6 +51,7 @@ const FONT_ROW_HEIGHT: f32 = 42.0;
 const MODULE_ROW_HEIGHT: f32 = 54.0;
 const HIDDEN_ROW_HEIGHT: f32 = 48.0;
 const ROLE_ROW_HEIGHT: f32 = 46.0;
+const APP_ICON: f32 = 22.0;
 const EMPTY_ROW_HEIGHT: f32 = 56.0;
 
 const ROW_INSET: f32 = 12.0;
@@ -153,7 +155,7 @@ pub(crate) enum Row {
     HiddenModule(Slot),
     Role {
         role: Role,
-        app: Option<String>,
+        app: Option<App>,
         open: bool,
     },
     App {
@@ -314,7 +316,7 @@ pub(crate) fn rows_for(model: &SettingsModel) -> Vec<Row> {
                 let current = choices.current.as_ref();
                 rows.push(Row::Role {
                     role: choices.role,
-                    app: current.map(|app| app.name.clone()),
+                    app: current.cloned(),
                     open,
                 });
                 if !open {
@@ -1767,7 +1769,7 @@ fn draw_body(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
                 draw_choice_row(
                     scene,
                     Target::FontOption(index),
-                    GLYPH_FONT,
+                    Mark::Glyph(GLYPH_FONT),
                     family.unwrap_or_else(|| tr(layout.lang, "System default")),
                     *active,
                     rect,
@@ -1777,8 +1779,7 @@ fn draw_body(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
                 );
             }
             Row::Role { role, app, open } => {
-                let app = app.as_deref();
-                draw_role_row(scene, *role, app, *open, rect, view, colors);
+                draw_role_row(scene, *role, app.as_ref(), *open, rect, view, colors);
             }
             Row::App { place, app, active } => {
                 // Held in from its role, whose they are.
@@ -1787,7 +1788,7 @@ fn draw_body(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
                 draw_choice_row(
                     scene,
                     Target::App(*place),
-                    GLYPH_APP,
+                    Mark::App(app),
                     &app.name,
                     *active,
                     rect,
@@ -1848,11 +1849,55 @@ fn draw_body(scene: &mut OverlayScene, view: View<'_>, colors: Colors) {
     }
 }
 
+/// What stands before the words of a choice.
+#[derive(Clone, Copy)]
+enum Mark<'a> {
+    Glyph(&'a str),
+    App(&'a App),
+}
+
+/// The icon the user's theme has for an application, with a mark standing in until it arrives, and
+/// for good where there is none.
+fn draw_app_icon(
+    scene: &mut OverlayScene,
+    app: &App,
+    bounds: Rect,
+    colors: Colors,
+    viewport: Rect,
+) {
+    let bitmap = BitmapIconSlot {
+        desktop_entry: app.id.clone(),
+        icon_name: String::new(),
+        generic_icon_name: String::new(),
+        fallback_app_name: String::new(),
+    };
+    let request = BitmapIconRequest {
+        bitmap: bitmap.clone(),
+        width: bounds.width,
+        height: bounds.height,
+    };
+    // One application often fills several roles.
+    if !scene.icon_requests.contains(&request) {
+        scene.icon_requests.push(request);
+    }
+    scene.icons.push(OverlayIcon {
+        bitmap: Some(bitmap),
+        pixels: None,
+        bounds,
+        clip: Some(viewport),
+        fallback: OverlayIconGlyph {
+            content: GLYPH_APP.to_owned(),
+            visual_bounds: bounds,
+            style: TextStyle::new(FontStack::SYMBOLS, 15.0, colors.text_muted),
+        },
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_choice_row(
     scene: &mut OverlayScene,
     target: Target,
-    glyph: &str,
+    mark: Mark<'_>,
     label: &str,
     active: bool,
     rect: Rect,
@@ -1882,31 +1927,34 @@ fn draw_choice_row(
     }
     scene.shapes.push(card);
 
+    let size = match mark {
+        Mark::Glyph(_) => 18.0,
+        Mark::App(_) => APP_ICON,
+    };
     let icon_bounds = Rect::new(
         rect.x + ROW_INSET,
-        rect.y + (rect.height - 18.0) * 0.5,
-        18.0,
-        18.0,
+        rect.y + (rect.height - size) * 0.5,
+        size,
+        size,
     );
-    scene.clipped_icon_glyphs.push((
-        viewport,
-        OverlayRotatedIconGlyph::new(
-            OverlayIconGlyph {
+    match mark {
+        Mark::Glyph(glyph) => {
+            let ink = if active {
+                colors.accent
+            } else {
+                colors.text_muted
+            };
+            let icon = OverlayIconGlyph {
                 content: glyph.to_owned(),
                 visual_bounds: icon_bounds,
-                style: TextStyle::new(
-                    FontStack::SYMBOLS,
-                    15.0,
-                    if active {
-                        colors.accent
-                    } else {
-                        colors.text_muted
-                    },
-                ),
-            },
-            0.0,
-        ),
-    ));
+                style: TextStyle::new(FontStack::SYMBOLS, 15.0, ink),
+            };
+            scene
+                .clipped_icon_glyphs
+                .push((viewport, OverlayRotatedIconGlyph::new(icon, 0.0)));
+        }
+        Mark::App(app) => draw_app_icon(scene, app, icon_bounds, colors, viewport),
+    }
 
     let check_bounds = Rect::new(
         rect.x + rect.width - ROW_INSET - 18.0,
@@ -1965,7 +2013,7 @@ fn draw_choice_row(
 fn draw_role_row(
     scene: &mut OverlayScene,
     role: Role,
-    app: Option<&str>,
+    app: Option<&App>,
     open: bool,
     rect: Rect,
     view: View<'_>,
@@ -2009,23 +2057,31 @@ fn draw_role_row(
 
     let left = rect.x + ROW_INSET + 18.0 + 10.0;
     let middle = left + (right - left) * 0.45;
-    let app = app.unwrap_or_else(|| tr(lang, "Not chosen"));
-    for (x, end, content, color, weight, alignment) in [
+    // The applications line up under each other, whatever their names measure.
+    let icon = Rect::new(
+        middle,
+        rect.y + (rect.height - APP_ICON) * 0.5,
+        APP_ICON,
+        APP_ICON,
+    );
+    if let Some(app) = app {
+        draw_app_icon(scene, app, icon, colors, viewport);
+    }
+    let name = app.map_or_else(|| tr(lang, "Not chosen"), |app| &app.name);
+    for (x, end, content, color, weight) in [
         (
             left,
-            middle,
+            middle - 10.0,
             tr(lang, meta.label),
             colors.text,
             FontWeight::Semibold,
-            TextAlignment::Start,
         ),
         (
-            middle,
+            icon.x + icon.width + 10.0,
             right - 10.0,
-            app,
+            name,
             colors.text_muted,
             FontWeight::Medium,
-            TextAlignment::End,
         ),
     ] {
         scene.confined_text.push((
@@ -2037,7 +2093,7 @@ fn draw_role_row(
                 constraint: Some(TextConstraint {
                     maximum_width: (end - x).max(0.0),
                     maximum_lines: 1,
-                    alignment,
+                    alignment: TextAlignment::Start,
                     overflow: TextOverflow::EndEllipsis,
                 }),
                 tints: Vec::new(),
