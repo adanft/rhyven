@@ -317,6 +317,14 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
         "This folder is empty" => "Esta carpeta está vacía",
         "This folder cannot be opened" => "No se puede abrir esta carpeta",
         "Nothing matches" => "No hay coincidencias",
+        "You do not have permission to open this folder" => {
+            "No tienes permiso para abrir esta carpeta"
+        }
+        "This folder no longer exists" => "Esta carpeta ya no existe",
+        "This is not a folder" => "Esto no es una carpeta",
+        "No application is set to open this kind of file" => {
+            "Ninguna aplicación está configurada para abrir este tipo de archivo"
+        }
         "No preview for this file" => "Este archivo no tiene vista previa",
         _ => return None,
     })

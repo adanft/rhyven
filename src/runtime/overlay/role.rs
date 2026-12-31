@@ -7,7 +7,7 @@
 
 use super::registry::Bound;
 use crate::platform::wayland::*;
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, CString, c_void};
 use std::ptr;
 
 const LAYER_SHELL_VERSION: u32 = 4;
@@ -15,9 +15,10 @@ const LAYER_SHELL_VERSION: u32 = 4;
 const LAYER_OVERLAY: u32 = 3;
 
 /// What an ordinary window tells the compositor about itself.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(crate) struct WindowSpec {
-    pub(crate) title: &'static CStr,
+    /// In the interface's language: this is what a task list shows.
+    pub(crate) title: CString,
     /// What window rules and the desktop file match on.
     pub(crate) app_id: &'static CStr,
     /// Used only where the compositor leaves the size to the client.
@@ -193,7 +194,7 @@ impl SurfaceRole {
                         return Err("unable to create the window".into());
                     }
                     add_listener(toplevel.cast(), &listeners.window, data)?;
-                    xdg_toplevel_set_title(*toplevel, spec.title);
+                    xdg_toplevel_set_title(*toplevel, &spec.title);
                     xdg_toplevel_set_app_id(*toplevel, spec.app_id);
                     xdg_toplevel_set_min_size(*toplevel, spec.min_size.0, spec.min_size.1);
                 }
@@ -289,16 +290,18 @@ unsafe extern "C" fn wm_base_ping(_: *mut c_void, base: *mut xdg_wm_base, serial
 mod tests {
     use super::*;
 
-    const SPEC: WindowSpec = WindowSpec {
-        title: c"Example",
-        app_id: c"example",
-        size: (900, 600),
-        min_size: (300, 200),
-    };
+    fn spec() -> WindowSpec {
+        WindowSpec {
+            title: c"Example".into(),
+            app_id: c"example",
+            size: (900, 600),
+            min_size: (300, 200),
+        }
+    }
 
     #[test]
     fn a_window_takes_the_compositors_size_and_chooses_only_where_it_is_left_to() {
-        let mut role = SurfaceRole::window(SPEC);
+        let mut role = SurfaceRole::window(spec());
         assert_eq!(role.window_size((0, 0)), (900, 600), "nobody has said yet");
 
         role.request_size(1280, 0);
@@ -319,7 +322,7 @@ mod tests {
             let mut panel = SurfaceRole::panel();
             assert_eq!(panel.bind(ptr::null_mut(), 1, b"xdg_wm_base", 7), Ok(false));
             assert_eq!(panel.protocol(), "wlr-layer-shell");
-            let mut window = SurfaceRole::window(SPEC);
+            let mut window = SurfaceRole::window(spec());
             assert_eq!(
                 window.bind(ptr::null_mut(), 1, b"zwlr_layer_shell_v1", 4),
                 Ok(false)

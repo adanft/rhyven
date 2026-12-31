@@ -548,6 +548,9 @@ They are the desktop, downloads, documents, pictures, music and videos folders
 language. One that points at your home directory is turned off, and one that is not
 there is left out: nothing is ever created.
 
+The two buttons beside the search field show hidden files and switch between list and
+grid. Column titles sort; folders stay on top.
+
 Files and folders wear the active icon theme. GIO says what each one is, as it does for
 Nautilus, with a particular name and a general one (`application-pdf`, then
 `x-office-document`; `folder-download`, then `folder`), and the first theme that has
@@ -557,9 +560,6 @@ too little. The sidebar and the buttons use Rhyven's own glyphs.
 Search ignores case and accents, so `musica` finds `Música`. Names sort by the
 system's language (`LC_COLLATE`), and the interface speaks the `language` in
 `rhyven.toml`.
-
-The two buttons beside the search field show hidden files and switch between list and
-grid. Column titles sort; folders stay on top.
 
 The default application is the one your MIME configuration names (`xdg-mime`), and
 opening a file never runs it. A folder shows at most 50,000 entries, and its count

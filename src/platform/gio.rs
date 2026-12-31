@@ -10,8 +10,8 @@ use std::ptr;
 
 #[repr(C)]
 struct GError {
-    _domain: u32,
-    _code: c_int,
+    domain: u32,
+    code: c_int,
     message: *mut c_char,
 }
 
@@ -41,6 +41,7 @@ unsafe extern "C" {
         error: *mut *mut GError,
     ) -> *mut c_void;
     fn g_file_info_get_icon(info: *mut c_void) -> *mut c_void;
+    fn g_io_error_quark() -> u32;
 }
 
 #[link(name = "glib-2.0")]
@@ -83,28 +84,49 @@ pub(crate) fn activate_desktop_entry(path: &Path) -> Result<(), String> {
     }
 }
 
+/// `G_IO_ERROR_NOT_SUPPORTED`, which is how GIO says that nothing is registered for a file's type.
+const NOT_SUPPORTED: c_int = 15;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OpenError {
+    /// The user's configuration names no application for this type.
+    NoApplication,
+    /// Anything else, in GIO's own words.
+    Failed(String),
+}
+
 /// Opens a local file with whatever application the user's MIME configuration names for it.
 ///
 /// Never runs the file: a script or a desktop entry goes to the application registered for its
 /// type, like any other document.
-pub(crate) fn open_with_default(path: &Path) -> Result<(), String> {
+pub(crate) fn open_with_default(path: &Path) -> Result<(), OpenError> {
     let filename = CString::new(path.as_os_str().as_encoded_bytes())
-        .map_err(|_| "file path contains a NUL byte")?;
+        .map_err(|_| OpenError::Failed("file path contains a NUL byte".into()))?;
     let mut error = ptr::null_mut();
     // SAFETY: `filename` outlives the calls, the returned URI is owned and freed once, and each
     // error GIO sets is read and freed by `take_error`.
     unsafe {
         let uri = g_filename_to_uri(filename.as_ptr(), ptr::null(), &mut error);
         if uri.is_null() {
-            return Err(take_error(error, "the file path cannot be opened"));
+            return Err(OpenError::Failed(take_error(
+                error,
+                "the file path cannot be opened",
+            )));
         }
         let opened = g_app_info_launch_default_for_uri(uri, ptr::null_mut(), &mut error) != 0;
         g_free(uri.cast());
         if opened {
-            Ok(())
-        } else {
-            Err(take_error(error, "no application opened the file"))
+            return Ok(());
         }
+        let unhandled = !error.is_null()
+            && (*error).domain == g_io_error_quark()
+            && (*error).code == NOT_SUPPORTED;
+        let message = take_error(error, "no application opened the file");
+        Err(if unhandled {
+            OpenError::NoApplication
+        } else {
+            OpenError::Failed(message)
+        })
     }
 }
 

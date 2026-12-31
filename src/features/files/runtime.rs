@@ -5,10 +5,11 @@ use super::model::{Browser, SortKey, Step, ViewMode};
 use super::scene::{self, Shown, Thumbnails, View, preview_lines};
 use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::files::{FilesUpdate, FilesWorker, Preview};
+use crate::platform::gio::{self, OpenError};
 use crate::platform::places::{self, Place};
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL};
 use crate::platform::xkb::{KeyAction, KeyInput};
-use crate::platform::{error_notification, gio, preferences};
+use crate::platform::{error_notification, preferences};
 use crate::runtime::overlay::{
     FeatureSources, OverlayClipboardCompletion, OverlayEffect, OverlayFeature, OverlayScene,
     PointerButton, PointerCursor, SessionInputEvent, editor,
@@ -201,7 +202,14 @@ impl FilesFeature {
             return self.navigate(|browser| browser.go(path));
         }
         if let Err(error) = gio::open_with_default(&path) {
-            error_notification::notify(tr(self.language, "Files"), &error);
+            let detail = match &error {
+                OpenError::NoApplication => tr(
+                    self.language,
+                    "No application is set to open this kind of file",
+                ),
+                OpenError::Failed(message) => message,
+            };
+            error_notification::notify(tr(self.language, "Files"), detail);
         }
         OverlayEffect::None
     }

@@ -1,6 +1,6 @@
 //! Where the window is, what it shows of it, and what is picked. No files, no Wayland, no clock.
 
-use crate::platform::files::{FileEntry, Listing};
+use crate::platform::files::{FileEntry, FolderError, Listing};
 use crate::platform::names::search_key;
 use crate::shared::ui::{GridWindow, TextInput};
 use std::cmp::Ordering;
@@ -28,7 +28,7 @@ pub(super) enum SortKey {
 pub(super) enum Contents {
     Loading,
     Ready,
-    Failed(String),
+    Failed(FolderError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,7 +172,7 @@ impl Browser {
     }
 
     /// Takes what was read. The same folder read again keeps what was picked, by path.
-    pub(super) fn adopt(&mut self, listing: Result<Listing, String>) {
+    pub(super) fn adopt(&mut self, listing: Result<Listing, FolderError>) {
         let keep = self
             .arriving_at
             .take()
@@ -349,7 +349,7 @@ pub(super) mod tests {
         }
     }
 
-    fn listing(directory: &str, files: &[(&str, FileKind, u64)]) -> Result<Listing, String> {
+    fn listing(directory: &str, files: &[(&str, FileKind, u64)]) -> Result<Listing, FolderError> {
         Ok(Listing {
             entries: files
                 .iter()
@@ -485,8 +485,8 @@ pub(super) mod tests {
         assert_eq!(browser.selected, Some(1));
         browser.adopt(listing("/home/me", &[("aaa.txt", FileKind::File, 1)]));
         assert_eq!(browser.selected, None, "what was picked is gone");
-        browser.adopt(Err("denied".into()));
-        assert_eq!(browser.contents, Contents::Failed("denied".into()));
+        browser.adopt(Err(FolderError::Denied));
+        assert_eq!(browser.contents, Contents::Failed(FolderError::Denied));
         assert_eq!(browser.count(), 0);
     }
 

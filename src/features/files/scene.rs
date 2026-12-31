@@ -2,7 +2,7 @@
 
 use super::layout::{Crumb, Layout, PADDING, ROW_ICON, Target, contained, tile};
 use super::model::{Browser, Contents, SortKey, ViewMode};
-use crate::platform::files::FileEntry;
+use crate::platform::files::{FileEntry, FolderError};
 use crate::platform::icon::IconPixels;
 use crate::platform::local_time::local_time;
 use crate::platform::places::{Place, PlaceKind};
@@ -137,6 +137,21 @@ const fn place_glyph(kind: PlaceKind) -> &'static str {
     }
 }
 
+fn refusal(error: &FolderError, language: Language) -> String {
+    let reason = match error {
+        FolderError::Denied => "You do not have permission to open this folder",
+        FolderError::Missing => "This folder no longer exists",
+        FolderError::NotAFolder => "This is not a folder",
+        FolderError::Other(message) => {
+            return format!(
+                "{}: {message}",
+                tr(language, "This folder cannot be opened")
+            );
+        }
+    };
+    tr(language, reason).to_owned()
+}
+
 fn toolbar(scene: &mut OverlayScene, view: &View<'_>) {
     let palette = &view.theme.palette;
     let browser = view.browser;
@@ -207,10 +222,7 @@ fn listing(scene: &mut OverlayScene, view: &View<'_>) {
     let notice = match &browser.contents {
         // Said only by the status line: most folders arrive before a word here could be read.
         Contents::Loading => return,
-        Contents::Failed(error) => Some(format!(
-            "{}: {error}",
-            tr(view.language, "This folder cannot be opened")
-        )),
+        Contents::Failed(error) => Some(refusal(error, view.language)),
         Contents::Ready if browser.count() > 0 => None,
         Contents::Ready if browser.query.text().is_empty() => {
             Some(tr(view.language, "This folder is empty").to_owned())
@@ -623,6 +635,18 @@ fn date(modified: SystemTime) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_reason_a_folder_is_refused_is_translated() {
+        for error in [
+            FolderError::Denied,
+            FolderError::Missing,
+            FolderError::NotAFolder,
+            FolderError::Other("why".into()),
+        ] {
+            assert_ne!(refusal(&error, Language::Es), refusal(&error, Language::En));
+        }
+    }
 
     #[test]
     fn sizes_read_in_one_unit_and_never_round_up_past_it() {

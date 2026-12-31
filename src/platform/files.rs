@@ -17,7 +17,7 @@ use super::names::{search_key, sort_key};
 use super::thumbnail::{ImageFormat, ThumbnailCache, thumbnail_from_cache_or_decode};
 use super::wake::WakeChannel;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::os::fd::RawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -71,6 +71,27 @@ impl FileEntry {
     }
 }
 
+/// Why a folder could not be read, as far as a person can do something about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FolderError {
+    Denied,
+    Missing,
+    NotAFolder,
+    /// Anything rarer, in the system's own words.
+    Other(String),
+}
+
+impl From<std::io::Error> for FolderError {
+    fn from(error: std::io::Error) -> Self {
+        match error.kind() {
+            ErrorKind::PermissionDenied => Self::Denied,
+            ErrorKind::NotFound => Self::Missing,
+            ErrorKind::NotADirectory => Self::NotAFolder,
+            _ => Self::Other(error.to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Listing {
     pub(crate) entries: Vec<FileEntry>,
@@ -89,7 +110,7 @@ pub(crate) enum Preview {
 pub(crate) enum FilesUpdate {
     Listed {
         directory: PathBuf,
-        listing: Result<Listing, String>,
+        listing: Result<Listing, FolderError>,
     },
     Thumbnail {
         path: PathBuf,
@@ -158,7 +179,7 @@ impl Demand {
 
 #[derive(Default)]
 struct Results {
-    listed: Option<(PathBuf, Result<Listing, String>)>,
+    listed: Option<(PathBuf, Result<Listing, FolderError>)>,
     previewed: Option<(PathBuf, Preview)>,
     thumbnails: Vec<(PathBuf, Option<IconPixels>)>,
 }
@@ -350,10 +371,13 @@ fn publish(shared: &Shared, change: impl FnOnce(&mut Results)) {
 }
 
 /// Reads one folder, or gives up with `None` once `superseded` says nobody is waiting for it.
-fn list(directory: &Path, mut superseded: impl FnMut() -> bool) -> Option<Result<Listing, String>> {
+fn list(
+    directory: &Path,
+    mut superseded: impl FnMut() -> bool,
+) -> Option<Result<Listing, FolderError>> {
     let reader = match fs::read_dir(directory) {
         Ok(reader) => reader,
-        Err(error) => return Some(Err(error.to_string())),
+        Err(error) => return Some(Err(error.into())),
     };
     let mut listing = Listing::default();
     for (index, entry) in reader.enumerate() {
@@ -527,7 +551,13 @@ mod tests {
         let scratch = Scratch::new("superseded");
         fs::write(scratch.0.join("a"), "").unwrap();
         assert!(list(&scratch.0, || true).is_none());
-        assert!(list(&scratch.0.join("gone"), || false).unwrap().is_err());
+        let refused = |path: &Path| list(path, || false).unwrap().unwrap_err();
+        assert_eq!(refused(&scratch.0.join("gone")), FolderError::Missing);
+        assert_eq!(refused(&scratch.0.join("a")), FolderError::NotAFolder);
+        assert_eq!(
+            FolderError::from(std::io::Error::from(ErrorKind::PermissionDenied)),
+            FolderError::Denied
+        );
     }
 
     #[test]

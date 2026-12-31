@@ -10,6 +10,7 @@ mod runtime;
 mod scene;
 
 use crate::runtime::overlay::{OverlaySession, WindowSpec};
+use std::ffi::CString;
 use std::path::PathBuf;
 
 /// Small enough for half a laptop screen, and the least the toolbar needs to keep its parts apart.
@@ -17,10 +18,12 @@ const MIN_SIZE: (i32, i32) = (480, 320);
 
 pub(crate) fn run(folder: Option<PathBuf>) -> Result<(), String> {
     let start = folder.map_or_else(|| Ok(crate::platform::places::home()), resolve)?;
+    let language = crate::platform::preferences::session_config().language();
+    let title = CString::new(crate::shared::i18n::tr(language, "Files")).unwrap_or_default();
     OverlaySession::window(
         runtime::FilesFeature::new(start)?,
         WindowSpec {
-            title: c"Files",
+            title,
             app_id: c"rhyven-files",
             size: (960, 620),
             min_size: MIN_SIZE,
