@@ -103,6 +103,9 @@ lock_before_suspend = true
 A setting that is not valid is skipped and written to the [log](#troubleshooting). The two
 TOML files can be up to 4 KiB each.
 
+You can make the folder yourself or copy it from your dotfiles. The folder and its files have to
+be yours and be real ones: symbolic links, such as those GNU Stow makes, are not followed.
+
 ## The bar
 
 ### Lanes and modules
@@ -503,6 +506,7 @@ The log is `~/.local/state/rhyven/rhyven.log`. For more detail, start it with
 | No notifications | `rhyven` is running and no other notification server is; do-not-disturb is off |
 | A bar module is missing | Its name in `bar.toml`, and whether the hardware or service is there |
 | A setting is ignored | The log says which one and why |
+| Every setting is ignored | `~/.config/rhyven` is a real folder and yours, not a symbolic link |
 | No sound controls | PipeWire and WirePlumber are running |
 | No Wi-Fi or Bluetooth | NetworkManager or BlueZ is running |
 | Brightness does not change | logind is running and the screen has a backlight |

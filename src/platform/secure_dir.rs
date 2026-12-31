@@ -53,8 +53,9 @@ pub(crate) fn effective_uid() -> u32 {
 /// How strict a directory's permissions must be.
 ///
 /// Shared XDG roots such as `~/.local/state` are conventionally group- and world-readable, so
-/// demanding `0700` of them would disable storage on ordinary systems. Only the directories
-/// Rhyven itself creates are required to be private.
+/// demanding `0700` of them would disable storage on ordinary systems, and so is a configuration
+/// directory somebody made by hand. What Rhyven keeps for itself — state, history, sockets — is
+/// required to be private.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirectoryAccess {
     /// Owned by the effective UID. Group and other access is tolerated.
@@ -310,8 +311,8 @@ pub(crate) fn is_safe_regular_metadata(metadata: &Metadata, uid: u32) -> bool {
 /// mode is not. [`open_private_file`] demands 0600 because what it opens is something Rhyven
 /// wrote and nothing else has any business reading. A file a person hand-edits or a tool installs
 /// arrives with whatever umask made it, and refusing the world-readable 0644 that every editor
-/// produces would reject essentially every real one. The directory above it is already private,
-/// so the permissions on the file inside add nothing this check would gain.
+/// produces would reject essentially every real one. What is read this way is configuration, which
+/// holds no secret for a mode to keep.
 pub(crate) fn open_owned_file(dirfd: RawFd, name: &str) -> Result<OwnedFd, io::Error> {
     let fd = open_child(dirfd, name, RDONLY, 0)?;
     let metadata = metadata_for(&fd)?;

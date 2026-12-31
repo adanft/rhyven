@@ -16,7 +16,7 @@ use super::icon::{InputLimit, readable_length};
 use super::log::{self, Level};
 use super::secure_dir::{
     DirectoryAccess, atomic_replace_private, effective_uid, open_child, open_or_create_directory,
-    open_owned_file, open_private_file, open_root_path, validate_directory_fd,
+    open_owned_file, open_root_path, validate_directory_fd,
 };
 use crate::features::bar::config::{self as bar_config, BarConfig};
 use crate::features::lockscreen::config::{self as session_config_file, SessionConfig};
@@ -469,7 +469,7 @@ fn set_wallpaper_in(directory: &Directory, path: &Path) -> Option<()> {
 
 /// Reads one preference file's contents, trimmed.
 fn read(directory: &Directory, name: &str) -> Option<String> {
-    let file = open_private_file(directory.as_raw(), name).ok()?;
+    let file = open_owned_file(directory.as_raw(), name).ok()?;
     let mut contents = String::new();
     // SAFETY: the descriptor is owned here and given up exactly once to the reader.
     let mut reader = unsafe { std::fs::File::from_raw_fd(file.into_raw_fd()) };
@@ -567,16 +567,43 @@ fn open_existing_directory_from(root: ConfigRoot) -> Option<Directory> {
         }
         ConfigRoot::HomeRelative(home) => {
             let home = open_root_path("HOME", &home, DirectoryAccess::Owned).ok()?;
-            open_existing_child(&home, CONFIG_HOME_FALLBACK, DirectoryAccess::Owned)?
+            open_existing_child(&home, CONFIG_HOME_FALLBACK)?
         }
     };
-    let rhyven = open_existing_child(&config, RHYVEN_DIRECTORY, DirectoryAccess::Private)?;
-    Some(Directory(rhyven))
+    match open_rhyven_directory(&config) {
+        Ok(directory) => directory,
+        Err(error) => {
+            log::line(
+                Level::State,
+                RHYVEN_DIRECTORY,
+                &format!("the configuration directory is ignored: {error}"),
+            );
+            None
+        }
+    }
 }
 
-fn open_existing_child(parent: &OwnedFd, name: &str, access: DirectoryAccess) -> Option<OwnedFd> {
+/// Rhyven's own directory under the config root, or `None` when nobody has made one.
+///
+/// One that is there and cannot be used is an error rather than an absence, because the person
+/// looking at a shell that ignores their files has nothing else to go on.
+fn open_rhyven_directory(config: &OwnedFd) -> Result<Option<Directory>, String> {
+    let directory = match open_child(config.as_raw_fd(), RHYVEN_DIRECTORY, RDONLY | DIRECTORY, 0) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "it is not a directory, or is reached through a symbolic link ({error})"
+            ));
+        }
+    };
+    validate_directory_fd(&directory, effective_uid(), DirectoryAccess::Owned)?;
+    Ok(Some(Directory(directory)))
+}
+
+fn open_existing_child(parent: &OwnedFd, name: &str) -> Option<OwnedFd> {
     let directory = open_child(parent.as_raw_fd(), name, RDONLY | DIRECTORY, 0).ok()?;
-    validate_directory_fd(&directory, effective_uid(), access).ok()?;
+    validate_directory_fd(&directory, effective_uid(), DirectoryAccess::Owned).ok()?;
     Some(directory)
 }
 
@@ -585,9 +612,9 @@ fn open_writable_directory() -> Option<Directory> {
 }
 
 fn open_writable_directory_from(root: ConfigRoot) -> Option<Directory> {
-    // The user's own home and config directories are ordinarily group- and world-readable, so
-    // they are opened as `Owned`. Only Rhyven's own directory below them is required to be
-    // `Private` — demanding it of `~/.config` would fail on essentially every machine.
+    // Every directory on the way is ordinarily group- and world-readable, this shell's own
+    // included once somebody makes it by hand or keeps it among their dotfiles. It holds
+    // preferences and no secret, so it has to be theirs and nothing more. Made here, it is 0700.
     let config = match root {
         ConfigRoot::Explicit(path) => {
             open_root_path("XDG_CONFIG_HOME", &path, DirectoryAccess::Owned).ok()?
@@ -602,12 +629,9 @@ fn open_writable_directory_from(root: ConfigRoot) -> Option<Directory> {
             .ok()?
         }
     };
-    let rhyven = open_or_create_directory(
-        config.as_raw_fd(),
-        RHYVEN_DIRECTORY,
-        DirectoryAccess::Private,
-    )
-    .ok()?;
+    let rhyven =
+        open_or_create_directory(config.as_raw_fd(), RHYVEN_DIRECTORY, DirectoryAccess::Owned)
+            .ok()?;
     Some(Directory(rhyven))
 }
 
@@ -669,6 +693,55 @@ mod tests {
             assert_eq!(catalogue.find(theme.key()), Some(theme));
             assert_eq!(catalogue.find(&format!("{}\n", theme.key())), Some(theme));
         }
+    }
+
+    #[test]
+    fn a_directory_made_by_hand_is_read_and_written_like_one_the_shell_made() {
+        // `mkdir` and an editor leave 0755 and 0644, and so does a checkout of somebody's
+        // dotfiles. All of it used to be set aside without a word: a bar, a theme, a wallpaper
+        // and a language that were there and did nothing.
+        use std::os::unix::fs::PermissionsExt;
+
+        let (scratch, _) = scratch_directory("made-by-hand");
+        let made = scratch.0.join(RHYVEN_DIRECTORY);
+        let theme = Catalogue::built_in().themes()[1].key().to_owned();
+        std::fs::write(made.join(THEME_FILE), format!("{theme}\n")).unwrap();
+        std::fs::write(made.join(BAR_FILE), "[bar]\nleft = [\"clock\"]\n").unwrap();
+        for file in [THEME_FILE, BAR_FILE] {
+            let mode = std::fs::Permissions::from_mode(0o644);
+            std::fs::set_permissions(made.join(file), mode).unwrap();
+        }
+        std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = || ConfigRoot::Explicit(scratch.0.to_str().unwrap().to_owned());
+
+        let directory = open_existing_directory_from(root()).expect("a directory made by hand");
+        assert_eq!(theme_in(&directory), Some(theme));
+        assert!(matches!(
+            read_bar_config_in(&directory),
+            BarConfigRead::Loaded(_)
+        ));
+
+        let directory = open_writable_directory_from(root()).expect("and it can be written to");
+        assert!(set_files_as_list_in(&directory, true).is_some());
+        assert!(files_as_list_in(&directory));
+    }
+
+    #[test]
+    fn a_directory_reached_through_a_link_is_refused_and_one_that_is_missing_is_not_an_error() {
+        let (scratch, _) = scratch_directory("linked");
+        let made = scratch.0.join(RHYVEN_DIRECTORY);
+        let elsewhere = scratch.0.join("elsewhere");
+        let config = open_root_path(
+            "XDG_CONFIG_HOME",
+            scratch.0.to_str().unwrap(),
+            DirectoryAccess::Owned,
+        )
+        .unwrap();
+
+        std::fs::rename(&made, &elsewhere).unwrap();
+        assert!(matches!(open_rhyven_directory(&config), Ok(None)));
+        std::os::unix::fs::symlink(&elsewhere, &made).unwrap();
+        assert!(open_rhyven_directory(&config).is_err());
     }
 
     #[test]
