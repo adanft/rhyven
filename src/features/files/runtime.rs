@@ -1,5 +1,6 @@
 //! Connects the window's state to the world: input in, reads and launches out.
 
+use super::clipboard::{Clipboard, Pasted};
 use super::dialog::{Choice, Dialog};
 use super::jobs::{Jobs, News};
 use super::layout::{Crumb, Layout, Target, crumbs};
@@ -15,12 +16,13 @@ use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL};
 use crate::platform::xkb::{KeyAction, KeyInput, Modifiers};
 use crate::platform::{error_notification, preferences, trash};
 use crate::runtime::overlay::{
-    FeatureSources, OverlayClipboardCompletion, OverlayEffect, OverlayFeature, OverlayScene,
-    PointerButton, PointerCursor, SessionInputEvent, editor,
+    FeatureSources, OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect,
+    OverlayFeature, OverlayScene, PointerButton, PointerCursor, SessionInputEvent, editor,
 };
 use crate::shared::i18n::{Language, tr};
 use crate::shared::ui::{Rect, TextStyle};
 use crate::theme::Theme;
+use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -71,6 +73,7 @@ pub(super) struct FilesFeature {
     /// Where a box being dragged started, as a place in the whole listing.
     band: Option<(f32, f32)>,
     jobs: Jobs,
+    clipboard: Clipboard,
     /// The window closes as soon as what is being done has stopped.
     leaving: bool,
     started: Instant,
@@ -153,6 +156,7 @@ impl FilesFeature {
             questions: 0,
             band: None,
             jobs: Jobs::start()?,
+            clipboard: Clipboard::default(),
             leaving: false,
             started: Instant::now(),
         };
@@ -286,11 +290,12 @@ impl FilesFeature {
         }
         match command {
             Command::Open => return self.open_selected(),
-            Command::Cut => self.jobs.take(self.picked_paths(), true),
-            Command::Copy => self.jobs.take(self.picked_paths(), false),
+            Command::Cut => self.clipboard.take(self.picked_paths(), true),
+            Command::Copy => self.clipboard.take(self.picked_paths(), false),
             Command::Paste => {
                 if let Some(folder) = self.browser.folder() {
-                    self.jobs.paste(folder.to_owned());
+                    let pasted = self.clipboard.paste(folder.to_owned());
+                    self.pasted(pasted);
                 }
             }
             Command::Trash => {
@@ -332,6 +337,17 @@ impl FilesFeature {
             }
         }
         OverlayEffect::Redraw
+    }
+
+    fn pasted(&mut self, pasted: Pasted) {
+        match pasted {
+            Pasted::Nothing => {}
+            Pasted::Files(request) => self.jobs.submit(request),
+            Pasted::Elsewhere => {
+                let message = tr(self.language, "Only files on this computer can be pasted");
+                error_notification::notify(tr(self.language, "Files"), message);
+            }
+        }
     }
 
     fn ask(&mut self, dialog: Dialog) {
@@ -574,7 +590,7 @@ impl FilesFeature {
             in_trash: self.browser.in_trash(),
             holds_any: self.browser.can_empty(),
             picked: self.browser.selection.len(),
-            can_paste: self.jobs.can_paste(),
+            can_paste: self.clipboard.can_paste(),
             can_undo: self.jobs.can_undo(),
         };
         self.menu = Some(Menu::open(situation, point, layout.window));
@@ -730,6 +746,7 @@ impl FilesFeature {
             // Escape closes a panel. A window is closed by whoever manages windows.
             KeyAction::Dismiss => OverlayEffect::None,
             // Each of these is the field's while a name is being typed in it.
+            KeyAction::Copy | KeyAction::Cut if held && !editing => OverlayEffect::None,
             KeyAction::Copy if !editing => self.run(Command::Copy),
             KeyAction::Cut if !editing => self.run(Command::Cut),
             KeyAction::SelectAll if !editing => self.run(Command::SelectAll),
@@ -1056,7 +1073,7 @@ impl OverlayFeature for FilesFeature {
     }
 
     fn scene(&self, _: i32, _: i32, caret_visible: bool) -> OverlayScene {
-        let cut = |entry: &FileEntry| self.jobs.is_cut(&entry.path);
+        let cut = |entry: &FileEntry| self.clipboard.is_cut(&entry.path);
         let band = self.band_bounds();
         let mut scene = scene::compose(&View {
             theme: &self.theme,
@@ -1182,7 +1199,23 @@ impl OverlayFeature for FilesFeature {
         self.filter_focused || matches!(self.dialog, Some(Dialog::Name { .. }))
     }
 
+    fn take_clipboard_intent(&mut self) -> Option<OverlayClipboardIntent> {
+        let files = self.clipboard.next_intent();
+        files.or_else(|| self.editor()?.take_clipboard())
+    }
+
+    fn clipboard_changed(&mut self, ours: bool, holds: &dyn Fn(&CStr) -> bool) -> OverlayEffect {
+        self.clipboard.changed(ours, holds);
+        // What was cut here may not be any more, and is drawn otherwise.
+        OverlayEffect::Redraw
+    }
+
     fn clipboard_completed(&mut self, completion: OverlayClipboardCompletion) -> OverlayEffect {
+        if let OverlayClipboardCompletion::Fetched(bytes) = &completion {
+            let pasted = self.clipboard.fetched(bytes.as_deref());
+            self.pasted(pasted);
+            return OverlayEffect::Redraw;
+        }
         if let Some(dialog) = &mut self.dialog {
             if let Dialog::Name { input, error, .. } = dialog
                 && editor::complete(input, completion)
@@ -1582,12 +1615,15 @@ mod tests {
         let mut feature = opened(&folder);
         feature.browser.selection.only(1);
         press_key(&mut feature, KeyAction::Cut);
-        assert!(feature.jobs.is_cut(&folder.0.join("notes.txt")));
+        assert!(feature.clipboard.is_cut(&folder.0.join("notes.txt")));
         feature.navigate(|browser| browser.go(Location::Folder(folder.0.join("inner"))));
         press_key(&mut feature, KeyAction::Paste);
         work(&mut feature, |feature| picks(feature) == ["notes.txt"]);
         assert!(!folder.0.join("notes.txt").exists());
-        assert!(!feature.jobs.can_paste(), "it is not there to be cut again");
+        assert!(
+            !feature.clipboard.can_paste(),
+            "it is not there to be cut again"
+        );
 
         press_key(&mut feature, KeyAction::Undo);
         work(&mut feature, |feature| !feature.jobs.busy());
@@ -1658,7 +1694,7 @@ mod tests {
         ] {
             press_key(&mut feature, action);
         }
-        assert!(!feature.jobs.busy() && !feature.jobs.can_paste());
+        assert!(!feature.jobs.busy() && !feature.clipboard.can_paste());
         assert!(folder.0.join("notes.txt").exists());
     }
 
@@ -1686,8 +1722,8 @@ mod tests {
             send(&mut feature, KeyInput::Action(KeyAction::Down));
         }
         enter(&mut feature);
-        assert!(feature.menu.is_none() && feature.jobs.can_paste());
-        assert!(!feature.jobs.is_cut(&folder.0.join("inner")));
+        assert!(feature.menu.is_none() && feature.clipboard.can_paste());
+        assert!(!feature.clipboard.is_cut(&folder.0.join("inner")));
     }
 
     #[test]
@@ -1824,7 +1860,7 @@ mod tests {
                 "{action:?}"
             );
         }
-        assert!(!feature.jobs.can_paste());
+        assert!(!feature.clipboard.can_paste());
 
         press_key(&mut feature, KeyAction::Activate);
         assert!(feature.preview.is_some(), "looked at, not opened");
@@ -1876,5 +1912,34 @@ mod tests {
         settle(&mut feature, |feature| feature.browser.count() == 0);
         press_button(&mut feature);
         assert!(feature.dialog.is_none(), "nothing left to empty");
+    }
+
+    #[test]
+    fn files_copied_in_another_application_can_be_pasted_here() {
+        let folder = Folder::new("clipboard");
+        let mut feature = opened(&folder);
+        feature.navigate(|browser| browser.go(Location::Folder(folder.0.join("inner"))));
+        let gnome = c"x-special/gnome-copied-files";
+        feature.clipboard_changed(false, &|format| format == gnome);
+        assert!(feature.clipboard.can_paste());
+        press_key(&mut feature, KeyAction::Paste);
+        assert!(!feature.jobs.busy(), "it has to be asked for first");
+        assert!(matches!(
+            feature.take_clipboard_intent(),
+            Some(OverlayClipboardIntent::Fetch(format)) if format == gnome
+        ));
+        // Wherever the window has gone since, it goes where it was asked to.
+        feature.navigate(Browser::go_up);
+        let list = format!("cut\nfile://{}/notes.txt", folder.0.display());
+        let fetched = OverlayClipboardCompletion::Fetched(Some(list.into_bytes()));
+        feature.clipboard_completed(fetched);
+        work(&mut feature, |feature| !feature.jobs.busy());
+        assert!(folder.0.join("inner/notes.txt").exists());
+        assert!(!folder.0.join("notes.txt").exists());
+        assert!(matches!(
+            feature.take_clipboard_intent(),
+            Some(OverlayClipboardIntent::Clear)
+        ));
+        assert!(!feature.clipboard.can_paste());
     }
 }

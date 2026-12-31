@@ -3,25 +3,14 @@
 use crate::platform::file_ops::{
     Answer, Conflict, OpsUpdate, OpsWorker, Outcome, Progress, Request, Reversal,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::os::fd::RawFd;
-use std::path::{Path, PathBuf};
 
 /// How many things can be taken back, one after another.
 const MAX_UNDO: usize = 20;
 
-/// Entries waiting to be pasted. They are named, not held: whatever they are when pasted is what
-/// goes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Clipboard {
-    paths: Vec<PathBuf>,
-    /// The same again for what was cut, asked about for every entry in every frame.
-    cut: Option<HashSet<PathBuf>>,
-}
-
 pub(super) struct Jobs {
     worker: OpsWorker,
-    clipboard: Option<Clipboard>,
     waiting: VecDeque<Request>,
     /// How far along the one being done is, while one is.
     running: Option<Progress>,
@@ -41,7 +30,6 @@ impl Jobs {
     pub(super) fn start() -> Result<Self, String> {
         Ok(Self {
             worker: OpsWorker::start()?,
-            clipboard: None,
             waiting: VecDeque::new(),
             running: None,
             emptying: false,
@@ -65,44 +53,6 @@ impl Jobs {
     pub(super) fn fraction(&self) -> Option<f32> {
         let Progress { done, total } = self.running?;
         (total > 0).then(|| (done as f64 / total as f64).clamp(0.0, 1.0) as f32)
-    }
-
-    pub(super) fn take(&mut self, paths: Vec<PathBuf>, cut: bool) {
-        if !paths.is_empty() {
-            let cut = cut.then(|| paths.iter().cloned().collect());
-            self.clipboard = Some(Clipboard { paths, cut });
-        }
-    }
-
-    pub(super) fn can_paste(&self) -> bool {
-        self.clipboard.is_some()
-    }
-
-    /// Whether this is waiting to be moved, which is drawn on it.
-    pub(super) fn is_cut(&self, path: &Path) -> bool {
-        let cut = self
-            .clipboard
-            .as_ref()
-            .and_then(|clipboard| clipboard.cut.as_ref());
-        cut.is_some_and(|cut| cut.contains(path))
-    }
-
-    pub(super) fn paste(&mut self, into: PathBuf) {
-        // What was cut can be pasted once; it is not where it was afterwards.
-        let request = match self.clipboard.take_if(|clipboard| clipboard.cut.is_some()) {
-            Some(Clipboard { paths, .. }) => Request::Move {
-                sources: paths,
-                into,
-            },
-            None => match &self.clipboard {
-                Some(Clipboard { paths, .. }) => Request::Copy {
-                    sources: paths.clone(),
-                    into,
-                },
-                None => return,
-            },
-        };
-        self.submit(request);
     }
 
     pub(super) fn can_undo(&self) -> bool {

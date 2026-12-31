@@ -550,13 +550,20 @@ on the network is not looked through.
 | Space | Preview an image or a text file; again to close |
 | Backspace | Up one folder, when the filter is empty |
 | Ctrl, Shift + click, Shift + arrows, Ctrl+A | Pick several; so does dragging a box from empty space |
-| Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste, within this window |
+| Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste, here or with another application |
 | F2 | Rename |
 | Ctrl+Shift+N | New folder |
 | Delete | Move to the trash |
 | Ctrl+Z | Undo the last operation, up to twenty back |
 | Right click, Menu, Shift+F10 | What can be done here |
 | Escape | Close the preview, then clear the filter; never the window |
+
+Files are copied through the desktop's clipboard, in the forms Nautilus, Nemo, Thunar,
+PCManFM and Dolphin share, and as plain paths for a terminal. What was cut leaves the
+clipboard once it is pasted. As with any Wayland application, what a window copied is
+gone when that window closes, unless a clipboard manager keeps it. Only files on this
+computer can be pasted, and a sandboxed application may not be allowed to open what it is
+given.
 
 The sidebar lists your folders, the trash, and anything mounted under `/run/media`, `/media` or
 `/mnt`. It is read again when you change folder, and is hidden in a narrow window.

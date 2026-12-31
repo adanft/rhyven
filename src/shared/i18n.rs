@@ -344,6 +344,9 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
             "Lo que aún no se ha borrado se queda en la papelera."
         }
         "Nothing says where it was" => "No se sabe dónde estaba",
+        "Only files on this computer can be pasted" => {
+            "Solo se pueden pegar archivos de este equipo"
+        }
         "Select All" => "Seleccionar todo",
         "Undo" => "Deshacer",
         "Create" => "Crear",
