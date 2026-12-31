@@ -56,7 +56,8 @@ cd rhyven
 ```
 
 Run `install.sh` as your regular user; it uses `sudo` only for installation.
-It replaces `/usr/local/bin/rhyven` and `/etc/pam.d/rhyven`.
+It replaces `/usr/local/bin/rhyven` and `/etc/pam.d/rhyven`, and puts the file manager's
+desktop entry and D-Bus service under `/usr/local/share`.
 To build without installing, use `cargo build --release`; the binary is
 `target/release/rhyven`.
 

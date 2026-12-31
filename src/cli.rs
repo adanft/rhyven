@@ -442,6 +442,23 @@ mod tests {
         );
     }
 
+    /// What `install.sh` puts in place runs commands this program has.
+    #[test]
+    fn the_installed_files_start_the_file_manager() {
+        let entry = include_str!("../desktop/rhyven-files.desktop");
+        let service = include_str!("../desktop/rhyven.FileManager1.service");
+        let run = |text: &str, folder: &str| {
+            let line = text.lines().find_map(|line| line.strip_prefix("Exec="));
+            let line = line.expect("a command").replace("%f", folder);
+            parse(line.split(' ').skip(1).map(str::to_owned))
+        };
+        let folder = Some("/tmp".into());
+        assert_eq!(run(entry, "/tmp"), Ok(Command::Files { folder }));
+        assert_eq!(run(service, ""), Ok(Command::FilesService));
+        let name = format!("\nName={}\n", crate::platform::file_manager1::NAME);
+        assert!(service.contains(&name));
+    }
+
     #[test]
     fn a_lock_told_where_to_report_carries_that_descriptor() {
         assert_eq!(

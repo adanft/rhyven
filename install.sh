@@ -19,5 +19,22 @@ sudo install -m 755 target/release/rhyven "$install_dir/rhyven"
 pam_dir="/etc/pam.d"
 sudo install -m 644 -o root -g root pam/rhyven "$pam_dir/rhyven"
 
+# What tells the desktop there is a file manager here: an entry for launchers and for whoever picks
+# what folders open with, and a service the bus starts when a program wants a file shown in its
+# folder. Neither makes it the default. That is the user's to choose.
+share_dir="/usr/local/share"
+sudo install -D -m 644 desktop/rhyven-files.desktop "$share_dir/applications/rhyven-files.desktop"
+sudo install -D -m 644 desktop/rhyven.FileManager1.service \
+	"$share_dir/dbus-1/services/rhyven.FileManager1.service"
+# Both are read from a list made beforehand. Without these the next login picks them up.
+if command -v update-desktop-database >/dev/null; then
+	sudo update-desktop-database -q "$share_dir/applications" || true
+fi
+if command -v busctl >/dev/null; then
+	busctl --user --quiet call org.freedesktop.DBus /org/freedesktop/DBus \
+		org.freedesktop.DBus ReloadConfig || true
+fi
+
 printf '%s\n' "Installed the current release build at $install_dir/rhyven"
 printf '%s\n' "Installed the PAM stack at $pam_dir/rhyven"
+printf '%s\n' "Installed the file manager's desktop entry and D-Bus service in $share_dir"

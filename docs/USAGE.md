@@ -82,7 +82,8 @@ by `XDG_CONFIG_HOME`. Icon data uses the XDG data locations.
 
 The [README installation steps](../README.md#install) cover release downloads and
 source builds. In a source checkout, `./install.sh` builds a release and installs
-`/usr/local/bin/rhyven` and `/etc/pam.d/rhyven`. It replaces both files on upgrades;
+`/usr/local/bin/rhyven` and `/etc/pam.d/rhyven`, and the file manager's desktop entry and
+D-Bus service under `/usr/local/share`. It replaces them on upgrades;
 it does not install a unit, autostart entry or personal configuration.
 
 ### The PAM stack
@@ -558,6 +559,17 @@ on the network is not looked through.
 | Ctrl+Z | Undo the last operation, up to twenty back |
 | Right click, Menu, Shift+F10 | What can be done here |
 | Escape | Close the preview, then clear the filter; never the window |
+
+`./install.sh` also installs what other programs find a file manager by. "Files" is in the
+launcher, and "Show in folder" in a browser opens the folder with the file picked, unless
+another file manager answers for that first. Folders open here once you choose it, as with
+any other application:
+
+```sh
+xdg-mime default rhyven-files.desktop inode/directory
+```
+
+`rhyven files --select FILE...` opens a folder with those files picked.
 
 Files are copied through the desktop's clipboard, in the forms Nautilus, Nemo, Thunar,
 PCManFM and Dolphin share, and as plain paths for a terminal. What was cut leaves the
