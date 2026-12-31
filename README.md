@@ -25,7 +25,7 @@ sudo pacman -S hyprland wayland libglvnd pango cairo libxkbcommon glib2 librsvg 
 Optional:
 
 ```sh
-sudo pacman -S pipewire wireplumber        # sound
+sudo pacman -S pipewire-pulse wireplumber  # sound
 sudo pacman -S networkmanager              # Wi-Fi and Ethernet
 sudo pacman -S bluez                       # Bluetooth
 sudo pacman -S power-profiles-daemon       # power profiles
@@ -50,14 +50,20 @@ In `hyprland.lua`:
 ```lua
 hl.on("hyprland.start", function()
     hl.exec_cmd("rhyven")
+    hl.exec_cmd("rhyven polkit")
 end)
 
 hl.bind("SUPER + D", hl.dsp.exec_cmd("rhyven launcher"))
 hl.bind("SUPER + E", hl.dsp.exec_cmd("rhyven files"))
-hl.bind("SUPER + L", hl.dsp.exec_cmd("rhyven lock"))
+hl.bind("SUPER + T", hl.dsp.exec_cmd("rhyven theme"))
+hl.bind("SUPER + W", hl.dsp.exec_cmd("rhyven wallpaper"))
 hl.bind("SUPER + X", hl.dsp.exec_cmd("rhyven powermenu"))
 hl.bind("Print", hl.dsp.exec_cmd("rhyven screenshot"))
 ```
+
+The control center, notifications and calendar open from the bar, and settings from the control
+center. `rhyven polkit` asks for your password when an application needs it; leave that line out
+if you run another agent, and see [its current limits](docs/USAGE.md#authentication-agent).
 
 | Command | Opens |
 | --- | --- |

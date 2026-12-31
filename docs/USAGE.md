@@ -23,7 +23,7 @@ turns on its own feature, and is not missed by the others:
 
 | Service or program | Used for |
 | --- | --- |
-| PipeWire and WirePlumber | Volume, devices and sound of each application |
+| PipeWire, WirePlumber and `pactl` | Volume, devices and sound of each application |
 | NetworkManager | Wi-Fi and Ethernet |
 | BlueZ | Bluetooth |
 | `power-profiles-daemon` | Power profiles |
@@ -128,7 +128,7 @@ dropped or shortened; the last module in each lane is its positional anchor.
 | `backlight` | Screen brightness | Control center (Home tab) |
 | `battery` | Charge and charging state | — |
 | `clock` | Time | — |
-| `date` | Localized date | — |
+| `date` | Localized date | Calendar |
 | `workspaces` | Hyprland workspace pills | Activate the clicked workspace |
 | `window-title` | Focused Hyprland window title | — |
 | `media` | Active MPRIS player | Control center (Home tab) |
