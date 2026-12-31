@@ -1,11 +1,9 @@
 //! Direct, shell-free detached process execution.
 
-use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -15,23 +13,11 @@ use std::time::Duration;
 use std::time::Instant;
 
 use super::log::{self, Level};
+use super::terminal;
 
 mod helpers;
 pub(crate) use helpers::{Helper, Helpers};
 
-const TERMINAL_CANDIDATES: [&str; 11] = [
-    "x-terminal-emulator",
-    "ghostty",
-    "kitty",
-    "alacritty",
-    "wezterm",
-    "foot",
-    "konsole",
-    "gnome-terminal",
-    "ptyxis",
-    "kgx",
-    "xterm",
-];
 const CHILD_WAIT_STEP: Duration = Duration::from_millis(5);
 const SIGKILL: i32 = 9;
 
@@ -123,13 +109,13 @@ pub(crate) fn command_for(
     terminal: bool,
     working_dir: Option<&Path>,
 ) -> Result<DirectCommand, String> {
-    let terminal = terminal.then(resolve_terminal).transpose()?;
+    let terminal = terminal.then(terminal::resolve).transpose()?;
     command_from_argv(argv, terminal.as_deref(), working_dir)
 }
 
 /// Opens the user's terminal with nothing but their shell in it, standing in `directory`.
 pub(crate) fn open_terminal(directory: &Path) -> Result<(), ProcessError> {
-    let terminal = resolve_terminal().map_err(ProcessError::Command)?;
+    let terminal = terminal::resolve().map_err(ProcessError::Command)?;
     let command = |arguments| DirectCommand {
         program: terminal.clone(),
         arguments,
@@ -161,7 +147,7 @@ fn folder_arguments(terminal: &OsStr, directory: &Path) -> (Vec<OsString>, Optio
                 "--gtk-single-instance=false".into(),
             ]),
         ),
-        Some("xdg-terminal-exec") => (vec![naming("--dir=")], None),
+        Some(terminal::LAUNCHER) => (vec![naming("--dir=")], None),
         _ => (Vec::new(), None),
     }
 }
@@ -415,59 +401,13 @@ fn command_from_argv(
     })
 }
 
-fn resolve_terminal() -> Result<OsString, String> {
-    resolve_terminal_with(env::var_os("TERMINAL"), executable_on_path)
-}
-
-fn resolve_terminal_with(
-    terminal: Option<OsString>,
-    executable_on_path: impl Fn(&OsStr) -> bool,
-) -> Result<OsString, String> {
-    if let Some(terminal) = terminal
-        && is_single_program(&terminal)
-        && executable_on_path(&terminal)
-    {
-        return Ok(terminal);
-    }
-    if executable_on_path(OsStr::new("xdg-terminal-exec")) {
-        return Ok(OsString::from("xdg-terminal-exec"));
-    }
-    TERMINAL_CANDIDATES
-        .iter()
-        .map(OsString::from)
-        .find(|terminal| executable_on_path(terminal))
-        .ok_or_else(|| "no supported terminal found; set TERMINAL to one executable".into())
-}
-
-fn is_single_program(program: &OsStr) -> bool {
-    program
-        .to_str()
-        .is_some_and(|program| !program.is_empty() && !program.chars().any(char::is_whitespace))
-}
-
-fn executable_on_path(program: &OsStr) -> bool {
-    let path = Path::new(program);
-    if path.is_absolute() {
-        return is_executable_file(path);
-    }
-    path.components().count() == 1
-        && env::var_os("PATH").is_some_and(|paths| {
-            env::split_paths(&paths).any(|directory| is_executable_file(&directory.join(path)))
-        })
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-}
-
 fn terminal_arguments(terminal: &OsStr, app_argv: &[String]) -> Vec<OsString> {
     let terminal_name = Path::new(terminal)
         .file_name()
         .and_then(OsStr::to_str)
         .unwrap_or_default();
     let mut arguments = Vec::with_capacity(app_argv.len() + 2);
-    if terminal_name == "xdg-terminal-exec" {
+    if terminal_name == terminal::LAUNCHER {
         arguments.push("--".into());
     } else if terminal_name == "wezterm" {
         arguments.extend([OsString::from("start"), OsString::from("--")]);
@@ -642,8 +582,8 @@ mod tests {
     }
 
     use super::{
-        Helpers, SIGKILL, command_from_argv, kill, launched, output_until, reap,
-        resolve_terminal_with, spawn, status_until, terminal_arguments,
+        Helpers, SIGKILL, command_from_argv, kill, launched, output_until, reap, spawn,
+        status_until, terminal_arguments,
     };
     use std::ffi::{OsStr, OsString};
     use std::io::Read;
@@ -901,36 +841,6 @@ mod tests {
             terminal_arguments(OsString::from("wezterm").as_os_str(), &app_argv),
             ["start", "--", "runner", "argument with spaces"].map(OsString::from)
         );
-    }
-
-    #[test]
-    fn terminal_environment_beats_xdg_terminal_exec() {
-        let terminal = resolve_terminal_with(Some("custom-terminal".into()), |program| {
-            matches!(
-                program.to_str(),
-                Some("custom-terminal" | "xdg-terminal-exec")
-            )
-        })
-        .unwrap();
-
-        assert_eq!(terminal, OsString::from("custom-terminal"));
-    }
-
-    #[test]
-    fn xdg_terminal_exec_beats_known_terminal_candidates() {
-        let terminal = resolve_terminal_with(None, |program| {
-            matches!(program.to_str(), Some("xdg-terminal-exec" | "foot"))
-        })
-        .unwrap();
-
-        assert_eq!(terminal, OsString::from("xdg-terminal-exec"));
-    }
-
-    #[test]
-    fn known_terminal_is_used_when_xdg_terminal_exec_is_unavailable() {
-        let terminal = resolve_terminal_with(None, |program| program == "foot").unwrap();
-
-        assert_eq!(terminal, OsString::from("foot"));
     }
 
     #[test]

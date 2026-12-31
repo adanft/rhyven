@@ -122,7 +122,7 @@ bare `rhyven`.
 | `rhyven --version`, `-V` | Print version information and exit |
 | `rhyven launcher` | Application launcher |
 | `rhyven controlcenter [X [Y]] [TAB]` | Unified control center, optionally anchored at screen coordinates `X` / `Y` on `TAB` |
-| `rhyven settings` | Live configuration panel for `bar.toml` and `rhyven.toml` |
+| `rhyven settings` | Live configuration panel for `bar.toml` and `rhyven.toml`, and for the default applications |
 | `rhyven calendar [X Y]` | Calendar panel, optionally anchored at screen coordinates `X Y` |
 | `rhyven notifications` | Open the unified control center on the Notifications tab |
 | `rhyven wallpaper` | Wallpaper gallery |
@@ -173,9 +173,28 @@ starts; reopen it after installing or changing desktop entries.
 For `Terminal=true` entries, set `TERMINAL` to **one executable**, not a command
 with flags, for example `TERMINAL=foot rhyven launcher`. It must be executable
 on `PATH` or an executable absolute path. Otherwise Rhyven tries
-`xdg-terminal-exec`, then `x-terminal-emulator`, `ghostty`, `kitty`, `alacritty`,
+`xdg-terminal-exec`, then the first installed terminal in `xdg-terminals.list`, which is
+where [Settings](#default-applications) keeps the one you choose, then `x-terminal-emulator`, `ghostty`, `kitty`, `alacritty`,
 `wezterm`, `foot`, `konsole`, `gnome-terminal`, `ptyxis`, `kgx`, and `xterm`.
 Export the variable in the environment that starts the launcher to keep the choice.
+
+---
+
+## Default applications
+
+The Apps tab of `rhyven settings` says what opens web pages, mail links, images, videos,
+music, PDF documents, text files and folders, and which terminal is yours. Press one to see
+the installed applications that can, and press another to change it. It is saved at once.
+
+The choice is yours on every desktop, not only here: it goes to `~/.config/mimeapps.list`,
+which GNOME, KDE, Xfce and the rest share. Choosing for images, videos or music covers every
+format of that kind the application says it opens. The terminal goes to
+`~/.config/xdg-terminals.list`, which not every program reads.
+
+A desktop can have a list of its own, such as `~/.config/hyprland-mimeapps.list`, that is
+read first while you are in it. Rhyven never changes that one: if it decides something other
+than what you chose, the top of the panel says which file it is. `TERMINAL` comes before the
+chosen terminal in the same way.
 
 ---
 

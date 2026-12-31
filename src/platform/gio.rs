@@ -5,7 +5,7 @@
 
 use super::icon::ThemedIcon;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 #[repr(C)]
@@ -13,6 +13,13 @@ struct GError {
     domain: u32,
     code: c_int,
     message: *mut c_char,
+}
+
+#[repr(C)]
+struct GList {
+    data: *mut c_void,
+    next: *mut GList,
+    previous: *mut GList,
 }
 
 #[link(name = "gio-2.0")]
@@ -44,6 +51,21 @@ unsafe extern "C" {
     fn g_file_info_get_content_type(info: *mut c_void) -> *const c_char;
     fn g_content_type_get_description(kind: *const c_char) -> *mut c_char;
     fn g_io_error_quark() -> u32;
+    fn g_desktop_app_info_new(id: *const c_char) -> *mut c_void;
+    fn g_desktop_app_info_get_categories(app_info: *mut c_void) -> *const c_char;
+    fn g_app_info_get_all() -> *mut GList;
+    fn g_app_info_get_recommended_for_type(kind: *const c_char) -> *mut GList;
+    fn g_app_info_get_default_for_type(kind: *const c_char, needs_uris: c_int) -> *mut c_void;
+    fn g_app_info_set_as_default_for_type(
+        app_info: *mut c_void,
+        kind: *const c_char,
+        error: *mut *mut GError,
+    ) -> c_int;
+    fn g_app_info_get_supported_types(app_info: *mut c_void) -> *const *const c_char;
+    fn g_app_info_get_id(app_info: *mut c_void) -> *const c_char;
+    fn g_app_info_get_display_name(app_info: *mut c_void) -> *const c_char;
+    fn g_app_info_get_executable(app_info: *mut c_void) -> *const c_char;
+    fn g_app_info_should_show(app_info: *mut c_void) -> c_int;
     fn g_file_trash(file: *mut c_void, cancellable: *mut c_void, error: *mut *mut GError) -> c_int;
     fn g_file_copy_attributes(
         source: *mut c_void,
@@ -62,6 +84,7 @@ unsafe extern "C" {
         error: *mut *mut GError,
     ) -> *mut c_char;
     fn g_free(memory: *mut c_void);
+    fn g_list_free(list: *mut GList);
 }
 
 #[link(name = "gobject-2.0")]
@@ -92,6 +115,152 @@ pub(crate) fn activate_desktop_entry(path: &Path) -> Result<(), String> {
             "GIO could not activate the desktop entry",
         ))
     }
+}
+
+/// An application, by the desktop entry every list of them names it with and by its own name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct App {
+    pub(crate) id: String,
+    pub(crate) name: String,
+}
+
+/// What GIO knows about an application, released once done with.
+struct AppInfo(*mut c_void);
+
+impl Drop for AppInfo {
+    fn drop(&mut self) {
+        // SAFETY: owned by this value and released once.
+        unsafe { g_object_unref(self.0) };
+    }
+}
+
+impl AppInfo {
+    fn named(id: &str) -> Option<Self> {
+        let id = CString::new(id).ok()?;
+        // SAFETY: `id` outlives the call, which returns null or an object handed to the caller.
+        let info = unsafe { g_desktop_app_info_new(id.as_ptr()) };
+        (!info.is_null()).then_some(Self(info))
+    }
+
+    /// Takes over a list GIO made for the caller and everything in it.
+    ///
+    /// # Safety
+    /// `list` must be null or an owned list of owned `GAppInfo`, not used again.
+    unsafe fn all(list: *mut GList) -> Vec<Self> {
+        let mut infos = Vec::new();
+        let mut next = list;
+        // SAFETY: every node is live until the list is freed, once, after the walk; what each one
+        // holds passes to an `AppInfo`.
+        unsafe {
+            while !next.is_null() {
+                infos.push(Self((*next).data));
+                next = (*next).next;
+            }
+            g_list_free(list);
+        }
+        infos
+    }
+
+    /// The application, when it is one of the installed, which have a name to be listed by.
+    fn app(&self) -> Option<App> {
+        // SAFETY: both strings are borrowed from the live info and copied.
+        unsafe {
+            Some(App {
+                id: text(g_app_info_get_id(self.0))?,
+                name: text(g_app_info_get_display_name(self.0))?,
+            })
+        }
+    }
+
+    fn is_shown(&self) -> bool {
+        // SAFETY: the info is live.
+        unsafe { g_app_info_should_show(self.0) != 0 }
+    }
+}
+
+/// # Safety
+/// `value` must be null or a string that lives through the call.
+unsafe fn text(value: *const c_char) -> Option<String> {
+    // SAFETY: the caller's contract, once it is known not to be null.
+    (!value.is_null()).then(|| {
+        unsafe { CStr::from_ptr(value) }
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
+pub(crate) fn app(id: &str) -> Option<App> {
+    AppInfo::named(id)?.app()
+}
+
+/// The program an application runs.
+pub(crate) fn program_of(id: &str) -> Option<PathBuf> {
+    let info = AppInfo::named(id)?;
+    // SAFETY: the string is borrowed from the live info and copied.
+    unsafe { text(g_app_info_get_executable(info.0)) }.map(PathBuf::from)
+}
+
+/// The applications that say they open a type, leaving out the ones that ask not to be shown.
+pub(crate) fn apps_for(kind: &CStr) -> Vec<App> {
+    // SAFETY: `kind` outlives the call, and the list and all in it are handed over.
+    let infos = unsafe { AppInfo::all(g_app_info_get_recommended_for_type(kind.as_ptr())) };
+    let shown = infos.iter().filter(|info| info.is_shown());
+    shown.filter_map(AppInfo::app).collect()
+}
+
+/// The applications of a category of the desktop menu.
+pub(crate) fn apps_in(category: &str) -> Vec<App> {
+    // SAFETY: the list and all in it are handed over.
+    let infos = unsafe { AppInfo::all(g_app_info_get_all()) };
+    let belongs = |info: &&AppInfo| {
+        // SAFETY: everything GIO lists on Unix is a `GDesktopAppInfo`; the string is borrowed from
+        // the live info and copied.
+        let categories = unsafe { text(g_desktop_app_info_get_categories(info.0)) };
+        info.is_shown() && categories.is_some_and(|all| all.split(';').any(|one| one == category))
+    };
+    let found = infos.iter().filter(belongs);
+    found.filter_map(AppInfo::app).collect()
+}
+
+/// The application the user's configuration names for a type.
+pub(crate) fn default_for(kind: &CStr) -> Option<App> {
+    // SAFETY: `kind` outlives the call, which returns null or an object handed to the caller.
+    let info = unsafe { g_app_info_get_default_for_type(kind.as_ptr(), 0) };
+    if info.is_null() {
+        return None;
+    }
+    AppInfo(info).app()
+}
+
+/// The types an application says it opens.
+pub(crate) fn kinds_of(id: &str) -> Vec<CString> {
+    let mut kinds = Vec::new();
+    if let Some(info) = AppInfo::named(id) {
+        // SAFETY: null or a null-terminated array the live info owns, copied here.
+        unsafe {
+            let mut next = g_app_info_get_supported_types(info.0);
+            while !next.is_null() && !(*next).is_null() {
+                kinds.push(CStr::from_ptr(*next).to_owned());
+                next = next.add(1);
+            }
+        }
+    }
+    kinds
+}
+
+/// Names an application for each of these types in the user's configuration.
+pub(crate) fn set_default(id: &str, kinds: &[CString]) -> Result<(), String> {
+    let info = AppInfo::named(id).ok_or("the application is no longer installed")?;
+    for kind in kinds {
+        let mut error = ptr::null_mut();
+        // SAFETY: the info is live and `kind` outlives the call; the error is read and freed once.
+        unsafe {
+            if g_app_info_set_as_default_for_type(info.0, kind.as_ptr(), &mut error) == 0 {
+                return Err(take_error(error, "the default could not be saved"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `GIOErrorEnum`, the few that mean something here. "Not supported" is both how GIO says that

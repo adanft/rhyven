@@ -53,6 +53,16 @@ pub(crate) fn tr(lang: Language, text: &'static str) -> &'static str {
     tr_str(lang, text).unwrap_or(text)
 }
 
+/// Says that something else decides before what was chosen, for one type or for all.
+pub(crate) fn format_shadowed(lang: Language, by: &str, kind: Option<&str>) -> String {
+    match (lang, kind) {
+        (Language::En, Some(kind)) => format!("{by} comes first for {kind}"),
+        (Language::En, None) => format!("{by} comes first"),
+        (Language::Es, Some(kind)) => format!("{by} va antes en {kind}"),
+        (Language::Es, None) => format!("{by} va antes"),
+    }
+}
+
 /// Translates a runtime-owned English UI string into `lang`, returning `None` if no translation
 /// applies (preserving dynamic names like SSIDs, devices, or usernames verbatim).
 pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
@@ -79,6 +89,18 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
         "Bar" => "Barra",
         "Modules" => "Módulos",
         "Session" => "Sesión",
+        "Apps" => "Aplicaciones",
+        "Web browser" => "Navegador web",
+        "Mail" => "Correo",
+        "Images" => "Imágenes",
+        "Videos" => "Videos",
+        "Music" => "Música",
+        "PDF documents" => "Documentos PDF",
+        "Text files" => "Archivos de texto",
+        "Folders" => "Carpetas",
+        "Terminal" => "Terminal",
+        "Not chosen" => "Sin elegir",
+        "No installed application opens this." => "Ninguna aplicación instalada abre esto.",
         "Language" => "Idioma",
         "Interface language" => "Idioma de la interfaz",
         "Applies live across Rhyven" => "Se aplica en vivo en todo Rhyven",

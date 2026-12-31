@@ -5,12 +5,14 @@ use super::model::{Change, LaneView, SettingsModel, Tab};
 use super::scene::{self, Layout, SliderId, Target, ToggleId, View};
 use crate::features::bar::config::BarConfig;
 use crate::features::lockscreen::config::SessionConfig;
+use crate::platform::default_apps::{self, Choices, Role, Shadow};
 use crate::platform::preferences;
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::{
     FeatureSources, OverlayClipboardCompletion, OverlayEffect, OverlayFeature, OverlayScene,
     OverlaySession, PointerButton, PointerCursor, SessionInputEvent, editor,
 };
+use crate::shared::i18n::format_shadowed;
 use crate::shared::ui::{Rect, TextInput};
 use crate::theme::Theme;
 use std::time::{Duration, Instant};
@@ -26,10 +28,44 @@ enum Persistence {
         bar_writes: Vec<BarConfig>,
         session_writes: Vec<SessionConfig>,
         fail_writes: bool,
+        apps: Vec<Choices>,
+        shadow: Option<Shadow>,
     },
 }
 
 impl Persistence {
+    fn choices(&self, role: Role) -> Choices {
+        match self {
+            Self::Preferences => default_apps::choices(role),
+            #[cfg(test)]
+            Self::Memory { apps, .. } => {
+                let kept = apps.iter().find(|choices| choices.role == role);
+                kept.cloned().unwrap_or(Choices {
+                    role,
+                    current: None,
+                    apps: Vec::new(),
+                })
+            }
+        }
+    }
+
+    fn choose_app(&mut self, role: Role, id: &str) -> Result<Option<Shadow>, String> {
+        match self {
+            Self::Preferences => default_apps::choose(role, id),
+            #[cfg(test)]
+            Self::Memory {
+                fail_writes: true, ..
+            } => Err("disk full".to_owned()),
+            #[cfg(test)]
+            Self::Memory { apps, shadow, .. } => {
+                for choices in apps.iter_mut().filter(|choices| choices.role == role) {
+                    choices.current = choices.apps.iter().find(|app| app.id == id).cloned();
+                }
+                Ok(shadow.take())
+            }
+        }
+    }
+
     fn save_bar(&mut self, config: &BarConfig) -> Result<(), String> {
         match self {
             Self::Preferences => preferences::set_bar_config(config),
@@ -329,6 +365,60 @@ impl SettingsFeature {
         }
     }
 
+    /// Asks again each time the tab is entered: what is installed, and what other programs chose,
+    /// change without this one.
+    fn load_apps(&mut self) {
+        let choices = Role::ALL.map(|role| self.persistence.choices(role));
+        self.model.apps = choices.into();
+        self.model.open_role = None;
+    }
+
+    /// Shows what could fill a role, all of it in sight if it fits, or puts it away.
+    fn toggle_role(&mut self, role: Role) -> OverlayEffect {
+        let open = self.model.open_role != Some(role);
+        self.model.open_role = open.then_some(role);
+        self.reconcile_layout();
+        if open {
+            let choices = self.model.apps.iter().find(|choices| choices.role == role);
+            let last = choices.map_or(0, |choices| choices.apps.len().saturating_sub(1));
+            for target in [Target::App(last), Target::Role(role)] {
+                self.scroll = self.ensure_layout().reveal_target(target);
+                self.reconcile_layout();
+            }
+        }
+        OverlayEffect::Redraw
+    }
+
+    fn choose_app(&mut self, place: usize) -> OverlayEffect {
+        let Some((role, app)) = self.ensure_layout().app_choice(place) else {
+            return OverlayEffect::None;
+        };
+        let id = app.id.clone();
+        self.error = match self.persistence.choose_app(role, &id) {
+            Ok(None) => None,
+            Ok(Some(shadow)) => Some(format_shadowed(
+                self.model.language(),
+                &shadow.by,
+                shadow.kind.as_deref(),
+            )),
+            Err(error) => {
+                crate::platform::log::line(
+                    crate::platform::log::Level::Error,
+                    "settings.apps",
+                    &error,
+                );
+                Some(error)
+            }
+        };
+        // What the desktop answers now, which is not always what was asked of it.
+        let choices = self.persistence.choices(role);
+        if let Some(kept) = self.model.apps.iter_mut().find(|kept| kept.role == role) {
+            *kept = choices;
+        }
+        self.reconcile_layout();
+        OverlayEffect::Redraw
+    }
+
     fn activate(&mut self, target: Target) -> OverlayEffect {
         match target {
             Target::Close => {
@@ -342,6 +432,7 @@ impl SettingsFeature {
                     Tab::Bar => self.model.reset_bar_shape(),
                     Tab::Modules => self.model.reset_bar_modules(),
                     Tab::Session => self.model.reset_session(),
+                    Tab::Apps => Change::NONE,
                 };
                 if !change.any() {
                     return OverlayEffect::None;
@@ -360,6 +451,10 @@ impl SettingsFeature {
                 }
                 self.flush_all();
                 self.model.tab = tab;
+                self.error = None;
+                if tab == Tab::Apps {
+                    self.load_apps();
+                }
                 self.scroll = 0;
                 self.dragging = None;
                 self.editor.cancel();
@@ -432,6 +527,8 @@ impl SettingsFeature {
                 self.reconcile_layout();
                 OverlayEffect::Redraw
             }
+            Target::Role(role) => self.toggle_role(role),
+            Target::App(place) => self.choose_app(place),
             Target::Slider(_) => OverlayEffect::None,
             Target::Step(slider, delta) => self.step_slider(slider, delta, true),
             Target::ModuleMove(slot, delta) => {
@@ -845,6 +942,8 @@ mod tests {
                 bar_writes: Vec::new(),
                 session_writes: Vec::new(),
                 fail_writes: false,
+                apps: Vec::new(),
+                shadow: None,
             },
         );
         feature.resized(1920, 1080);
@@ -1095,11 +1194,67 @@ mod tests {
                 bar_writes: Vec::new(),
                 session_writes: Vec::new(),
                 fail_writes: true,
+                apps: Vec::new(),
+                shadow: None,
             },
         );
         feature.resized(1920, 1080);
 
         feature.activate(Target::Toggle(ToggleId::BarBackground));
         assert_eq!(feature.error.as_deref(), Some("disk full"));
+    }
+
+    #[test]
+    fn a_role_opens_in_place_and_an_application_is_chosen_for_it() {
+        let app = |id: &str| crate::platform::gio::App {
+            id: id.into(),
+            name: id.to_uppercase(),
+        };
+        let mut feature = test_feature();
+        if let Persistence::Memory { apps, shadow, .. } = &mut feature.persistence {
+            apps.push(Choices {
+                role: Role::Terminal,
+                current: Some(app("one")),
+                apps: vec![app("one"), app("two")],
+            });
+            *shadow = Some(Shadow {
+                by: "$TERMINAL".into(),
+                kind: None,
+            });
+        }
+        let shown = |feature: &mut SettingsFeature| {
+            let targets = feature.ensure_layout().targets();
+            let apps = targets.iter().filter(|one| matches!(one, Target::App(_)));
+            apps.count()
+        };
+        let current = |feature: &SettingsFeature| {
+            let choices = feature.model.apps.last().unwrap();
+            choices.current.as_ref().unwrap().id.clone()
+        };
+        feature.activate(Target::Tab(Tab::Apps));
+        assert_eq!(feature.model.apps.len(), Role::ALL.len());
+        assert_eq!(shown(&mut feature), 0);
+        assert!(feature.ensure_layout().reset_button().is_none());
+
+        feature.activate(Target::Role(Role::Terminal));
+        assert_eq!(shown(&mut feature), 2);
+        feature.activate(Target::App(1));
+        assert_eq!(current(&feature), "two");
+        assert!(feature.error.as_ref().unwrap().contains("$TERMINAL"));
+        feature.activate(Target::App(0));
+        assert_eq!(feature.error, None);
+
+        if let Persistence::Memory { fail_writes, .. } = &mut feature.persistence {
+            *fail_writes = true;
+        }
+        feature.activate(Target::App(1));
+        assert!(feature.error.is_some());
+        assert_eq!(current(&feature), "one", "what is shown is what is so");
+
+        // Another role takes the place of the open one, and one nothing fills says so.
+        feature.activate(Target::Role(Role::Mail));
+        assert_eq!(shown(&mut feature), 0);
+        feature.activate(Target::Role(Role::Mail));
+        assert_eq!(feature.model.open_role, None);
     }
 }

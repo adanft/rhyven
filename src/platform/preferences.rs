@@ -527,11 +527,15 @@ fn config_root_from(config_home: Option<&str>, home: Option<&str>) -> Option<Con
 /// drifting apart. Nothing is created or opened here — a directory that does not exist yet is
 /// still the right one to watch for, because that is where it will appear.
 pub(crate) fn directory_path() -> Option<PathBuf> {
-    let config = match config_root()? {
+    Some(config_home()?.join(RHYVEN_DIRECTORY))
+}
+
+/// The user's configuration directory, where the files every program shares are too.
+pub(super) fn config_home() -> Option<PathBuf> {
+    Some(match config_root()? {
         ConfigRoot::Explicit(path) => PathBuf::from(path),
         ConfigRoot::HomeRelative(home) => PathBuf::from(home).join(CONFIG_HOME_FALLBACK),
-    };
-    Some(config.join(RHYVEN_DIRECTORY))
+    })
 }
 
 /// The config root this process's environment names: the one place every ambient read, write

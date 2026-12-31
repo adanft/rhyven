@@ -127,8 +127,8 @@ The heaviest files, so you know where the weight is:
 
 ### `src/platform/` — 59 modules, flat
 
-Only four are private (`cairo`, `descriptor`, `screenshot_notification`,
-`settings`), and `machine_writes` is `#[cfg(test)]`-gated
+Only five are private (`cairo`, `descriptor`, `screenshot_notification`,
+`settings`, `terminal`), and `machine_writes` is `#[cfg(test)]`-gated
 (`platform/mod.rs:28`).
 
 | Group | Modules |
@@ -138,7 +138,7 @@ Only four are private (`cairo`, `descriptor`, `screenshot_notification`,
 | Bus and services | `system_bus`, `gvariant`, `gio`, `glib_context`, `logind`, `system_services`, `tray_watcher`, `dbusmenu`, `secret_agent`, `bluetooth*`, `network*`, `wifi` |
 | Media and decode | `icon/` (`mod`, `decode`, `theme`, `bmp`, `png_rows.c`), `wallpaper`, `screenshot`, `wireplumber`, `audio` |
 | Workers | `audio_worker`, `backlight_worker`, `hyprland_snapshot_worker`, `icon_worker`, `system_services_worker`, `tray_worker`, `wallpaper_worker` |
-| Everything else | `log`, `retry` (`ServiceRetry` backoff), `preferences`, `local_time`, `pam`, `control`, `notification_ipc` |
+| Everything else | `log`, `retry` (`ServiceRetry` backoff), `preferences`, `local_time`, `pam`, `control`, `notification_ipc`, `default_apps`, `terminal` |
 
 Each worker pairs with a non-worker sibling. The sibling knows the domain; the
 worker only knows how to get off the thread and back.

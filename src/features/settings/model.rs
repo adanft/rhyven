@@ -7,6 +7,7 @@ use crate::features::bar::config::{BarConfig, Group, MAX_EDGE, Slot};
 use crate::features::bar::layout::{Rounding, standard_margin};
 use crate::features::bar::model::{ModuleId, starts_island};
 use crate::features::lockscreen::config::{MAX_IDLE_MINUTES, SessionConfig, sanitize_font_family};
+use crate::platform::default_apps::{Choices, Role};
 use crate::shared::i18n::{Language, format_idle_minutes as i18n_format_idle_minutes};
 use crate::shared::ui::glyph::{BALANCED, BLUETOOTH, MICROPHONE, WIFI_CONNECTED};
 use crate::shared::ui::{TextInput, volume};
@@ -25,10 +26,17 @@ pub(crate) enum Tab {
     Bar,
     Modules,
     Session,
+    Apps,
 }
 
 impl Tab {
-    pub(crate) const ALL: [Self; 4] = [Self::General, Self::Bar, Self::Modules, Self::Session];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::General,
+        Self::Bar,
+        Self::Modules,
+        Self::Session,
+        Self::Apps,
+    ];
 
     pub(crate) const fn label(self) -> &'static str {
         match self {
@@ -36,6 +44,7 @@ impl Tab {
             Self::Bar => "Bar",
             Self::Modules => "Modules",
             Self::Session => "Session",
+            Self::Apps => "Apps",
         }
     }
 
@@ -45,6 +54,7 @@ impl Tab {
             Self::Bar => "\u{f1513}",
             Self::Modules => "\u{f0570}",
             Self::Session => "\u{f033e}",
+            Self::Apps => "\u{f003b}",
         }
     }
 }
@@ -262,6 +272,22 @@ pub(crate) const fn slot_meta(slot: Slot) -> SlotMeta {
     }
 }
 
+/// Returns the Nerd Font glyph and display label for what an application is wanted for.
+pub(crate) const fn role_meta(role: Role) -> SlotMeta {
+    let (glyph, label) = match role {
+        Role::Browser => ("\u{f059f}", "Web browser"),
+        Role::Mail => ("\u{f01ee}", "Mail"),
+        Role::Images => ("\u{f02e9}", "Images"),
+        Role::Video => ("\u{f0567}", "Videos"),
+        Role::Music => ("\u{f0387}", "Music"),
+        Role::Pdf => ("\u{f0226}", "PDF documents"),
+        Role::Text => ("\u{f0219}", "Text files"),
+        Role::Files => ("\u{f024b}", "Folders"),
+        Role::Terminal => ("\u{f018d}", "Terminal"),
+    };
+    SlotMeta { glyph, label }
+}
+
 /// Flattened view of one active module inside a bar lane, carrying its effective visual plate
 /// grouping (matching the bar layout's exact `breaks_run` rule).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,6 +341,10 @@ pub(crate) struct SettingsModel {
     last_nonzero_idle: u32,
     pub tab: Tab,
     pub lane_view: LaneView,
+    /// What opens each kind of thing, as it was when the tab was entered or last changed.
+    pub apps: Vec<Choices>,
+    /// The role whose applications are being shown to choose from.
+    pub open_role: Option<Role>,
     available_fonts: Vec<FontCatalogEntry>,
     font_query: TextInput,
     filtered_include_default: bool,
@@ -350,6 +380,8 @@ impl SettingsModel {
             },
             tab: Tab::General,
             lane_view: LaneView::Left,
+            apps: Vec::new(),
+            open_role: None,
             available_fonts: entries,
             font_query: TextInput::new(64, false),
             filtered_include_default: true,
@@ -528,6 +560,8 @@ impl SettingsModel {
                 self.session.idle_lock_minutes() != standard.idle_lock_minutes()
                     || self.session.lock_before_suspend() != standard.lock_before_suspend()
             }
+            // The desktop's, not this shell's: there is no answer of ours to go back to.
+            Tab::Apps => false,
         }
     }
 
