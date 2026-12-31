@@ -65,6 +65,12 @@ pub(crate) enum Request {
         sources: Vec<PathBuf>,
         into: PathBuf,
     },
+    /// Let go over a folder: moved there on the same disk, and copied to another, which is what
+    /// every file manager takes it to mean.
+    Drop {
+        sources: Vec<PathBuf>,
+        into: PathBuf,
+    },
     Trash {
         paths: Vec<PathBuf>,
     },
@@ -218,6 +224,7 @@ fn perform(request: Request, host: &mut dyn Host) -> Outcome {
             job.transfer_all(&sources, &into, Errand::Copy);
         }
         Request::Move { sources, into } => job.transfer_all(&sources, &into, Errand::Move),
+        Request::Drop { sources, into } => job.drop_all(&sources, &into),
         Request::Trash { paths } => job.trash_all(&paths),
         Request::Restore { items } => job.restore_all(&items),
         Request::EmptyTrash { items } => job.empty_trash(&items),
@@ -388,6 +395,21 @@ impl Job<'_> {
 
     fn transfer_all(&mut self, sources: &[PathBuf], into: &Path, errand: Errand) {
         self.each(sources, PathBuf::as_path, |job, source, more| {
+            job.transfer(source, into, errand, more)
+        });
+    }
+
+    fn drop_all(&mut self, sources: &[PathBuf], into: &Path) {
+        self.each(sources, PathBuf::as_path, |job, source, more| {
+            let elsewhere = crosses_devices(&fs::symlink_metadata(source)?, into);
+            if elsewhere {
+                job.progress.total += size_of(source);
+            }
+            let errand = if elsewhere {
+                Errand::Copy
+            } else {
+                Errand::Move
+            };
             job.transfer(source, into, errand, more)
         });
     }

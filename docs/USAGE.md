@@ -552,6 +552,7 @@ on the network is not looked through.
 | Backspace | Up one folder, when the filter is empty |
 | Ctrl, Shift + click, Shift + arrows, Ctrl+A | Pick several; so does dragging a box from empty space |
 | Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste, here or with another application |
+| Drag | Onto a folder, a place in the sidebar, a step of the path, the trash or another application |
 | F2 | Rename |
 | Ctrl+Shift+N | New folder |
 | Ctrl+H | Show or hide hidden files |
@@ -570,6 +571,10 @@ xdg-mime default rhyven-files.desktop inode/directory
 ```
 
 `rhyven files --select FILE...` opens a folder with those files picked.
+
+What is dragged is moved within a disk and copied to another; hold Ctrl to copy either way.
+What another application only lets be copied is never moved. Holding something at the top or
+the bottom of the listing scrolls it. Dragging needs version 3 of `wl_data_device_manager`.
 
 Files are copied through the desktop's clipboard, in the forms Nautilus, Nemo, Thunar,
 PCManFM and Dolphin share, and as plain paths for a terminal. What was cut leaves the

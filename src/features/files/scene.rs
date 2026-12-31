@@ -1,5 +1,6 @@
 //! What the window looks like, from values alone.
 
+use super::drag::Mark;
 use super::layout::{
     Crumb, Layout, PADDING, ROW_ICON, Target, contained, crumb_gap, crumb_label, eject, tile,
 };
@@ -65,6 +66,10 @@ pub(super) struct View<'a> {
     pub(super) asking: bool,
     /// The box being dragged over the listing, where it is on screen.
     pub(super) band: Option<Rect>,
+    /// Where what is being dragged would go.
+    pub(super) drop: Option<Mark>,
+    /// What this window is dragging, and where the pointer has it.
+    pub(super) dragged: Option<((f32, f32), String)>,
     pub(super) job: Option<Job>,
     /// Which entries are waiting to be moved.
     pub(super) cut: &'a dyn Fn(&FileEntry) -> bool,
@@ -104,11 +109,67 @@ pub(super) fn compose(view: &View<'_>) -> OverlayScene {
         });
         scene.overlays.push(shape);
     }
+    if let Some(bounds) = view.drop.and_then(|mark| marked(view, mark)) {
+        let accent = ChoiceColors::resolve(palette).selected;
+        let mut shape = plate(bounds, ROW_RADIUS, accent.multiplied_alpha(0.15));
+        shape.border = Some(Border {
+            width: 2.0,
+            color: accent,
+        });
+        scene.overlays.push(shape);
+    }
+    if let Some((point, label)) = &view.dragged {
+        carried(&mut scene, *point, label, palette);
+    }
     match view.job {
         Some(job) => progress(&mut scene, view, job),
         None => status(&mut scene, view),
     }
     scene
+}
+
+/// The part of the window that lights up for a place something can be let go in.
+fn marked(view: &View<'_>, mark: Mark) -> Option<Rect> {
+    match mark {
+        Mark::Listing => Some(view.layout.content),
+        Mark::On(Target::Place(index)) => view.layout.place(index),
+        Mark::On(Target::Crumb(at)) => {
+            let crumbs = view.layout.crumbs(view.crumbs).into_iter();
+            crumbs
+                .clone()
+                .find_map(|(index, bounds)| (index == at).then_some(bounds))
+        }
+        Mark::On(Target::Entry(at)) => {
+            let window = view
+                .layout
+                .grid
+                .visible(view.browser.count(), view.browser.scroll);
+            let slot = window.into_iter().position(|index| index == at)?;
+            Some(view.layout.plate(slot))
+        }
+        Mark::On(_) => None,
+    }
+}
+
+/// What goes with the pointer while it is over this window, clear of the pointer itself.
+fn carried(scene: &mut OverlayScene, point: (f32, f32), label: &str, palette: &Palette) {
+    const WIDTH: f32 = 180.0;
+    let bounds = Rect::new(point.0 + 14.0, point.1 + 10.0, WIDTH, 30.0);
+    let mut sheet = plate(bounds, ROW_RADIUS, palette.surface_raised);
+    sheet.border = Some(Border {
+        width: 1.0,
+        color: palette.border,
+    });
+    scene.overlays.push(sheet);
+    let text = Rect::new(bounds.x + 10.0, bounds.y, WIDTH - 20.0, bounds.height);
+    over(
+        scene,
+        label,
+        text,
+        DETAIL_SIZE,
+        palette.text,
+        TextAlignment::Start,
+    );
 }
 
 /// Text over everything else, cut to its own box: what a menu and a question are written in.

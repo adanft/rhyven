@@ -1,7 +1,8 @@
 //! Connects the window's state to the world: input in, reads and launches out.
 
-use super::clipboard::{Clipboard, Pasted};
+use super::clipboard::{self, Clipboard, Pasted};
 use super::dialog::{Choice, Dialog};
+use super::drag::{self, Grab, Into as DropInto, Mark, Over, Spot};
 use super::jobs::{Jobs, News};
 use super::layout::{Crumb, Layout, Target, crumbs};
 use super::menu::{Command, Menu, Situation};
@@ -19,7 +20,7 @@ use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL};
 use crate::platform::xkb::{KeyAction, KeyInput, Modifiers};
 use crate::platform::{error_notification, preferences, trash};
 use crate::runtime::overlay::{
-    FeatureSources, OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect,
+    DragOver, FeatureSources, OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect,
     OverlayFeature, OverlayScene, PointerButton, PointerCursor, SessionInputEvent, editor,
 };
 use crate::shared::i18n::{Language, tr};
@@ -41,6 +42,10 @@ const THUMBNAIL_SIZE: u32 = 176;
 const MAX_THUMBNAILS: usize = 400;
 /// The most a preview is decoded at, whatever the window's size.
 const MAX_PREVIEW: f32 = 2048.0;
+/// Between two rows scrolled by holding something at the edge of the listing. A row of tiles is as
+/// tall as four of a list.
+const EDGE_PAUSE_LIST: Duration = Duration::from_millis(80);
+const EDGE_PAUSE_GRID: Duration = Duration::from_millis(280);
 /// Opening more files than this at once is taken for a slip.
 const MAX_OPENED: usize = 10;
 
@@ -83,6 +88,17 @@ pub(super) struct FilesFeature {
     questions: u64,
     /// Where a box being dragged started, as a place in the whole listing.
     band: Option<(f32, f32)>,
+    /// The entry being pressed.
+    grab: Option<Grab>,
+    /// What this window is dragging, wherever the pointer has taken it.
+    dragging: Option<Vec<PathBuf>>,
+    /// What is over the window, and where it would go.
+    over: Option<Over>,
+    spot: Option<Spot>,
+    /// Let go here, and on its way: where to, and whether as a copy.
+    landing: Option<(DropInto, Over, bool)>,
+    /// When the listing last scrolled under a drag held at its edge.
+    edge_scrolled: Duration,
     jobs: Jobs,
     clipboard: Clipboard,
     /// The window closes as soon as what is being done has stopped.
@@ -171,6 +187,12 @@ impl FilesFeature {
             waiting: None,
             questions: 0,
             band: None,
+            grab: None,
+            dragging: None,
+            over: None,
+            spot: None,
+            landing: None,
+            edge_scrolled: Duration::ZERO,
             jobs: Jobs::start()?,
             clipboard: Clipboard::default(),
             leaving: false,
@@ -198,6 +220,7 @@ impl FilesFeature {
         self.preview = None;
         self.menu = None;
         self.band = None;
+        self.grab = None;
         self.thumbnails.clear();
         self.last_press = None;
         self.filter_focused = false;
@@ -738,6 +761,109 @@ impl FilesFeature {
         OverlayEffect::Redraw
     }
 
+    /// The press has moved far enough: everything picked goes with the pointer.
+    fn carry(&mut self) -> OverlayEffect {
+        self.grab = None;
+        self.last_press = None;
+        let paths = self.picked_paths();
+        if paths.is_empty() {
+            return OverlayEffect::None;
+        }
+        self.clipboard.drag(&paths);
+        self.dragging = Some(paths);
+        self.hovered = None;
+        OverlayEffect::Redraw
+    }
+
+    /// Where what is over the window would go if it were let go now.
+    fn spot_for(&self, over: Over) -> Option<Spot> {
+        if self.dialog.is_some() || self.menu.is_some() {
+            return None;
+        }
+        let dragged = self.dragging.as_deref().unwrap_or_default();
+        let copying = self.modifiers.control;
+        let into = |location: &Location| match location {
+            Location::Folder(path) => DropInto::Folder(path.clone()),
+            Location::Trash => DropInto::Trash,
+        };
+        let target = self.target_at(over.point);
+        let on = match target {
+            Some(Target::Entry(index)) => self
+                .browser
+                .entry(index)
+                .filter(|entry| entry.is_directory() && entry.trashed.is_none())
+                // What is being dragged is not somewhere to drop it, but what is behind it is.
+                .filter(|entry| !dragged.contains(&entry.path))
+                .map(|entry| DropInto::Folder(entry.path.clone())),
+            Some(Target::Place(index)) => match &self.rows[index].leads {
+                Leads::To(location) => Some(into(location)),
+                Leads::Unmounted(_) => return None,
+            },
+            Some(Target::Crumb(index)) => Some(into(&self.crumbs[index].location)),
+            _ => None,
+        };
+        let spot = match (on, target) {
+            (Some(into), Some(target)) => Spot {
+                mark: Mark::On(target),
+                into,
+            },
+            _ => {
+                let in_listing = self.layout().in_listing(over.point.0, over.point.1);
+                if !in_listing || self.preview.is_some() {
+                    return None;
+                }
+                Spot {
+                    mark: Mark::Listing,
+                    into: into(self.browser.location()),
+                }
+            }
+        };
+        spot.into.takes(dragged, over, copying).then_some(spot)
+    }
+
+    /// Takes what was dropped, now that it is known.
+    fn land(&mut self, bytes: Option<&[u8]>) {
+        let Some((into, over, copying)) = self.landing.take() else {
+            return;
+        };
+        match bytes.and_then(clipboard::listed) {
+            None => {}
+            Some(paths) if paths.is_empty() => self.pasted(Pasted::Elsewhere),
+            Some(paths) => self.jobs.submit(into.request(paths, over, copying)),
+        }
+    }
+
+    /// Scrolls the listing while something is held at its top or bottom.
+    fn scroll_at_edge(&mut self) -> OverlayEffect {
+        let now = self.started.elapsed();
+        let Some(rows) = self
+            .edge()
+            .filter(|_| now >= self.edge_scrolled + self.edge_pause())
+        else {
+            return OverlayEffect::None;
+        };
+        self.edge_scrolled = now;
+        let window = self.layout().grid;
+        if !self.browser.scroll_by(rows, window) {
+            return OverlayEffect::None;
+        }
+        self.spot = self.over.and_then(|over| self.spot_for(over));
+        self.rearranged(false)
+    }
+
+    const fn edge_pause(&self) -> Duration {
+        match self.browser.view {
+            ViewMode::List => EDGE_PAUSE_LIST,
+            ViewMode::Grid => EDGE_PAUSE_GRID,
+        }
+    }
+
+    /// Which way the listing scrolls for what is over it.
+    fn edge(&self) -> Option<i32> {
+        let over = self.over.filter(|_| self.preview.is_none())?;
+        self.layout().edge(over.point)
+    }
+
     /// The box being dragged, as a part of the whole listing.
     fn band_bounds(&self) -> Option<Rect> {
         let (from, pointer) = (self.band?, self.pointer?);
@@ -990,11 +1116,26 @@ impl FilesFeature {
                     self.browser.selection.toggle(index);
                     return OverlayEffect::Redraw;
                 }
-                self.browser.selection.only(index);
+                let one_of_many = self.browser.selection.len() > 1
+                    && self.browser.selection.contains(index)
+                    && !again;
+                if !one_of_many {
+                    self.browser.selection.only(index);
+                }
                 if again {
                     self.open(index);
                 } else {
                     self.last_press = Some((index, time));
+                    // What is in the trash is put back, not carried off.
+                    if !self.browser.in_trash() {
+                        self.grab = Some(Grab {
+                            at: (x as f32, y as f32),
+                            index,
+                            one_of_many,
+                        });
+                    } else if one_of_many {
+                        self.browser.selection.only(index);
+                    }
                 }
                 OverlayEffect::Redraw
             }
@@ -1161,6 +1302,12 @@ impl OverlayFeature for FilesFeature {
         match event {
             SessionInputEvent::PointerMoved { x, y } => {
                 self.pointer = Some((x as f32, y as f32));
+                if self
+                    .grab
+                    .is_some_and(|grab| grab.is_drag((x as f32, y as f32)))
+                {
+                    return self.carry();
+                }
                 if self.band.is_some() {
                     self.pick_banded();
                     return OverlayEffect::Redraw;
@@ -1177,6 +1324,7 @@ impl OverlayFeature for FilesFeature {
             }
             SessionInputEvent::PointerLeft => {
                 self.pointer = None;
+                self.grab = None;
                 self.editor.cancel();
                 if self.refresh_hover() {
                     OverlayEffect::Redraw
@@ -1199,6 +1347,12 @@ impl OverlayFeature for FilesFeature {
             } => self.open_menu(x, y),
             SessionInputEvent::PointerReleased { .. } => {
                 self.editor.pointer.released();
+                if let Some(grab) = self.grab.take()
+                    && grab.one_of_many
+                {
+                    self.browser.selection.only(grab.index);
+                    return OverlayEffect::Redraw;
+                }
                 if self.band.take().is_none() {
                     return OverlayEffect::None;
                 }
@@ -1236,6 +1390,11 @@ impl OverlayFeature for FilesFeature {
             filter_focused: self.filter_focused,
             asking: self.dialog.is_some(),
             band: band.map(|band| self.layout().on_screen(band, self.browser.scroll)),
+            drop: self.spot.as_ref().map(|spot| spot.mark),
+            dragged: self.over.zip(self.dragging.as_ref()).map(|(over, paths)| {
+                let items = tr(self.language, "items");
+                (over.point, drag::label(paths, items))
+            }),
             job: self.jobs.busy().then(|| Job {
                 fraction: self.jobs.fraction(),
             }),
@@ -1349,6 +1508,49 @@ impl OverlayFeature for FilesFeature {
         files.or_else(|| self.editor()?.take_clipboard())
     }
 
+    fn drag_moved(&mut self, drag: &DragOver<'_>) -> (OverlayEffect, Option<&'static CStr>) {
+        if !(drag.holds)(clipboard::URI_LIST) {
+            return (OverlayEffect::None, None);
+        }
+        let over = Over {
+            point: drag.point,
+            may_move: drag.may_move,
+        };
+        let spot = self.spot_for(over);
+        // Another application's is drawn by it. Only what lights up for it is this window's.
+        let changed = spot != self.spot || (self.dragging.is_some() && self.over != Some(over));
+        self.over = Some(over);
+        self.spot = spot;
+        let effect = if changed {
+            OverlayEffect::Redraw
+        } else {
+            OverlayEffect::None
+        };
+        (effect, self.spot.is_some().then_some(clipboard::URI_LIST))
+    }
+
+    fn drag_left(&mut self) -> OverlayEffect {
+        self.over = None;
+        self.spot = None;
+        OverlayEffect::Redraw
+    }
+
+    fn drag_released(&mut self) -> OverlayEffect {
+        // Asked again: the listing or the keys may have changed since the pointer last moved.
+        let over = self.over.take();
+        let spot = over.and_then(|over| self.spot_for(over));
+        self.landing = over
+            .zip(spot)
+            .map(|(over, spot)| (spot.into, over, self.modifiers.control));
+        self.spot = None;
+        OverlayEffect::Redraw
+    }
+
+    fn drag_ended(&mut self) -> OverlayEffect {
+        self.dragging = None;
+        OverlayEffect::Redraw
+    }
+
     fn clipboard_changed(&mut self, ours: bool, holds: &dyn Fn(&CStr) -> bool) -> OverlayEffect {
         self.clipboard.changed(ours, holds);
         // What was cut here may not be any more, and is drawn otherwise.
@@ -1356,6 +1558,10 @@ impl OverlayFeature for FilesFeature {
     }
 
     fn clipboard_completed(&mut self, completion: OverlayClipboardCompletion) -> OverlayEffect {
+        if let OverlayClipboardCompletion::Dropped(bytes) = &completion {
+            self.land(bytes.as_deref());
+            return OverlayEffect::Redraw;
+        }
         if let OverlayClipboardCompletion::Fetched(bytes) = &completion {
             let pasted = self.clipboard.fetched(bytes.as_deref());
             self.pasted(pasted);
@@ -1390,6 +1596,7 @@ impl OverlayFeature for FilesFeature {
             timeout: watches
                 .iter()
                 .filter_map(|watch| watch.refresh.timeout(now))
+                .chain(self.edge().map(|_| self.edge_pause()))
                 .min(),
         }
     }
@@ -1410,7 +1617,7 @@ impl OverlayFeature for FilesFeature {
         if folder_changed {
             self.worker.list(self.browser.location().clone());
         }
-        let mut effect = OverlayEffect::None;
+        let mut effect = self.scroll_at_edge();
         if theme_changed {
             effect = self.adopt_preferences();
         }
@@ -1462,6 +1669,7 @@ fn describe(first: &Problem, count: usize, language: Language) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::overlay::ClipboardContent;
     use std::fs;
 
     struct Folder(PathBuf);
@@ -1699,7 +1907,15 @@ mod tests {
     fn click(feature: &mut FilesFeature, index: usize, control: bool, shift: bool) {
         let bounds = feature.layout().slot(index);
         feature.modifiers_changed(Modifiers { control, shift });
-        feature.press(bounds.x as i32 + 40, bounds.y as i32 + 10, 0);
+        let (x, y) = (bounds.x as i32 + 40, bounds.y as i32 + 10);
+        feature.press(x, y, 0);
+        feature.handle_input(SessionInputEvent::PointerReleased {
+            serial: 1,
+            time_millis: 0,
+            x,
+            y,
+            button: PointerButton::Left,
+        });
         feature.last_press = None;
         feature.modifiers_changed(Modifiers::default());
     }
@@ -2228,5 +2444,113 @@ mod tests {
         feature.take_drives(vec![DrivesUpdate::Mounted { id, path }]);
         let inner = folder.0.join("inner");
         assert_eq!(feature.browser.folder(), Some(inner.as_path()));
+    }
+
+    /// The middle of an entry's plate.
+    fn middle(feature: &FilesFeature, index: usize) -> (i32, i32) {
+        let plate = feature.layout().plate(index);
+        (plate.x as i32 + 40, plate.y as i32 + 10)
+    }
+
+    fn pull(feature: &mut FilesFeature, from: usize) -> Option<ClipboardContent> {
+        let (x, y) = middle(feature, from);
+        feature.press(x, y, 5000);
+        feature.handle_input(SessionInputEvent::PointerMoved { x: x + 3, y });
+        assert!(
+            feature.take_clipboard_intent().is_none(),
+            "only a shaky press"
+        );
+        feature.handle_input(SessionInputEvent::PointerMoved { x: x + 20, y });
+        match feature.take_clipboard_intent() {
+            Some(OverlayClipboardIntent::Drag(content)) => Some(content),
+            _ => None,
+        }
+    }
+
+    fn carry_over(feature: &mut FilesFeature, point: (i32, i32), may_move: bool) -> bool {
+        let over = DragOver {
+            point: (point.0 as f32, point.1 as f32),
+            holds: &|format| format == clipboard::URI_LIST,
+            may_move,
+        };
+        feature.drag_moved(&over).1.is_some()
+    }
+
+    #[test]
+    fn what_is_dragged_onto_a_folder_goes_into_it() {
+        let folder = Folder::new("drag");
+        let mut feature = opened(&folder);
+        // Pressing one of several picked keeps them all, for they may be about to be dragged.
+        feature.browser.selection.set(1..3, None);
+        let content = pull(&mut feature, 1).expect("a drag");
+        let list = content.get(clipboard::URI_LIST).unwrap().to_vec();
+        assert_eq!(clipboard::listed(&list).unwrap().len(), 2);
+
+        let itself = middle(&feature, 2);
+        assert!(!carry_over(&mut feature, itself, true), "where it is");
+        let inner = middle(&feature, 0);
+        assert!(carry_over(&mut feature, inner, true));
+        assert_eq!(
+            feature.spot.as_ref().unwrap().mark,
+            Mark::On(Target::Entry(0))
+        );
+        feature.drag_released();
+        // The compositor says it left right after, and the pipe answers later still.
+        feature.drag_left();
+        feature.clipboard_completed(OverlayClipboardCompletion::Dropped(Some(list)));
+        feature.drag_ended();
+        work(&mut feature, |feature| !feature.jobs.busy());
+        assert!(folder.0.join("inner/notes.txt").exists());
+        assert!(folder.0.join("inner/readme.txt").exists());
+        assert!(!folder.0.join("notes.txt").exists());
+        assert!(feature.dragging.is_none() && feature.landing.is_none());
+    }
+
+    #[test]
+    fn a_press_let_go_where_it_was_picks_one_and_drags_nothing() {
+        let folder = Folder::new("drag-not");
+        let mut feature = opened(&folder);
+        feature.browser.selection.set(0..3, None);
+        let (x, y) = middle(&feature, 1);
+        feature.press(x, y, 5000);
+        assert_eq!(feature.browser.selection.len(), 3);
+        feature.handle_input(SessionInputEvent::PointerReleased {
+            serial: 1,
+            time_millis: 5050,
+            x,
+            y,
+            button: PointerButton::Left,
+        });
+        assert_eq!(picks(&feature), ["notes.txt"]);
+        feature.handle_input(SessionInputEvent::PointerMoved { x: x + 90, y });
+        assert!(feature.take_clipboard_intent().is_none());
+    }
+
+    #[test]
+    fn what_another_application_only_lends_is_copied_and_what_it_gives_up_is_nothing() {
+        let folder = Folder::new("drag-in");
+        let elsewhere = Folder::new("drag-from");
+        let mut feature = opened(&folder);
+        let bounds = feature.layout().content;
+        let empty = (
+            bounds.x as i32 + 200,
+            (bounds.y + bounds.height) as i32 - 40,
+        );
+        fs::write(elsewhere.0.join("photo.txt"), "p").unwrap();
+        let list = format!("file://{}/photo.txt\r\n", elsewhere.0.display());
+
+        assert!(carry_over(&mut feature, empty, false));
+        assert_eq!(feature.spot.as_ref().unwrap().mark, Mark::Listing);
+        feature.drag_released();
+        feature.clipboard_completed(OverlayClipboardCompletion::Dropped(None));
+        assert!(!feature.jobs.busy(), "it never said what it was");
+
+        assert!(carry_over(&mut feature, empty, false));
+        feature.drag_released();
+        let list = Some(list.into_bytes());
+        feature.clipboard_completed(OverlayClipboardCompletion::Dropped(list));
+        work(&mut feature, |feature| !feature.jobs.busy());
+        assert!(folder.0.join("photo.txt").exists());
+        assert!(elsewhere.0.join("photo.txt").exists());
     }
 }

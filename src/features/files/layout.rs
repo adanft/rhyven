@@ -418,6 +418,20 @@ impl Layout {
         )
     }
 
+    /// Which way to scroll for something held at the top or the bottom of the listing.
+    pub(super) fn edge(&self, point: (f32, f32)) -> Option<i32> {
+        const REACH: f32 = 28.0;
+        let listing = self.listing;
+        if !listing.contains(point.0, point.1) || listing.height < REACH * 4.0 {
+            return None;
+        }
+        if point.1 < listing.y + REACH {
+            Some(-1)
+        } else {
+            (point.1 > listing.y + listing.height - REACH).then_some(1)
+        }
+    }
+
     /// What is under a point. While a preview is open it stands where the listing was.
     pub(super) fn hit(
         &self,

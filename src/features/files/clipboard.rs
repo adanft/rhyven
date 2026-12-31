@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 /// `copy` or `cut`, then one address to a line.
 const GNOME: &CStr = c"x-special/gnome-copied-files";
 /// One address to a line, with `#` before a comment.
-const URI_LIST: &CStr = c"text/uri-list";
+pub(super) const URI_LIST: &CStr = c"text/uri-list";
 /// `1` for a list that was cut.
 const KDE_CUT: &CStr = c"application/x-kde-cutselection";
 
@@ -73,6 +73,11 @@ impl Clipboard {
         self.held = Some(Held { paths, cut });
     }
 
+    /// Has these dragged from the press being held. The clipboard keeps what it had.
+    pub(super) fn drag(&mut self, paths: &[PathBuf]) {
+        self.ask(OverlayClipboardIntent::Drag(dragged(paths)));
+    }
+
     pub(super) fn can_paste(&self) -> bool {
         self.held.is_some() || self.offered.is_some()
     }
@@ -123,11 +128,9 @@ impl Clipboard {
         } else {
             (cut, bytes)
         };
-        let mut addresses = addresses(list).peekable();
-        if addresses.peek().is_none() {
+        let Some(paths) = listed(list) else {
             return Pasted::Nothing;
-        }
-        let paths: Vec<PathBuf> = addresses.filter_map(uri::to_path).collect();
+        };
         if paths.is_empty() {
             return Pasted::Elsewhere;
         }
@@ -179,18 +182,37 @@ fn content(paths: &[PathBuf], cut: bool) -> ClipboardContent {
     let addresses: Vec<String> = paths.iter().map(|path| uri::from_path(path)).collect();
     let word = if cut { "cut" } else { "copy" };
     let gnome = format!("{word}\n{}", addresses.join("\n"));
+    let content = ClipboardContent::default().with(GNOME, gnome.into_bytes());
+    let content = if cut {
+        content.with(KDE_CUT, *b"1")
+    } else {
+        content
+    };
+    listing(content, paths, &addresses)
+}
+
+/// The files as something dragged, where moving or copying is told by the drag itself.
+pub(super) fn dragged(paths: &[PathBuf]) -> ClipboardContent {
+    let addresses: Vec<String> = paths.iter().map(|path| uri::from_path(path)).collect();
+    listing(ClipboardContent::default(), paths, &addresses)
+}
+
+fn listing(content: ClipboardContent, paths: &[PathBuf], addresses: &[String]) -> ClipboardContent {
     let list: String = addresses
         .iter()
         .flat_map(|address| [address.as_str(), "\r\n"])
         .collect();
     let names: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
-    let mut content = ClipboardContent::default()
-        .with(GNOME, gnome.into_bytes())
-        .with(URI_LIST, list.into_bytes());
-    if cut {
-        content = content.with(KDE_CUT, *b"1");
-    }
-    content.with_text(names.join("\n").into_bytes())
+    content
+        .with(URI_LIST, list.into_bytes())
+        .with_text(names.join("\n").into_bytes())
+}
+
+/// The files on this computer in a `text/uri-list`; none at all if it names nothing.
+pub(super) fn listed(bytes: &[u8]) -> Option<Vec<PathBuf>> {
+    let mut addresses = addresses(bytes).peekable();
+    addresses.peek()?;
+    Some(addresses.filter_map(uri::to_path).collect())
 }
 
 fn split_line(bytes: &[u8]) -> (&[u8], &[u8]) {

@@ -782,3 +782,34 @@ fn undoing_lets_go_of_what_has_left_the_trash() {
     assert_eq!(problems(&undone), [("a.txt", &Reason::Missing)]);
     assert!(undone.reversal.is_empty(), "or it would be tried for ever");
 }
+
+#[test]
+fn letting_go_moves_on_the_same_disk_and_copies_to_another() {
+    let mut bench = Bench::new("drop");
+    bench.write("a.txt", "a");
+    let drop = |bench: &mut Bench, name: &str, into: PathBuf| {
+        let sources = vec![bench.at(name)];
+        perform(Request::Drop { sources, into }, bench)
+    };
+    let into = bench.at("into");
+    let outcome = drop(&mut bench, "a.txt", into);
+    assert_eq!(problems(&outcome), []);
+    assert_eq!(bench.everything(), ["into", "into/a.txt=a"]);
+    perform(Request::Undo(outcome.reversal), &mut bench);
+    assert_eq!(bench.read("a.txt").as_deref(), Some("a"));
+
+    let shared = Path::new("/dev/shm");
+    let crosses = fs::metadata(shared)
+        .is_ok_and(|shared| shared.dev() != fs::metadata(&bench.root).unwrap().dev());
+    if !crosses {
+        return;
+    }
+    let other = shared.join(format!("rhyven-ops-drop-{}", std::process::id()));
+    remove_staged(&other);
+    fs::create_dir(&other).unwrap();
+    let outcome = drop(&mut bench, "a.txt", other.clone());
+    assert_eq!(problems(&outcome), []);
+    assert_eq!(bench.read("a.txt").as_deref(), Some("a"), "still here");
+    assert_eq!(fs::read_to_string(other.join("a.txt")).unwrap(), "a");
+    remove_staged(&other);
+}
