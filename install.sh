@@ -4,6 +4,12 @@ set -eu
 repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 cd "$repo_dir"
 
+# Run as the user: what needs root asks for it below. A build once made with `sudo` left files only
+# root can build over, so those are handed back first.
+if [ "$(id -u)" -ne 0 ] && [ -n "$(find target ! -user "$(id -u)" -print -quit 2>/dev/null)" ]; then
+	sudo chown -R "$(id -u):$(id -g)" target
+fi
+
 cargo build --release
 
 install_dir="/usr/local/bin"
