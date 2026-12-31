@@ -5,8 +5,9 @@
   </picture>
 </h1>
 
-One desktop shell for Hyprland: bar, launcher, files, notifications and lock screen in a single
-program, written in Rust without third-party crates.
+A complete desktop shell for Hyprland that keeps it simple: bar, launcher, files, notifications
+and lock screen in one program, with good defaults and few options. Written in Rust without
+third-party crates.
 
 ![The desktop with the bar, the file manager and a notification](docs/screenshots/desktop.webp)
 
