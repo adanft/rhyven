@@ -357,7 +357,7 @@ fn listing(scene: &mut OverlayScene, view: &View<'_>) {
         let Some(entry) = browser.entry(index) else {
             continue;
         };
-        let bounds = view.layout.slot(slot);
+        let bounds = view.layout.plate(slot);
         let picked = browser.selection.contains(index);
         let hovered = view.hovered == Some(Target::Entry(index));
         match browser.view {
@@ -463,13 +463,7 @@ fn card(
     hovered: bool,
 ) {
     let palette = &view.theme.palette;
-    let inset = Rect::new(
-        bounds.x + 3.0,
-        bounds.y + 3.0,
-        (bounds.width - 6.0).max(0.0),
-        (bounds.height - 6.0).max(0.0),
-    );
-    let ink = row_plate(scene, inset, TILE_RADIUS, picked, hovered, palette);
+    let ink = row_plate(scene, bounds, TILE_RADIUS, picked, hovered, palette);
     let ink = if !picked && (view.cut)(entry) {
         palette.text_muted
     } else {

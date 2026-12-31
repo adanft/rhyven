@@ -1647,4 +1647,26 @@ mod tests {
         assert_eq!(read("notes.txt"), "one\ntwo");
         assert_eq!(read("inner/notes.txt"), "already there");
     }
+
+    #[test]
+    fn a_folder_too_full_for_empty_space_can_still_be_pressed_itself() {
+        let folder = Folder::new("full");
+        for index in 0..60 {
+            fs::write(folder.0.join(format!("file {index}.txt")), "").unwrap();
+        }
+        let mut feature = FilesFeature::new(folder.0.clone()).unwrap();
+        feature.resized(960, 620);
+        settle(&mut feature, |feature| feature.browser.count() == 63);
+        for _ in 0..2 {
+            let layout = feature.layout();
+            let plate = layout.plate(0);
+            let below = (plate.x + 50.0, plate.y + plate.height + 2.0);
+            feature.browser.selection.only(0);
+            feature.open_menu(below.0 as i32, below.1 as i32);
+            assert!(picks(&feature).is_empty(), "the folder, not an entry");
+            let menu = feature.menu.take().expect("a menu");
+            assert_eq!(menu.command(0), Some(Command::NewFolder));
+            feature.browser.toggle_view();
+        }
+    }
 }

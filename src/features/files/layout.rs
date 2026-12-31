@@ -15,15 +15,19 @@ const FILTER_WIDTH: f32 = 220.0;
 const PATH_MIN_WIDTH: f32 = 160.0;
 const HEADER_HEIGHT: f32 = 26.0;
 const STATUS_HEIGHT: f32 = 28.0;
-pub(super) const ROW_HEIGHT: f32 = 32.0;
+/// Half of what parts two entries: somewhere to press that is the folder and not an entry, in a folder
+/// with more entries than fit. Rows are low, and as much air as tiles have would drown them.
+const ROW_GAP: f32 = 2.0;
+const TILE_GAP: f32 = 6.0;
+const ROW_HEIGHT: f32 = 32.0 + ROW_GAP * 2.0;
 pub(super) const ROW_ICON: f32 = 20.0;
 const PLACE_HEIGHT: f32 = 34.0;
 const SIZE_WIDTH: f32 = 90.0;
 const MODIFIED_WIDTH: f32 = 140.0;
 /// Below this a row has room for a name and nothing else.
 const COLUMNS_MIN_WIDTH: f32 = 420.0;
-const TILE_WIDTH: f32 = 124.0;
-const TILE_HEIGHT: f32 = 128.0;
+const TILE_WIDTH: f32 = 132.0;
+const TILE_HEIGHT: f32 = 138.0;
 const TILE_PICTURE: f32 = 88.0;
 const TILE_LABEL: f32 = 24.0;
 const CRUMB_HEIGHT: f32 = 28.0;
@@ -301,6 +305,23 @@ impl Layout {
         }
     }
 
+    /// The part of a slot that is its entry: what lights up, and exactly what a press lands on. What
+    /// is around it is the folder.
+    pub(super) fn plate(&self, slot: usize) -> Rect {
+        let bounds = self.slot(slot);
+        // Rows are parted from each other, and nothing is beside them.
+        let (beside, between) = match self.view {
+            ViewMode::List => (0.0, ROW_GAP),
+            ViewMode::Grid => (TILE_GAP, TILE_GAP),
+        };
+        Rect::new(
+            bounds.x + beside,
+            bounds.y + between,
+            (bounds.width - beside * 2.0).max(0.0),
+            (bounds.height - between * 2.0).max(0.0),
+        )
+    }
+
     /// Where a box dragged over the listing can start: the listing, an entry or not.
     pub(super) fn in_listing(&self, x: f32, y: f32) -> bool {
         self.listing.contains(x, y)
@@ -336,7 +357,7 @@ impl Layout {
         let last = (row(content.y + content.height) + 1) * self.grid.columns;
         (first..last.min(entries))
             .filter(|index| {
-                let slot = self.slot(*index);
+                let slot = self.plate(*index);
                 slot.x < content.x + content.width
                     && content.x < slot.x + slot.width
                     && slot.y < content.y + content.height
@@ -413,7 +434,7 @@ impl Layout {
         self.grid
             .visible(entries, scroll)
             .enumerate()
-            .find_map(|(slot, index)| on(self.slot(slot)).then_some(Target::Entry(index)))
+            .find_map(|(slot, index)| on(self.plate(slot)).then_some(Target::Entry(index)))
     }
 }
 
@@ -432,18 +453,18 @@ pub(super) fn crumb_gap(bounds: Rect) -> Rect {
     Rect::new(bounds.x - CRUMB_GAP, bounds.y, CRUMB_GAP, bounds.height)
 }
 
-/// The picture and the label inside a tile.
-pub(super) fn tile(bounds: Rect) -> (Rect, Rect) {
+/// The picture and the label inside a tile's plate.
+pub(super) fn tile(plate: Rect) -> (Rect, Rect) {
     let picture = Rect::new(
-        bounds.x + (bounds.width - TILE_PICTURE) * 0.5,
-        bounds.y + 8.0,
+        plate.x + (plate.width - TILE_PICTURE) * 0.5,
+        plate.y + 6.0,
         TILE_PICTURE,
         TILE_PICTURE,
     );
     let label = Rect::new(
-        bounds.x + 6.0,
+        plate.x + 4.0,
         picture.y + picture.height + 2.0,
-        (bounds.width - 12.0).max(0.0),
+        (plate.width - 8.0).max(0.0),
         TILE_LABEL,
     );
     (picture, label)
@@ -574,6 +595,37 @@ mod tests {
     }
 
     #[test]
+    fn a_full_folder_still_has_somewhere_to_press_that_is_not_an_entry() {
+        let hit = |layout: &Layout, point| layout.hit(point, &[], 0, 500, 0, false);
+        let list = Layout::new(960, 620, ViewMode::List);
+        let (above, below) = (list.plate(3), list.plate(4));
+        assert_eq!(below.y - (above.y + above.height), ROW_GAP * 2.0);
+        let between = (above.x + 50.0, above.y + above.height + ROW_GAP);
+        assert!(list.in_listing(between.0, between.1));
+        assert_eq!(hit(&list, between), None);
+        assert_eq!(
+            above.width,
+            list.header.unwrap().width,
+            "all the way across"
+        );
+
+        let grid = Layout::new(960, 620, ViewMode::Grid);
+        let (left, right) = (grid.plate(0), grid.plate(1));
+        assert_eq!(right.x - (left.x + left.width), TILE_GAP * 2.0);
+        let between = (left.x + left.width + TILE_GAP, left.y + 20.0);
+        assert!(grid.in_listing(between.0, between.1));
+        assert_eq!(hit(&grid, between), None);
+        // Right up to the edge of what lights up, it is the entry.
+        let edge = (left.x + left.width - 0.5, left.y + 20.0);
+        assert_eq!(hit(&grid, edge), Some(Target::Entry(0)));
+        let (picture, label) = tile(left);
+        for inside in [picture, label] {
+            assert!(left.contains(inside.x, inside.y));
+            assert!(inside.y + inside.height <= left.y + left.height);
+        }
+    }
+
+    #[test]
     fn a_dragged_box_picks_what_it_touches_however_far_it_is_scrolled() {
         for view in [ViewMode::List, ViewMode::Grid] {
             let layout = Layout::new(960, 620, view);
@@ -581,7 +633,8 @@ mod tests {
             let columns = layout.grid.columns;
             let slot = layout.slot(columns);
             let corner = layout.in_content((slot.x + 4.0, slot.y + 4.0), scroll);
-            let content = Rect::new(corner.0, corner.1, 10.0, layout.row_height());
+            let height = layout.row_height() + TILE_GAP * 2.0;
+            let content = Rect::new(corner.0, corner.1, 10.0, height);
             let first = (scroll + 1) * columns;
             assert_eq!(layout.touched(content, 500), [first, first + columns]);
             assert_eq!(layout.touched(content, first + 1), [first]);
