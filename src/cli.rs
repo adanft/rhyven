@@ -1,7 +1,7 @@
 use crate::features::controlcenter::model::Tab;
 use std::path::PathBuf;
 
-pub(crate) const USAGE: &str = "Usage: rhyven [command]\n\nWithout a command, run the resident desktop shell service.\n\nOptions:\n  -h, --help            Print this usage message and exit\n  -V, --version         Print version information and exit\n\nCommands:\n  polkit                Run the optional native authentication agent\n  notifications         Open the control center on the Notifications tab\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  calendar [X Y]        Show the calendar panel, optionally anchored at X Y\n  lock                  Cover the session until the password opens it\n  controlcenter [X] [TAB]  Show the unified control center, centered on screen x X. TAB opens\n                        on one of home, ethernet, wifi, bluetooth, microphone,\n                        sound, notifications\n  settings              Show live bar and session settings\n  files [FOLDER]        Open a file manager window\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
+pub(crate) const USAGE: &str = "Usage: rhyven [command]\n\nWithout a command, run the resident desktop shell service.\n\nOptions:\n  -h, --help            Print this usage message and exit\n  -V, --version         Print version information and exit\n\nCommands:\n  polkit                Run the optional native authentication agent\n  notifications         Open the control center on the Notifications tab\n  launcher              Show the application launcher\n  screenshot            Show local screenshot options\n  wallpaper             Show local wallpaper selection\n  powermenu             Show session and power actions\n  calendar [X Y]        Show the calendar panel, optionally anchored at X Y\n  lock                  Cover the session until the password opens it\n  controlcenter [X] [TAB]  Show the unified control center, centered on screen x X. TAB opens\n                        on one of home, ethernet, wifi, bluetooth, microphone,\n                        sound, notifications\n  settings              Show live bar and session settings\n  files [FOLDER]        Open a file manager window\n  files --select FILE...  Open the folder of a file with it picked\n  theme                 Show the theme chooser\n  theme list            List themes\n  theme NAME            Select a theme\n  traymenu SVC PATH [X Y]  Show a tray item's own menu\n\nLegacy utility flags:\n  --resolve-icon=NAME   Print the resolved icon path\n  --decode-icon=PATH    Validate and decode an icon\n  --list-apps           List discovered applications";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -18,6 +18,10 @@ pub(crate) enum Command {
     /// A file manager window, opened on a folder or on the user's home.
     Files {
         folder: Option<PathBuf>,
+    },
+    /// A file manager window on the folder these are in, with them picked.
+    FilesSelect {
+        files: Vec<PathBuf>,
     },
     Calendar {
         anchor: Option<(i32, i32)>,
@@ -141,9 +145,19 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Comma
         [command] if command == "powermenu" => Ok(Command::PowerMenu),
         [command] if command == "settings" => Ok(Command::Settings),
         [command] if command == "files" => Ok(Command::Files { folder: None }),
-        [command, folder] if command == "files" => Ok(Command::Files {
-            folder: Some(folder.into()),
-        }),
+        [command, flag, files @ ..]
+            if command == "files" && flag == "--select" && !files.is_empty() =>
+        {
+            Ok(Command::FilesSelect {
+                files: files.iter().map(PathBuf::from).collect(),
+            })
+        }
+        // A folder whose name starts like an option can be given as `./--name`.
+        [command, folder] if command == "files" && !folder.starts_with("--") => {
+            Ok(Command::Files {
+                folder: Some(folder.into()),
+            })
+        }
         [command] if command == "calendar" => Ok(Command::Calendar { anchor: None }),
         [command, x, y] if command == "calendar" => Ok(Command::Calendar {
             anchor: x.parse().ok().zip(y.parse().ok()),
@@ -405,6 +419,19 @@ mod tests {
                 folder: Some("/tmp".into())
             })
         );
+        let files = |arguments: &[&str]| {
+            let arguments = arguments.iter().map(|argument| (*argument).to_owned());
+            parse(std::iter::once("files".to_owned()).chain(arguments))
+        };
+        assert_eq!(
+            files(&["--select", "/a", "/b"]),
+            Ok(Command::FilesSelect {
+                files: vec!["/a".into(), "/b".into()]
+            })
+        );
+        for wrong in ["--select", "--other"] {
+            assert!(files(&[wrong]).is_err(), "{wrong}");
+        }
         assert_eq!(
             parse(["files".into(), "/tmp".into(), "/etc".into()]),
             Err(ParseError::UnexpectedArguments("files".into()))

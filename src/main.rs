@@ -119,6 +119,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        cli::Command::FilesSelect { files } => {
+            if let Err(error) = features::files::run_selecting(files) {
+                eprintln!("rhyven: {error}");
+                std::process::exit(1);
+            }
+        }
         cli::Command::Calendar { anchor } => {
             if let Err(error) = run_overlay(platform::control::Command::Calendar, move |control| {
                 features::calendar::run(anchor, control)

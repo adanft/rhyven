@@ -25,11 +25,32 @@ use std::path::PathBuf;
 const MIN_SIZE: (i32, i32) = (480, 320);
 
 pub(crate) fn run(folder: Option<PathBuf>) -> Result<(), String> {
-    let start = folder.map_or_else(|| Ok(crate::platform::places::home()), resolve)?;
+    let folder = folder.map_or_else(|| Ok(crate::platform::places::home()), resolve)?;
+    open(folder, Vec::new())
+}
+
+/// Opens the folder these are in, with them picked. One that is gone is simply not picked.
+pub(crate) fn run_selecting(files: Vec<PathBuf>) -> Result<(), String> {
+    let mut files = files.into_iter().map(absolute);
+    let first = files.next().ok_or("no file was named")??;
+    let folder = first
+        .parent()
+        .ok_or_else(|| format!("{} is in no folder", first.display()))?
+        .to_owned();
+    let mut picked = vec![first];
+    picked.extend(
+        files
+            .flatten()
+            .filter(|file| file.parent() == Some(&folder)),
+    );
+    open(resolve(folder)?, picked)
+}
+
+fn open(folder: PathBuf, picked: Vec<PathBuf>) -> Result<(), String> {
     let language = crate::platform::preferences::session_config().language();
     let title = CString::new(crate::shared::i18n::tr(language, "Files")).unwrap_or_default();
     OverlaySession::window(
-        runtime::FilesFeature::new(start)?,
+        runtime::FilesFeature::new(folder)?.picking(picked),
         WindowSpec {
             title,
             app_id: c"rhyven-files",
@@ -40,14 +61,19 @@ pub(crate) fn run(folder: Option<PathBuf>) -> Result<(), String> {
     .run()
 }
 
-/// A folder named on the command line, made absolute. Its links are kept: the path shown is the one
-/// that was asked for.
+/// A folder named on the command line.
 fn resolve(folder: PathBuf) -> Result<PathBuf, String> {
-    let path = std::path::absolute(&folder)
-        .map_err(|error| format!("cannot open {}: {error}", folder.display()))?;
+    let path = absolute(folder)?;
     if path.is_dir() {
         Ok(path)
     } else {
-        Err(format!("{} is not a folder", folder.display()))
+        Err(format!("{} is not a folder", path.display()))
     }
+}
+
+/// A path or a `file:` address, made absolute. Its links are kept: the path shown is the one that
+/// was asked for.
+fn absolute(named: PathBuf) -> Result<PathBuf, String> {
+    let path = crate::platform::uri::to_path(named.as_os_str().as_encoded_bytes()).unwrap_or(named);
+    std::path::absolute(&path).map_err(|error| format!("cannot open {}: {error}", path.display()))
 }

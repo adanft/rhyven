@@ -168,6 +168,12 @@ impl FilesFeature {
         Ok(feature)
     }
 
+    /// Has these picked once the folder is read.
+    pub(super) fn picking(mut self, files: Vec<PathBuf>) -> Self {
+        self.browser.expect(files);
+        self
+    }
+
     fn layout(&self) -> Layout {
         Layout::new(self.size.0, self.size.1, self.browser.view)
     }
@@ -2024,5 +2030,20 @@ mod tests {
         assert_eq!(feature.terminal_folder(), None, "a file is not a place");
         feature.browser.select_all();
         assert_eq!(feature.terminal_folder(), None);
+    }
+
+    #[test]
+    fn a_window_opened_to_show_files_has_them_picked_and_in_view() {
+        let folder = Folder::new("show");
+        for index in 0..60 {
+            fs::write(folder.0.join(format!("file {index:02}.txt")), "").unwrap();
+        }
+        let shown = vec![folder.0.join("readme.txt"), folder.0.join("gone.txt")];
+        let mut feature = FilesFeature::new(folder.0.clone()).unwrap().picking(shown);
+        feature.resized(960, 620);
+        settle(&mut feature, |feature| feature.browser.count() == 63);
+        assert_eq!(picks(&feature), ["readme.txt"]);
+        let visible = feature.layout().grid.visible(63, feature.browser.scroll);
+        assert!(visible.contains(&feature.browser.selection.cursor().unwrap()));
     }
 }
