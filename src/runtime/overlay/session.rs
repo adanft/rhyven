@@ -1216,8 +1216,9 @@ impl<F: OverlayFeature> OverlaySession<F> {
             &scene.rotated_icon_glyphs,
             scale,
         ));
-        let icon_keys: Vec<_> = scene
-            .icons
+        // Both layers of icons share one cache and one trip to it.
+        let all_icons: Vec<_> = scene.icons.iter().chain(&scene.overlay_icons).collect();
+        let icon_keys: Vec<_> = all_icons
             .iter()
             .map(|icon| {
                 icon.bitmap.as_ref().map(|bitmap| {
@@ -1246,24 +1247,17 @@ impl<F: OverlayFeature> OverlaySession<F> {
             self.icon_cache.touch(key);
         }
         self.submit_icon_jobs(&icon_request_sources);
-        let icon_bounds: Vec<_> = scene
-            .icons
+        let icon_bounds: Vec<_> = all_icons
             .iter()
             .map(|icon| scale_rect(icon.bounds, scale))
             .collect();
-        let icon_fallbacks: Vec<_> = scene
-            .icons
-            .iter()
-            .map(|icon| icon.fallback.clone())
-            .collect();
+        let icon_fallbacks: Vec<_> = all_icons.iter().map(|icon| icon.fallback.clone()).collect();
         let icon_fallbacks = physical_icon_glyphs(&icon_fallbacks, scale);
-        let icon_clips: Vec<_> = scene
-            .icons
+        let icon_clips: Vec<_> = all_icons
             .iter()
             .map(|icon| icon.clip.map(|clip| scale_rect(clip, scale)))
             .collect();
-        let mut icons: Vec<_> = scene
-            .icons
+        let mut icons: Vec<_> = all_icons
             .iter()
             .zip(icon_keys.iter())
             .zip(icon_bounds.iter())
@@ -1287,6 +1281,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                 fallback: *fallback,
             })
             .collect();
+        let overlay_icons = icons.split_off(scene.icons.len());
         // A confined glyph travels as an icon that owns no bitmap: the renderer scissors an icon
         // to its clip and draws the fallback when there are no pixels, which is a scissored glyph.
         icons.extend(physical_clipped_icon_glyphs(
@@ -1319,6 +1314,7 @@ impl<F: OverlayFeature> OverlaySession<F> {
                     icons: &icons,
                     images: &images,
                     overlays: &overlays,
+                    overlay_icons: &overlay_icons,
                     editor_clip: editor.clip,
                     underlays: &editor.underlays,
                     clipped_text: &editor.text,

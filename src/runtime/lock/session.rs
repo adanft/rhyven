@@ -984,6 +984,7 @@ impl LockSession {
                     icons: &[],
                     images: &images,
                     overlays: &overlays,
+                    overlay_icons: &[],
                     editor_clip: None,
                     underlays: &[],
                     clipped_text: &clipped_text,

@@ -852,6 +852,7 @@ mod tests {
             icons: &[],
             images: &[],
             overlays: &[],
+            overlay_icons: &[],
             editor_clip: None,
             underlays: &[],
             clipped_text: &[],

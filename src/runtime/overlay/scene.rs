@@ -196,6 +196,8 @@ pub(crate) struct OverlayScene {
     /// Drawn after every layer that belongs to the surface behind and before the editor's, so a
     /// field inside a modal still gets its selection, its glyphs and its caret on top.
     pub(crate) overlays: Vec<RoundedRect>,
+    /// Icons standing on those, for a list opened over the surface.
+    pub(crate) overlay_icons: Vec<OverlayIcon>,
     pub(crate) editor_clip: Option<Rect>,
     pub(crate) underlays: Vec<RoundedRect>,
     pub(crate) clipped_text: Vec<OverlayText>,

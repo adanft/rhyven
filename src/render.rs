@@ -916,6 +916,8 @@ pub struct RenderScene<'a> {
     pub images: &'a [RenderImage<'a>],
     /// What a surface draws over its own content: a scrim, and whatever stands on it.
     pub overlays: &'a [RoundedRect],
+    /// Icons standing on those.
+    pub overlay_icons: &'a [RenderIcon<'a>],
     /// Physical buffer bounds for editable text and its affordances.
     pub editor_clip: Option<Rect>,
     pub underlays: &'a [RoundedRect],
@@ -1099,25 +1101,7 @@ impl Renderer {
             for icon_glyph in scene.icon_glyphs {
                 self.draw_icon_glyph(width, height, *icon_glyph)?;
             }
-            for icon in scene.icons {
-                if let Some(clip) = icon.clip {
-                    set_scissor(clip, width, height);
-                }
-                match self.draw_icon(width, height, icon) {
-                    Ok(true) => {}
-                    Ok(false) => self.draw_icon_glyph(width, height, icon.fallback)?,
-                    // An icon that could not be drawn falls back to its glyph either way — but a
-                    // renderer that cannot draw ANY icon is not a missing picture, and the two
-                    // looked identical from a chair for exactly as long as this said nothing.
-                    Err(error) => {
-                        self.report_image_failure(&error);
-                        self.draw_icon_glyph(width, height, icon.fallback)?;
-                    }
-                }
-                if icon.clip.is_some() {
-                    glDisable(GL_SCISSOR_TEST);
-                }
-            }
+            self.draw_icons(width, height, scene.icons)?;
             for image in scene.images {
                 if let Err(error) = self.draw_image(width, height, image) {
                     self.report_image_failure(&error);
@@ -1129,6 +1113,7 @@ impl Renderer {
             for overlay in scene.overlays {
                 self.draw_rounded_rect(width, height, *overlay)?;
             }
+            self.draw_icons(width, height, scene.overlay_icons)?;
             if let Some(clip) = scene.editor_clip {
                 set_scissor(clip, width, height);
             }
@@ -1743,6 +1728,40 @@ impl Renderer {
                 }
             },
         }
+    }
+    /// Draws a layer of icons, each cut to its own clip.
+    ///
+    /// # Safety
+    /// The session's shared context must be current on this renderer's surface.
+    unsafe fn draw_icons(
+        &mut self,
+        width: i32,
+        height: i32,
+        icons: &[RenderIcon<'_>],
+    ) -> Result<(), String> {
+        // SAFETY: the caller's contract is the one each of these calls asks for.
+        unsafe {
+            for icon in icons {
+                if let Some(clip) = icon.clip {
+                    set_scissor(clip, width, height);
+                }
+                match self.draw_icon(width, height, icon) {
+                    Ok(true) => {}
+                    Ok(false) => self.draw_icon_glyph(width, height, icon.fallback)?,
+                    // An icon that could not be drawn falls back to its glyph either way — but a
+                    // renderer that cannot draw ANY icon is not a missing picture, and the two
+                    // looked identical from a chair for exactly as long as this said nothing.
+                    Err(error) => {
+                        self.report_image_failure(&error);
+                        self.draw_icon_glyph(width, height, icon.fallback)?;
+                    }
+                }
+                if icon.clip.is_some() {
+                    glDisable(GL_SCISSOR_TEST);
+                }
+            }
+        }
+        Ok(())
     }
 
     unsafe fn draw_icon(

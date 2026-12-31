@@ -1655,6 +1655,7 @@ impl State {
                     icons: &[],
                     images: &[],
                     overlays: &carets,
+                    overlay_icons: &[],
                     editor_clip: None,
                     underlays: &[],
                     clipped_text: &[],

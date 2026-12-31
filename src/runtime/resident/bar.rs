@@ -2543,6 +2543,7 @@ impl ResidentRuntime {
             scissored_text: &[],
             editor_overlays: &[],
             overlays: &[],
+            overlay_icons: &[],
         };
         let bar = &mut self.bars.bars_mut()[index];
         let target = bar.surface.surface;

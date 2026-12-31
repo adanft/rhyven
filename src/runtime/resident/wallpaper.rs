@@ -593,6 +593,7 @@ impl ResidentRuntime {
             scissored_text: &[],
             editor_overlays: &[],
             overlays: &[],
+            overlay_icons: &[],
         };
         let target = wallpaper.surface.surface;
         // SAFETY: this background's renderer and surface were prepared for exactly this frame.

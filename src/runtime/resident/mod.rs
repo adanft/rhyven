@@ -4826,6 +4826,7 @@ impl ResidentRuntime {
             scissored_text: &editor.selected,
             editor_overlays: &editor.overlays,
             overlays: &[],
+            overlay_icons: &[],
         };
         // SAFETY: the prompt renderer and surface were prepared for exactly this frame.
         let result = unsafe {
@@ -5035,6 +5036,7 @@ impl ResidentRuntime {
             scissored_text: &composed.scissored_text,
             editor_overlays: &[],
             overlays: &[],
+            overlay_icons: &[],
         };
         let Some(toast) = self.toasts.toasts_mut().get_mut(index) else {
             return;
