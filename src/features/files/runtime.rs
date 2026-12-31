@@ -17,12 +17,12 @@ use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::drives::{Drive, DriveError, DriveId, DrivesUpdate, DrivesWorker};
 use crate::platform::file_ops::{Conflict, Outcome, Problem, Reason, Request, valid_name};
 use crate::platform::files::{FileEntry, FilesUpdate, FilesWorker, FolderError, Preview};
-use crate::platform::gio::{self, OpenError};
+use crate::platform::gio::OpenError;
 use crate::platform::places::{self, Location, Place};
 use crate::platform::process::{self, ProcessError};
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL};
 use crate::platform::xkb::{KeyAction, KeyInput, Modifiers};
-use crate::platform::{error_notification, preferences, trash};
+use crate::platform::{default_apps, error_notification, preferences, trash};
 use crate::runtime::overlay::{
     DragOver, FeatureSources, OverlayClipboardCompletion, OverlayClipboardIntent, OverlayEffect,
     OverlayFeature, OverlayScene, PointerButton, PointerCursor, SessionInputEvent, editor,
@@ -395,7 +395,9 @@ impl FilesFeature {
     }
 
     fn open_file(&self, path: &Path) {
-        if let Err(error) = gio::open_with_default(path) {
+        // Whichever were opened before and have been closed since.
+        process::reap();
+        if let Err(error) = default_apps::open(path) {
             let detail = match &error {
                 OpenError::NoApplication => tr(
                     self.language,

@@ -47,6 +47,13 @@ unsafe extern "C" {
         cancellable: *mut c_void,
         error: *mut *mut GError,
     ) -> *mut c_void;
+    fn g_file_query_default_handler(
+        file: *mut c_void,
+        cancellable: *mut c_void,
+        error: *mut *mut GError,
+    ) -> *mut c_void;
+    fn g_desktop_app_info_get_boolean(app_info: *mut c_void, key: *const c_char) -> c_int;
+    fn g_desktop_app_info_get_filename(app_info: *mut c_void) -> *const c_char;
     fn g_file_info_get_icon(info: *mut c_void) -> *mut c_void;
     fn g_file_info_get_content_type(info: *mut c_void) -> *const c_char;
     fn g_content_type_get_description(kind: *const c_char) -> *mut c_char;
@@ -230,6 +237,27 @@ pub(crate) fn default_for(kind: &CStr) -> Option<App> {
         return None;
     }
     AppInfo(info).app()
+}
+
+/// The desktop entry of the application a file opens with, when that one runs in a terminal.
+pub(crate) fn terminal_handler(file: &Path) -> Option<PathBuf> {
+    let path = CString::new(file.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: the file is owned and released here, and the info handed over, which on Unix is a
+    // `GDesktopAppInfo`. A null error pointer asks GIO to report none, and the name is borrowed from
+    // the live info and copied.
+    unsafe {
+        let file = g_file_new_for_path(path.as_ptr());
+        let info = g_file_query_default_handler(file, ptr::null_mut(), ptr::null_mut());
+        g_object_unref(file);
+        if info.is_null() {
+            return None;
+        }
+        let info = AppInfo(info);
+        if g_desktop_app_info_get_boolean(info.0, c"Terminal".as_ptr()) == 0 {
+            return None;
+        }
+        text(g_desktop_app_info_get_filename(info.0)).map(PathBuf::from)
+    }
 }
 
 /// The types an application says it opens.

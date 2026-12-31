@@ -63,6 +63,11 @@ fn discover_in_roots(roots: &[PathBuf]) -> Vec<AppEntry> {
     apps
 }
 
+/// The application one desktop entry describes, unless it asks not to be shown.
+pub(super) fn at(entry: &Path) -> Option<AppEntry> {
+    parse_desktop_entry("", entry, &read_desktop_file(entry)?)
+}
+
 /// Returns the icon owned by one exact desktop-file ID.
 ///
 /// Notification hints conventionally omit the `.desktop` suffix, while discovered IDs include

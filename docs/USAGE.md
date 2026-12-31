@@ -616,7 +616,7 @@ a file can change who may read, write and execute it there, and Ctrl+Z takes it 
 
 Open Terminal Here, in the right-click menu, opens your terminal in the folder you are in,
 or in the one folder you picked. It is the terminal the launcher uses for `Terminal=true`
-applications.
+applications, and the one a file opens in when its application is one of those.
 
 The sidebar lists your folders and the trash under Places and your drives under Devices, and
 is hidden in a narrow window.

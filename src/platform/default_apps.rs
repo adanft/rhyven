@@ -4,8 +4,9 @@
 //! in the `mimeapps.list` all of them read, through GIO. The terminal is the exception, being no
 //! kind of file, and is [`terminal`]'s.
 
-use super::gio::{self, App};
-use super::{desktop_lists, preferences, terminal};
+use super::gio::{self, App, OpenError};
+use super::process::{self, ProcessError};
+use super::{apps, desktop_lists, preferences, terminal};
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -97,6 +98,28 @@ pub(crate) fn choices(role: Role) -> Choices {
     }
 }
 
+/// Opens a file with the application the desktop has for it. One that runs in a terminal gets the
+/// user's: GIO would look for one by itself, among those it knows.
+pub(crate) fn open(file: &Path) -> Result<(), OpenError> {
+    let in_terminal = gio::terminal_handler(file).and_then(|entry| arguments(&entry, file));
+    match in_terminal {
+        Some((arguments, folder)) => process::command_for(&arguments, true, folder.as_deref())
+            .map_err(ProcessError::Command)
+            .and_then(process::spawn)
+            .map_err(|error| OpenError::Failed(error.to_string())),
+        None => gio::open_with_default(file),
+    }
+}
+
+/// What an application is run with to open a file, and where. None for what only GIO can put
+/// together.
+fn arguments(entry: &Path, file: &Path) -> Option<(Vec<String>, Option<PathBuf>)> {
+    let app = apps::at(entry)?;
+    let mut arguments = app.exec?;
+    arguments.push(file.to_str()?.to_owned());
+    Some((arguments, app.working_dir))
+}
+
 /// Makes `id` the application for a role, and says what keeps it from being so, if anything does.
 pub(crate) fn choose(role: Role, id: &str) -> Result<Option<Shadow>, String> {
     let config = preferences::config_home().ok_or("no configuration directory")?;
@@ -185,6 +208,7 @@ mod tests {
         for (id, kinds) in [
             ("one", "image/jpeg;image/png;text/html;"),
             ("two", "image/jpeg;image/png;image/webp;text/html;"),
+            ("three", "text/plain;\nTerminal=true"),
         ] {
             let entry = format!(
                 "[Desktop Entry]\nType=Application\nName={id}\nExec=true %f\nMimeType={kinds}\n"
@@ -194,7 +218,8 @@ mod tests {
         // What `update-desktop-database` leaves, and all GIO looks applications up in.
         let index = "[MIME Cache]\nimage/jpeg=one.desktop;two.desktop;\n\
                      image/png=one.desktop;two.desktop;\nimage/webp=two.desktop;\n\
-                     text/html=one.desktop;two.desktop;\n";
+                     text/html=one.desktop;two.desktop;\n\
+                     text/plain=three.desktop;\n";
         fs::write(apps.join("mimeinfo.cache"), index).unwrap();
         let common = "[Default Applications]\nimage/jpeg=one.desktop\ntext/html=one.desktop\n";
         fs::write(config.join("mimeapps.list"), common).unwrap();
@@ -235,6 +260,17 @@ mod tests {
         };
         assert_eq!(names(&before), ["one", "two"]);
         assert_eq!(before.current.unwrap().id, "one.desktop");
+
+        let file = config.join("notes");
+        fs::write(&file, "words").unwrap();
+        let entry = gio::terminal_handler(&file).expect("one that runs in a terminal");
+        let expected = vec!["true".to_owned(), file.display().to_string()];
+        assert_eq!(arguments(&entry, &file), Some((expected, None)));
+        assert_eq!(
+            gio::terminal_handler(&config),
+            None,
+            "nothing opens folders"
+        );
 
         let shadow = choose_in(&config, Role::Images, "two.desktop").unwrap();
         let expected = Shadow {
