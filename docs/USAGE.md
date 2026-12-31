@@ -596,7 +596,8 @@ Open Terminal Here, in the right-click menu, opens your terminal in the folder y
 or in the one folder you picked. It is the terminal the launcher uses for `Terminal=true`
 applications.
 
-The sidebar lists your folders, the trash and your drives, and is hidden in a narrow window.
+The sidebar lists your folders and the trash under Places and your drives under Devices, and
+is hidden in a narrow window.
 A drive that is not mounted is listed too, dimmed; pressing it mounts and opens it, and the
 button at the end of a mounted one lets it go once everything is written to it. Drives come
 and go by themselves. GIO reports them, through udisks where gvfs is installed. Without it

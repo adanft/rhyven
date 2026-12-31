@@ -1,7 +1,7 @@
 //! Pure geometry: where everything in the window sits, and what a point is over.
 
 use super::model::{SortKey, ViewMode};
-use super::sidebar::Row;
+use super::sidebar::{Row, Section};
 use crate::platform::places::Location;
 use crate::shared::i18n::{Language, tr};
 use crate::shared::ui::{Field, FieldLead, GridWindow, Rect, control, field};
@@ -25,6 +25,8 @@ const TILE_GAP: f32 = 6.0;
 const ROW_HEIGHT: f32 = 32.0 + ROW_GAP * 2.0;
 pub(super) const ROW_ICON: f32 = 20.0;
 const PLACE_HEIGHT: f32 = 34.0;
+/// The name over a group of places.
+const SECTION_HEIGHT: f32 = 28.0;
 const SIZE_WIDTH: f32 = 90.0;
 const MODIFIED_WIDTH: f32 = 140.0;
 /// Below this a row has room for a name and nothing else.
@@ -254,15 +256,45 @@ impl Layout {
             .collect()
     }
 
-    pub(super) fn place(&self, index: usize) -> Option<Rect> {
-        let sidebar = self.sidebar?;
-        let bounds = Rect::new(
-            sidebar.x + PADDING * 0.5,
-            PADDING + index as f32 * PLACE_HEIGHT,
-            sidebar.width - PADDING,
-            PLACE_HEIGHT,
-        );
-        (bounds.y + bounds.height <= sidebar.height).then_some(bounds)
+    /// Where each row of the sidebar goes, as many as fit.
+    pub(super) fn places(&self, rows: &[Row]) -> Vec<Rect> {
+        self.sidebar_bands(rows).1
+    }
+
+    /// Where the name of each group goes, over the first of its rows.
+    pub(super) fn sections(&self, rows: &[Row]) -> Vec<(Section, Rect)> {
+        self.sidebar_bands(rows).0
+    }
+
+    fn sidebar_bands(&self, rows: &[Row]) -> (Vec<(Section, Rect)>, Vec<Rect>) {
+        let (mut sections, mut places) = (Vec::new(), Vec::new());
+        let Some(sidebar) = self.sidebar else {
+            return (sections, places);
+        };
+        let band = |y: f32, height: f32| {
+            Rect::new(
+                sidebar.x + PADDING * 0.5,
+                y,
+                sidebar.width - PADDING,
+                height,
+            )
+        };
+        let mut y = PADDING * 0.5;
+        for row in rows {
+            let section = row.section();
+            let begins = sections.last().is_none_or(|(last, _)| *last != section);
+            let place = y + if begins { SECTION_HEIGHT } else { 0.0 };
+            // A name with nothing under it says nothing, so it goes with its first row.
+            if place + PLACE_HEIGHT > sidebar.height {
+                break;
+            }
+            if begins {
+                sections.push((section, band(y, SECTION_HEIGHT)));
+            }
+            places.push(band(place, PLACE_HEIGHT));
+            y = place + PLACE_HEIGHT;
+        }
+        (sections, places)
     }
 
     /// The name, size and date columns of `row`, the last two only where there is room.
@@ -454,10 +486,10 @@ impl Layout {
         {
             return Some(Target::Crumb(index));
         }
-        for (index, row) in rows.iter().enumerate() {
-            let Some(bounds) = self.place(index).filter(|bounds| on(*bounds)) else {
-                continue;
-            };
+        let places = self.places(rows);
+        let place = places.iter().position(|bounds| on(*bounds));
+        if let Some(index) = place {
+            let (row, bounds) = (&rows[index], places[index]);
             // Nothing more can be asked of a drive until it has done what it was asked.
             return match row.eject {
                 _ if row.busy => None,
@@ -712,7 +744,12 @@ mod tests {
         let layout = Layout::new(0, 0, ViewMode::Grid);
         assert_eq!(layout.grid.capacity(), 1);
         assert_eq!(layout.sidebar, None);
-        assert_eq!(layout.place(0), None);
+        let home = crate::platform::places::Place {
+            kind: crate::platform::places::PlaceKind::Home,
+            location: at("/home/me"),
+        };
+        let rows = super::super::sidebar::rows(&[home], &[], &[]);
+        assert!(layout.places(&rows).is_empty());
     }
 
     #[test]
@@ -738,7 +775,7 @@ mod tests {
             ejectable: true,
         };
         let mut rows = super::super::sidebar::rows(&[], &[drive], &[]);
-        let bounds = layout.place(0).unwrap();
+        let bounds = layout.places(&rows)[0];
         let button = eject(bounds);
         let at = |rows: &[Row], x| layout.hit((x, button.y + 5.0), &[], rows, 0, 0, false);
         assert_eq!(at(&rows, button.x + 5.0), Some(Target::Eject(0)));
@@ -752,5 +789,34 @@ mod tests {
             ..rows[0].clone()
         };
         assert_eq!(at(&rows, button.x + 5.0), Some(Target::Place(0)));
+    }
+
+    #[test]
+    fn each_group_is_named_once_over_its_first_row_and_only_if_it_has_one() {
+        let row = |kind| Row {
+            kind,
+            name: None,
+            leads: super::super::sidebar::Leads::To(Location::Trash),
+            eject: None,
+            busy: false,
+        };
+        use crate::platform::places::PlaceKind::{Drive, Home, Trash};
+        let layout = Layout::new(960, 600, ViewMode::Grid);
+        let rows = [Home, Trash, Drive, Drive].map(row);
+        let (sections, places) = (layout.sections(&rows), layout.places(&rows));
+        let names: Vec<Section> = sections.iter().map(|(section, _)| *section).collect();
+        assert_eq!(names, [Section::Places, Section::Devices]);
+        assert_eq!(places.len(), 4);
+        let heading = sections[1].1;
+        assert_eq!(heading.y, places[1].y + places[1].height);
+        assert_eq!(places[2].y, heading.y + heading.height);
+        let on_heading = (heading.x + 20.0, heading.y + 10.0);
+        assert_eq!(layout.hit(on_heading, &[], &rows, 0, 0, false), None);
+        assert_eq!(layout.sections(&rows[..2]).len(), 1);
+
+        // Too short for the drives: neither they nor their name.
+        let short = Layout::new(960, 120, ViewMode::Grid);
+        assert_eq!(short.places(&rows).len(), 2);
+        assert_eq!(short.sections(&rows).len(), 1);
     }
 }

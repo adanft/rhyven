@@ -30,6 +30,7 @@ use std::time::SystemTime;
 
 const TEXT_SIZE: f32 = 14.0;
 const DETAIL_SIZE: f32 = 13.0;
+const SECTION_SIZE: f32 = 12.0;
 const ROW_RADIUS: f32 = Theme::DEFAULT.metrics.radius.md;
 const TILE_RADIUS: f32 = Theme::DEFAULT.metrics.radius.lg;
 const PICTURE_RADIUS: f32 = 6.0;
@@ -132,7 +133,7 @@ pub(super) fn compose(view: &View<'_>) -> OverlayScene {
 fn marked(view: &View<'_>, mark: Mark) -> Option<Rect> {
     match mark {
         Mark::Listing => Some(view.layout.content),
-        Mark::On(Target::Place(index)) => view.layout.place(index),
+        Mark::On(Target::Place(index)) => view.layout.places(view.rows).get(index).copied(),
         Mark::On(Target::Crumb(at)) => {
             let crumbs = view.layout.crumbs(view.crumbs).into_iter();
             crumbs
@@ -247,10 +248,24 @@ fn sidebar(scene: &mut OverlayScene, view: &View<'_>) {
         return;
     };
     scene.shapes.push(ground(bounds, palette.surface));
-    for (index, row) in view.rows.iter().enumerate() {
-        let Some(bounds) = view.layout.place(index) else {
-            break;
-        };
+    for (section, band) in view.layout.sections(view.rows) {
+        // Level with the marks under it.
+        let title = Rect::new(
+            band.x + PADDING,
+            band.y,
+            band.width - PADDING * 2.0,
+            band.height,
+        );
+        scene.text.push(line(
+            tr(view.language, section.title()).to_owned(),
+            title,
+            SECTION_SIZE,
+            palette.text_muted,
+            TextAlignment::Start,
+        ));
+    }
+    let places = view.layout.places(view.rows);
+    for (index, (row, bounds)) in view.rows.iter().zip(places).enumerate() {
         let here = row.is_at(view.browser.location());
         let ejecting = view.hovered == Some(Target::Eject(index));
         let ink = row_plate(

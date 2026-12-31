@@ -29,7 +29,30 @@ pub(super) enum Leads {
     Unmounted(DriveId),
 }
 
+/// What the rows are grouped under. Drives come last, so each group is one run of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Section {
+    Places,
+    Devices,
+}
+
+impl Section {
+    pub(super) const fn title(self) -> &'static str {
+        match self {
+            Self::Places => "Places",
+            Self::Devices => "Devices",
+        }
+    }
+}
+
 impl Row {
+    pub(super) fn section(&self) -> Section {
+        match self.kind {
+            PlaceKind::Drive => Section::Devices,
+            _ => Section::Places,
+        }
+    }
+
     pub(super) fn is_at(&self, location: &Location) -> bool {
         matches!(&self.leads, Leads::To(to) if to == location)
     }

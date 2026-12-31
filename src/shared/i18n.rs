@@ -346,6 +346,8 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
         "Nothing says where it was" => "No se sabe dónde estaba",
         "Something is still using it" => "Algo todavía lo está usando",
         "You do not have permission to do this" => "No tienes permiso para hacer esto",
+        "Places" => "Lugares",
+        "Devices" => "Dispositivos",
         "Extract Here" => "Extraer aquí",
         "Compress" => "Comprimir",
         "Archive" => "Archivo",
