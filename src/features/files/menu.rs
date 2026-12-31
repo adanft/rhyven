@@ -1,5 +1,6 @@
 //! The menu a right click opens: what it offers, where it sits and how it is drawn.
 
+use super::model::SortKey;
 use super::scene::{over, over_glyph};
 use crate::runtime::overlay::OverlayScene;
 use crate::shared::i18n::{Language, tr};
@@ -30,6 +31,7 @@ pub(super) enum Command {
     EmptyTrash,
     SelectAll,
     Undo,
+    Sort(SortKey),
 }
 
 impl Command {
@@ -47,6 +49,9 @@ impl Command {
             Self::EmptyTrash => "Empty Trash",
             Self::SelectAll => "Select All",
             Self::Undo => "Undo",
+            Self::Sort(SortKey::Name) => "Sort by Name",
+            Self::Sort(SortKey::Size) => "Sort by Size",
+            Self::Sort(SortKey::Modified) => "Sort by Date",
         }
     }
 
@@ -55,7 +60,7 @@ impl Command {
     pub(super) const fn belongs(self, in_trash: bool) -> bool {
         match self {
             Self::Restore | Self::EmptyTrash => in_trash,
-            Self::SelectAll | Self::Undo => true,
+            Self::SelectAll | Self::Undo | Self::Sort(_) => true,
             _ => !in_trash,
         }
     }
@@ -83,12 +88,13 @@ impl Command {
             Self::EmptyTrash => "\u{f05e9}",
             Self::SelectAll => "\u{f046}",
             Self::Undo => "\u{f0e2}",
+            Self::Sort(_) => "\u{f0dc}",
         }
     }
 }
 
 /// What can be done from here, for the menu to offer only that.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct Situation {
     pub(super) in_trash: bool,
     /// Whether there is anything to empty.
@@ -98,6 +104,8 @@ pub(super) struct Situation {
     pub(super) picked_folder: bool,
     pub(super) can_paste: bool,
     pub(super) can_undo: bool,
+    /// What the entries go by, and whether backwards.
+    pub(super) sorted: (SortKey, bool),
 }
 
 impl Situation {
@@ -124,6 +132,10 @@ impl Situation {
         offer(Command::EmptyTrash, !some && self.holds_any);
         offer(Command::SelectAll, !some);
         offer(Command::Undo, self.can_undo);
+        // The titles of the columns do this too, and a grid has none.
+        for key in [SortKey::Name, SortKey::Size, SortKey::Modified] {
+            offer(Command::Sort(key), !some);
+        }
         commands
     }
 }
@@ -131,6 +143,7 @@ impl Situation {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Menu {
     commands: Vec<Command>,
+    sorted: (SortKey, bool),
     bounds: Rect,
     pub(super) highlighted: Option<usize>,
 }
@@ -156,6 +169,7 @@ impl Menu {
                 height,
             ),
             commands,
+            sorted: situation.sorted,
             highlighted: None,
         }
     }
@@ -221,21 +235,38 @@ impl Menu {
                 row.width - GLYPH_SLOT - PADDING,
                 row.height,
             );
-            over(
-                scene,
-                tr(language, command.label()),
-                label,
-                14.0,
-                ink,
-                TextAlignment::Start,
-            );
+            let name = tr(language, command.label());
+            let marked = match command {
+                Command::Sort(key) if *key == self.sorted.0 => {
+                    format!("{name} {}", order_mark(self.sorted.1))
+                }
+                _ => name.to_owned(),
+            };
+            over(scene, &marked, label, 14.0, ink, TextAlignment::Start);
         }
     }
+}
+
+/// Beside the name of what the entries go by, in the menu as over a column.
+pub(super) const fn order_mark(descending: bool) -> &'static str {
+    if descending { "\u{2193}" } else { "\u{2191}" }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nothing() -> Situation {
+        Situation {
+            in_trash: false,
+            holds_any: false,
+            picked: 0,
+            picked_folder: false,
+            can_paste: false,
+            can_undo: false,
+            sorted: (SortKey::Name, false),
+        }
+    }
 
     const WINDOW: Rect = Rect::new(0.0, 0.0, 960.0, 620.0);
 
@@ -246,15 +277,24 @@ mod tests {
                 picked,
                 can_paste,
                 can_undo,
-                ..Situation::default()
+                ..nothing()
             }
             .commands()
         };
         use Command::*;
-        assert_eq!(offered(0, false, false), [NewFolder, Terminal, SelectAll]);
+        const BY: [Command; 3] = [
+            Sort(SortKey::Name),
+            Sort(SortKey::Size),
+            Sort(SortKey::Modified),
+        ];
+        let and_sort = |first: &[Command]| [first, &BY].concat();
+        assert_eq!(
+            offered(0, false, false),
+            and_sort(&[NewFolder, Terminal, SelectAll])
+        );
         assert_eq!(
             offered(0, true, true),
-            [NewFolder, Paste, Terminal, SelectAll, Undo]
+            and_sort(&[NewFolder, Paste, Terminal, SelectAll, Undo])
         );
         assert_eq!(offered(1, false, false), [Open, Cut, Copy, Rename, Trash]);
         assert_eq!(offered(3, false, false), [Open, Cut, Copy, Trash]);
@@ -263,7 +303,7 @@ mod tests {
             Situation {
                 picked,
                 picked_folder: true,
-                ..Situation::default()
+                ..nothing()
             }
             .commands()
         };
@@ -277,13 +317,17 @@ mod tests {
                 holds_any,
                 picked,
                 can_paste: true,
-                can_undo: false,
+                ..nothing()
             }
             .commands()
         };
         assert_eq!(in_trash(2, true), [Restore]);
-        assert_eq!(in_trash(0, true), [EmptyTrash, SelectAll]);
-        assert_eq!(in_trash(0, false), [SelectAll], "nothing to empty");
+        assert_eq!(in_trash(0, true), and_sort(&[EmptyTrash, SelectAll]));
+        assert_eq!(
+            in_trash(0, false),
+            and_sort(&[SelectAll]),
+            "nothing to empty"
+        );
     }
 
     #[test]
@@ -292,7 +336,7 @@ mod tests {
             let menu = Menu::open(
                 Situation {
                     picked: 1,
-                    ..Situation::default()
+                    ..nothing()
                 },
                 at,
                 WINDOW,
@@ -313,9 +357,9 @@ mod tests {
 
     #[test]
     fn arrows_go_round_and_a_press_finds_the_row_under_it() {
-        let mut menu = Menu::open(Situation::default(), (100.0, 100.0), WINDOW);
+        let mut menu = Menu::open(nothing(), (100.0, 100.0), WINDOW);
         menu.step(false);
-        assert_eq!(menu.highlighted, Some(2), "the last of three");
+        assert_eq!(menu.highlighted, Some(5), "the last of six");
         menu.step(true);
         assert_eq!(menu.highlighted, Some(0));
         let row = menu.row(1);

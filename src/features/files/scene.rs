@@ -3,6 +3,7 @@
 use super::layout::{
     Crumb, Layout, PADDING, ROW_ICON, Target, contained, crumb_gap, crumb_label, tile,
 };
+use super::menu::order_mark;
 use super::model::{Browser, Contents, SortKey, ViewMode};
 use crate::platform::files::{FileEntry, FolderError};
 use crate::platform::icon::IconPixels;
@@ -394,8 +395,7 @@ fn column_titles(scene: &mut OverlayScene, view: &View<'_>) {
         let sorted = view.browser.sort == key;
         let label = match (sorted, view.browser.descending) {
             (false, _) => name.to_owned(),
-            (true, false) => format!("{name} \u{2191}"),
-            (true, true) => format!("{name} \u{2193}"),
+            (true, descending) => format!("{name} {}", order_mark(descending)),
         };
         let ink = if sorted || view.hovered == Some(Target::Column(key)) {
             palette.text

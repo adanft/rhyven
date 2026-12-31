@@ -331,6 +331,7 @@ impl FilesFeature {
             Command::Terminal => self.open_terminal(),
             Command::Undo => self.jobs.undo(),
             Command::SelectAll => self.browser.select_all(),
+            Command::Sort(key) => return self.sort(key),
             // Drawn as out of reach in a folder that did not open, and so it is.
             Command::NewFolder => {
                 if self.browser.contents == Contents::Ready {
@@ -631,6 +632,7 @@ impl FilesFeature {
                 .is_some_and(FileEntry::is_directory),
             can_paste: self.clipboard.can_paste(),
             can_undo: self.jobs.can_undo(),
+            sorted: (self.browser.sort, self.browser.descending),
         };
         self.menu = Some(Menu::open(situation, point, layout.window));
         self.hovered = None;
@@ -2045,5 +2047,20 @@ mod tests {
         assert_eq!(picks(&feature), ["readme.txt"]);
         let visible = feature.layout().grid.visible(63, feature.browser.scroll);
         assert!(visible.contains(&feature.browser.selection.cursor().unwrap()));
+    }
+
+    #[test]
+    fn a_grid_is_put_in_order_from_the_menu_and_again_the_other_way() {
+        let folder = Folder::new("sort");
+        fs::write(folder.0.join("a-long-one.txt"), "x".repeat(500)).unwrap();
+        let mut feature = FilesFeature::new(folder.0.clone()).unwrap();
+        feature.resized(960, 620);
+        settle(&mut feature, |feature| feature.browser.count() == 4);
+        let last = |feature: &FilesFeature| feature.browser.entry(3).unwrap().name.clone();
+        feature.run(Command::Sort(SortKey::Size));
+        assert_eq!(last(&feature), "a-long-one.txt");
+        feature.run(Command::Sort(SortKey::Size));
+        assert_eq!(last(&feature), "readme.txt");
+        assert_eq!(feature.browser.entry(0).unwrap().name, "inner", "on top");
     }
 }
