@@ -1,0 +1,980 @@
+//! Changing files: making, renaming, copying, moving and putting in the trash, away from the thread
+//! that draws and one request at a time.
+//!
+//! What this module may never do decides its shape. It deletes nothing for good and overwrites
+//! nothing: whatever is in the way goes to the trash first, and every final step is a rename the
+//! kernel refuses if the name is taken. A copy is made under a hidden name and only then given its
+//! own, so what a folder shows is always whole. An original on another disk goes only once its copy
+//! is complete and written down, and only the parts of it that were copied.
+//!
+//! Each finished request hands back the steps that undo it.
+
+use super::trash::{self, Trashed};
+use super::wake::WakeChannel;
+use super::{descriptor, gio};
+use std::ffi::{CString, OsStr, OsString, c_char, c_int, c_uint};
+use std::fs::{self, File, Metadata, OpenOptions, Permissions};
+use std::io::{self, ErrorKind, Read};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const AT_FDCWD: c_int = -100;
+const RENAME_NOREPLACE: c_uint = 1;
+const EINVAL: i32 = 22;
+const ENOSYS: i32 = 38;
+/// How much is copied between two looks at whether it was cancelled.
+const COPY_CHUNK: u64 = 8 * 1024 * 1024;
+/// Progress is for a person to read, not for a thread to publish.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+/// What an unfinished copy is called. Hidden, and never anything a person would name a file.
+const PARTIAL_PREFIX: &str = ".rhyven-partial-";
+
+unsafe extern "C" {
+    fn renameat2(
+        old_directory: c_int,
+        old: *const c_char,
+        new_directory: c_int,
+        new: *const c_char,
+        flags: c_uint,
+    ) -> c_int;
+    fn syncfs(fd: c_int) -> c_int;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Request {
+    NewFolder {
+        parent: PathBuf,
+        name: String,
+    },
+    Rename {
+        path: PathBuf,
+        name: String,
+    },
+    Copy {
+        sources: Vec<PathBuf>,
+        into: PathBuf,
+    },
+    Move {
+        sources: Vec<PathBuf>,
+        into: PathBuf,
+    },
+    Trash {
+        paths: Vec<PathBuf>,
+    },
+    Undo(Reversal),
+}
+
+/// What undoes a finished request, in the order it was done.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Reversal(Vec<Step>);
+
+impl Reversal {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Step {
+    /// A folder was made, and goes if nothing has been put in it.
+    RemoveEmpty(PathBuf),
+    /// Something was moved or renamed, and goes back.
+    MoveBack {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    /// A copy was made, and goes to the trash: it may have been worked on since.
+    Discard(PathBuf),
+    Restore(Trashed),
+}
+
+/// Something with the wanted name is already there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Conflict {
+    pub(crate) name: String,
+    /// Whether one answer could also settle the entries still to come.
+    pub(crate) more: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answer {
+    /// What is there goes to the trash.
+    Replace,
+    KeepBoth,
+    Skip,
+    Stop,
+}
+
+/// Why something was not done, as far as a person can do something about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Reason {
+    Denied,
+    Missing,
+    Exists,
+    NoSpace,
+    ReadOnly,
+    BadName,
+    NotEmpty,
+    /// A folder cannot go inside itself, nor take the place of the folder it is in.
+    IntoItself,
+    /// Where it is there is no trash, and nothing here deletes for good.
+    NoTrash,
+    /// A socket, a pipe or a device.
+    Special,
+    /// It changed while it was being copied, so the original stays.
+    Changed,
+    /// Anything rarer, in the system's own words.
+    Other(String),
+}
+
+impl From<ErrorKind> for Reason {
+    fn from(kind: ErrorKind) -> Self {
+        io::Error::from(kind).into()
+    }
+}
+
+impl From<io::Error> for Reason {
+    fn from(error: io::Error) -> Self {
+        match error.kind() {
+            ErrorKind::PermissionDenied => Self::Denied,
+            ErrorKind::NotFound => Self::Missing,
+            ErrorKind::AlreadyExists => Self::Exists,
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Self::NoSpace,
+            ErrorKind::ReadOnlyFilesystem => Self::ReadOnly,
+            ErrorKind::InvalidFilename => Self::BadName,
+            ErrorKind::DirectoryNotEmpty => Self::NotEmpty,
+            _ => Self::Other(error.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Problem {
+    pub(crate) name: String,
+    pub(crate) reason: Reason,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Progress {
+    pub(crate) done: u64,
+    pub(crate) total: u64,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Outcome {
+    /// What is there now that was not before, for the window to pick.
+    pub(crate) made: Vec<PathBuf>,
+    pub(crate) reversal: Reversal,
+    pub(crate) problems: Vec<Problem>,
+}
+
+pub(crate) enum OpsUpdate {
+    Progress(Progress),
+    Conflict(Conflict),
+    Finished(Outcome),
+}
+
+/// What a job needs from outside itself: a person to ask, and a trash. The seam its tests stand at,
+/// so that no test ever touches the real trash.
+trait Host {
+    fn trash(&mut self, path: &Path) -> Result<Option<Trashed>, Reason>;
+    /// The answer, and whether it settles every later conflict too.
+    fn ask(&mut self, conflict: Conflict) -> (Answer, bool);
+    fn progress(&mut self, progress: Progress);
+    fn cancelled(&self) -> bool;
+}
+
+fn perform(request: Request, host: &mut dyn Host) -> Outcome {
+    let mut job = Job {
+        host,
+        standing: None,
+        progress: Progress::default(),
+        stopped: false,
+        outcome: Outcome::default(),
+    };
+    match request {
+        Request::NewFolder { parent, name } => job.new_folder(&parent, &name),
+        Request::Rename { path, name } => job.rename(&path, &name),
+        Request::Copy { sources, into } => {
+            job.progress.total = sources.iter().map(|source| size_of(source)).sum();
+            job.transfer_all(&sources, &into, false);
+        }
+        Request::Move { sources, into } => job.transfer_all(&sources, &into, true),
+        Request::Trash { paths } => job.trash_all(&paths),
+        Request::Undo(reversal) => job.undo(reversal),
+    }
+    job.outcome
+}
+
+struct Job<'a> {
+    host: &'a mut dyn Host,
+    /// An answer given for everything still to come.
+    standing: Option<Answer>,
+    progress: Progress,
+    stopped: bool,
+    outcome: Outcome,
+}
+
+/// Why one entry did not go through. Being told to stop is not a problem to report.
+enum Halt {
+    Stopped,
+    /// It cannot simply be renamed there, and has to be copied.
+    OtherDisk,
+    Failed(Reason),
+}
+
+impl<T: Into<Reason>> From<T> for Halt {
+    fn from(reason: T) -> Self {
+        Self::Failed(reason.into())
+    }
+}
+
+/// One entry of a copied original, enough to tell later whether it is still what was copied.
+struct Copied {
+    path: PathBuf,
+    directory: bool,
+    stamp: Stamp,
+}
+
+type Stamp = (u64, u64, u64, i64, i64);
+
+fn stamp(metadata: &Metadata) -> Stamp {
+    (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+    )
+}
+
+impl Job<'_> {
+    fn problem(&mut self, path: &Path, reason: Reason) {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        self.outcome.problems.push(Problem {
+            name: name.to_string_lossy().into_owned(),
+            reason,
+        });
+    }
+
+    fn step(&mut self, step: Step) {
+        self.outcome.reversal.0.push(step);
+    }
+
+    fn new_folder(&mut self, parent: &Path, name: &str) {
+        let path = parent.join(name);
+        match valid_name(name).and_then(|()| fs::create_dir(&path).map_err(Reason::from)) {
+            Ok(()) => {
+                self.step(Step::RemoveEmpty(path.clone()));
+                self.outcome.made.push(path);
+            }
+            Err(reason) => self.problem(Path::new(name), reason),
+        }
+    }
+
+    fn rename(&mut self, path: &Path, name: &str) {
+        let to = path.with_file_name(name);
+        if to == path {
+            return;
+        }
+        match valid_name(name).and_then(|()| rename_new(path, &to).map_err(Reason::from)) {
+            Ok(()) => {
+                self.step(Step::MoveBack {
+                    from: to.clone(),
+                    to: path.to_owned(),
+                });
+                self.outcome.made.push(to);
+            }
+            Err(reason) => self.problem(path, reason),
+        }
+    }
+
+    fn trash_all(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            if self.host.cancelled() {
+                return;
+            }
+            if let Err(reason) = self.trash(path) {
+                self.problem(path, reason);
+            }
+        }
+    }
+
+    fn trash(&mut self, path: &Path) -> Result<(), Reason> {
+        if let Some(trashed) = self.host.trash(path)? {
+            self.step(Step::Restore(trashed));
+        }
+        Ok(())
+    }
+
+    fn transfer_all(&mut self, sources: &[PathBuf], into: &Path, moving: bool) {
+        for (index, source) in sources.iter().enumerate() {
+            if self.stopped || self.host.cancelled() {
+                return;
+            }
+            let more = index + 1 < sources.len();
+            match self.transfer(source, into, moving, more) {
+                Ok(()) => {}
+                Err(Halt::Stopped) => return,
+                Err(Halt::Failed(reason)) => self.problem(source, reason),
+                Err(Halt::OtherDisk) => self.problem(source, ErrorKind::CrossesDevices.into()),
+            }
+        }
+    }
+
+    fn transfer(
+        &mut self,
+        source: &Path,
+        into: &Path,
+        moving: bool,
+        more: bool,
+    ) -> Result<(), Halt> {
+        let name = source.file_name().ok_or(Reason::BadName)?;
+        let metadata = fs::symlink_metadata(source)?;
+        let folder = fs::canonicalize(into)?;
+        let parent = fs::canonicalize(source.parent().ok_or(Reason::BadName)?)?;
+        // By where it really is, its own last link apart: a link is itself and not what it names.
+        let real = parent.join(name);
+        if metadata.is_dir() && folder.starts_with(&real) {
+            return Err(Reason::IntoItself.into());
+        }
+        let here = parent == folder;
+        if here && moving {
+            return Ok(());
+        }
+        let mut place = Place {
+            target: into.join(name),
+            replace: false,
+            // A copy beside its original can only mean another one.
+            keep_both: here,
+        };
+        if !self.settle(&mut place, &real, more)? {
+            return Ok(());
+        }
+        if moving {
+            // Known before anything in the way is put aside. A mount of the same disk elsewhere is
+            // only found out by trying.
+            if !crosses_devices(&metadata, &folder) {
+                match self.put(source, &mut place, &real, more) {
+                    Err(Halt::OtherDisk) => {}
+                    other => {
+                        if other? {
+                            self.moved(source, &place.target);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            self.progress.total += size_of(source);
+        }
+        let mut copied = Vec::new();
+        let staged = Staged::beside(&place.target);
+        self.copy_tree(source, &staged.0, &metadata, moving, &mut copied)?;
+        if !self.put(&staged.0, &mut place, &real, more)? {
+            return Ok(());
+        }
+        if !moving {
+            self.step(Step::Discard(place.target.clone()));
+            self.outcome.made.push(place.target);
+            return Ok(());
+        }
+        self.moved(source, &place.target);
+        // Written down before the only other copy goes.
+        flush(&folder)?;
+        if !remove_copied(&copied) {
+            self.problem(source, Reason::Changed);
+        }
+        Ok(())
+    }
+
+    fn moved(&mut self, from: &Path, to: &Path) {
+        self.step(Step::MoveBack {
+            from: to.to_owned(),
+            to: from.to_owned(),
+        });
+        self.outcome.made.push(to.to_owned());
+    }
+
+    /// Decides where an entry goes, asking when its name is taken. False means it does not go.
+    fn settle(&mut self, place: &mut Place, source: &Path, more: bool) -> Result<bool, Halt> {
+        place.replace = false;
+        if !is_there(&place.target) {
+            return Ok(true);
+        }
+        let answer = if place.keep_both {
+            Answer::KeepBoth
+        } else if let Some(answer) = self.standing {
+            answer
+        } else {
+            let name = place.target.file_name().unwrap_or_default();
+            let (answer, always) = self.host.ask(Conflict {
+                name: name.to_string_lossy().into_owned(),
+                more,
+            });
+            if always {
+                self.standing = Some(answer);
+            }
+            answer
+        };
+        match answer {
+            Answer::Skip => Ok(false),
+            Answer::Stop => {
+                self.stopped = true;
+                Err(Halt::Stopped)
+            }
+            Answer::KeepBoth => {
+                place.target = free_name(&place.target);
+                Ok(true)
+            }
+            Answer::Replace => {
+                // Replacing a folder with something from inside it would take that along.
+                let target = fs::canonicalize(place.target.parent().unwrap_or(&place.target))?
+                    .join(place.target.file_name().unwrap_or_default());
+                if source.starts_with(&target) {
+                    return Err(Reason::IntoItself.into());
+                }
+                place.replace = true;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Gives something its final name, by a rename that cannot overwrite. If the name was taken since
+    /// it was settled, it is settled again. False means it ended up not going.
+    fn put(
+        &mut self,
+        from: &Path,
+        place: &mut Place,
+        source: &Path,
+        more: bool,
+    ) -> Result<bool, Halt> {
+        loop {
+            if place.replace && is_there(&place.target) {
+                self.trash(&place.target.clone())?;
+            }
+            match rename_new(from, &place.target) {
+                Ok(()) => return Ok(true),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    if !self.settle(place, source, more)? {
+                        return Ok(false);
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::CrossesDevices => {
+                    return Err(Halt::OtherDisk);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// Copies one entry and everything in it to a name nobody else uses.
+    ///
+    /// Something inside that cannot be read is reported and left out of a copy. A move gives up
+    /// instead: leaving it out would mean losing it or leaving half a folder behind.
+    fn copy_tree(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        metadata: &Metadata,
+        moving: bool,
+        copied: &mut Vec<Copied>,
+    ) -> Result<(), Halt> {
+        if self.host.cancelled() {
+            return Err(Halt::Stopped);
+        }
+        copied.push(Copied {
+            path: source.to_owned(),
+            directory: metadata.is_dir(),
+            stamp: stamp(metadata),
+        });
+        if metadata.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(source)?, target)?;
+        } else if metadata.is_file() {
+            self.copy_file(source, target, metadata, moving)?;
+        } else if metadata.is_dir() {
+            let entries = fs::read_dir(source)?;
+            fs::create_dir(target)?;
+            // Writable while it is filled, and nobody else's business until it is done.
+            fs::set_permissions(target, Permissions::from_mode(0o700))?;
+            for entry in entries {
+                let entry = entry?;
+                let (from, to) = (entry.path(), target.join(entry.file_name()));
+                let result = fs::symlink_metadata(&from)
+                    .map_err(Halt::from)
+                    .and_then(|inside| self.copy_tree(&from, &to, &inside, moving, copied));
+                match result {
+                    Err(Halt::Failed(
+                        reason @ (Reason::Denied | Reason::Missing | Reason::Special),
+                    )) if !moving && !is_there(&to) => {
+                        self.problem(&from, reason);
+                    }
+                    other => other?,
+                }
+            }
+        } else {
+            return Err(Reason::Special.into());
+        }
+        gio::copy_attributes(source, target, moving);
+        Ok(())
+    }
+
+    fn copy_file(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        metadata: &Metadata,
+        moving: bool,
+    ) -> Result<(), Halt> {
+        // Not through a link, and not waiting on a pipe, if it became either since it was looked at.
+        let from = OpenOptions::new()
+            .read(true)
+            .custom_flags(descriptor::NOFOLLOW | descriptor::NONBLOCK)
+            .open(source)?;
+        if !from.metadata()?.is_file() {
+            return Err(Reason::Special.into());
+        }
+        let mut to = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(target)?;
+        let mut done = 0;
+        loop {
+            if self.host.cancelled() {
+                return Err(Halt::Stopped);
+            }
+            let chunk = io::copy(&mut (&from).take(COPY_CHUNK), &mut to)?;
+            if chunk == 0 {
+                break;
+            }
+            done += chunk;
+            self.progress.done += chunk;
+            self.host.progress(self.progress);
+        }
+        // A copy of a file somebody is writing to is a copy of what it was. A move has to be exact,
+        // because the original is about to go.
+        if moving && (done != metadata.len() || stamp(&from.metadata()?) != stamp(metadata)) {
+            return Err(Reason::Changed.into());
+        }
+        Ok(())
+    }
+
+    /// Undoes what it can, last thing first. What could not be undone is handed back, so it can be
+    /// tried again once whatever was in the way is not.
+    fn undo(&mut self, reversal: Reversal) {
+        let mut left = Vec::new();
+        for step in reversal.0.into_iter().rev() {
+            let result = if self.stopped || self.host.cancelled() {
+                Err(Halt::Stopped)
+            } else {
+                self.undo_step(&step)
+            };
+            if let Err(halt) = result {
+                if let Halt::Failed(reason) = halt {
+                    let (Step::RemoveEmpty(path)
+                    | Step::MoveBack { from: path, .. }
+                    | Step::Discard(path)
+                    | Step::Restore(Trashed { original: path, .. })) = &step;
+                    self.problem(path, reason);
+                }
+                left.push(step);
+            }
+        }
+        left.reverse();
+        self.outcome.reversal = Reversal(left);
+    }
+
+    fn undo_step(&mut self, step: &Step) -> Result<(), Halt> {
+        match step {
+            Step::RemoveEmpty(path) => Ok(fs::remove_dir(path)?),
+            Step::Discard(path) => {
+                self.host.trash(path)?;
+                Ok(())
+            }
+            Step::Restore(trashed) => {
+                rename_new(&trashed.file, &trashed.original)?;
+                trashed.forget();
+                self.outcome.made.push(trashed.original.clone());
+                Ok(())
+            }
+            Step::MoveBack { from, to } => {
+                let metadata = fs::symlink_metadata(from)?;
+                let folder = to.parent().ok_or(Reason::BadName)?;
+                match rename_new(from, to) {
+                    Err(error) if error.kind() == ErrorKind::CrossesDevices => {}
+                    other => {
+                        other?;
+                        self.outcome.made.push(to.clone());
+                        return Ok(());
+                    }
+                }
+                self.progress.total += size_of(from);
+                let mut copied = Vec::new();
+                let staged = Staged::beside(to);
+                self.copy_tree(from, &staged.0, &metadata, true, &mut copied)?;
+                rename_new(&staged.0, to)?;
+                self.outcome.made.push(to.clone());
+                flush(folder)?;
+                if remove_copied(&copied) {
+                    Ok(())
+                } else {
+                    Err(Reason::Changed.into())
+                }
+            }
+        }
+    }
+}
+
+struct Place {
+    target: PathBuf,
+    replace: bool,
+    keep_both: bool,
+}
+
+/// An unfinished copy, under a name of its own. Gone when dropped, unless it was given its real name.
+struct Staged(PathBuf);
+
+impl Staged {
+    fn beside(target: &Path) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            "{PARTIAL_PREFIX}{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        Self(target.with_file_name(name))
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        remove_staged(&self.0);
+    }
+}
+
+/// Removes an unfinished copy, the only thing here that is ever removed outright. Links in it are
+/// removed as links.
+fn remove_staged(path: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if !metadata.is_dir() {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    // A finished folder inside already wears its original's permissions, which may forbid this.
+    let _ = fs::set_permissions(path, Permissions::from_mode(0o700));
+    for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+        remove_staged(&entry.path());
+    }
+    let _ = fs::remove_dir(path);
+}
+
+/// Removes a moved original, and only what was copied of it. Whatever changed or appeared since is
+/// left where it is, with the folders holding it; then this says false.
+fn remove_copied(copied: &[Copied]) -> bool {
+    let mut all = true;
+    // Backwards, so a folder is empty by the time its turn comes.
+    for entry in copied.iter().rev() {
+        let removed = if entry.directory {
+            fs::remove_dir(&entry.path).is_ok()
+        } else {
+            fs::symlink_metadata(&entry.path).is_ok_and(|metadata| stamp(&metadata) == entry.stamp)
+                && fs::remove_file(&entry.path).is_ok()
+        };
+        all &= removed;
+    }
+    all
+}
+
+/// Renames only if nothing has the new name, which the kernel decides and the rename in one step.
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    let old = CString::new(from.as_os_str().as_bytes())?;
+    let new = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both are NUL-terminated paths that outlive the call.
+    let result = unsafe {
+        renameat2(
+            AT_FDCWD,
+            old.as_ptr(),
+            AT_FDCWD,
+            new.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    // A file system that cannot make the promise, such as some network ones. Looking first leaves a
+    // moment in between, which is the best it can offer.
+    if matches!(error.raw_os_error(), Some(EINVAL | ENOSYS)) {
+        if is_there(to) {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        return fs::rename(from, to);
+    }
+    Err(error)
+}
+
+fn flush(folder: &Path) -> io::Result<()> {
+    let folder = File::open(folder)?;
+    // SAFETY: the descriptor is open for the length of the call.
+    if unsafe { syncfs(folder.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Whether the name is taken, by a broken link included.
+fn is_there(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+fn crosses_devices(source: &Metadata, folder: &Path) -> bool {
+    fs::metadata(folder).is_ok_and(|folder| folder.dev() != source.dev())
+}
+
+/// How many bytes an entry holds, everything in it included. What cannot be read counts for nothing;
+/// this only draws a bar.
+fn size_of(path: &Path) -> u64 {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if metadata.is_dir() {
+        fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| size_of(&entry.path()))
+            .sum()
+    } else if metadata.is_file() {
+        metadata.len()
+    } else {
+        0
+    }
+}
+
+pub(crate) fn valid_name(name: &str) -> Result<(), Reason> {
+    let usable = !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\0']);
+    usable.then_some(()).ok_or(Reason::BadName)
+}
+
+/// The first of `name (2).ext`, `name (3).ext` and so on that nothing has.
+fn free_name(taken: &Path) -> PathBuf {
+    let name = taken.file_name().unwrap_or_default();
+    let directory = fs::symlink_metadata(taken).is_ok_and(|metadata| metadata.is_dir());
+    let (stem, extension) = if directory {
+        (name, None)
+    } else {
+        split_name(name)
+    };
+    (2_u32..)
+        .map(|number| {
+            let mut candidate = OsString::from(stem);
+            candidate.push(format!(" ({number})"));
+            if let Some(extension) = extension {
+                candidate.push(extension);
+            }
+            taken.with_file_name(candidate)
+        })
+        .find(|candidate| !is_there(candidate))
+        .unwrap_or_else(|| taken.to_owned())
+}
+
+/// A name and its extension, dot included. `.tar.gz` and its relatives are one extension.
+fn split_name(name: &OsStr) -> (&OsStr, Option<&OsStr>) {
+    let bytes = name.as_bytes();
+    let Some(mut dot) = bytes
+        .iter()
+        .rposition(|byte| *byte == b'.')
+        .filter(|at| *at > 0)
+    else {
+        return (name, None);
+    };
+    if bytes[..dot].ends_with(b".tar") && dot > 4 {
+        dot -= 4;
+    }
+    (
+        OsStr::from_bytes(&bytes[..dot]),
+        Some(OsStr::from_bytes(&bytes[dot..])),
+    )
+}
+
+#[derive(Default)]
+struct Updates {
+    progress: Option<Progress>,
+    conflict: Option<Conflict>,
+    finished: Vec<Outcome>,
+}
+
+struct Shared {
+    cancel: AtomicBool,
+    answer: Mutex<Option<(Answer, bool)>>,
+    answered: Condvar,
+    updates: Mutex<Updates>,
+    wake: WakeChannel,
+}
+
+/// Owns the thread that changes files. It never touches Wayland, UI or renderer state.
+pub(crate) struct OpsWorker {
+    requests: Sender<Request>,
+    shared: Arc<Shared>,
+}
+
+impl OpsWorker {
+    pub(crate) fn start() -> Result<Self, String> {
+        let shared = Arc::new(Shared {
+            cancel: AtomicBool::new(false),
+            answer: Mutex::default(),
+            answered: Condvar::new(),
+            updates: Mutex::default(),
+            wake: WakeChannel::new().map_err(|error| format!("file operations {error}"))?,
+        });
+        let (requests, received) = mpsc::channel();
+        let worker = Arc::clone(&shared);
+        thread::Builder::new()
+            .name("rhyven-file-ops".into())
+            .spawn(move || run(&received, &worker))
+            .map_err(|error| format!("unable to start file operations: {error}"))?;
+        Ok(Self { requests, shared })
+    }
+
+    pub(crate) fn fd(&self) -> RawFd {
+        self.shared.wake.as_raw_fd()
+    }
+
+    /// The owner sends one request and waits for its outcome before the next.
+    pub(crate) fn submit(&self, request: Request) {
+        self.shared.cancel.store(false, Ordering::Release);
+        let _ = self.requests.send(request);
+    }
+
+    pub(crate) fn answer(&self, answer: Answer, always: bool) {
+        if let Ok(mut slot) = self.shared.answer.lock() {
+            *slot = Some((answer, always));
+            self.shared.answered.notify_one();
+        }
+    }
+
+    /// Stops at the next safe point. The outcome still arrives, with whatever was already done.
+    pub(crate) fn cancel(&self) {
+        self.shared.cancel.store(true, Ordering::Release);
+        self.shared.answered.notify_one();
+    }
+
+    pub(crate) fn drain(&self) -> Vec<OpsUpdate> {
+        self.shared.wake.drain();
+        let Ok(mut updates) = self.shared.updates.lock() else {
+            return Vec::new();
+        };
+        let Updates {
+            progress,
+            conflict,
+            finished,
+        } = std::mem::take(&mut *updates);
+        progress
+            .map(OpsUpdate::Progress)
+            .into_iter()
+            .chain(conflict.map(OpsUpdate::Conflict))
+            .chain(finished.into_iter().map(OpsUpdate::Finished))
+            .collect()
+    }
+}
+
+impl Drop for OpsWorker {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn run(requests: &Receiver<Request>, shared: &Arc<Shared>) {
+    while let Ok(request) = requests.recv() {
+        let outcome = perform(
+            request,
+            &mut Desktop {
+                shared,
+                told: Instant::now(),
+            },
+        );
+        publish(shared, |updates| {
+            updates.progress = None;
+            updates.conflict = None;
+            updates.finished.push(outcome);
+        });
+    }
+}
+
+fn publish(shared: &Shared, change: impl FnOnce(&mut Updates)) {
+    if let Ok(mut updates) = shared.updates.lock() {
+        change(&mut updates);
+        shared.wake.signal();
+    }
+}
+
+/// The real host: the window on the other side of the channel, and the desktop's trash.
+struct Desktop<'a> {
+    shared: &'a Shared,
+    told: Instant,
+}
+
+impl Host for Desktop<'_> {
+    fn trash(&mut self, path: &Path) -> Result<Option<Trashed>, Reason> {
+        // A test build has no trash: the binary runs in its developer's own session, and theirs is
+        // not a place to put things. What the trash does is tested against one that is nobody's.
+        if cfg!(test) {
+            return Err(Reason::NoTrash);
+        }
+        trash::put(path)
+    }
+
+    fn ask(&mut self, conflict: Conflict) -> (Answer, bool) {
+        let Ok(mut answer) = self.shared.answer.lock() else {
+            return (Answer::Stop, true);
+        };
+        *answer = None;
+        publish(self.shared, |updates| updates.conflict = Some(conflict));
+        loop {
+            if self.cancelled() {
+                return (Answer::Stop, true);
+            }
+            if let Some(answer) = answer.take() {
+                return answer;
+            }
+            // Bounded, so a cancellation that slips between the check and the wait is still seen.
+            answer = match self
+                .shared
+                .answered
+                .wait_timeout(answer, Duration::from_millis(200))
+            {
+                Ok((answer, _)) => answer,
+                Err(_) => return (Answer::Stop, true),
+            };
+        }
+    }
+
+    fn progress(&mut self, progress: Progress) {
+        if self.told.elapsed() >= PROGRESS_INTERVAL {
+            self.told = Instant::now();
+            publish(self.shared, |updates| updates.progress = Some(progress));
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.shared.cancel.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests;

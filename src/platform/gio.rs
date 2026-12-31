@@ -42,6 +42,14 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn g_file_info_get_icon(info: *mut c_void) -> *mut c_void;
     fn g_io_error_quark() -> u32;
+    fn g_file_trash(file: *mut c_void, cancellable: *mut c_void, error: *mut *mut GError) -> c_int;
+    fn g_file_copy_attributes(
+        source: *mut c_void,
+        destination: *mut c_void,
+        flags: u32,
+        cancellable: *mut c_void,
+        error: *mut *mut GError,
+    ) -> c_int;
 }
 
 #[link(name = "glib-2.0")]
@@ -84,8 +92,14 @@ pub(crate) fn activate_desktop_entry(path: &Path) -> Result<(), String> {
     }
 }
 
-/// `G_IO_ERROR_NOT_SUPPORTED`, which is how GIO says that nothing is registered for a file's type.
+/// `GIOErrorEnum`, the few that mean something here. "Not supported" is both how GIO says that
+/// nothing is registered for a file's type and that there is no trash where a file is.
+const NOT_FOUND: c_int = 1;
+const PERMISSION_DENIED: c_int = 14;
 const NOT_SUPPORTED: c_int = 15;
+/// `G_FILE_COPY_NOFOLLOW_SYMLINKS` and `G_FILE_COPY_ALL_METADATA`.
+const NOFOLLOW_SYMLINKS: u32 = 1 << 2;
+const ALL_METADATA: u32 = 1 << 3;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum OpenError {
@@ -127,6 +141,60 @@ pub(crate) fn open_with_default(path: &Path) -> Result<(), OpenError> {
         } else {
             OpenError::Failed(message)
         })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TrashError {
+    /// There is no trash where this is.
+    Unsupported,
+    Denied,
+    Missing,
+    /// Anything else, in GIO's own words.
+    Failed(String),
+}
+
+/// Puts a file or folder in the user's trash.
+pub(crate) fn trash(path: &Path) -> Result<(), TrashError> {
+    let path = CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| TrashError::Failed("file path contains a NUL byte".into()))?;
+    let mut error = ptr::null_mut();
+    // SAFETY: the file is owned and released here, and the error GIO sets is read and freed once.
+    unsafe {
+        let file = g_file_new_for_path(path.as_ptr());
+        let trashed = g_file_trash(file, ptr::null_mut(), &mut error) != 0;
+        g_object_unref(file);
+        if trashed {
+            return Ok(());
+        }
+        let code =
+            (!error.is_null() && (*error).domain == g_io_error_quark()).then(|| (*error).code);
+        let message = take_error(error, "the file could not be put in the trash");
+        Err(match code {
+            Some(NOT_SUPPORTED) => TrashError::Unsupported,
+            Some(PERMISSION_DENIED) => TrashError::Denied,
+            Some(NOT_FOUND) => TrashError::Missing,
+            _ => TrashError::Failed(message),
+        })
+    }
+}
+
+/// Gives a copy its original's dates, permissions and the rest, as far as the file system it is on
+/// can hold them. `everything` is for a move, where the copy is all that will be left.
+pub(crate) fn copy_attributes(source: &Path, target: &Path, everything: bool) {
+    let path = |path: &Path| CString::new(path.as_os_str().as_encoded_bytes());
+    let (Ok(source), Ok(target)) = (path(source), path(target)) else {
+        return;
+    };
+    let flags = NOFOLLOW_SYMLINKS | if everything { ALL_METADATA } else { 0 };
+    // SAFETY: both files are owned and released here. A null error pointer asks GIO to report none:
+    // a disk that keeps no permissions is not a reason to refuse the copy.
+    unsafe {
+        let source = g_file_new_for_path(source.as_ptr());
+        let target = g_file_new_for_path(target.as_ptr());
+        g_file_copy_attributes(source, target, flags, ptr::null_mut(), ptr::null_mut());
+        g_object_unref(source);
+        g_object_unref(target);
     }
 }
 
