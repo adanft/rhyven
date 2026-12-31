@@ -34,7 +34,8 @@ turns on its own feature, and is not missed by the others:
 | `xdg-open` | Links in notifications |
 | AccountsService | Name and portrait of your account |
 
-Icons need **Symbols Nerd Font**. Emoji need a color emoji font, such as Noto Color Emoji.
+Text needs any font with letters, such as Noto Sans, and icons need **Symbols Nerd Font**. Emoji
+need a color emoji font, such as Noto Color Emoji.
 Application and file icons follow your GNOME or GTK icon theme.
 
 ## Commands

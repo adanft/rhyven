@@ -5,8 +5,10 @@
   </picture>
 </h1>
 
-A desktop shell for Hyprland, written in Rust without third-party crates. It runs
-inside your compositor, not in place of it.
+One desktop shell for Hyprland: bar, launcher, files, notifications and lock screen in a single
+program, written in Rust without third-party crates.
+
+![The desktop with the bar, the file manager and a notification](docs/screenshots/desktop.webp)
 
 - **Bar** with workspaces, system readings, media and tray
 - **Notifications** with history and do-not-disturb
@@ -17,14 +19,21 @@ inside your compositor, not in place of it.
 - **Settings** for the bar, the lock and your default applications
 - Optional **polkit** authentication agent
 
-Made for Hyprland on Arch Linux.
+Made for Hyprland on Arch Linux. This is an early version, 0.1.0:
+[tell me what fails](https://github.com/adanft/rhyven/issues).
+
+| | | |
+| :---: | :---: | :---: |
+| ![Launcher](docs/screenshots/launcher.webp)<br>Launcher | ![Notifications](docs/screenshots/notifications.webp)<br>Notifications | ![Settings](docs/screenshots/settings.webp)<br>Settings |
+| ![Themes](docs/screenshots/themes.webp)<br>Themes | ![Wallpapers](docs/screenshots/wallpapers.webp)<br>Wallpapers | ![Lock screen](docs/screenshots/lock.webp)<br>Lock screen |
 
 ## Install
 
 ```sh
 sudo pacman -S hyprland wayland libglvnd pango cairo libxkbcommon glib2 librsvg \
                libpng libjpeg-turbo libwebp libwireplumber pam polkit \
-               ttf-nerd-fonts-symbols rust gcc binutils pkgconf git
+               ttf-nerd-fonts-symbols noto-fonts adwaita-icon-theme xdg-utils \
+               rust gcc binutils pkgconf git
 ```
 
 Optional:
@@ -36,6 +45,16 @@ sudo pacman -S bluez                       # Bluetooth
 sudo pacman -S power-profiles-daemon       # power profiles
 sudo pacman -S grim slurp wl-clipboard     # screenshots
 sudo pacman -S gvfs udisks2                # mounting drives in the file manager
+sudo pacman -S noto-fonts-emoji            # emoji
+sudo pacman -S accountsservice             # your name and portrait
+```
+
+Turn on the network and Bluetooth services if you installed them. Skip NetworkManager if
+something else manages your network:
+
+```sh
+sudo systemctl enable --now NetworkManager
+sudo systemctl enable --now bluetooth
 ```
 
 Build and install:
@@ -46,7 +65,8 @@ cd rhyven
 ./install.sh
 ```
 
-To update, run `git pull` and `./install.sh` again.
+To update, run `git pull` and `./install.sh` again, then log out and back in. To uninstall,
+delete [these files](docs/USAGE.md#where-things-are-kept).
 
 ## Start
 
@@ -104,7 +124,7 @@ Run `rhyven settings`, or edit the files in `~/.config/rhyven/`:
 ## Credits
 
 Shell inspiration: [Noctalia](https://github.com/noctalia-dev/noctalia) and
-[DankMaterialShell](https://github.com/AvengeMedia/DankMaterialShell).
+[Dux Modular Shell](https://github.com/duxlabs-dev/dux-shell).
 
 Lock-screen inspiration: [swaylock](https://github.com/swaywm/swaylock) and
 [hyprlock](https://github.com/hyprwm/hyprlock).
