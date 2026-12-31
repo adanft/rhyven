@@ -20,7 +20,7 @@ third-party crates.
 - **Settings** for the bar, the lock and your default applications
 - Optional **polkit** authentication agent
 
-Made for Hyprland on Arch Linux. This is an early version, 0.1.0:
+Made for Hyprland on Arch Linux and its derivatives. It is still young:
 [tell me what fails](https://github.com/adanft/rhyven/issues).
 
 | | | |
