@@ -6,7 +6,7 @@ use super::drag::{self, Grab, Into as DropInto, Mark, Over, Spot};
 use super::jobs::{Jobs, News};
 use super::layout::{Crumb, Layout, Target, crumbs};
 use super::menu::{Command, Menu, Situation};
-use super::model::{Browser, Contents, SortKey, Step, ViewMode};
+use super::model::{Browser, Contents, SortKey, Step, ViewMode, order_from_words, order_in_words};
 use super::properties::Properties;
 use super::scene::{self, Job, Shown, Thumbnails, View, preview_lines};
 use super::sidebar::{self, Leads, Row};
@@ -206,6 +206,11 @@ impl FilesFeature {
         };
         if preferences::files_as_list() {
             feature.browser.view = ViewMode::List;
+        }
+        let order = preferences::files_order();
+        if let Some((sort, descending)) = order.as_deref().and_then(order_from_words) {
+            feature.browser.sort = sort;
+            feature.browser.descending = descending;
         }
         feature.arrive();
         Ok(feature)
@@ -1276,6 +1281,9 @@ impl FilesFeature {
 
     fn sort(&mut self, key: SortKey) -> OverlayEffect {
         self.browser.sort_by(key);
+        // As with the view: for the next window, and this one is in order either way.
+        let order = order_in_words(self.browser.sort, self.browser.descending);
+        let _ = preferences::set_files_order(&order);
         self.after_reorder()
     }
 

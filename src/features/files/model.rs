@@ -27,6 +27,31 @@ pub(super) enum SortKey {
     Modified,
 }
 
+impl SortKey {
+    const ALL: [(Self, &'static str); 3] = [
+        (Self::Name, "name"),
+        (Self::Size, "size"),
+        (Self::Modified, "date"),
+    ];
+}
+
+/// An order in the words it is remembered by: what it goes by, and `down` if backwards.
+pub(super) fn order_in_words(key: SortKey, descending: bool) -> String {
+    let word = SortKey::ALL.iter().find(|(known, _)| *known == key);
+    let word = word.map_or("", |(_, word)| word);
+    format!("{word}{}", if descending { " down" } else { "" })
+}
+
+/// None for anything that was not written by [`order_in_words`].
+pub(super) fn order_from_words(words: &str) -> Option<(SortKey, bool)> {
+    let (word, descending) = match words.strip_suffix(" down") {
+        Some(word) => (word, true),
+        None => (words, false),
+    };
+    let known = SortKey::ALL.iter().find(|(_, known)| *known == word)?;
+    Some((known.0, descending))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Contents {
     Loading,
@@ -679,5 +704,18 @@ pub(super) mod tests {
         assert_eq!(browser.folder(), Some(Path::new("/home/me")));
         assert!(browser.go_forward());
         assert!(browser.in_trash());
+    }
+
+    #[test]
+    fn an_order_comes_back_from_the_words_it_was_kept_in() {
+        for (key, _) in SortKey::ALL {
+            for descending in [false, true] {
+                let words = order_in_words(key, descending);
+                assert_eq!(order_from_words(&words), Some((key, descending)), "{words}");
+            }
+        }
+        for odd in ["", "down", " down", "names", "name up", "Name"] {
+            assert_eq!(order_from_words(odd), None, "{odd:?}");
+        }
     }
 }

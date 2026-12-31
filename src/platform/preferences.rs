@@ -42,6 +42,8 @@ const WALLPAPER_FILE: &str = "wallpaper";
 const FILES_VIEW_FILE: &str = "files-view";
 const FILES_AS_LIST: &str = "list";
 const FILES_AS_GRID: &str = "grid";
+/// What the file manager was last sorted by, in its own words.
+const FILES_ORDER_FILE: &str = "files-order";
 /// A preference is short — a theme key, a path. The cap exists so a file replaced by something
 /// enormous cannot be read into memory before being rejected.
 const MAX_BYTES: usize = 4096;
@@ -391,6 +393,15 @@ pub(crate) fn files_as_list() -> bool {
 /// Remembers how the file manager was left, for the next window.
 pub(crate) fn set_files_as_list(list: bool) -> Option<()> {
     set_files_as_list_in(&open_writable_directory()?, list)
+}
+
+/// What the file manager was last sorted by. What the words mean is its own to say.
+pub(crate) fn files_order() -> Option<String> {
+    read(&open_existing_directory()?, FILES_ORDER_FILE)
+}
+
+pub(crate) fn set_files_order(order: &str) -> Option<()> {
+    write(&open_writable_directory()?, FILES_ORDER_FILE, order)
 }
 
 // Each preference is read and written against a directory it is handed, and only the public

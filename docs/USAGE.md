@@ -613,7 +613,8 @@ there is left out: nothing is ever created.
 The buttons beside the search field make a folder, show hidden files, and switch
 between list and grid. A window opens as a grid, or as a list if that is how one was last
 left. Column titles sort, and so does a right click on empty space; the same one again turns it
-round. Folders stay on top. What lights up is what a click lands on: the
+round. Folders stay on top, and the next window
+keeps the order. What lights up is what a click lands on: the
 space between entries is the folder itself.
 
 Files and folders wear the active icon theme. GIO says what each one is, as it does for
