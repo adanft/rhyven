@@ -61,7 +61,7 @@ pub(super) struct Browser {
     pub(super) scroll: usize,
     /// What to pick once the folder is read and holds it: the folder just left, when going up, or
     /// what was just made here.
-    arriving: Vec<PathBuf>,
+    arriving: HashSet<PathBuf>,
 }
 
 impl Browser {
@@ -81,7 +81,7 @@ impl Browser {
             view: ViewMode::List,
             selection: Selection::default(),
             scroll: 0,
-            arriving: Vec::new(),
+            arriving: HashSet::new(),
         }
     }
 
@@ -119,8 +119,8 @@ impl Browser {
     }
 
     /// Picks these as soon as the folder is seen to hold them.
-    pub(super) fn expect(&mut self, paths: Vec<PathBuf>) {
-        self.arriving = paths;
+    pub(super) fn expect(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.arriving = paths.into_iter().collect();
     }
 
     pub(super) fn can_go_back(&self) -> bool {
@@ -573,7 +573,7 @@ pub(super) mod tests {
         assert!(picked.contains(&"alpha") && picked.contains(&"img10.png"));
         assert_eq!(browser.selected_entry().unwrap().name, "img10.png");
 
-        browser.expect(vec!["/home/me/new".into()]);
+        browser.expect(["/home/me/new".into()]);
         let again = |names: &[(&str, FileKind, u64)]| listing("/home/me", names);
         browser.adopt(again(&[("alpha", FileKind::Directory, 3)]));
         assert_eq!(

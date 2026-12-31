@@ -3,7 +3,7 @@
 use crate::platform::file_ops::{
     Answer, Conflict, OpsUpdate, OpsWorker, Outcome, Progress, Request, Reversal,
 };
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 
@@ -13,9 +13,10 @@ const MAX_UNDO: usize = 20;
 /// Entries waiting to be pasted. They are named, not held: whatever they are when pasted is what
 /// goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Clipboard {
+struct Clipboard {
     paths: Vec<PathBuf>,
-    cut: bool,
+    /// The same again for what was cut, asked about for every entry in every frame.
+    cut: Option<HashSet<PathBuf>>,
 }
 
 pub(super) struct Jobs {
@@ -61,6 +62,7 @@ impl Jobs {
 
     pub(super) fn take(&mut self, paths: Vec<PathBuf>, cut: bool) {
         if !paths.is_empty() {
+            let cut = cut.then(|| paths.iter().cloned().collect());
             self.clipboard = Some(Clipboard { paths, cut });
         }
     }
@@ -71,14 +73,16 @@ impl Jobs {
 
     /// Whether this is waiting to be moved, which is drawn on it.
     pub(super) fn is_cut(&self, path: &Path) -> bool {
-        self.clipboard
+        let cut = self
+            .clipboard
             .as_ref()
-            .is_some_and(|clipboard| clipboard.cut && clipboard.paths.iter().any(|cut| cut == path))
+            .and_then(|clipboard| clipboard.cut.as_ref());
+        cut.is_some_and(|cut| cut.contains(path))
     }
 
     pub(super) fn paste(&mut self, into: PathBuf) {
         // What was cut can be pasted once; it is not where it was afterwards.
-        let request = match self.clipboard.take_if(|clipboard| clipboard.cut) {
+        let request = match self.clipboard.take_if(|clipboard| clipboard.cut.is_some()) {
             Some(Clipboard { paths, .. }) => Request::Move {
                 sources: paths,
                 into,
