@@ -4,7 +4,7 @@ use super::dialog::{Choice, Dialog};
 use super::jobs::{Jobs, News};
 use super::layout::{Crumb, Layout, Target, crumbs};
 use super::menu::{Command, Menu, Situation};
-use super::model::{Browser, SortKey, Step, ViewMode};
+use super::model::{Browser, Contents, SortKey, Step, ViewMode};
 use super::scene::{self, Job, Shown, Thumbnails, View, preview_lines};
 use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::file_ops::{Conflict, Outcome, Problem, Reason, Request, valid_name};
@@ -291,7 +291,12 @@ impl FilesFeature {
             }
             Command::Undo => self.jobs.undo(),
             Command::SelectAll => self.browser.select_all(),
-            Command::NewFolder => self.ask(Dialog::new_folder(self.language)),
+            // Drawn as out of reach in a folder that did not open, and so it is.
+            Command::NewFolder => {
+                if self.browser.contents == Contents::Ready {
+                    self.ask(Dialog::new_folder(self.language));
+                }
+            }
             Command::Rename => {
                 if let (Some(entry), 1) =
                     (self.browser.selected_entry(), self.browser.selection.len())
@@ -766,6 +771,7 @@ impl FilesFeature {
                 let path = self.places[index].path.clone();
                 self.navigate(|browser| browser.go(path))
             }
+            Some(Target::NewFolder) => self.run(Command::NewFolder),
             Some(Target::Hidden) => {
                 self.browser.toggle_hidden();
                 self.after_reorder()
@@ -1083,6 +1089,7 @@ impl OverlayFeature for FilesFeature {
             Target::Back if !self.browser.can_go_back() => None,
             Target::Forward if !self.browser.can_go_forward() => None,
             Target::Up if !self.browser.can_go_up() => None,
+            Target::NewFolder if self.browser.contents != Contents::Ready => None,
             _ => Some(PointerCursor::Pointer),
         }
     }
@@ -1570,7 +1577,9 @@ mod tests {
         work(&mut feature, |feature| picks(feature) == ["readme2.txt"]);
         assert!(!folder.0.join("notes.txt").exists());
 
-        press_key(&mut feature, KeyAction::NewFolder);
+        // The button asks the same thing the keys do.
+        let (_, button) = feature.layout().buttons()[3];
+        feature.press(button.x as i32 + 5, button.y as i32 + 5, 0);
         assert!(feature.shows_caret());
         enter(&mut feature);
         work(&mut feature, |feature| picks(feature) == ["New Folder"]);

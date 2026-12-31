@@ -43,6 +43,7 @@ pub(super) enum Target {
     Forward,
     Up,
     Crumb(usize),
+    NewFolder,
     Hidden,
     View,
     Place(usize),
@@ -165,7 +166,7 @@ impl Layout {
         )
     }
 
-    pub(super) fn buttons(&self) -> [(Target, Rect); 5] {
+    pub(super) fn buttons(&self) -> [(Target, Rect); 6] {
         let field = self.filter().bounds;
         let before_field = |place: f32| {
             Rect::new(
@@ -179,13 +180,14 @@ impl Layout {
             (Target::Back, self.button(0)),
             (Target::Forward, self.button(1)),
             (Target::Up, self.button(2)),
+            (Target::NewFolder, before_field(3.0)),
             (Target::Hidden, before_field(2.0)),
             (Target::View, before_field(1.0)),
         ]
     }
 
     pub(super) fn filter(&self) -> Field {
-        let fixed = PADDING * 2.0 + 5.0 * (control::SIZE + BUTTON_GAP) + PATH_MIN_WIDTH;
+        let fixed = PADDING * 2.0 + 6.0 * (control::SIZE + BUTTON_GAP) + PATH_MIN_WIDTH;
         let width = FILTER_WIDTH
             .min(self.toolbar.width - fixed)
             .max(field::HEIGHT * 2.0);

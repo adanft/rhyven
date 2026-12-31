@@ -263,6 +263,7 @@ fn toolbar(scene: &mut OverlayScene, view: &View<'_>) {
             Target::Back => ("\u{f053}", browser.can_go_back(), false),
             Target::Forward => ("\u{f054}", browser.can_go_forward(), false),
             Target::Up => ("\u{f077}", browser.can_go_up(), false),
+            Target::NewFolder => ("\u{f0257}", browser.contents == Contents::Ready, false),
             Target::Hidden if browser.show_hidden => ("\u{f06e}", true, true),
             Target::Hidden => ("\u{f070}", true, false),
             // The mark is the view a press brings, not the one already in front of you.
