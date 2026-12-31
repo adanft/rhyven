@@ -12,12 +12,9 @@ inside your compositor, not in place of it.
 - **Settings** for the bar, the lock and your default applications
 - Optional **polkit** authentication agent
 
-Hyprland on Arch Linux is the target. Other compositors and distributions have not
-been tested.
+Made for Hyprland on Arch Linux.
 
 ## Install
-
-Libraries, tools and the icon font:
 
 ```sh
 sudo pacman -S hyprland wayland libglvnd pango cairo libxkbcommon glib2 librsvg \
@@ -25,7 +22,7 @@ sudo pacman -S hyprland wayland libglvnd pango cairo libxkbcommon glib2 librsvg 
                ttf-nerd-fonts-symbols rust gcc binutils pkgconf git
 ```
 
-Optional, for what each one does:
+Optional:
 
 ```sh
 sudo pacman -S pipewire wireplumber        # sound
@@ -44,22 +41,11 @@ cd rhyven
 ./install.sh
 ```
 
-Run it as your user, without `sudo`: it asks for your password when it needs it. To
-update, run `git pull` and `./install.sh` again.
-
-| Installed | What it is |
-| --- | --- |
-| `/usr/local/bin/rhyven` | The program |
-| `/etc/pam.d/rhyven` | Password check for the lock screen |
-| `/usr/local/share/applications/rhyven-files.desktop` | The file manager in your launcher |
-| `/usr/local/share/dbus-1/services/rhyven.FileManager1.service` | "Show in folder" from other programs |
-
-To uninstall, delete those four files. Your settings stay in `~/.config/rhyven/`.
+To update, run `git pull` and `./install.sh` again.
 
 ## Start
 
-`rhyven` with no command runs the bar, notifications, wallpaper and tray. Start it with
-your session and bind the rest to keys, in `hyprland.lua`:
+In `hyprland.lua`:
 
 ```lua
 hl.on("hyprland.start", function()
@@ -73,10 +59,9 @@ hl.bind("SUPER + X", hl.dsp.exec_cmd("rhyven powermenu"))
 hl.bind("Print", hl.dsp.exec_cmd("rhyven screenshot"))
 ```
 
-Do not run another notification server next to it.
-
 | Command | Opens |
 | --- | --- |
+| `rhyven` | Bar, notifications, wallpaper and tray |
 | `rhyven launcher` | Applications |
 | `rhyven files` | File manager |
 | `rhyven controlcenter` | Network, Bluetooth, sound, brightness and media |
@@ -88,16 +73,13 @@ Do not run another notification server next to it.
 | `rhyven screenshot` | Screenshot options |
 | `rhyven powermenu` | Suspend, log out, reboot or power off |
 | `rhyven lock` | Lock screen |
-
-`rhyven polkit` is separate and optional: start it with your session only if you want it in
-place of another authentication agent.
+| `rhyven polkit` | Authentication agent, optional |
 
 ## Configure
 
-Use `rhyven settings` for the language, font, bar, automatic lock and default applications.
-Changes apply at once. The same settings are in these files, all of them optional:
+Run `rhyven settings`, or edit the files in `~/.config/rhyven/`:
 
-| File in `~/.config/rhyven/` | What it sets |
+| File | What it sets |
 | --- | --- |
 | `bar.toml` | Modules, groups and shape of the bar |
 | `rhyven.toml` | Language, font and automatic lock |
@@ -105,8 +87,7 @@ Changes apply at once. The same settings are in these files, all of them optiona
 
 ## Documentation
 
-- [Usage](docs/USAGE.md): every feature, setting and key, and what to check when
-  something is missing
+- [Usage](docs/USAGE.md): features, settings, keys and troubleshooting
 - [Developing](docs/DEVELOPING.md): how the code is organized
 
 ## Credits

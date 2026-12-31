@@ -1,235 +1,114 @@
 # Using Rhyven
 
-Rhyven runs inside your Hyprland session. Start `rhyven` once for the bar,
-notifications, wallpaper, tray and Bluetooth pairing. Open the other features
-with the bar or the commands below.
+To install it, see the [README](../README.md#install).
 
-For installation, see the [README](../README.md#install).
-
----
+- [Requirements](#requirements)
+- [Commands](#commands)
+- [Settings](#settings): [default applications](#default-applications),
+  [configuration files](#configuration-files)
+- [Bar](#the-bar)
+- [Launcher](#launcher), [control center](#control-center), [notifications](#notifications),
+  [tray and pairing](#tray-and-bluetooth-pairing)
+- [Files](#files)
+- [Themes](#themes), [wallpaper](#wallpaper), [screenshots](#screenshots)
+- [Lock screen](#lock-screen), [power menu](#power-menu),
+  [authentication agent](#authentication-agent)
+- [Where things are kept](#where-things-are-kept)
+- [Troubleshooting](#troubleshooting)
 
 ## Requirements
 
-Hyprland on Arch Linux is the current target, not a compatibility guarantee for
-other compositors. The examples below use Hyprland's Lua configuration.
+The libraries in the [README](../README.md#install) are needed to run any command. The rest
+turns on its own feature, and is not missed by the others:
 
-| Required protocol | Used by | Without it |
-| --- | --- | --- |
-| `zwlr_layer_shell_v1` | Bar, wallpaper, overlays and polkit dialog | Those surfaces are unavailable |
-| `xdg_wm_base` | File manager window | The file manager does not open |
-| `ext-session-lock-v1` | Lock screen | The command reports the problem and covers nothing |
-
-The lock does not fall back to a layer-shell picture of a lock screen.
-
-These linked libraries are required for **every command**, even when a related
-feature is unused. With development metadata installed, check them with:
-
-```sh
-pkg-config --modversion wayland-client wayland-egl egl glesv2 pango pangocairo \
-  cairo xkbcommon glib-2.0 gio-2.0 gobject-2.0 librsvg-2.0 libpng libturbojpeg \
-  libwebp wireplumber-0.5 pam polkit-agent-1 polkit-gobject-1
-```
-
-Runtime services and helpers are separate from those library requirements:
-
-| Service or helper | Used for |
+| Service or program | Used for |
 | --- | --- |
-| Session D-Bus | Notifications, tray and communication with the resident service |
-| PipeWire and WirePlumber | Output/input devices, volume, mute and application audio |
-| `pactl` and a PulseAudio-compatible server | Audio fallback when the native WirePlumber session is unavailable |
-| NetworkManager and `nmcli` | Wi-Fi, Ethernet, saved profiles and connection prompts |
-| BlueZ | Bluetooth radio, devices and pairing |
-| `power-profiles-daemon` | Power-saver, balanced and performance profiles |
-| A usable `/sys/class/backlight` device | Brightness readings and changes (via logind `SetBrightness`, with direct sysfs write fallback) |
-| logind | Session lock/power actions, brightness changes and automatic idle/suspend lock supervision |
-| Hyprland IPC sockets | Workspaces, window title, theme reload, active-window capture and log-out dispatch |
-| `grim`, `slurp`, `wl-copy` | Screenshots; helpers needed depend on capture target |
-| `gvfs` and `udisks2` | Listing, mounting and ejecting drives in the file manager |
-| `bsdtar` | Opening and making archives in the file manager |
-| Polkit authority | Optional `rhyven polkit` authentication agent |
-| AccountsService | Optional account names and portraits |
-| `xdg-open` | Opening notification links |
+| PipeWire and WirePlumber | Volume, devices and sound of each application |
+| NetworkManager | Wi-Fi and Ethernet |
+| BlueZ | Bluetooth |
+| `power-profiles-daemon` | Power profiles |
+| logind | Automatic lock, power menu and brightness |
+| `grim`, `slurp`, `wl-copy` | Screenshots |
+| `gvfs` and `udisks2` | Mounting and ejecting drives |
+| `bsdtar` | Archives in the file manager |
+| `xdg-open` | Links in notifications |
+| AccountsService | Name and portrait of your account |
 
-Unavailable services disable or limit their own controls. Do not start a second
-notification server alongside Rhyven if you want Rhyven to receive notifications.
-The polkit agent does not replace an already registered agent.
-
-Optional Wayland support:
-
-- `wp_fractional_scale_manager_v1` **and** `wp_viewporter` enable fractional
-  scaling for overlays and the lock; without the pair they use integer scaling.
-- `wl_data_device_manager` enables clipboard editing in ordinary text fields.
-  Authentication fields have separate restrictions.
-- `ext_idle_notifier_v1` enables idle locking, respecting idle inhibitors.
-- `hyprland_focus_grab_manager_v1` provides overlay focus-grab dismissal.
-
-### Fonts and icons
-
-Install **Symbols Nerd Font** for icon glyphs and **Noto Color Emoji** for emoji.
-By default, UI text uses the system `sans-serif` fallback with Symbols Nerd Font for
-icon glyphs, and Pango resolves emoji runs through the system `emoji` family. You can
-override the UI font family under `[appearance]` in `rhyven.toml` or from the **General**
-tab in `rhyven settings`; Symbols Nerd Font, `sans-serif`, and Pango's automatic emoji
-fallback always remain active so icons, digits, and emoji keep rendering properly. There
-is no Rhyven font-size or icon-theme setting.
-
-Application icons follow the GNOME `org.gnome.desktop.interface` / `icon-theme`
-setting, then `gtk-icon-theme-name` in the `[Settings]` section of
-`~/.config/gtk-3.0/settings.ini` and `~/.config/gtk-4.0/settings.ini`, with theme
-inheritance and fallback lookup. These GTK paths are under `HOME`, not redirected
-by `XDG_CONFIG_HOME`. Icon data uses the XDG data locations.
-
----
-
-## Building and installing
-
-The [README](../README.md#install) has the steps and lists the four files `./install.sh`
-puts in place, which it replaces on every update. It installs no unit, autostart entry or
-personal configuration. To build without installing, run `cargo build --release`; the binary
-is `target/release/rhyven`.
-
-### The PAM stack
-
-The shipped `pam/rhyven` contains `auth include login`. To install it manually
-from the checkout:
-
-```sh
-sudo install -m 644 -o root -g root pam/rhyven /etc/pam.d/rhyven
-```
-
-Keep this file root-owned and not user-writable. If it is absent, the lock uses
-the `login` PAM stack directly and logs the fallback. Authentication still
-depends on your system's PAM policy; installing this file does not bypass it.
-
----
-
-## Starting it
-
-Rhyven has no built-in autostart. Run `rhyven` once, or use the
-[Hyprland startup and keybindings](../README.md#start). Avoid starting duplicate
-resident services. To apply startup-only configuration, stop the resident process
-you started and start it again; re-running bare `rhyven` is not a reload command.
-
-`rhyven polkit` is a separate long-lived process. To start it with the session,
-add `hl.exec_cmd("rhyven polkit")` inside the same startup callback, only if you
-are choosing it instead of another agent. It does not run automatically with
-bare `rhyven`.
+Icons need **Symbols Nerd Font**. Emoji need a color emoji font, such as Noto Color Emoji.
+Application and file icons follow your GNOME or GTK icon theme.
 
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
-| `rhyven` | Resident bar, notifications, wallpaper, tray, pairing and lock supervision |
-| `rhyven --help`, `-h` | Print usage information and exit |
-| `rhyven --version`, `-V` | Print version information and exit |
-| `rhyven launcher` | Application launcher |
-| `rhyven controlcenter [X [Y]] [TAB]` | Unified control center, optionally anchored at screen coordinates `X` / `Y` on `TAB` |
-| `rhyven settings` | Live configuration panel for `bar.toml` and `rhyven.toml`, and for the default applications |
-| `rhyven calendar [X Y]` | Calendar panel, optionally anchored at screen coordinates `X Y` |
-| `rhyven notifications` | Open the unified control center on the Notifications tab |
-| `rhyven wallpaper` | Wallpaper gallery |
-| `rhyven files [FOLDER]` | File manager window, on your home folder unless one is named |
+| `rhyven` | Bar, notifications, wallpaper, tray, pairing and automatic lock |
+| `rhyven launcher` | Applications |
+| `rhyven files [FOLDER]` | File manager |
 | `rhyven files --select FILE...` | The folder of those files, with them picked |
+| `rhyven controlcenter [X [Y]] [TAB]` | Control center, on `home`, `ethernet`, `wifi`, `bluetooth`, `microphone`, `sound` or `notifications` |
+| `rhyven notifications` | Control center on its Notifications tab |
+| `rhyven calendar [X Y]` | Calendar |
+| `rhyven settings` | Settings |
+| `rhyven wallpaper` | Wallpapers |
+| `rhyven theme` | Themes |
+| `rhyven theme list` | Print the theme keys |
+| `rhyven theme NAME` | Select a theme by its key |
 | `rhyven screenshot` | Screenshot options |
 | `rhyven powermenu` | Lock, suspend, log out, reboot or power off |
-| `rhyven lock` | Lock the session directly |
-| `rhyven polkit` | Standalone native authentication agent |
-| `rhyven theme` | Theme chooser |
-| `rhyven theme list` | Print available theme keys |
-| `rhyven theme NAME` | Select a theme key |
-| `rhyven traymenu SVC PATH [X Y]` | Open a tray item's D-Bus menu; normally invoked by the bar |
+| `rhyven lock` | Lock screen |
+| `rhyven polkit` | Authentication agent |
 
-`TAB` is `home`, `ethernet`, `wifi`, `bluetooth`, `microphone`, `sound` or
-`notifications`. You can omit the coordinates: `rhyven controlcenter wifi` opens
-the unified control center directly on the Wi-Fi tab.
+`X` and `Y` say where on the screen to open. Running the command of an open panel again
+closes it, and so do Escape and a click outside.
 
-Launcher, control center (including `rhyven notifications`), settings, calendar,
-wallpaper, screenshot options, power menu and theme chooser are toggles: repeat
-the same command to dismiss its open overlay. Escape or an outside click also
-closes these panels. A tray menu toggles for the same item and switches when
-another item is requested. A second lock command does not unlock an existing
-lock; the polkit command is not a toggle.
+## Settings
 
-Diagnostic utility flags are listed under [Troubleshooting](#when-something-is-missing),
-not used for normal startup. There is no `--quiet` mode.
+`rhyven settings` has the language, the font, the bar, the automatic lock and the default
+applications. Changes apply at once.
 
----
+### Default applications
 
-## Application launcher
+The Apps tab says what opens web pages, mail links, images, videos, music, PDF documents,
+text files and folders, and which terminal is yours. Choosing for images, videos or music
+covers every format the application opens.
 
-Type to filter installed desktop entries by name, generic name, keywords,
-description or desktop-file ID. Matching is case-insensitive substring search,
-not a shell command runner. Click an application or press Enter to launch it.
+Your choices are kept in `~/.config/mimeapps.list`, which every desktop shares, and the
+terminal in `~/.config/xdg-terminals.list`. If a list of your desktop's own, such as
+`~/.config/hyprland-mimeapps.list`, or the `TERMINAL` variable comes before a choice, the top
+of the panel says so.
 
-- Tab / Shift+Tab switch between the search field and grid.
-- Arrow keys navigate the grid; Up/Down can move into it from the field.
-- The wheel scrolls rows. Escape or an outside click dismisses the launcher.
-- In the field, use Home/End, Shift selection, Ctrl+A, Ctrl+Left/Right and
-  Ctrl+Backspace/Delete. Ctrl+C/X/V use the Wayland clipboard when available.
-  Compose/dead-key input follows the session keyboard and locale.
+### Configuration files
 
-Applications come from `applications/` under `$XDG_DATA_HOME` (default
-`~/.local/share`) and `$XDG_DATA_DIRS` (default `/usr/local/share:/usr/share`).
-The two system locations remain fallbacks. The list is read when the launcher
-starts; reopen it after installing or changing desktop entries.
+In `~/.config/rhyven/`. All of them are optional, and changes apply at once.
 
-For `Terminal=true` entries, set `TERMINAL` to **one executable**, not a command
-with flags, for example `TERMINAL=foot rhyven launcher`. It must be executable
-on `PATH` or an executable absolute path. Otherwise Rhyven tries
-`xdg-terminal-exec`, then the first installed terminal in `xdg-terminals.list`, which is
-where [Settings](#default-applications) keeps the one you choose, then `x-terminal-emulator`,
-`ghostty`, `kitty`, `alacritty`, `wezterm`, `foot`, `konsole`, `gnome-terminal`, `ptyxis`,
-`kgx`, and `xterm`.
-Export the variable in the environment that starts the launcher to keep the choice.
+| File | What it sets |
+| --- | --- |
+| `bar.toml` | [The bar](#the-bar) |
+| `rhyven.toml` | Language, font and automatic lock |
+| `themes.json` | [Your own themes](#custom-catalogue) |
 
----
+`rhyven.toml`:
 
-## Default applications
+```toml
+[appearance]
+language = "en"          # "en" or "es"
+font_family = "Inter"    # leave it out for the system's
 
-The Apps tab of `rhyven settings` says what opens web pages, mail links, images, videos,
-music, PDF documents, text files and folders, and which terminal is yours. Press one to
-choose among the installed applications that can. It is saved at once.
+[session]
+idle_lock_minutes = 10   # 0 to 1440; 0 is never
+lock_before_suspend = true
+```
 
-The choice is yours on every desktop, not only here: it goes to `~/.config/mimeapps.list`,
-which GNOME, KDE, Xfce and the rest share. Choosing for images, videos or music covers every
-format of that kind the application says it opens. The terminal goes to
-`~/.config/xdg-terminals.list`, which not every program reads.
-
-A desktop can have a list of its own, such as `~/.config/hyprland-mimeapps.list`, that is
-read first while you are in it. Rhyven never changes that one: if it decides something other
-than what you chose, the top of the panel says which file it is. `TERMINAL` comes before the
-chosen terminal in the same way.
-
----
-
-## Configuration files
-
-User configuration lives in `$XDG_CONFIG_HOME/rhyven/`, default
-`~/.config/rhyven/`. All files are optional.
-
-| File | Purpose | When applied |
-| --- | --- | --- |
-| `bar.toml` | Bar modules, groups and geometry | Live reload via resident watcher (and `rhyven settings`) |
-| `rhyven.toml` | Interface language, UI font family, and idle/suspend locking policy | Live reload via resident watcher (and `rhyven settings`) |
-| `themes.json` | Custom theme catalogue | New processes; resident watches valid theme changes |
-
-The two TOML parsers support the specific tables and values below, not all of
-TOML. Use double-quoted module names, arrays, numbers, `true`/`false` and `#`
-comments. Each file is limited to **4 KiB**. Unknown names and invalid settings
-are logged and skipped; oversized or unreadable files use startup defaults.
-
-`theme`, `wallpaper`, `files-view` and `files-order` in the same directory are **saved
-selections**, written as you choose. They are not additional TOML settings. See
-[file locations](#where-rhyven-keeps-things) for state, cache and generated output.
+A setting that is not valid is skipped and written to the [log](#troubleshooting). The two
+TOML files can be up to 4 KiB each.
 
 ## The bar
 
 ### Lanes and modules
 
 Put modules in `left`, `center` or `right`. A named lane replaces its default;
-an omitted lane keeps its default. An empty list removes that lane. Remove a
-module from every lane to hide it. Module content and format strings are not
-configurable. Hardware-dependent modules may be absent on your machine.
+an omitted lane keeps its default. An empty list removes that lane. Leave a
+module out of every lane to hide it.
 
 The center lane is centered on the bar itself. In limited space, modules are
 dropped or shortened; the last module in each lane is its positional anchor.
@@ -258,11 +137,6 @@ dropped or shortened; the last module in each lane is its positional anchor.
 | `control-center` | Control-center button | Control center (Home tab) |
 | `power-profile` | Current power profile | Cycle profile |
 
-Workspace pills keep their own plate and show fewer pills when space is tight.
-The window title disappears with no focused window, follows title changes, and
-is ellipsized to available width. Title text is bounded to 120 characters plus
-an ellipsis for longer titles, rather than a fixed 60-character display.
-
 ### Media
 
 Add **Media** from Settings → Modules → Hidden and click its mode button in the
@@ -275,12 +149,8 @@ an existing lane in `bar.toml` and set the mode in a separate table:
 mode = "full" # "compact", "normal" or "full"
 ```
 
-Left-click opens the control center. Right-click toggles playback. Scroll up for
-the previous track or down for the next. The module disappears when no player
-is playing or paused. Rhyven uses local artwork supplied over MPRIS, including
-Firefox's cached PNG previews. It center-crops the image once for both views.
-If a player only supplies a remote URL or no usable image, Rhyven shows a music
-symbol instead of making a network request.
+Click opens the control center, right click plays or pauses, and scrolling changes
+track.
 
 ### Plates and groups
 
@@ -293,9 +163,7 @@ Use a nested list to explicitly group modules:
 right = ["throughput", ["wifi", "bluetooth", "sound"], "battery", "date"]
 ```
 
-Explicit groups control plate boundaries, except workspace pills keep their own
-plate. Lists support one level of grouping; flat entries are capped at 64.
-The whole file must still fit within 4 KiB.
+Workspace pills always keep their own plate.
 
 ### `bare`: what carries no plate
 
@@ -304,9 +172,7 @@ The whole file must still fit within 4 KiB.
 bare = ["tray", "control-center", "power-profile"]
 ```
 
-These are also the defaults. `bare` replaces the default list, so `bare = []`
-gives every displayed module a plate. It only styles modules; it does not add
-them to a lane.
+These are the defaults. `bare = []` gives every module a plate.
 
 ### Shape: ground, corners, margin, padding
 
@@ -320,15 +186,8 @@ All measurements are logical pixels. These are the complete shape settings:
 | `[bar.margin] left`, `right` | `6`, `6` | Each `0..64` |
 | `[bar.padding] top`, `bottom`, `left`, `right` | Each `0` | Each `0..64` |
 
-`background = true` paints a continuous ground and raises module plates one
-surface tone. `false` leaves wallpaper visible between plates. `rounded` affects
-both the ground and module plates; workspace pills keep their capsule.
-
-Margin is outside the bar; padding is inside it. Height is derived from the
-30-pixel row plus vertical margin and padding, and the bar reserves that full
-height from windows. With default margins and no padding it occupies 42 pixels.
-Setting `background` alone does not add height. Edge values outside the bounds
-are rejected, not silently clamped.
+`background = true` paints one bar behind every plate. Margin is outside the bar and
+padding inside it. The height follows from both: 42 pixels by default.
 
 ### Spacing
 
@@ -340,13 +199,11 @@ are rejected, not silently clamped.
 | `padding` | `18` | Inside a shared plate |
 | `pills` | `4` | Between workspace pills |
 
-Each accepts a number from `0` through `64`. Single-module plates use six fewer
-padding pixels, workspace plates two fewer, floored at zero. Tray icons use half
-the module gap. An icon without text has no reading gap.
+Each accepts `0` to `64`.
 
 ### What you get with no file
 
-This example makes the normal arrangement and measurements explicit:
+The defaults, written out:
 
 ```toml
 [bar]
@@ -378,168 +235,46 @@ padding = 18
 pills = 4
 ```
 
-## Using the bar
+### Mouse
 
-Right-click `sound` or `microphone` to mute/unmute, `wifi` or `bluetooth` to
-toggle the radio, and `notifications` to toggle do-not-disturb. Scroll over
+Click a module to open its panel. Right click `sound` or `microphone` to mute, `wifi` or
+`bluetooth` to switch the radio, and `notifications` for do-not-disturb. Scroll over
 `sound`, `microphone` or `backlight` to change the level.
 
-Control-center panels and tray menus open below the bar. Clicking a control-center
-bar module or the notification bell anchors the unified control center near that
-module on the matching tab; `rhyven notifications` opens it on the Notifications
-tab.
+## Launcher
+
+Type to search by name, description or keywords, and press Enter to open. Arrows and Tab
+move through the results.
 
 ## Control center
 
-Open the unified panel from `control-center` or use `rhyven controlcenter`.
-Clicking a related bar module (Wi-Fi, Bluetooth, Sound, Microphone, or the
-notification bell) opens the exact same unified panel pre-selected on that
-module's tab. A vertical icon sidebar on the left switches between **Home**,
-**Ethernet**, **Wi-Fi**, **Bluetooth**, **Microphone**, **Sound**, and
-**Notifications**. Available hardware and services determine which controls
-appear.
-
-On **Home**, the profile card sits at the top, followed by the player card
-while a player is active, output volume and brightness sliders, and overview
-cards (clicking an overview card jumps directly to its tab). Both the bar
-media module and the Home player card follow the most recently started player.
-Click the source name to cycle through players and pin the selection until
-that player stops or exits. Only supported controls are interactive. Click or
-drag the timeline to seek, or use Left/Right while it has keyboard focus.
-
 | Tab | Controls |
 | --- | --- |
-| Home | Profile card, active MPRIS media player, volume and brightness sliders, overview cards |
-| Ethernet | Link information, enable/disable connection and select wired profiles |
-| Wi-Fi | Radio, scan, join/disconnect, saved network removal, passphrase prompts |
-| Bluetooth | Radio, discovery, discoverability, pair/connect/disconnect and remove pairing |
-| Microphone | Input volume, mute and default input device |
-| Sound | Output volume, mute, default output device, and per-application stream levels and mute |
-| Notifications | Do-not-disturb toggle, Clear All, expandable history cards, links, actions and attachments |
+| Home | Profile, media player, volume, brightness and a summary of the rest |
+| Ethernet | Connection and wired profiles |
+| Wi-Fi | Radio, scan, connect and saved networks |
+| Bluetooth | Radio, search, pair, connect and remove |
+| Microphone | Volume, mute and device |
+| Sound | Volume, mute, device, and level of each application |
+| Notifications | Do-not-disturb, history, actions and links |
 
-Use sliders or the wheel for levels. Up/Down or Tab/Shift+Tab move through
-controls, Home/End move to the ends, Enter activates, and Left/Right adjust
-sliders or expand/collapse focused notification cards (Delete/Backspace dismisses
-a focused notification). Escape or an outside click closes the panel. The panel
-keeps fixed width and height across tabs so switching views or receiving updates
-never resizes the window.
+Up, Down and Tab move through the controls, Enter activates, and Left and Right change a
+slider or expand a notification. Delete dismisses it.
 
-Wi-Fi prompts use Enter to connect and Escape to cancel; the reveal button
-shows/hides the passphrase. Enterprise joining offers identity and password
-fields, with Tab switching fields. This is not a general editor for certificates
-or every enterprise authentication method; configure complex profiles through
-NetworkManager tools. Network credentials and profiles belong to NetworkManager,
-not a Rhyven configuration file.
-
-Bluetooth discovery is temporary. Removing a device removes its pairing keys;
-it must be paired again. The radio switch changes BlueZ's current `Powered`
-state; Rhyven does not save that toggle as a preference across restarts.
+On Home, click the name of the player to switch between players.
 
 ## Tray and Bluetooth pairing
 
-The resident service hosts StatusNotifier items. Tray clicks are forwarded to
-the application, and its exported menu supplies actions, check items and
-submenus. Menu contents are not configured in `bar.toml`.
+Click a tray icon for its action or its menu. In a menu, arrows move, Enter activates, and
+Right and Left go in and out of a submenu.
 
-In a tray menu, Up/Down or Tab/Shift+Tab select items, Home/End jump to the ends,
-Enter activates, Right opens a submenu and Left returns. Escape backs out of a
-submenu before dismissing the menu.
-
-The resident BlueZ agent presents incoming pairing requests, including PIN or
-passkey entry, code display and confirmation/authorization. Check the device and
-code before accepting. Cancelling refuses the request. Pairing requires the
-resident service; it is separate from `rhyven polkit` and the lock screen.
-
----
+When a device asks to pair, check that the code is the same on both before accepting.
 
 ## Notifications
 
-Rhyven serves `org.freedesktop.Notifications`: independent toasts on every
-monitor, integrated notification history inside the Control Center's
-**Notifications** tab, body markup and links, application actions and history.
-Hovering a toast pauses expiry; queued toasts start counting down only when shown.
-Default timeouts are 5 seconds for low urgency and 10 for normal urgency;
-critical notifications have no default expiry. Senders can supply a timeout.
-
-Open the Notifications tab from the bar bell, `rhyven notifications`, or the
-bell icon in the Control Center sidebar. Expand cards to read more, use
-available action/link buttons, dismiss individual records or clear history.
-Actions are available only while the notification can still invoke them;
-restored history does not replay old actions or toasts. Inline replies are not
-implemented.
-
-Do-not-disturb suppresses noncritical toasts, not critical ones. It does not replay
-suppressed toasts when disabled. History and DND state persist in the bounded
-notification store. While the Notifications tab is open, incoming notifications
-appear there rather than in a duplicate toast column. There are no user-configurable
-timeout, history-size or per-application notification rules.
-
-## Screenshots
-
-`rhyven screenshot` opens four capture targets:
-
-| Target | Captures | Additional requirement |
-| --- | --- | --- |
-| All | All outputs | `grim` |
-| Monitor | The overlay's current named output | `grim` and output-name support |
-| Window | The active Hyprland window | Hyprland IPC `stableId` and `grim` toplevel capture support |
-| Area | A rectangle you select | `slurp` and `grim` |
-
-Choose a delay of **0, 3, 5, 10 or 15 seconds** and whether to include the cursor
-**before clicking a target**: the click starts capture. Defaults are All, no delay
-and no cursor. Enter captures; Tab/Shift+Tab switch target/delay/cursor rows;
-Left/Right adjust that row, Up/Down enable/disable the cursor, and Space activates
-the focused target or cursor switch.
-
-The panel closes before capture. Escape closes the options panel; once capture
-is detached, reopening the panel does not cancel it. Escape in `slurp` cancels
-area selection.
-
-PNG files are saved to `~/Pictures/Screenshots/` with timestamped names and
-copied using `wl-copy`. Clipboard failure leaves the saved file and reports the
-copy failure. There is no output-directory, format or delay configuration file.
-Window capture needs compatible versions of both Hyprland and `grim`; installing
-the helper alone does not prove that capability.
-
-## Wallpaper
-
-`rhyven wallpaper` browses `~/Wallpapers`. Set `RHYVEN_WALLPAPERS_DIR` to a
-nonempty absolute directory to use another location, for example:
-
-```sh
-RHYVEN_WALLPAPERS_DIR=/path/to/wallpapers rhyven wallpaper
-```
-
-The gallery reads local files directly in that directory, not subdirectories.
-It recognizes PNG, JPG/JPEG, WebP, GIF, SVG and BMP by the name in that
-directory. A symbolic link there is shown under the link's own name with a
-preview of the image it points to; one card stands for each image, so a link
-beside its target, or two links to one image, show once — under the image's own
-name when it is in the directory, otherwise under the first link name. A link
-to nothing or to a directory is not shown; a link to an image over the size
-limit below is shown and refused exactly as that image would be in the
-directory itself. Search by filename or use
-format filters. Tab switches search/grid focus, arrows navigate, the wheel
-scrolls, and clicking a card or pressing Enter applies it and closes the gallery.
-Animated formats are used as still images, not live wallpapers.
-
-The chosen wallpaper is saved in `$XDG_CONFIG_HOME/rhyven/wallpaper` by its
-resolved absolute path: symbolic links in it are resolved once, when it is chosen. The
-resident scales it to cover each output, centered and cropped as needed; the
-next lock uses the same image. There is no tiling, fit-mode or per-output image
-setting. Keep the source file in place; a stored path to a removed file cannot
-restore it.
-The resident watches selection changes. An invalid or relative directory
-override falls back to `~/Wallpapers` when `HOME` is usable.
-
-Thumbnails, not source images, are cached under
-`$XDG_CACHE_HOME/rhyven/wallpaper-thumbnails`, shared with the file manager and
-capped at 128 MiB. Invalid or stale entries are discarded. A wallpaper file may be up to 64 MiB; application icons
-keep their own 8 MiB limit. A file over that limit shows "Too large" in place of
-its preview, and choosing it is refused with a desktop notification naming the
-limit: the saved choice and the current wallpaper are kept. Unsupported images
-may still fail to preview or apply even when their filename extension is
-recognized.
+Low ones stay 5 seconds and normal ones 10, unless the application says otherwise. Critical
+ones show even in do-not-disturb and stay until dismissed. Hovering one stops the clock. The
+history is kept between sessions.
 
 ## Files
 
@@ -629,13 +364,7 @@ The built-ins are `catppuccin`, `rose-pine`, `ayu-dark`, `aura`, `hack-the-box`,
 `aurora-x`, `palenight`, `one-dark`, `kanagawa-wave`, `kanagawa-dragon`,
 `catppuccin-latte`, `atom-one-light`, and `kanagawa-lotus`.
 
-The chooser supports search, dark/light filtering, keyboard navigation and click
-or Enter selection. Theme changes affect colors, not font sizes or layout metrics.
-The selected key is saved in `$XDG_CONFIG_HOME/rhyven/theme`. New processes read
-it at startup; the resident watches changes and repaints without restarting.
-Already open overlays should be reopened to use the new theme.
-At startup, a missing or unknown selection uses the first catalogue entry:
-`catppuccin` with the built-ins, or the first valid entry in your custom file.
+Overlays that are already open keep the old colors until you reopen them.
 
 ### Custom catalogue
 
@@ -663,31 +392,20 @@ For example:
 }
 ```
 
-All fields above are required except `shadow`, which defaults to `surface`.
+All fields are required except `shadow`, which defaults to `surface`.
 `displayName` is the visible label; all color values must be `#rrggbb`. `primary`
 and `on_primary` color active controls; `secondary` supplies warning, `tertiary`
 information, `error` danger, and `hover` hover/success accents. The surface,
 text and outline fields supply the corresponding palette roles; `shadow` is the
 background. Remaining roles are derived, not additional settings.
 
-The file is strict JSON with string-valued fields, at most **256 KiB** and
-**64 themes**. Keys and labels must be nonempty and unique. Text and muted text
-must reach 4.5:1 contrast against the background, primary 3:1 against it, and
-`on_primary` 4.5:1 against primary. Low-contrast themes are dropped individually;
-syntax errors, missing/invalid colors, duplicate keys/labels or exceeding limits
-reject the catalogue.
-
-New processes fall back to built-ins if the file is absent or invalid. The
-resident retains its last valid theme on an invalid/missing reload or an unknown
-selected key. After editing, select a valid key with `rhyven theme NAME`; use
-`rhyven theme list` to see what the file actually offers.
+Limits: 256 KiB and 64 themes. Text needs a contrast of 4.5:1 against the background,
+and themes below that are left out. `rhyven theme list` shows which ones were accepted.
 
 ### Sharing the theme with Hyprland
 
-Selecting a theme writes `$XDG_CONFIG_HOME/hypr/rhyven.lua` (normally
-`~/.config/hypr/rhyven.lua`) and sends a best-effort `reload` over Hyprland's IPC socket.
-Rhyven replaces this generated file: do not keep personal edits in it.
-Read its three exported colors in `hyprland.lua`:
+Selecting a theme writes `~/.config/hypr/rhyven.lua`, which is replaced every time. Read
+its colors in `hyprland.lua`:
 
 ```lua
 local ok, theme = pcall(require, "rhyven")
@@ -706,180 +424,90 @@ hl.config({
 })
 ```
 
-The fallbacks cover the first run before selecting a theme. This integration is
-for Hyprland's Lua configuration, not a portable compositor theme format.
+## Wallpaper
 
----
+`rhyven wallpaper` shows the images in `~/Wallpapers`, not in its subfolders. To use another
+folder, set `RHYVEN_WALLPAPERS_DIR` to its absolute path.
+
+It takes PNG, JPG, WebP, GIF, SVG and BMP up to 64 MiB, and animated ones stay still. The
+image covers every monitor and the lock screen. Keep it where it is: only its path is saved.
+
+## Screenshots
+
+`rhyven screenshot` takes all monitors, one, the active window or an area, with a delay of up
+to 15 seconds and with or without the cursor. Choose the delay and the cursor first: clicking
+a target takes the picture.
+
+It is saved in `~/Pictures/Screenshots/` and copied to the clipboard.
+
+## Lock screen
+
+`rhyven lock` covers every monitor until you type your account's password. Escape clears what
+you typed.
+
+It also locks by itself before suspending and after 10 minutes without activity, unless
+something such as a video keeps the screen on. Both are in
+[Settings](#configuration-files), and need `rhyven` running.
+
+The password is checked by PAM with `/etc/pam.d/rhyven`, or with your system's `login` rules
+if that file is missing.
 
 ## Power menu
 
-`rhyven powermenu` offers Lock, Suspend, Log out, Reboot and Power off. Every
-action asks for confirmation, initially focused on Cancel. Choose the action,
-then deliberately confirm; Escape backs out of confirmation or closes the menu.
-Save your work before logging out, rebooting or powering off.
-
-Lock invokes `org.freedesktop.login1.Session.Lock` over D-Bus and therefore
-needs the resident/logind integration. Suspend, reboot and power off call
-`org.freedesktop.login1.Manager` directly; log out sends Hyprland's exit
-dispatcher over its IPC socket. These operations remain subject to system
-authorization. For a direct lock independent of the resident service, use
-`rhyven lock`.
-
-## Locking the screen
-
-`rhyven lock` covers every output until your account password is accepted by
-PAM. Outputs share one password field. Enter submits, Backspace removes a
-character, and Escape clears input **without unlocking**. The screen shows the
-keyboard layout, Caps Lock status, time, localized date and account portrait
-when available. It does not offer clipboard password entry.
-
-The resident can also start the lock on a logind lock request, before suspend,
-or after inactivity. Logind `Unlock` requests deliberately do not unlock it.
-Without the supervisor's logind integration, use the direct command; without
-the idle protocol, idle locking is unavailable. Idle inhibitors are respected.
-
-### `rhyven.toml`
-
-```toml
-[appearance]
-language = "en"
-font_family = "Inter"
-
-[session]
-idle_lock_minutes = 10
-lock_before_suspend = true
-```
-
-| Table / key | Default | Accepted value |
-| --- | --- | --- |
-| `[appearance] language` | `"en"` | `"en"` (English) or `"es"` (Español) |
-| `[appearance] font_family` | Omitted (system default stack) | Installed font family name (up to 128 characters, no commas, quotes, backslashes or control characters) |
-| `[session] idle_lock_minutes` | `10` | Integer `0..1440`; `0` disables idle locking |
-| `[session] lock_before_suspend` | `true` | `true` or `false` |
-
-Changes apply live when the resident service is running (repainting the bar, notifications,
-pairing prompts and active settings panel), whether edited in `rhyven.toml` or via
-`rhyven settings` (also reachable from the gear button in the Control Center profile card).
-Short-lived overlays, `rhyven lock` and `rhyven polkit` read the saved appearance settings
-when they start. With suspend locking enabled it holds a logind delay inhibitor until the
-compositor confirms the lock, or **four seconds** elapse. This is bounded coordination,
-not a guarantee that every hardware suspend/resume sequence has been validated. Check
-locking on your own system before relying on it. Changing this file does not alter PAM
-authentication.
+`rhyven powermenu` asks for confirmation before every action.
 
 ## Authentication agent
 
-`rhyven polkit` registers an unprivileged native polkit agent for its Unix session
-and waits for requests. It opens no idle window and is independent of the
-resident, overlay toggles and lock-screen PAM stack. Choose one authentication
-agent for your session; Rhyven does not take over from another one.
+`rhyven polkit` shows the password prompt when an application needs administrator rights. To
+use it, start it with your session in place of any other agent:
 
-- Read the message and action ID. Policy/vendor labels describe authority policy,
-  not verified requesting-application identity.
-- If multiple accounts are offered, click the selector or use Up/Down to choose
-  an offered account. Tab/Shift+Tab move through available controls.
-- Enter or Authenticate submits; Backspace removes characters. Clipboard,
-  cut and paste are unavailable. Hidden responses are masked; an echo-enabled
-  prompt deliberately displays its response. Input is limited to 1024 UTF-8 bytes.
-- Long messages, prompts and errors scroll independently with the wheel or
-  Up/Down when their region is focused.
-- Escape or Cancel clears input and cancels the request. Clicking outside does
-  not dismiss it. Focus loss cancels the current request.
-- A failed attempt clears the response. A new empty prompt may be prepared;
-  preparation failures offer manual retry. No old response is replayed, and
-  no account lockout countdown is invented.
-
-Only the selected output is covered. This is **not a secure desktop or session
-lock**. Successful authentication is not proof that the privileged operation
-succeeded. Temporary keyboard loss, removal of the dialog's output or closure by the
-compositor cancels that request, but the agent remains available for a fresh request.
-Typed responses are never restored. Requests without a keyboard/output are cancelled.
-
-If the polkit authority disappears, Rhyven first cleans up the old session, then attempts
-fresh registration after 1, 2, 4, 8 and 16 seconds. It never runs replacement native owners
-concurrently; a cleanup timeout stops the process. Initial registration failure does not
-retry, since another agent may already own the session. A stable registration lasting at
-least 60 seconds resets the retry budget on the next authority loss.
-Exhausted retries, Wayland connection loss or fatal display/backend failure still require
-starting a new agent process. Look for `polkit.*` entries in the Rhyven log; no authentication
-input is logged. Do not add an unconditional second launch on every resume.
-
-Physical suspend/resume, live authority/GUI authentication and compositor resource churn
-have not been validated; local tests do not establish end-to-end compatibility.
-
----
-
-## Where Rhyven keeps things
-
-| Location | Kind / contents |
-| --- | --- |
-| `$XDG_CONFIG_HOME/rhyven/bar.toml` | User configuration: bar |
-| `$XDG_CONFIG_HOME/rhyven/rhyven.toml` | User configuration: language, font and locking policy |
-| `$XDG_CONFIG_HOME/rhyven/themes.json` | User configuration: theme catalogue |
-| `$XDG_CONFIG_HOME/rhyven/theme` | Saved selection: theme key |
-| `$XDG_CONFIG_HOME/rhyven/wallpaper` | Saved selection: absolute image path |
-| `$XDG_CONFIG_HOME/rhyven/files-view`, `files-order` | Saved selection: grid or list, and order, of the file manager |
-| `$XDG_CONFIG_HOME/mimeapps.list`, `xdg-terminals.list` | Default applications, shared with every desktop |
-| `$XDG_CONFIG_HOME/hypr/rhyven.lua` | Generated Hyprland colors; overwritten |
-| `$XDG_STATE_HOME/rhyven/notifications` | Persistent bounded notification history and DND |
-| `$XDG_STATE_HOME/rhyven/rhyven.log` | Diagnostic log; previous file is `rhyven.log.1` |
-| `$XDG_CACHE_HOME/rhyven/wallpaper-thumbnails` | Disposable thumbnail cache |
-| `$XDG_RUNTIME_DIR` | Session-local IPC/control files; not settings to edit |
-| `~/Pictures/Screenshots/` | Saved PNG captures |
-| `/etc/pam.d/rhyven` | System-owned PAM authentication stack |
-
-Default XDG roots are `~/.config`, `~/.local/state` and `~/.cache`; application
-data defaults to `~/.local/share`. Use absolute paths. Unsafe, unreadable or
-relative roots may be rejected or fall back according to the feature; do not
-rely on a working-directory-relative path. Runtime IPC needs the session's owned,
-private `XDG_RUNTIME_DIR` and is not stored in `/tmp`.
-
-Set `RHYVEN_WALLPAPERS_DIR` and `TERMINAL` before starting their respective
-commands. `PATH`, `WAYLAND_DISPLAY`, `HYPRLAND_INSTANCE_SIGNATURE`,
-`XDG_SESSION_ID` and D-Bus session variables normally come from your session;
-they are not Rhyven configuration keys. Locale variables such as `LANG`,
-`LC_TIME`, `LC_CTYPE` and `LC_ALL` affect localized dates and composed input.
-Rhyven has no separate locale or clock-format setting.
-
-## When something is missing
-
-Read stderr or `~/.local/state/rhyven/rhyven.log` (under `XDG_STATE_HOME` when
-set). State/error messages are always enabled. Enable extra diagnostics at
-process startup with:
-
-```sh
-RHYVEN_LOG_LEVEL=debug rhyven
+```lua
+hl.exec_cmd("rhyven polkit")
 ```
 
-Only `debug` enables extra logging (case-insensitive); an unknown nonempty value
-is reported. The log rotates at startup if the existing file is at least 1 MiB,
-retaining one previous file; it is not a hard size cap during a long-running
-session. Native authentication strips `POLKIT_DEBUG` and `G_DBUS_DEBUG` before
-initialization because those diagnostics can expose authentication data.
+Enter accepts and Escape cancels. The request is also cancelled if the dialog loses focus.
 
-| Symptom | Check |
+> It has not been validated yet with real requests. Keep your usual agent if you depend on it.
+
+## Where things are kept
+
+| Location | What it is |
 | --- | --- |
-| Binary cannot load | Install linked libraries; the `pkg-config` check needs development metadata too |
-| No bar or overlays | Active Wayland session, layer-shell support and logged graphics errors |
-| Missing icon glyphs | Symbols Nerd Font installation and system font fallback |
-| Missing applications | Desktop entries in XDG data roots; reopen the launcher |
-| Module not visible | Spelling, lane membership, available space, hardware and service availability |
-| Configuration appears ignored | Correct XDG path, table names, 4 KiB cap and a resident restart |
-| No notifications | Resident running, session bus available, no competing notification server; DND for ordinary toasts |
-| No audio controls | Running PipeWire/WirePlumber services, not just their installed libraries |
-| Network/Bluetooth control fails | NetworkManager/BlueZ availability, hardware and system authorization |
-| Brightness will not change | Backlight device, active logind session (`SetBrightness`) or sysfs write permissions |
-| Screenshot fails | Helper named in the error; window capture additionally needs compatible toplevel support |
-| Lock covers nothing | `ext-session-lock-v1` support and checker startup errors |
-| Password rejected | System PAM/account policy; look for the `login` fallback, which is not itself a rejection |
-| No automatic lock | Resident, logind, session settings and idle protocol/inhibitors for idle locking |
-| Polkit agent will not start | Existing agent, polkit authority, linked libraries and display requirements |
-| Drive not listed or not mounting | `gvfs` and `udisks2`; encrypted drives are unlocked elsewhere |
-| Chosen application not used | The notice at the top of Settings: a desktop's own list or `TERMINAL` comes first |
-| Custom theme missing | Catalogue replacement semantics, exact key, schema/contrast diagnostics |
+| `~/.config/rhyven/` | [Configuration files](#configuration-files), and what you last chose: `theme`, `wallpaper`, `files-view` and `files-order` |
+| `~/.config/mimeapps.list`, `~/.config/xdg-terminals.list` | Default applications, shared with every desktop |
+| `~/.config/hypr/rhyven.lua` | Theme colors for Hyprland |
+| `~/.local/state/rhyven/` | Notification history and log |
+| `~/.cache/rhyven/` | Thumbnails, up to 128 MiB. Safe to delete |
+| `~/Pictures/Screenshots/` | Screenshots |
 
-For application/icon diagnostics, the legacy utilities are
-`rhyven --list-apps`, `rhyven --resolve-icon=NAME` and
-`rhyven --decode-icon=PATH`. `rhyven --list-streams` lists audio streams for
-diagnosis. They are not additional desktop panels. Test/corpus environment
-variables and internal helper commands are not supported user configuration.
+The first ones follow `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` when they are
+set.
+
+`./install.sh` installs these, and deleting them uninstalls Rhyven:
+
+- `/usr/local/bin/rhyven`
+- `/etc/pam.d/rhyven`
+- `/usr/local/share/applications/rhyven-files.desktop`
+- `/usr/local/share/dbus-1/services/rhyven.FileManager1.service`
+
+## Troubleshooting
+
+The log is `~/.local/state/rhyven/rhyven.log`. For more detail, start it with
+`RHYVEN_LOG_LEVEL=debug rhyven`.
+
+| Problem | Check |
+| --- | --- |
+| Does not start | The libraries in the [README](../README.md#install) are installed |
+| Icons are missing | Symbols Nerd Font is installed |
+| No notifications | `rhyven` is running and no other notification server is; do-not-disturb is off |
+| A bar module is missing | Its name in `bar.toml`, and whether the hardware or service is there |
+| A setting is ignored | The log says which one and why |
+| No sound controls | PipeWire and WirePlumber are running |
+| No Wi-Fi or Bluetooth | NetworkManager or BlueZ is running |
+| Brightness does not change | logind is running and the screen has a backlight |
+| Screenshots fail | The program named in the message is installed |
+| It does not lock by itself | `rhyven` is running, and the minutes in Settings are not 0 |
+| A drive is missing or does not mount | `gvfs` and `udisks2` are installed; an encrypted one is unlocked elsewhere |
+| A chosen application is not used | The notice at the top of Settings |
+| The authentication agent does not start | Another one is already running |
+| A theme of yours is missing | `rhyven theme list`, and the log |
