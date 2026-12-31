@@ -195,8 +195,6 @@ const PILL_ACTIVE_WIDTH_FACTOR: f32 = 2.0;
 /// Every module is as tall as the island it sits in, so a run reads as one plate rather than as
 /// a set of separately-sized controls stacked on a backing.
 const MODULE_HEIGHT: f32 = ISLAND_HEIGHT;
-/// Leave the top and bottom of the island visible around the pointed module.
-const MODULE_HOVER_INSET: f32 = 3.0;
 /// Breathing room inside a module, on each side of its contents. Zero: a module no longer draws
 /// a plate of its own, so its bounds are exactly its contents and the island supplies the room.
 const MODULE_PADDING_X: f32 = 0.0;
@@ -293,10 +291,8 @@ pub(crate) struct BarColors {
     /// can never drift from what "occupied" already means everywhere else.
     pill_empty: Color,
     pill_urgent: Color,
-    /// Workspace urgency takes priority over pointer feedback.
-    pill_hover: Color,
-    module_hover: Color,
-    hover_muted: Color,
+    /// The same accent fills a workspace pill and tints a control's ink.
+    hover: Color,
     text_primary: Color,
     text_on_focus: Color,
     /// A module that is present but switched off — a muted speaker, a powered-down radio, an
@@ -341,9 +337,7 @@ impl BarColors {
             pill_occupied: palette.warning,
             pill_empty: palette.warning.multiplied_alpha(PILL_EMPTY_ALPHA),
             pill_urgent: palette.danger,
-            pill_hover: role::under_pointer(palette),
-            module_hover: role::neutral_hover(palette),
-            hover_muted: palette.text_muted,
+            hover: role::under_pointer(palette),
             text_primary: palette.text,
             text_on_focus: role::on_accent_fill(palette),
             module_muted: palette.border,
@@ -783,7 +777,7 @@ impl BarLayout {
     }
 
     /// `hover` names at most one control. Urgent workspaces keep their alert
-    /// color; other pills take the accent and interactive modules a neutral fill.
+    /// color; other pills change fill and interactive modules change ink, except the tray's.
     ///
     /// `labels` is caller-owned scratch storage for this frame's pill text: an owned `id`
     /// formats into a `String` with nothing long-lived enough to borrow from, so every visible
@@ -846,7 +840,7 @@ impl BarLayout {
             let hovered = hover == Some(BarZone::WorkspacePill(index));
             // Urgent stays urgent under the pointer: hovering an alert must not hide it.
             let fill = if hovered && state != WorkspaceState::Urgent {
-                colors.pill_hover
+                colors.hover
             } else {
                 match state {
                     WorkspaceState::Active => colors.pill_focused,
@@ -891,32 +885,13 @@ impl BarLayout {
             .chain(center_row.iter())
             .chain(right_row.iter())
         {
-            // Keep status tints and tray artwork. The idle "off" tint is
-            // nearly the raised background itself, so lift that ink too.
-            let mut module_colors = colors;
-            if hover == Some(BarZone::Module(placed.module.id)) && placed.module.id.is_control() {
-                let bounds = placed.bounds;
-                let target = Rect::new(
-                    bounds.x,
-                    bounds.y + MODULE_HOVER_INSET,
-                    bounds.width,
-                    bounds.height - 2.0 * MODULE_HOVER_INSET,
-                );
-                shapes.push(
-                    RoundedRect::new(
-                        target,
-                        self.shape.rounding.corners(target.height.min(target.width)),
-                        colors.module_hover,
-                    )
-                    .scaled(factor),
-                );
-                module_colors.module_muted = colors.hover_muted;
-            }
             draw_module(
                 Paint {
                     spacing: self.spacing(),
                     factor,
-                    colors: module_colors,
+                    colors,
+                    hovered: hover == Some(BarZone::Module(placed.module.id))
+                        && placed.module.id.is_control(),
                     text_anchor: self.text_anchor,
                 },
                 placed,
@@ -1102,6 +1077,7 @@ struct Paint {
     spacing: Spacing,
     factor: f32,
     colors: BarColors,
+    hovered: bool,
     /// Where this font's baseline sits below its line's center, per unit of size — measured, or
     /// nothing while the budget stands.
     text_anchor: Option<f32>,
@@ -1119,6 +1095,7 @@ fn draw_module<'a>(
         spacing,
         factor,
         colors,
+        hovered,
         text_anchor: _,
     } = paint;
     // The pills are placed, plated, measured and hit-tested as this module; what they are not is
@@ -1136,7 +1113,6 @@ fn draw_module<'a>(
     } else {
         0.0
     };
-    let ink = tint_color(placed.module.tint, colors);
     let baseline_y = centered_baseline(bounds.y, MODULE_HEIGHT, LABEL_SIZE, paint.text_anchor);
     let glyph_slot = Rect::new(
         bounds.x + MODULE_PADDING_X,
@@ -1144,6 +1120,24 @@ fn draw_module<'a>(
         slot,
         slot,
     );
+    // Artwork belongs to the application that published it and may say something in its own
+    // colors, so the pointer never recolors it. A tray item without any stays as still as the
+    // icons beside it.
+    let hovered = hovered && !matches!(placed.module.id, ModuleId::Tray(_));
+    let ink = |tint| {
+        let resting = tint_color(tint, colors);
+        // Performance uses the danger hue as a profile, not as an alert.
+        let alert = matches!(tint, ModuleTint::Warning | ModuleTint::Danger)
+            && placed.module.id != ModuleId::PowerProfile;
+        if !hovered || alert {
+            resting
+        } else if resting == colors.hover {
+            // Power saver already wears the pointer accent.
+            colors.text_primary
+        } else {
+            colors.hover
+        }
+    };
     if placed.module.bitmap_slot {
         // Reported unscaled: the host scales it alongside every other icon it draws, using the
         // same factor, so a tray icon cannot end up sized differently from the rest.
@@ -1153,7 +1147,7 @@ fn draw_module<'a>(
             placed.module.glyph,
             glyph_slot,
             glyph_size(placed.module),
-            ink,
+            ink(placed.module.tint),
             factor,
         ));
     }
@@ -1187,7 +1181,7 @@ fn draw_module<'a>(
         text.push(label(
             &reading.text,
             (x, baseline_y),
-            bar_text_style(LABEL_SIZE, tint_color(reading.tint, colors), reading.weight),
+            bar_text_style(LABEL_SIZE, ink(reading.tint), reading.weight),
             box_width,
             TextAlignment::Start,
             factor,
@@ -1672,7 +1666,7 @@ mod tests {
     /// The shapes a scene draws *on* its islands, with the islands themselves dropped.
     ///
     /// Islands are all laid down first and all wear the one island fill, so skipping that run
-    /// leaves the pills and whatever plate hover added — and leaves a test free to say which
+    /// leaves the pills and any badge — and leaves a test free to say which
     /// pill it means without also having to know how many plates went underneath.
     fn on_islands(scene: &BarScene<'_>) -> Vec<RoundedRect> {
         scene
@@ -2568,9 +2562,12 @@ mod tests {
             COLORS,
         );
 
-        // A RAM reading is not a control. Every shape here is an island.
-        let fills: Vec<_> = hovered.shapes.iter().map(|shape| shape.fill).collect();
-        assert_eq!(fills, vec![COLORS.island, COLORS.island, COLORS.island]);
+        // A RAM reading is not a control. Neither its ink nor its plate changes.
+        let mut labels = Vec::new();
+        assert_eq!(
+            hovered,
+            layout.scene(modules, None, 1.0, &mut labels, COLORS)
+        );
     }
 
     #[test]
@@ -4037,11 +4034,11 @@ mod tests {
         // Every plate is laid down first, so the pills themselves start after them — counted
         // rather than stated, because how many plates a bar has is what its lanes hold.
         assert_eq!(on_islands(&unhovered)[0].fill, COLORS.pill_occupied);
-        assert_eq!(on_islands(&idle_hovered)[0].fill, COLORS.pill_hover);
+        assert_eq!(on_islands(&idle_hovered)[0].fill, COLORS.hover);
         // The active pill tints too: it already reads as active from its size, so nothing is
         // lost by also acknowledging the pointer sitting over it.
         assert_eq!(on_islands(&unhovered)[1].fill, COLORS.pill_focused);
-        assert_eq!(on_islands(&focused_hovered)[1].fill, COLORS.pill_hover);
+        assert_eq!(on_islands(&focused_hovered)[1].fill, COLORS.hover);
         // The label itself never changes color — fill carries state and hover alike, hover
         // included, so the number always reads the same dark tone regardless of either.
         assert_eq!(unhovered.text[0].style.color, COLORS.text_on_focus);
@@ -4051,13 +4048,105 @@ mod tests {
         // No hover leaves every other shape exactly as it was.
         assert_eq!(on_islands(&idle_hovered)[1..], on_islands(&unhovered)[1..]);
 
-        let highlight = indicator_hovered.shapes.last().unwrap();
-        assert_eq!(highlight.fill, COLORS.module_hover);
-        assert_eq!(highlight.border, None);
+        assert_eq!(indicator_hovered.shapes, unhovered.shapes);
+        assert_eq!(indicator_hovered.text, unhovered.text);
         assert_eq!(
-            &indicator_hovered.shapes[..unhovered.shapes.len()],
-            unhovered.shapes
+            unhovered.icon_glyphs.last().unwrap().style.color,
+            COLORS.module_muted
         );
+        assert_eq!(
+            indicator_hovered.icon_glyphs.last().unwrap().style.color,
+            role::under_pointer(&Theme::DEFAULT.palette)
+        );
+    }
+
+    #[test]
+    fn module_hover_recolors_only_the_pointed_mark_and_reading() {
+        use crate::features::bar::modules::{control_center, date, notifications};
+        let row = [
+            control_center(),
+            date("08-12"),
+            notifications(IndicatorState::Holding),
+        ];
+        let layout = BarLayout::new(1920.0);
+        let mut labels = Vec::new();
+        let mut expected = layout.scene(right(&row), None, 1.0, &mut labels, COLORS);
+        let ink = role::under_pointer(&Theme::DEFAULT.palette);
+        expected.icon_glyphs[1].style.color = ink;
+        expected.text[0].style.color = ink;
+        let mut labels = Vec::new();
+        let hovered = layout.scene(
+            right(&row),
+            Some(BarZone::Module(ModuleId::Date)),
+            1.0,
+            &mut labels,
+            COLORS,
+        );
+        assert_eq!(hovered, expected);
+    }
+
+    #[test]
+    fn all_power_profiles_and_the_control_center_have_visible_ink_feedback() {
+        use crate::features::bar::modules::{control_center, power_profile};
+        use crate::platform::system_services::PowerProfile::*;
+        for module in [
+            control_center(),
+            power_profile(Balanced),
+            power_profile(PowerSaver),
+            power_profile(Performance),
+        ] {
+            let hover = Some(BarZone::Module(module.id));
+            let row = [module];
+            let layout = BarLayout::new(1920.0);
+            let mut labels = Vec::new();
+            let idle = layout.scene(right(&row), None, 1.0, &mut labels, COLORS);
+            let mut labels = Vec::new();
+            let hovered = layout.scene(right(&row), hover, 1.0, &mut labels, COLORS);
+            assert_eq!(idle.shapes, hovered.shapes);
+            assert_ne!(
+                idle.icon_glyphs[0].style.color,
+                hovered.icon_glyphs[0].style.color
+            );
+        }
+    }
+
+    #[test]
+    fn hover_leaves_the_tray_and_cover_art_as_they_are() {
+        use crate::features::bar::modules::tray;
+        let layout = BarLayout::new(1920.0);
+        let mut iconless = tray_item();
+        iconless.icon_name = None;
+        iconless.icon_pixels = None;
+        let cover = ModuleContent::glyph(ModuleId::Media, "", ModuleTint::Accent);
+        for module in [
+            tray(7, &tray_item()),
+            tray(7, &iconless),
+            cover.with_bitmap_slot(),
+        ] {
+            let hover = Some(BarZone::Module(module.id));
+            let row = [module];
+            let mut labels = Vec::new();
+            let idle = layout.scene(right(&row), None, 1.0, &mut labels, COLORS);
+            let mut labels = Vec::new();
+            let hovered = layout.scene(right(&row), hover, 1.0, &mut labels, COLORS);
+            assert_eq!(hovered, idle);
+        }
+    }
+
+    #[test]
+    fn titled_media_answers_hover_with_its_words_and_not_its_cover() {
+        let layout = BarLayout::new(1920.0);
+        let row = [
+            ModuleContent::valued(ModuleId::Media, "", "Track", ModuleTint::Normal)
+                .with_bitmap_slot(),
+        ];
+        let hover = Some(BarZone::Module(ModuleId::Media));
+        let mut labels = Vec::new();
+        let mut expected = layout.scene(right(&row), None, 1.0, &mut labels, COLORS);
+        expected.text[0].style.color = COLORS.hover;
+        let mut labels = Vec::new();
+        let hovered = layout.scene(right(&row), hover, 1.0, &mut labels, COLORS);
+        assert_eq!(hovered, expected);
     }
 
     #[test]
