@@ -2,9 +2,10 @@
 
 use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::icon::IconPixels;
+use crate::platform::thumbnail::ImageFormat;
 use crate::platform::wallpaper::{
-    Entry, GalleryUpdate, GalleryWorker, ImageFormat, PAGE_SIZE, WallpaperDirectory, applied,
-    spawn_detached, wallpaper_directory,
+    Entry, GalleryUpdate, GalleryWorker, PAGE_SIZE, WallpaperDirectory, applied, spawn_detached,
+    wallpaper_directory,
 };
 use crate::platform::xkb::{KeyAction, KeyInput};
 use crate::runtime::overlay::editor;
@@ -1289,7 +1290,7 @@ mod tests {
 
     /// The default palette, resolved once for every test that asserts against a colour.
     const COLORS: Colors = Colors::resolve(&Theme::DEFAULT.palette);
-    use crate::platform::wallpaper::{ImageFormat, remember_into};
+    use crate::platform::wallpaper::remember_into;
     use crate::shared::ui::CursorStop;
 
     /// The gallery in the default theme, which is the palette `COLORS` above resolves and every

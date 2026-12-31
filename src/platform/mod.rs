@@ -52,6 +52,7 @@ pub mod system_services;
 pub mod system_services_worker;
 pub mod system_stats;
 pub mod theme_sync;
+pub(crate) mod thumbnail;
 pub mod timer;
 pub mod tray;
 pub mod tray_watcher;
