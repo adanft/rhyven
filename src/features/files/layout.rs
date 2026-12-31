@@ -1,8 +1,10 @@
 //! Pure geometry: where everything in the window sits, and what a point is over.
 
 use super::model::{SortKey, ViewMode};
+use crate::platform::places::Location;
+use crate::shared::i18n::{Language, tr};
 use crate::shared::ui::{Field, FieldLead, GridWindow, Rect, control, field};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub(super) const PADDING: f32 = 12.0;
 const SIDEBAR_WIDTH: f32 = 190.0;
@@ -43,7 +45,8 @@ pub(super) enum Target {
     Forward,
     Up,
     Crumb(usize),
-    NewFolder,
+    /// The one thing most done where the window is: a new folder, or emptying the trash.
+    Primary,
     Hidden,
     View,
     Place(usize),
@@ -58,7 +61,7 @@ pub(super) enum Target {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Crumb {
     pub(super) label: String,
-    pub(super) path: PathBuf,
+    pub(super) location: Location,
     /// How wide the label is drawn. Absent until the renderer has been asked.
     pub(super) width: Option<f32>,
 }
@@ -71,20 +74,34 @@ impl Crumb {
     }
 }
 
-/// The path as steps. Everything above the home folder is left out while inside it.
-pub(super) fn crumbs(location: &Path, home: &Path, home_label: &str) -> Vec<Crumb> {
-    let inside_home = location.starts_with(home) && home != Path::new("/");
-    let mut crumbs: Vec<Crumb> = location
+impl Crumb {
+    fn new(label: String, location: Location) -> Self {
+        Self {
+            label,
+            location,
+            width: None,
+        }
+    }
+}
+
+/// The path as steps. Everything above the home folder is left out while inside it, and the trash,
+/// which is nowhere in particular, is one step.
+pub(super) fn crumbs(location: &Location, home: &Path, language: Language) -> Vec<Crumb> {
+    let Some(folder) = location.folder() else {
+        let label = tr(language, "Trash").to_owned();
+        return vec![Crumb::new(label, location.clone())];
+    };
+    let inside_home = folder.starts_with(home) && home != Path::new("/");
+    let mut crumbs: Vec<Crumb> = folder
         .ancestors()
         .take_while(|path| !inside_home || path.starts_with(home))
-        .map(|path| Crumb {
-            label: match path.file_name() {
-                _ if inside_home && path == home => home_label.to_owned(),
+        .map(|path| {
+            let label = match path.file_name() {
+                _ if inside_home && path == home => tr(language, "Home").to_owned(),
                 Some(name) => name.to_string_lossy().into_owned(),
                 None => "/".to_owned(),
-            },
-            path: path.to_owned(),
-            width: None,
+            };
+            Crumb::new(label, Location::Folder(path.to_owned()))
         })
         .collect();
     crumbs.reverse();
@@ -180,7 +197,7 @@ impl Layout {
             (Target::Back, self.button(0)),
             (Target::Forward, self.button(1)),
             (Target::Up, self.button(2)),
-            (Target::NewFolder, before_field(3.0)),
+            (Target::Primary, before_field(3.0)),
             (Target::Hidden, before_field(2.0)),
             (Target::View, before_field(1.0)),
         ]
@@ -490,6 +507,10 @@ pub(super) fn contained(bounds: Rect, size: (f32, f32)) -> Rect {
 mod tests {
     use super::*;
 
+    fn at(path: &str) -> Location {
+        Location::Folder(path.into())
+    }
+
     fn labels(crumbs: &[Crumb]) -> Vec<&str> {
         crumbs.iter().map(|crumb| crumb.label.as_str()).collect()
     }
@@ -497,20 +518,24 @@ mod tests {
     #[test]
     fn the_path_starts_at_home_inside_it_and_at_the_root_outside() {
         let home = Path::new("/home/me");
-        let inside = crumbs(Path::new("/home/me/Music/Live"), home, "Home");
+        let inside = crumbs(&at("/home/me/Music/Live"), home, Language::En);
         assert_eq!(labels(&inside), ["Home", "Music", "Live"]);
-        assert_eq!(inside[0].path, home);
+        assert_eq!(inside[0].location, at("/home/me"));
         assert_eq!(
-            labels(&crumbs(Path::new("/etc/xdg"), home, "Home")),
+            labels(&crumbs(&Location::Trash, home, Language::En)),
+            ["Trash"]
+        );
+        assert_eq!(
+            labels(&crumbs(&at("/etc/xdg"), home, Language::En)),
             ["/", "etc", "xdg"]
         );
         // A sibling whose name merely starts the same is not inside it.
         assert_eq!(
-            labels(&crumbs(Path::new("/home/meg"), home, "Home")),
+            labels(&crumbs(&at("/home/meg"), home, Language::En)),
             ["/", "home", "meg"]
         );
         assert_eq!(
-            labels(&crumbs(Path::new("/"), Path::new("/"), "Home")),
+            labels(&crumbs(&at("/"), Path::new("/"), Language::En)),
             ["/"]
         );
     }
@@ -518,7 +543,7 @@ mod tests {
     #[test]
     fn a_long_path_drops_its_top_and_always_shows_where_it_is() {
         let deep = format!("/{}", ["a-long-folder-name"; 12].join("/"));
-        let steps = crumbs(Path::new(&deep), Path::new("/home/me"), "Home");
+        let steps = crumbs(&at(&deep), Path::new("/home/me"), Language::En);
         for width in [300, 620, 900, 1600] {
             let layout = Layout::new(width, 600, ViewMode::List);
             let placed = layout.crumbs(&steps);
@@ -531,7 +556,7 @@ mod tests {
 
     #[test]
     fn names_of_any_width_are_the_same_distance_apart() {
-        let mut steps = crumbs(Path::new("/home/me/iii/WWW"), Path::new("/home/me"), "Home");
+        let mut steps = crumbs(&at("/home/me/iii/WWW"), Path::new("/home/me"), Language::En);
         // The same three letters, and nothing alike in width: what a guess per letter gets wrong.
         for (step, width) in steps.iter_mut().zip([38.0, 9.4, 47.2]) {
             step.width = Some(width);
@@ -549,7 +574,7 @@ mod tests {
 
     #[test]
     fn a_long_name_is_whole_wherever_there_is_room_for_it() {
-        let mut steps = crumbs(Path::new("/home/me/long"), Path::new("/home/me"), "Home");
+        let mut steps = crumbs(&at("/home/me/long"), Path::new("/home/me"), Language::En);
         steps[0].width = Some(38.0);
         steps[1].width = Some(420.0);
         let shown = |width| Layout::new(width, 600, ViewMode::List).crumbs(&steps);

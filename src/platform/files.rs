@@ -14,7 +14,9 @@ use super::icon::{
     IconPixels, InputLimit, ThemedIcon, decode_wallpaper_bytes, probe_dimensions, read_bounded,
 };
 use super::names::{search_key, sort_key};
+use super::places::Location;
 use super::thumbnail::{ImageFormat, ThumbnailCache, thumbnail_from_cache_or_decode};
+use super::trash::{self, Trashed};
 use super::wake::WakeChannel;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
@@ -59,6 +61,8 @@ pub(crate) struct FileEntry {
     pub(crate) icon: ThemedIcon,
     /// Whether this is a picture the decoders can make a thumbnail of.
     pub(crate) pictured: bool,
+    /// Set for what is in the trash, which goes by the name it had.
+    pub(crate) trashed: Option<Trashed>,
 }
 
 impl FileEntry {
@@ -66,8 +70,9 @@ impl FileEntry {
         self.kind == FileKind::Directory
     }
 
+    /// Never in the trash: emptying it takes everything, so everything is shown.
     pub(crate) fn is_hidden(&self) -> bool {
-        self.name.starts_with('.')
+        self.trashed.is_none() && self.name.starts_with('.')
     }
 }
 
@@ -109,7 +114,7 @@ pub(crate) enum Preview {
 
 pub(crate) enum FilesUpdate {
     Listed {
-        directory: PathBuf,
+        location: Location,
         listing: Result<Listing, FolderError>,
     },
     Thumbnail {
@@ -125,7 +130,7 @@ pub(crate) enum FilesUpdate {
 /// What has been asked for and not started, one slot per kind.
 #[derive(Default)]
 struct Demand {
-    listing: Option<PathBuf>,
+    listing: Option<Location>,
     preview: Option<PreviewDemand>,
     thumbnails: Option<ThumbnailDemand>,
     /// Being made right now. A view that scrolls asks again for what has not arrived yet, and a
@@ -146,7 +151,7 @@ struct ThumbnailDemand {
 }
 
 enum Reading {
-    List(PathBuf),
+    List(Location),
     Preview(PreviewDemand),
 }
 
@@ -179,7 +184,7 @@ impl Demand {
 
 #[derive(Default)]
 struct Results {
-    listed: Option<(PathBuf, Result<Listing, FolderError>)>,
+    listed: Option<(Location, Result<Listing, FolderError>)>,
     previewed: Option<(PathBuf, Preview)>,
     thumbnails: Vec<(PathBuf, Option<IconPixels>)>,
 }
@@ -236,11 +241,11 @@ impl FilesWorker {
         self.shared.wake.as_raw_fd()
     }
 
-    /// Lists `directory`. The pictures wanted before are asked for again once it is known what is in
+    /// Lists `location`. The pictures wanted before are asked for again once it is known what is in
     /// it; a preview somebody is waiting for is not, and stays wanted.
-    pub(crate) fn list(&self, directory: PathBuf) {
+    pub(crate) fn list(&self, location: Location) {
         self.ask(|demand| {
-            demand.listing = Some(directory);
+            demand.listing = Some(location);
             demand.thumbnails = None;
         });
     }
@@ -276,7 +281,7 @@ impl FilesWorker {
         let results = std::mem::take(&mut *results);
         let listed = results
             .listed
-            .map(|(directory, listing)| FilesUpdate::Listed { directory, listing });
+            .map(|(location, listing)| FilesUpdate::Listed { location, listing });
         let previewed = results
             .previewed
             .map(|(path, preview)| FilesUpdate::Previewed { path, preview });
@@ -307,16 +312,16 @@ impl Drop for FilesWorker {
 fn read(shared: &Shared) {
     while let Some(reading) = next(shared, Demand::take_reading) {
         match reading {
-            Reading::List(directory) => {
+            Reading::List(location) => {
                 let superseded = || {
                     shared
                         .demand
                         .lock()
                         .map_or(true, |demand| demand.stopped || demand.listing.is_some())
                 };
-                if let Some(listing) = list(&directory, superseded) {
+                if let Some(listing) = list(&location, superseded) {
                     publish(shared, |results| {
-                        results.listed = Some((directory, listing));
+                        results.listed = Some((location, listing));
                         results.thumbnails.clear();
                     });
                 }
@@ -370,16 +375,53 @@ fn publish(shared: &Shared, change: impl FnOnce(&mut Results)) {
     }
 }
 
-/// Reads one folder, or gives up with `None` once `superseded` says nobody is waiting for it.
+/// Reads what is in one place, or gives up with `None` once `superseded` says nobody is waiting.
 fn list(
-    directory: &Path,
+    location: &Location,
     mut superseded: impl FnMut() -> bool,
 ) -> Option<Result<Listing, FolderError>> {
+    match location {
+        Location::Folder(directory) => {
+            let mut listing = Listing::default();
+            let read = read_into(&mut listing, directory, &mut superseded, describe)?;
+            Some(read.map(|()| listing))
+        }
+        Location::Trash => list_trash(&trash::folders(), superseded),
+    }
+}
+
+/// The trash as one listing. A folder of it that is not there holds nothing, and one that cannot be
+/// read matters only when there is nothing else to show.
+fn list_trash(
+    folders: &[trash::Folder],
+    mut superseded: impl FnMut() -> bool,
+) -> Option<Result<Listing, FolderError>> {
+    let mut listing = Listing::default();
+    let mut refused = None;
+    for folder in folders {
+        let found = |entry: &fs::DirEntry| described_as(entry, Some(folder.item(entry.path())));
+        match read_into(&mut listing, &folder.files(), &mut superseded, found)? {
+            Ok(()) | Err(FolderError::Missing) => {}
+            Err(error) => refused = Some(error),
+        }
+    }
+    Some(match refused {
+        Some(error) if listing.entries.is_empty() => Err(error),
+        _ => Ok(listing),
+    })
+}
+
+/// Adds what `directory` holds to `listing`; `None` once nobody is waiting for it.
+fn read_into(
+    listing: &mut Listing,
+    directory: &Path,
+    superseded: &mut impl FnMut() -> bool,
+    describe: impl Fn(&fs::DirEntry) -> FileEntry,
+) -> Option<Result<(), FolderError>> {
     let reader = match fs::read_dir(directory) {
         Ok(reader) => reader,
         Err(error) => return Some(Err(error.into())),
     };
-    let mut listing = Listing::default();
     for (index, entry) in reader.enumerate() {
         if index % CANCEL_CHECK_INTERVAL == 0 && superseded() {
             return None;
@@ -392,17 +434,25 @@ fn list(
         }
         listing.entries.push(describe(&entry));
     }
-    Some(Ok(listing))
+    Some(Ok(()))
 }
 
 fn describe(entry: &fs::DirEntry) -> FileEntry {
+    described_as(entry, None)
+}
+
+fn described_as(entry: &fs::DirEntry, trashed: Option<Trashed>) -> FileEntry {
     let path = entry.path();
     // Followed, so a link to a folder opens like one. A link to nothing is still listed, as itself.
     let metadata = fs::metadata(&path).or_else(|_| entry.metadata()).ok();
     let directory = metadata.as_ref().is_some_and(fs::Metadata::is_dir);
     let regular = metadata.as_ref().is_some_and(fs::Metadata::is_file);
-    let file_name = entry.file_name();
-    let name = file_name.to_string_lossy().into_owned();
+    let known_as = trashed.as_ref().map_or(path.as_path(), Trashed::known_as);
+    let name = known_as
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
     FileEntry {
         search_key: search_key(&name),
         sort_key: sort_key(&name),
@@ -417,6 +467,7 @@ fn describe(entry: &fs::DirEntry) -> FileEntry {
         icon: gio::icon(&path).unwrap_or_else(|| ThemedIcon::new("text-x-generic", "")),
         pictured: regular && ImageFormat::from_path(&path).is_some(),
         path,
+        trashed,
     }
 }
 
@@ -516,6 +567,10 @@ mod tests {
         }
     }
 
+    fn here(path: &Path) -> Location {
+        Location::Folder(path.to_owned())
+    }
+
     fn named<'a>(listing: &'a Listing, name: &str) -> &'a FileEntry {
         listing
             .entries
@@ -533,7 +588,7 @@ mod tests {
         std::os::unix::fs::symlink("inside", scratch.0.join("link")).unwrap();
         std::os::unix::fs::symlink("nowhere", scratch.0.join("broken")).unwrap();
 
-        let listing = list(&scratch.0, || false).unwrap().unwrap();
+        let listing = list(&here(&scratch.0), || false).unwrap().unwrap();
 
         assert_eq!(listing.entries.len(), 5);
         assert!(!listing.truncated);
@@ -550,8 +605,8 @@ mod tests {
     fn a_listing_nobody_wants_any_more_stops_and_a_missing_folder_says_so() {
         let scratch = Scratch::new("superseded");
         fs::write(scratch.0.join("a"), "").unwrap();
-        assert!(list(&scratch.0, || true).is_none());
-        let refused = |path: &Path| list(path, || false).unwrap().unwrap_err();
+        assert!(list(&here(&scratch.0), || true).is_none());
+        let refused = |path: &Path| list(&here(path), || false).unwrap().unwrap_err();
         assert_eq!(refused(&scratch.0.join("gone")), FolderError::Missing);
         assert_eq!(refused(&scratch.0.join("a")), FolderError::NotAFolder);
         assert_eq!(
@@ -565,7 +620,7 @@ mod tests {
         let scratch = Scratch::new("worker");
         fs::write(scratch.0.join("note.txt"), "hello\n\tworld\n").unwrap();
         let worker = FilesWorker::start().unwrap();
-        worker.list(scratch.0.clone());
+        worker.list(here(&scratch.0));
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let wanted = |accept: &mut dyn FnMut(FilesUpdate) -> bool| {
@@ -579,8 +634,8 @@ mod tests {
         };
         assert!(wanted(&mut |update| matches!(
             update,
-            FilesUpdate::Listed { directory, listing: Ok(listing) }
-                if directory == scratch.0 && listing.entries.len() == 1
+            FilesUpdate::Listed { location, listing: Ok(listing) }
+                if location == here(&scratch.0) && listing.entries.len() == 1
         )));
 
         worker.preview(scratch.0.join("note.txt"), (100, 100));
@@ -594,7 +649,7 @@ mod tests {
     #[test]
     fn a_folder_is_read_before_a_preview() {
         let mut demand = Demand {
-            listing: Some("/folder".into()),
+            listing: Some(Location::Trash),
             preview: Some(PreviewDemand {
                 path: "/file".into(),
                 size: (1, 1),
@@ -698,9 +753,47 @@ mod tests {
             }),
         };
         worker.preview("/folder/file".into(), (1, 1));
-        worker.list("/folder".into());
+        worker.list(here(Path::new("/folder")));
         let mut demand = worker.shared.demand.lock().unwrap();
         assert!(matches!(demand.take_reading(), Some(Reading::List(_))));
         assert!(matches!(demand.take_reading(), Some(Reading::Preview(_))));
+    }
+
+    #[test]
+    fn the_trash_is_one_listing_under_the_names_things_had_and_hides_none() {
+        let scratch = Scratch::new("trash");
+        let folder = |name: &str| {
+            let path = scratch.0.join(name);
+            for part in ["files", "info"] {
+                fs::create_dir_all(path.join(part)).unwrap();
+            }
+            trash::Folder::for_test(path)
+        };
+        let (home, disk) = (folder("home"), folder("disk"));
+        let put = |folder: &trash::Folder, name: &str, original: &str| {
+            fs::write(folder.files().join(name), "x").unwrap();
+            let note = folder.files().join(format!("../info/{name}.trashinfo"));
+            fs::write(note, format!("[Trash Info]\nPath={original}\n")).unwrap();
+        };
+        put(&home, "notes.2.txt", "/x/notes.txt");
+        put(&disk, ".secret", "/x/.secret");
+        fs::write(home.files().join("stray"), "").unwrap();
+        let gone = trash::Folder::for_test(scratch.0.join("gone"));
+
+        let listing = list_trash(&[home, gone.clone(), disk], || false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(listing.entries.len(), 3);
+        let notes = named(&listing, "notes.txt");
+        assert!(notes.path.ends_with("home/files/notes.2.txt"));
+        let original = notes.trashed.as_ref().unwrap().original.as_deref();
+        assert_eq!(original, Some(Path::new("/x/notes.txt")));
+        assert!(!named(&listing, ".secret").is_hidden());
+        assert!(named(&listing, "stray").trashed.is_some());
+        assert_eq!(
+            list_trash(&[gone], || false),
+            Some(Ok(Listing::default())),
+            "a trash nothing was ever put in is empty"
+        );
     }
 }

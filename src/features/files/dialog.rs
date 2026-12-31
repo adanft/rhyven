@@ -1,8 +1,9 @@
-//! The questions the window asks: a name, what to do about a name that is taken, and whether to
-//! leave while something is still being done.
+//! The questions the window asks: a name, what to do about a name that is taken, whether to empty the
+//! trash, and whether to leave while something is still being done.
 
 use super::scene::over;
 use crate::platform::file_ops::{Answer, Conflict};
+use crate::platform::trash::Trashed;
 use crate::runtime::overlay::OverlayScene;
 use crate::runtime::overlay::editor::Line;
 use crate::shared::i18n::{Language, tr};
@@ -30,7 +31,12 @@ pub(super) enum Dialog {
         /// Whether the answer is to stand for the entries still to come.
         always: bool,
     },
-    Leaving,
+    /// Holds what would be deleted: the count it gives and what goes are the same things.
+    Emptying(Vec<Trashed>),
+    Leaving {
+        /// Whether what is being done is deleting, which nothing takes back.
+        emptying: bool,
+    },
 }
 
 /// What a press in a dialog means.
@@ -97,7 +103,8 @@ impl Dialog {
                 (Choice::Answer(Answer::Replace), "Replace"),
                 (Choice::Answer(Answer::KeepBoth), "Keep Both"),
             ],
-            Self::Leaving => vec![
+            Self::Emptying(_) => vec![(Choice::Confirm, "Empty Trash"), (Choice::Cancel, "Cancel")],
+            Self::Leaving { .. } => vec![
                 (Choice::Leave, "Stop and Close"),
                 (Choice::Cancel, "Keep Working"),
             ],
@@ -114,7 +121,7 @@ impl Dialog {
     pub(super) fn dismissal(&self) -> Choice {
         match self {
             Self::Conflict { .. } => Choice::Answer(Answer::Stop),
-            Self::Name { .. } | Self::Leaving => Choice::Cancel,
+            Self::Name { .. } | Self::Emptying(_) | Self::Leaving { .. } => Choice::Cancel,
         }
     }
 
@@ -136,7 +143,8 @@ impl Dialog {
                 blocks.push(pill::HEIGHT);
                 blocks
             }
-            Self::Leaving => vec![modal::TITLE_SIZE, LINE, pill::HEIGHT],
+            Self::Emptying(_) => vec![modal::TITLE_SIZE, LINE, LINE, pill::HEIGHT],
+            Self::Leaving { .. } => vec![modal::TITLE_SIZE, LINE, pill::HEIGHT],
         }
     }
 
@@ -252,14 +260,29 @@ impl Dialog {
                     say(3, &format!("{mark}  {label}"), TEXT_SIZE, ink);
                 }
             }
-            Self::Leaving => {
-                let title = tr(language, "Files are still being copied or moved");
+            Self::Emptying(items) => {
+                let title = tr(language, "Empty the trash?");
                 say(0, title, modal::TITLE_SIZE, palette.text);
-                let note = tr(
-                    language,
-                    "What is unfinished is discarded. Nothing is lost.",
-                );
-                say(1, note, TEXT_SIZE, palette.text_muted);
+                let count = items.len();
+                let noun = tr(language, if count == 1 { "item" } else { "items" });
+                say(1, &format!("{count} {noun}"), TEXT_SIZE, palette.text);
+                let note = tr(language, "Deleted for good. This cannot be undone.");
+                say(2, note, TEXT_SIZE, palette.warning);
+            }
+            Self::Leaving { emptying } => {
+                let (title, note) = if *emptying {
+                    (
+                        "The trash is still being emptied",
+                        "What has not been deleted yet stays in the trash.",
+                    )
+                } else {
+                    (
+                        "Files are still being copied or moved",
+                        "What is unfinished is discarded. Nothing is lost.",
+                    )
+                };
+                say(0, tr(language, title), modal::TITLE_SIZE, palette.text);
+                say(1, tr(language, note), TEXT_SIZE, palette.text_muted);
             }
         }
         let main = self.default_choice();
@@ -319,7 +342,13 @@ mod tests {
             Choice::Answer(Answer::KeepBoth)
         );
         assert_eq!(conflict(true).dismissal(), Choice::Answer(Answer::Stop));
-        assert_eq!(Dialog::Leaving.default_choice(), Choice::Cancel);
+        for dialog in [
+            Dialog::Emptying(Vec::new()),
+            Dialog::Leaving { emptying: true },
+        ] {
+            assert_eq!(dialog.default_choice(), Choice::Cancel);
+            assert_eq!(dialog.dismissal(), Choice::Cancel);
+        }
     }
 
     #[test]
@@ -330,7 +359,8 @@ mod tests {
                     Dialog::new_folder(language),
                     conflict(false),
                     conflict(true),
-                    Dialog::Leaving,
+                    Dialog::Emptying(Vec::new()),
+                    Dialog::Leaving { emptying: false },
                 ] {
                     let sheet = dialog.modal(size).content();
                     for (choice, _, bounds) in dialog.placed(size, language) {

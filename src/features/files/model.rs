@@ -3,6 +3,8 @@
 use super::selection::Selection;
 use crate::platform::files::{FileEntry, FolderError, Listing};
 use crate::platform::names::search_key;
+use crate::platform::places::Location;
+use crate::platform::trash::Trashed;
 use crate::shared::ui::{GridWindow, TextInput};
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -43,9 +45,9 @@ pub(super) enum Step {
 }
 
 pub(super) struct Browser {
-    location: PathBuf,
-    back: Vec<PathBuf>,
-    forward: Vec<PathBuf>,
+    location: Location,
+    back: Vec<Location>,
+    forward: Vec<Location>,
     entries: Vec<FileEntry>,
     pub(super) contents: Contents,
     pub(super) truncated: bool,
@@ -65,9 +67,9 @@ pub(super) struct Browser {
 }
 
 impl Browser {
-    pub(super) fn new(location: PathBuf) -> Self {
+    pub(super) fn new(folder: PathBuf) -> Self {
         Self {
-            location,
+            location: Location::Folder(folder),
             back: Vec::new(),
             forward: Vec::new(),
             entries: Vec::new(),
@@ -85,8 +87,27 @@ impl Browser {
         }
     }
 
-    pub(super) fn location(&self) -> &Path {
+    pub(super) fn location(&self) -> &Location {
         &self.location
+    }
+
+    /// The folder it is in, which in the trash is none.
+    pub(super) fn folder(&self) -> Option<&Path> {
+        self.location.folder()
+    }
+
+    pub(super) fn in_trash(&self) -> bool {
+        self.location == Location::Trash
+    }
+
+    pub(super) fn can_empty(&self) -> bool {
+        self.in_trash() && !self.entries.is_empty()
+    }
+
+    /// Everything the trash holds, whatever the filter says.
+    pub(super) fn trashed(&self) -> Vec<Trashed> {
+        let trashed = |entry: &FileEntry| entry.trashed.clone();
+        self.entries.iter().filter_map(trashed).collect()
     }
 
     pub(super) fn count(&self) -> usize {
@@ -132,11 +153,11 @@ impl Browser {
     }
 
     pub(super) fn can_go_up(&self) -> bool {
-        self.location.parent().is_some()
+        self.folder().and_then(Path::parent).is_some()
     }
 
     /// Each of these says whether the folder changed, which is when it has to be read.
-    pub(super) fn go(&mut self, to: PathBuf) -> bool {
+    pub(super) fn go(&mut self, to: Location) -> bool {
         if to == self.location {
             return false;
         }
@@ -162,20 +183,20 @@ impl Browser {
     }
 
     pub(super) fn go_up(&mut self) -> bool {
-        self.location
-            .parent()
-            .map(Path::to_owned)
-            .is_some_and(|parent| self.go(parent))
+        let above = self.folder().and_then(Path::parent).map(Path::to_owned);
+        above.is_some_and(|above| self.go(Location::Folder(above)))
     }
 
-    fn leave_for(&mut self, to: PathBuf, remember: impl FnOnce(&mut Self, PathBuf)) {
+    fn leave_for(&mut self, to: Location, remember: impl FnOnce(&mut Self, Location)) {
         let left = std::mem::replace(&mut self.location, to);
         // Coming out of a folder lands on it, so going up and down again is one key each.
         self.arriving = left
-            .strip_prefix(&self.location)
-            .ok()
-            .and_then(|below| below.components().next())
-            .map(|child| self.location.join(child))
+            .folder()
+            .zip(self.folder())
+            .and_then(|(left, here)| {
+                let child = left.strip_prefix(here).ok()?.components().next()?;
+                Some(here.join(child))
+            })
             .into_iter()
             .collect();
         remember(self, left);
@@ -351,11 +372,11 @@ fn stamp(entry: &FileEntry) -> (&Path, u64, Option<SystemTime>) {
     (&entry.path, entry.bytes, entry.modified)
 }
 
-fn push_bounded(history: &mut Vec<PathBuf>, path: PathBuf) {
+fn push_bounded(history: &mut Vec<Location>, left: Location) {
     if history.len() == MAX_HISTORY {
         history.remove(0);
     }
-    history.push(path);
+    history.push(left);
 }
 
 /// Folders first whichever way the rest is sorted, and names to settle every tie.
@@ -388,6 +409,10 @@ pub(super) mod tests {
     use crate::platform::icon::ThemedIcon;
     use std::time::Duration;
 
+    fn at(path: &str) -> Location {
+        Location::Folder(path.into())
+    }
+
     pub(crate) fn entry(directory: &str, name: &str, kind: FileKind, bytes: u64) -> FileEntry {
         FileEntry {
             path: Path::new(directory).join(name),
@@ -400,6 +425,7 @@ pub(super) mod tests {
             modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(bytes)),
             icon: ThemedIcon::new("text-plain", "text-x-generic"),
             pictured: name.ends_with(".png"),
+            trashed: None,
         }
     }
 
@@ -497,12 +523,12 @@ pub(super) mod tests {
     #[test]
     fn history_goes_both_ways_and_a_new_folder_ends_the_way_forward() {
         let mut browser = browser();
-        assert!(!browser.go("/home/me".into()), "already here");
-        assert!(browser.go("/tmp".into()));
+        assert!(!browser.go(at("/home/me")), "already here");
+        assert!(browser.go(at("/tmp")));
         assert!(browser.go_back());
-        assert_eq!(browser.location(), Path::new("/home/me"));
+        assert_eq!(browser.location(), &at("/home/me"));
         assert!(browser.can_go_forward());
-        assert!(browser.go("/etc".into()));
+        assert!(browser.go(at("/etc")));
         assert!(!browser.can_go_forward());
         assert!(browser.go_back() && !browser.go_back());
     }
@@ -623,5 +649,35 @@ pub(super) mod tests {
         assert_eq!(browser.scroll, 1, "the wheel may leave the pick behind");
         browser.settle(window, true);
         assert_eq!(browser.scroll, 0);
+    }
+
+    #[test]
+    fn the_trash_is_a_place_to_go_to_and_back_from_with_nothing_above_it() {
+        let mut browser = Browser::new("/home/me".into());
+        assert!(browser.go(Location::Trash));
+        assert!(browser.in_trash() && !browser.can_empty());
+        assert_eq!(browser.folder(), None);
+        assert!(!browser.can_go_up() && !browser.go_up());
+        assert!(!browser.go(Location::Trash), "already here");
+
+        let mut hidden = entry("/t/files", ".hidden", FileKind::File, 1);
+        hidden.trashed = Some(Trashed::for_test(
+            Path::new("/home/me/.hidden"),
+            &hidden.path,
+        ));
+        browser.adopt(Ok(Listing {
+            entries: vec![hidden],
+            truncated: false,
+        }));
+        assert_eq!(browser.count(), 1, "what emptying takes is all in sight");
+        browser.query.insert("nothing like it");
+        browser.filter_changed();
+        assert_eq!(browser.count(), 0);
+        assert_eq!(browser.trashed().len(), 1, "and it takes it all");
+
+        assert!(browser.go_back());
+        assert_eq!(browser.folder(), Some(Path::new("/home/me")));
+        assert!(browser.go_forward());
+        assert!(browser.in_trash());
     }
 }

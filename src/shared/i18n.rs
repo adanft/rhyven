@@ -331,6 +331,18 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
         "Rename" => "Renombrar",
         "Move to Trash" => "Mover a la papelera",
         "New Folder" => "Nueva carpeta",
+        "Trash" => "Papelera",
+        "The trash is empty" => "La papelera está vacía",
+        "Restore" => "Restaurar",
+        "Empty Trash" => "Vaciar papelera",
+        "Empty the trash?" => "¿Vaciar la papelera?",
+        "Deleted for good. This cannot be undone." => {
+            "Se borra para siempre. No se puede deshacer."
+        }
+        "The trash is still being emptied" => "Todavía se está vaciando la papelera",
+        "What has not been deleted yet stays in the trash." => {
+            "Lo que aún no se ha borrado se queda en la papelera."
+        }
         "Nothing says where it was" => "No se sabe dónde estaba",
         "Select All" => "Seleccionar todo",
         "Undo" => "Deshacer",

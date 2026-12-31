@@ -527,11 +527,18 @@ closes it like any other, and running it again opens another. It needs
 hl.bind("SUPER + E", hl.dsp.exec_cmd("rhyven files"))
 ```
 
-Nothing it does deletes a file for good or overwrites one. Delete goes to the trash,
+Nothing it does overwrites a file, and only emptying the trash deletes one for good. Delete goes to the trash,
 and so does whatever Replace puts something else in the place of; where a disk has no
 trash the operation is refused. A copy appears under its name once it is complete, and
 one that is cancelled leaves nothing behind. Moving to another disk removes the
 original only after its copy is written down.
+
+Trash, in the sidebar, shows what is in it: the trash at home and the one each mounted
+disk keeps, hidden files included. Right click restores what is picked to where it was,
+making that folder again if it is gone and asking if the name is taken. The first button
+beside the search field, or a right click on empty space, empties it after asking, and
+deletes exactly the items it counted. Files there can be looked at and not opened. A disk
+on the network is not looked through.
 
 | Key | Action |
 | --- | --- |
@@ -551,7 +558,7 @@ original only after its copy is written down.
 | Right click, Menu, Shift+F10 | What can be done here |
 | Escape | Close the preview, then clear the filter; never the window |
 
-The sidebar lists your folders and anything mounted under `/run/media`, `/media` or
+The sidebar lists your folders, the trash, and anything mounted under `/run/media`, `/media` or
 `/mnt`. It is read again when you change folder, and is hidden in a narrow window.
 They are the desktop, downloads, documents, pictures, music and videos folders
 `~/.config/user-dirs.dirs` names, under the names they really have;

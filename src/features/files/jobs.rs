@@ -25,6 +25,8 @@ pub(super) struct Jobs {
     waiting: VecDeque<Request>,
     /// How far along the one being done is, while one is.
     running: Option<Progress>,
+    /// Whether what is running, or ran last, deletes.
+    emptying: bool,
     done: Vec<Reversal>,
 }
 
@@ -42,6 +44,7 @@ impl Jobs {
             clipboard: None,
             waiting: VecDeque::new(),
             running: None,
+            emptying: false,
             done: Vec::new(),
         })
     }
@@ -52,6 +55,10 @@ impl Jobs {
 
     pub(super) fn busy(&self) -> bool {
         self.running.is_some()
+    }
+
+    pub(super) fn emptying(&self) -> bool {
+        self.busy() && self.emptying
     }
 
     /// How far along the running one is, from nothing to one. Absent while there is nothing to say.
@@ -122,6 +129,7 @@ impl Jobs {
         }
         if let Some(request) = self.waiting.pop_front() {
             self.running = Some(Progress::default());
+            self.emptying = matches!(request, Request::EmptyTrash { .. });
             self.worker.submit(request);
         }
     }

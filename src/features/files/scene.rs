@@ -7,7 +7,7 @@ use super::model::{Browser, Contents, SortKey, ViewMode};
 use crate::platform::files::{FileEntry, FolderError};
 use crate::platform::icon::IconPixels;
 use crate::platform::local_time::local_time;
-use crate::platform::places::{Place, PlaceKind};
+use crate::platform::places::{Location, Place, PlaceKind};
 use crate::runtime::overlay::editor::Line;
 use crate::runtime::overlay::{
     BitmapIconRequest, BitmapIconSlot, OverlayIcon, OverlayIconGlyph, OverlayImage, OverlayScene,
@@ -192,7 +192,7 @@ fn sidebar(scene: &mut OverlayScene, view: &View<'_>) {
             scene,
             bounds,
             ROW_RADIUS,
-            place.path == view.browser.location(),
+            place.location == *view.browser.location(),
             view.hovered == Some(Target::Place(index)),
             palette,
         );
@@ -205,10 +205,15 @@ fn sidebar(scene: &mut OverlayScene, view: &View<'_>) {
         scene
             .icon_glyphs
             .push(glyph(place_glyph(place.kind), icon, 16.0, ink));
-        let label = match place.path.file_name() {
-            _ if place.kind == PlaceKind::Home => tr(view.language, "Home").to_owned(),
-            Some(name) => name.to_string_lossy().into_owned(),
-            None => place.path.to_string_lossy().into_owned(),
+        let label = match &place.location {
+            Location::Trash => tr(view.language, "Trash").to_owned(),
+            Location::Folder(_) if place.kind == PlaceKind::Home => {
+                tr(view.language, "Home").to_owned()
+            }
+            Location::Folder(path) => {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                name.to_string_lossy().into_owned()
+            }
         };
         let left = icon.x + icon.width + 10.0;
         let room = Rect::new(
@@ -234,6 +239,7 @@ const fn place_glyph(kind: PlaceKind) -> &'static str {
         PlaceKind::Pictures => "\u{f03e}",
         PlaceKind::Music => "\u{f001}",
         PlaceKind::Videos => "\u{f008}",
+        PlaceKind::Trash => "\u{f1f8}",
         PlaceKind::Drive => "\u{f0a0}",
     }
 }
@@ -263,7 +269,8 @@ fn toolbar(scene: &mut OverlayScene, view: &View<'_>) {
             Target::Back => ("\u{f053}", browser.can_go_back(), false),
             Target::Forward => ("\u{f054}", browser.can_go_forward(), false),
             Target::Up => ("\u{f077}", browser.can_go_up(), false),
-            Target::NewFolder => ("\u{f0257}", browser.contents == Contents::Ready, false),
+            Target::Primary if browser.in_trash() => ("\u{f05e9}", browser.can_empty(), false),
+            Target::Primary => ("\u{f0257}", browser.contents == Contents::Ready, false),
             Target::Hidden if browser.show_hidden => ("\u{f06e}", true, true),
             Target::Hidden => ("\u{f070}", true, false),
             // The mark is the view a press brings, not the one already in front of you.
@@ -339,7 +346,12 @@ fn listing(scene: &mut OverlayScene, view: &View<'_>) {
         Contents::Failed(error) => Some(refusal(error, view.language)),
         Contents::Ready if browser.count() > 0 => None,
         Contents::Ready if browser.query.text().is_empty() => {
-            Some(tr(view.language, "This folder is empty").to_owned())
+            let empty = if browser.in_trash() {
+                "The trash is empty"
+            } else {
+                "This folder is empty"
+            };
+            Some(tr(view.language, empty).to_owned())
         }
         Contents::Ready => Some(tr(view.language, "Nothing matches").to_owned()),
     };

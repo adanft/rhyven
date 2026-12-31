@@ -32,6 +32,23 @@ unsafe extern "C" {
     fn g_get_user_special_dir(directory: c_int) -> *const c_char;
 }
 
+/// Somewhere a window can be. The trash is not a folder: it is gathered from every disk that has one,
+/// and what is in it goes by other names than its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Location {
+    Folder(PathBuf),
+    Trash,
+}
+
+impl Location {
+    pub(crate) fn folder(&self) -> Option<&Path> {
+        match self {
+            Self::Folder(path) => Some(path),
+            Self::Trash => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlaceKind {
     Home,
@@ -41,13 +58,14 @@ pub(crate) enum PlaceKind {
     Pictures,
     Music,
     Videos,
+    Trash,
     Drive,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Place {
     pub(crate) kind: PlaceKind,
-    pub(crate) path: PathBuf,
+    pub(crate) location: Location,
 }
 
 /// The user's home, or the root when the environment does not name one.
@@ -58,7 +76,7 @@ pub(crate) fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// The sidebar: home, the user's folders that are there, and the drives.
+/// The sidebar: home, the user's folders that are there, the trash, and the drives.
 pub(crate) fn discover() -> Vec<Place> {
     let home = home();
     let folders = LISTED_FOLDERS
@@ -68,10 +86,18 @@ pub(crate) fn discover() -> Vec<Place> {
     let drives = drives(&mounts())
         .into_iter()
         .map(|path| (PlaceKind::Drive, path));
+    let folder = |(kind, path)| Place {
+        kind,
+        location: Location::Folder(path),
+    };
     std::iter::once((PlaceKind::Home, home.clone()))
         .chain(folders)
-        .chain(drives)
-        .map(|(kind, path)| Place { kind, path })
+        .map(folder)
+        .chain(std::iter::once(Place {
+            kind: PlaceKind::Trash,
+            location: Location::Trash,
+        }))
+        .chain(drives.map(folder))
         .collect()
 }
 

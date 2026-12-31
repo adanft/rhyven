@@ -10,10 +10,10 @@ use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::file_ops::{Conflict, Outcome, Problem, Reason, Request, valid_name};
 use crate::platform::files::{FileEntry, FilesUpdate, FilesWorker, Preview};
 use crate::platform::gio::{self, OpenError};
-use crate::platform::places::{self, Place};
+use crate::platform::places::{self, Location, Place};
 use crate::platform::timer::{POLLERR, POLLHUP, POLLIN, POLLNVAL};
 use crate::platform::xkb::{KeyAction, KeyInput, Modifiers};
-use crate::platform::{error_notification, preferences};
+use crate::platform::{error_notification, preferences, trash};
 use crate::runtime::overlay::{
     FeatureSources, OverlayClipboardCompletion, OverlayEffect, OverlayFeature, OverlayScene,
     PointerButton, PointerCursor, SessionInputEvent, editor,
@@ -175,13 +175,9 @@ impl FilesFeature {
         self.editor.cancel();
         // Followed again once it has been read, so a mount that is stuck stalls the worker alone.
         self.folder_watch.follow(None);
-        self.crumbs = crumbs(
-            self.browser.location(),
-            &self.home,
-            tr(self.language, "Home"),
-        );
+        self.crumbs = crumbs(self.browser.location(), &self.home, self.language);
         self.places = places::discover();
-        self.worker.list(self.browser.location().to_owned());
+        self.worker.list(self.browser.location().clone());
     }
 
     fn navigate(&mut self, change: impl FnOnce(&mut Browser) -> bool) -> OverlayEffect {
@@ -231,8 +227,13 @@ impl FilesFeature {
             return OverlayEffect::None;
         };
         let path = entry.path.clone();
+        // Looked at and not opened: what is in the trash is not where anything should be worked on.
+        if entry.trashed.is_some() {
+            self.show_preview();
+            return self.rearranged(true);
+        }
         if entry.is_directory() {
-            return self.navigate(|browser| browser.go(path));
+            return self.navigate(|browser| browser.go(Location::Folder(path)));
         }
         self.open_file(&path);
         OverlayEffect::None
@@ -260,7 +261,7 @@ impl FilesFeature {
         let files: Vec<PathBuf> = self
             .browser
             .picked()
-            .filter(|entry| !entry.is_directory())
+            .filter(|entry| !entry.is_directory() && entry.trashed.is_none())
             .map(|entry| entry.path.clone())
             .collect();
         if files.len() > MAX_OPENED {
@@ -280,16 +281,36 @@ impl FilesFeature {
     }
 
     fn run(&mut self, command: Command) -> OverlayEffect {
+        if !command.belongs(self.browser.in_trash()) {
+            return OverlayEffect::None;
+        }
         match command {
             Command::Open => return self.open_selected(),
             Command::Cut => self.jobs.take(self.picked_paths(), true),
             Command::Copy => self.jobs.take(self.picked_paths(), false),
-            Command::Paste => self.jobs.paste(self.browser.location().to_owned()),
+            Command::Paste => {
+                if let Some(folder) = self.browser.folder() {
+                    self.jobs.paste(folder.to_owned());
+                }
+            }
             Command::Trash => {
                 let paths = self.picked_paths();
                 if !paths.is_empty() {
                     self.preview = None;
                     self.jobs.submit(Request::Trash { paths });
+                }
+            }
+            Command::Restore => {
+                let picked = self.browser.picked();
+                let items: Vec<_> = picked.filter_map(|entry| entry.trashed.clone()).collect();
+                if !items.is_empty() {
+                    self.preview = None;
+                    self.jobs.submit(Request::Restore { items });
+                }
+            }
+            Command::EmptyTrash => {
+                if self.browser.can_empty() {
+                    self.ask(Dialog::Emptying(self.browser.trashed()));
                 }
             }
             Command::Undo => self.jobs.undo(),
@@ -371,7 +392,11 @@ impl FilesFeature {
                 let folder = renaming
                     .as_deref()
                     .and_then(Path::parent)
-                    .unwrap_or(self.browser.location());
+                    .or(self.browser.folder());
+                let Some(folder) = folder.map(Path::to_owned) else {
+                    self.close_dialog();
+                    return OverlayEffect::Redraw;
+                };
                 if valid_name(&name).is_err() {
                     *error = Some("This name cannot be used");
                     return OverlayEffect::Redraw;
@@ -384,11 +409,17 @@ impl FilesFeature {
                 let request = match renaming.take() {
                     Some(path) => Request::Rename { path, name },
                     None => Request::NewFolder {
-                        parent: self.browser.location().to_owned(),
+                        parent: folder,
                         name,
                     },
                 };
                 self.jobs.submit(request);
+                self.close_dialog();
+            }
+            (Choice::Confirm, Some(Dialog::Emptying(items))) => {
+                let items = std::mem::take(items);
+                self.preview = None;
+                self.jobs.submit(Request::EmptyTrash { items });
                 self.close_dialog();
             }
             _ => self.close_dialog(),
@@ -405,7 +436,7 @@ impl FilesFeature {
         let field = dialog.field(size);
         let boundary = |dialog: &Dialog, editor: &editor::Interaction, x, y| match dialog {
             Dialog::Name { input, .. } => editor.boundary(input, field?, x, y),
-            Dialog::Conflict { .. } | Dialog::Leaving => None,
+            _ => None,
         };
         match event {
             SessionInputEvent::PointerMoved { x, y } => {
@@ -413,7 +444,7 @@ impl FilesFeature {
                 let at = boundary(dialog, &self.dialog_editor, *x, *y);
                 let dragged = match dialog {
                     Dialog::Name { input, .. } => self.dialog_editor.pointer.moved(input, at),
-                    Dialog::Conflict { .. } | Dialog::Leaving => false,
+                    _ => false,
                 };
                 let hovered = dialog.at(*x as f32, *y as f32, size, language);
                 if std::mem::replace(&mut self.dialog_hover, hovered) != hovered || dragged {
@@ -540,6 +571,8 @@ impl FilesFeature {
     fn show_menu(&mut self, point: (f32, f32)) -> OverlayEffect {
         let layout = self.layout();
         let situation = Situation {
+            in_trash: self.browser.in_trash(),
+            holds_any: self.browser.can_empty(),
             picked: self.browser.selection.len(),
             can_paste: self.jobs.can_paste(),
             can_undo: self.jobs.can_undo(),
@@ -588,7 +621,10 @@ impl FilesFeature {
                     if self.leaving && !self.jobs.busy() {
                         return OverlayEffect::Dismiss;
                     }
-                    if matches!(self.dialog, Some(Dialog::Conflict { .. } | Dialog::Leaving)) {
+                    if matches!(
+                        self.dialog,
+                        Some(Dialog::Conflict { .. } | Dialog::Leaving { .. })
+                    ) {
                         self.close_dialog();
                     }
                     self.finished(outcome);
@@ -606,13 +642,13 @@ impl FilesFeature {
         let here: Vec<PathBuf> = outcome
             .made
             .into_iter()
-            .filter(|path| path.parent() == Some(self.browser.location()))
+            .filter(|path| path.parent() == self.browser.folder())
             .collect();
         if !here.is_empty() {
             self.browser.expect(here);
         }
         // Not left to the watcher, which a folder on some file systems does not have.
-        self.worker.list(self.browser.location().to_owned());
+        self.worker.list(self.browser.location().clone());
     }
 
     fn step(&mut self, step: Step) -> OverlayEffect {
@@ -767,14 +803,14 @@ impl FilesFeature {
             Some(Target::Forward) => self.navigate(Browser::go_forward),
             Some(Target::Up) => self.navigate(Browser::go_up),
             Some(Target::Crumb(index)) => {
-                let path = self.crumbs[index].path.clone();
-                self.navigate(|browser| browser.go(path))
+                let location = self.crumbs[index].location.clone();
+                self.navigate(|browser| browser.go(location))
             }
             Some(Target::Place(index)) => {
-                let path = self.places[index].path.clone();
-                self.navigate(|browser| browser.go(path))
+                let location = self.places[index].location.clone();
+                self.navigate(|browser| browser.go(location))
             }
-            Some(Target::NewFolder) => self.run(Command::NewFolder),
+            Some(Target::Primary) => self.run(Command::primary(self.browser.in_trash())),
             Some(Target::Hidden) => {
                 self.browser.toggle_hidden();
                 self.after_reorder()
@@ -880,8 +916,8 @@ impl FilesFeature {
         let mut effect = OverlayEffect::None;
         for update in self.worker.drain() {
             match update {
-                FilesUpdate::Listed { directory, listing }
-                    if directory == self.browser.location() =>
+                FilesUpdate::Listed { location, listing }
+                    if location == *self.browser.location() =>
                 {
                     let readable = listing.is_ok();
                     let before = self
@@ -898,7 +934,12 @@ impl FilesFeature {
                     }
                     self.browser.adopt(listing);
                     if readable && self.folder_watch.watcher.is_none() {
-                        self.folder_watch.follow(Some(&directory));
+                        // Only the trash at home. The one on a disk is read again when come back to.
+                        let watched = match location {
+                            Location::Folder(path) => Some(path),
+                            Location::Trash => trash::at_home().map(|folder| folder.files()),
+                        };
+                        self.folder_watch.follow(watched.as_deref());
                     }
                     let kept = self.browser.selected_entry().map(|entry| &entry.path);
                     if self.preview.is_some() && kept != before.as_ref() {
@@ -933,11 +974,7 @@ impl FilesFeature {
     fn adopt_preferences(&mut self) -> OverlayEffect {
         self.theme = preferences::current_theme();
         self.language = preferences::session_config().language();
-        self.crumbs = crumbs(
-            self.browser.location(),
-            &self.home,
-            tr(self.language, "Home"),
-        );
+        self.crumbs = crumbs(self.browser.location(), &self.home, self.language);
         OverlayEffect::Redraw
     }
 }
@@ -1049,7 +1086,7 @@ impl OverlayFeature for FilesFeature {
         if let Some(dialog) = &self.dialog {
             let line = match dialog {
                 Dialog::Name { input, .. } => Some(self.dialog_editor.line(input, caret_visible)),
-                Dialog::Conflict { .. } | Dialog::Leaving => None,
+                _ => None,
             };
             dialog.compose(
                 &mut scene,
@@ -1094,7 +1131,8 @@ impl OverlayFeature for FilesFeature {
             Target::Back if !self.browser.can_go_back() => None,
             Target::Forward if !self.browser.can_go_forward() => None,
             Target::Up if !self.browser.can_go_up() => None,
-            Target::NewFolder if self.browser.contents != Contents::Ready => None,
+            Target::Primary if self.browser.in_trash() && !self.browser.can_empty() => None,
+            Target::Primary if self.browser.contents != Contents::Ready => None,
             _ => Some(PointerCursor::Pointer),
         }
     }
@@ -1123,7 +1161,8 @@ impl OverlayFeature for FilesFeature {
         }
         // A question about a name already on screen says what is holding the window open.
         if !matches!(self.dialog, Some(Dialog::Conflict { .. })) {
-            self.ask(Dialog::Leaving);
+            let emptying = self.jobs.emptying();
+            self.ask(Dialog::Leaving { emptying });
         }
         OverlayEffect::Redraw
     }
@@ -1189,7 +1228,7 @@ impl OverlayFeature for FilesFeature {
         let folder_changed = turn(&mut self.folder_watch);
         let theme_changed = turn(&mut self.theme_watch);
         if folder_changed {
-            self.worker.list(self.browser.location().to_owned());
+            self.worker.list(self.browser.location().clone());
         }
         let mut effect = OverlayEffect::None;
         if theme_changed {
@@ -1305,7 +1344,10 @@ mod tests {
         assert_eq!(picked(&feature), Some("inner"));
         press_key(&mut feature, KeyAction::Activate);
         settle(&mut feature, |feature| feature.browser.count() == 1);
-        assert_eq!(feature.browser.location(), folder.0.join("inner"));
+        assert_eq!(
+            feature.browser.folder(),
+            Some(folder.0.join("inner").as_path())
+        );
 
         press_key(&mut feature, KeyAction::Backspace { by_word: false });
         settle(&mut feature, |feature| feature.browser.count() == 3);
@@ -1385,9 +1427,16 @@ mod tests {
         feature.press(x, y, 1000);
         assert_eq!(picked(&feature), Some("inner"));
         feature.press(x, y, 1000 + DOUBLE_CLICK_MILLIS + 1);
-        assert_eq!(feature.browser.location(), folder.0, "two slow presses");
+        assert_eq!(
+            feature.browser.folder(),
+            Some(folder.0.as_path()),
+            "two slow presses"
+        );
         feature.press(x, y, 1000 + DOUBLE_CLICK_MILLIS + 200);
-        assert_eq!(feature.browser.location(), folder.0.join("inner"));
+        assert_eq!(
+            feature.browser.folder(),
+            Some(folder.0.join("inner").as_path())
+        );
     }
 
     #[test]
@@ -1414,7 +1463,7 @@ mod tests {
         let folder = Folder::new("gone");
         let mut feature = opened(&folder);
         let missing = folder.0.join("missing");
-        feature.navigate(|browser| browser.go(missing));
+        feature.navigate(|browser| browser.go(Location::Folder(missing)));
         settle(&mut feature, |feature| {
             matches!(
                 feature.browser.contents,
@@ -1534,7 +1583,7 @@ mod tests {
         feature.browser.selection.only(1);
         press_key(&mut feature, KeyAction::Cut);
         assert!(feature.jobs.is_cut(&folder.0.join("notes.txt")));
-        feature.navigate(|browser| browser.go(folder.0.join("inner")));
+        feature.navigate(|browser| browser.go(Location::Folder(folder.0.join("inner"))));
         press_key(&mut feature, KeyAction::Paste);
         work(&mut feature, |feature| picks(feature) == ["notes.txt"]);
         assert!(!folder.0.join("notes.txt").exists());
@@ -1649,14 +1698,14 @@ mod tests {
         assert_eq!(feature.close_requested(), OverlayEffect::Dismiss);
         feature.browser.selection.only(1);
         press_key(&mut feature, KeyAction::Cut);
-        feature.navigate(|browser| browser.go(folder.0.join("inner")));
+        feature.navigate(|browser| browser.go(Location::Folder(folder.0.join("inner"))));
         // A question is as much in the middle as a long copy is.
         press_key(&mut feature, KeyAction::Paste);
         work(&mut feature, |feature| feature.dialog.is_some());
         assert_eq!(feature.close_requested(), OverlayEffect::Redraw);
         feature.dialog = None;
         assert_eq!(feature.close_requested(), OverlayEffect::Redraw);
-        assert!(matches!(feature.dialog, Some(Dialog::Leaving)));
+        assert!(matches!(feature.dialog, Some(Dialog::Leaving { .. })));
 
         assert_eq!(feature.choose(Choice::Leave), OverlayEffect::Redraw);
         assert_eq!(work(&mut feature, |_| false), OverlayEffect::Dismiss);
@@ -1712,18 +1761,120 @@ mod tests {
         let mut feature = opened(&folder);
         feature.browser.selection.only(1);
         press_key(&mut feature, KeyAction::Cut);
-        feature.navigate(|browser| browser.go(folder.0.join("inner")));
+        feature.navigate(|browser| browser.go(Location::Folder(folder.0.join("inner"))));
         press_key(&mut feature, KeyAction::Paste);
         work(&mut feature, |feature| feature.dialog.is_some());
         // A name being typed when the window is asked to close.
         feature.ask(Dialog::new_folder(Language::En));
         feature.close_requested();
         assert!(
-            matches!(feature.dialog, Some(Dialog::Leaving)),
+            matches!(feature.dialog, Some(Dialog::Leaving { .. })),
             "says why it is still here"
         );
         assert_eq!(feature.choose(Choice::Leave), OverlayEffect::Redraw);
         // Told to stop, and it has not said that it did: a disk that no longer answers never will.
         assert_eq!(feature.close_requested(), OverlayEffect::Dismiss);
+    }
+
+    /// A window on a trash of its own: each file in `trash` as something that was in the folder.
+    fn in_trash(folder: &Folder, names: &[&str]) -> FilesFeature {
+        let mut feature = opened(folder);
+        feature.navigate(|browser| browser.go(Location::Trash));
+        fs::create_dir(folder.0.join("trash")).unwrap();
+        settle(&mut feature, |feature| {
+            feature.browser.contents == Contents::Ready
+        });
+        assert_eq!(feature.browser.count(), 0, "never the developer's own");
+        let entries = names.iter().map(|name| {
+            let file = folder.0.join("trash").join(name);
+            fs::write(&file, "old").unwrap();
+            let mut entry = super::super::model::tests::entry(
+                file.parent().unwrap().to_str().unwrap(),
+                name,
+                crate::platform::files::FileKind::File,
+                3,
+            );
+            entry.trashed = Some(trash::Trashed::for_test(&folder.0.join(name), &file));
+            entry
+        });
+        let listing = crate::platform::files::Listing {
+            entries: entries.collect(),
+            truncated: false,
+        };
+        feature.browser.adopt(Ok(listing));
+        feature
+    }
+
+    #[test]
+    fn nothing_meant_for_folders_can_be_done_in_the_trash() {
+        let folder = Folder::new("trash-keys");
+        let mut feature = in_trash(&folder, &["a.txt"]);
+        feature.browser.selection.only(0);
+        for action in [
+            KeyAction::Cut,
+            KeyAction::Copy,
+            KeyAction::Paste,
+            KeyAction::Rename,
+            KeyAction::NewFolder,
+            KeyAction::Delete { by_word: false },
+        ] {
+            press_key(&mut feature, action);
+            assert!(
+                feature.dialog.is_none() && !feature.jobs.busy(),
+                "{action:?}"
+            );
+        }
+        assert!(!feature.jobs.can_paste());
+
+        press_key(&mut feature, KeyAction::Activate);
+        assert!(feature.preview.is_some(), "looked at, not opened");
+    }
+
+    #[test]
+    fn restoring_brings_back_what_is_picked_and_nothing_else() {
+        let folder = Folder::new("trash-restore");
+        let mut feature = in_trash(&folder, &["a.txt", "b.txt"]);
+        feature.browser.selection.only(1);
+        feature.open_menu_from_keyboard();
+        let menu = feature.menu.take().expect("a menu");
+        assert_eq!(menu.command(0), Some(Command::Restore));
+        feature.run(Command::Restore);
+        work(&mut feature, |feature| !feature.jobs.busy());
+        assert_eq!(fs::read_to_string(folder.0.join("b.txt")).unwrap(), "old");
+        assert!(!folder.0.join("a.txt").exists());
+        assert!(folder.0.join("trash/a.txt").exists());
+    }
+
+    #[test]
+    fn the_trash_is_emptied_only_by_saying_so() {
+        let folder = Folder::new("trash-empty");
+        let mut feature = in_trash(&folder, &["a.txt", "b.txt"]);
+        let press_button = |feature: &mut FilesFeature| {
+            let (_, button) = feature.layout().buttons()[3];
+            feature.press(button.x as i32 + 5, button.y as i32 + 5, 0);
+        };
+        for dismiss in [KeyAction::Activate, KeyAction::Dismiss] {
+            press_button(&mut feature);
+            assert!(matches!(&feature.dialog, Some(Dialog::Emptying(items)) if items.len() == 2));
+            send(&mut feature, KeyInput::Action(dismiss));
+            assert!(feature.dialog.is_none() && !feature.jobs.busy());
+        }
+        assert!(folder.0.join("trash/a.txt").exists());
+
+        press_button(&mut feature);
+        feature.choose(Choice::Confirm);
+        feature.close_requested();
+        assert!(matches!(
+            feature.dialog,
+            Some(Dialog::Leaving { emptying: true })
+        ));
+        feature.choose(Choice::Cancel);
+        work(&mut feature, |feature| !feature.jobs.busy());
+        assert_eq!(fs::read_dir(folder.0.join("trash")).unwrap().count(), 0);
+        assert!(folder.0.join("notes.txt").exists());
+
+        settle(&mut feature, |feature| feature.browser.count() == 0);
+        press_button(&mut feature);
+        assert!(feature.dialog.is_none(), "nothing left to empty");
     }
 }

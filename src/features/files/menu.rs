@@ -25,6 +25,8 @@ pub(super) enum Command {
     Rename,
     Trash,
     NewFolder,
+    Restore,
+    EmptyTrash,
     SelectAll,
     Undo,
 }
@@ -39,8 +41,29 @@ impl Command {
             Self::Rename => "Rename",
             Self::Trash => "Move to Trash",
             Self::NewFolder => "New Folder",
+            Self::Restore => "Restore",
+            Self::EmptyTrash => "Empty Trash",
             Self::SelectAll => "Select All",
             Self::Undo => "Undo",
+        }
+    }
+
+    /// Whether it means anything there. What is in the trash is looked at, put back or deleted; all
+    /// the rest is for folders.
+    pub(super) const fn belongs(self, in_trash: bool) -> bool {
+        match self {
+            Self::Restore | Self::EmptyTrash => in_trash,
+            Self::SelectAll | Self::Undo => true,
+            _ => !in_trash,
+        }
+    }
+
+    /// What the toolbar's own button does.
+    pub(super) const fn primary(in_trash: bool) -> Self {
+        if in_trash {
+            Self::EmptyTrash
+        } else {
+            Self::NewFolder
         }
     }
 
@@ -53,6 +76,8 @@ impl Command {
             Self::Rename => "\u{f044}",
             Self::Trash => "\u{f1f8}",
             Self::NewFolder => "\u{f07b}",
+            Self::Restore => "\u{f0819}",
+            Self::EmptyTrash => "\u{f05e9}",
             Self::SelectAll => "\u{f046}",
             Self::Undo => "\u{f0e2}",
         }
@@ -62,6 +87,9 @@ impl Command {
 /// What can be done from here, for the menu to offer only that.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Situation {
+    pub(super) in_trash: bool,
+    /// Whether there is anything to empty.
+    pub(super) holds_any: bool,
     pub(super) picked: usize,
     pub(super) can_paste: bool,
     pub(super) can_undo: bool,
@@ -70,8 +98,8 @@ pub(super) struct Situation {
 impl Situation {
     fn commands(self) -> Vec<Command> {
         let mut commands = Vec::new();
-        let mut offer = |command, on| {
-            if on {
+        let mut offer = |command: Command, on| {
+            if on && command.belongs(self.in_trash) {
                 commands.push(command);
             }
         };
@@ -83,6 +111,8 @@ impl Situation {
         offer(Command::Paste, self.can_paste);
         offer(Command::Rename, self.picked == 1);
         offer(Command::Trash, some);
+        offer(Command::Restore, some);
+        offer(Command::EmptyTrash, !some && self.holds_any);
         offer(Command::SelectAll, !some);
         offer(Command::Undo, self.can_undo);
         commands
@@ -207,6 +237,7 @@ mod tests {
                 picked,
                 can_paste,
                 can_undo,
+                ..Situation::default()
             }
             .commands()
         };
@@ -215,6 +246,20 @@ mod tests {
         assert_eq!(offered(0, true, true), [NewFolder, Paste, SelectAll, Undo]);
         assert_eq!(offered(1, false, false), [Open, Cut, Copy, Rename, Trash]);
         assert_eq!(offered(3, false, false), [Open, Cut, Copy, Trash]);
+
+        let in_trash = |picked, holds_any| {
+            Situation {
+                in_trash: true,
+                holds_any,
+                picked,
+                can_paste: true,
+                can_undo: false,
+            }
+            .commands()
+        };
+        assert_eq!(in_trash(2, true), [Restore]);
+        assert_eq!(in_trash(0, true), [EmptyTrash, SelectAll]);
+        assert_eq!(in_trash(0, false), [SelectAll], "nothing to empty");
     }
 
     #[test]
