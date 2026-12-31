@@ -335,6 +335,7 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
         "Undo" => "Deshacer",
         "Create" => "Crear",
         "Skip" => "Omitir",
+        "Too many files to open at once" => "Demasiados archivos para abrir a la vez",
         "Replace" => "Reemplazar",
         "Keep Both" => "Guardar ambos",
         "Stop and Close" => "Detener y cerrar",

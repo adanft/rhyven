@@ -263,10 +263,13 @@ impl FilesFeature {
             .filter(|entry| !entry.is_directory())
             .map(|entry| entry.path.clone())
             .collect();
-        if files.len() <= MAX_OPENED {
-            for path in &files {
-                self.open_file(path);
-            }
+        if files.len() > MAX_OPENED {
+            let message = tr(self.language, "Too many files to open at once");
+            error_notification::notify(tr(self.language, "Files"), message);
+            return OverlayEffect::None;
+        }
+        for path in &files {
+            self.open_file(path);
         }
         OverlayEffect::None
     }
