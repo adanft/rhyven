@@ -835,3 +835,120 @@ fn permissions_change_only_what_they_say_and_come_back() {
     assert_eq!(problems(&outcome), [("link", &Reason::Special)]);
     assert_eq!(mode(&file), 0o4755, "nor what a link leads to");
 }
+
+/// Runs the real program, on archives made here.
+fn archiver(arguments: &[&str], folder: &Path) {
+    let status = std::process::Command::new("bsdtar")
+        .args(arguments)
+        .current_dir(folder)
+        .env("LC_ALL", "C.UTF-8")
+        .status()
+        .expect("bsdtar, which this feature needs");
+    assert!(status.success(), "{arguments:?}");
+}
+
+fn extract(bench: &mut Bench, archive: &str) -> Outcome {
+    let (archives, into) = (vec![bench.at(archive)], bench.at("into"));
+    perform(Request::Extract { archives, into }, bench)
+}
+
+#[test]
+fn what_is_compressed_comes_back_whole_and_neither_takes_a_name() {
+    let mut bench = Bench::new("archive");
+    bench.write("work/-x ñ.txt", "odd");
+    bench.write("work/@y", "at");
+    bench.write("work/deep/z", "z");
+    symlink("z", bench.at("work/deep/link")).unwrap();
+    bench.write("into/both.zip", "taken");
+    let sources = ["-x ñ.txt", "@y", "deep"].map(|name| bench.at("work").join(name));
+    let request = Request::Compress {
+        sources: sources.to_vec(),
+        into: bench.at("into"),
+        name: "both.zip".into(),
+    };
+    let outcome = perform(request, &mut bench);
+    assert_eq!(problems(&outcome), []);
+    assert_eq!(outcome.made, [bench.at("into/both (2).zip")]);
+    assert_eq!(bench.read("into/both.zip").as_deref(), Some("taken"));
+
+    // Several things go in a folder of the archive's name.
+    let outcome = extract(&mut bench, "into/both (2).zip");
+    assert_eq!(problems(&outcome), []);
+    assert_eq!(outcome.made, [bench.at("into/both (2)")]);
+    assert_eq!(bench.read("into/both (2)/-x ñ.txt").as_deref(), Some("odd"));
+    assert_eq!(bench.read("into/both (2)/@y").as_deref(), Some("at"));
+    let link = fs::read_link(bench.at("into/both (2)/deep/link")).unwrap();
+    assert_eq!(link, Path::new("z"));
+    perform(Request::Undo(outcome.reversal), &mut bench);
+    assert!(!bench.at("into/both (2)").exists());
+
+    // One thing is itself, under the next name that is free.
+    archiver(
+        &["-c", "-a", "-f", "one.tar.gz", "-C", "work", "deep"],
+        &bench.root,
+    );
+    extract(&mut bench, "one.tar.gz");
+    let outcome = extract(&mut bench, "one.tar.gz");
+    assert_eq!(outcome.made, [bench.at("into/deep (2)")]);
+    assert_eq!(bench.read("into/deep/z").as_deref(), Some("z"));
+    let hidden = |path: &String| path.contains(PARTIAL_PREFIX);
+    assert!(!bench.everything().iter().any(hidden));
+}
+
+#[test]
+fn an_archive_writes_nowhere_but_in_its_own_folder() {
+    let mut bench = Bench::new("archive-evil");
+    bench.write("precious/kept", "kept");
+    bench.write("work/owned", "owned");
+    // One that climbs out, and one that goes out through a link it brings.
+    archiver(
+        &["-c", "-P", "-f", "../up.tar", "../work/owned"],
+        &bench.at("work"),
+    );
+    symlink(bench.at("precious"), bench.at("work/way")).unwrap();
+    archiver(&["-c", "-f", "../through.tar", "way"], &bench.at("work"));
+    fs::remove_file(bench.at("work/way")).unwrap();
+    bench.write("work/way/kept", "owned");
+    archiver(
+        &["-r", "-f", "../through.tar", "way/kept"],
+        &bench.at("work"),
+    );
+    let before = bench.everything();
+    for evil in ["up.tar", "through.tar"] {
+        let outcome = extract(&mut bench, evil);
+        assert_eq!(outcome.problems.len(), 1, "{evil}");
+        assert!(outcome.made.is_empty());
+        assert_eq!(bench.everything(), before, "{evil}: all of it or none");
+    }
+}
+
+#[test]
+fn an_archive_that_cannot_be_opened_says_why_and_leaves_nothing() {
+    let mut bench = Bench::new("archive-bad");
+    bench.write("bad.zip", "not one");
+    bench.write("empty.zip", "");
+    let before = bench.everything();
+    let outcome = extract(&mut bench, "bad.zip");
+    assert_eq!(problems(&outcome), [("bad.zip", &Reason::NotAnArchive)]);
+    let outcome = extract(&mut bench, "empty.zip");
+    assert_eq!(problems(&outcome), [("empty.zip", &Reason::Hollow)]);
+    assert_eq!(bench.everything(), before);
+
+    bench.write("work/a", &"a".repeat(3_000_000));
+    archiver(&["-c", "-f", "big.tar", "work"], &bench.root);
+    let before = bench.everything();
+    bench.patience = Some(Cell::new(2));
+    assert_eq!(
+        extract(&mut bench, "big.tar"),
+        Outcome::default(),
+        "stopped"
+    );
+    bench.patience = Some(Cell::new(2));
+    let request = Request::Compress {
+        sources: vec![bench.at("work")],
+        into: bench.at("into"),
+        name: "work.zip".into(),
+    };
+    assert_eq!(perform(request, &mut bench), Outcome::default());
+    assert_eq!(bench.everything(), before);
+}

@@ -346,6 +346,15 @@ pub(crate) fn tr_str(lang: Language, text: &str) -> Option<&'static str> {
         "Nothing says where it was" => "No se sabe dónde estaba",
         "Something is still using it" => "Algo todavía lo está usando",
         "You do not have permission to do this" => "No tienes permiso para hacer esto",
+        "Extract Here" => "Extraer aquí",
+        "Compress" => "Comprimir",
+        "Archive" => "Archivo",
+        "It is protected with a password" => "Está protegido con contraseña",
+        "This is not an archive, or it is damaged" => "No es un archivo comprimido, o está dañado",
+        "There is nothing in it" => "No contiene nada",
+        "bsdtar, from libarchive, is not installed" => {
+            "Falta instalar bsdtar, del paquete libarchive"
+        }
         "Properties" => "Propiedades",
         "Kind" => "Tipo",
         "Location" => "Ubicación",

@@ -11,7 +11,7 @@
 
 use super::trash::{self, Trashed};
 use super::wake::WakeChannel;
-use super::{descriptor, gio};
+use super::{archive, descriptor, gio};
 use std::ffi::{CString, OsStr, OsString, c_char, c_int, c_uint};
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read};
@@ -71,6 +71,18 @@ pub(crate) enum Request {
         sources: Vec<PathBuf>,
         into: PathBuf,
     },
+    /// Takes each archive apart beside the others: as the one thing it holds, or in a folder of its
+    /// name. A name that is taken gets a number.
+    Extract {
+        archives: Vec<PathBuf>,
+        into: PathBuf,
+    },
+    /// Makes a zip called `name` in `into`, of things that are all in one folder.
+    Compress {
+        sources: Vec<PathBuf>,
+        into: PathBuf,
+        name: String,
+    },
     /// Says who may do what with one file, in the nine bits of `chmod`.
     Permit {
         path: PathBuf,
@@ -109,7 +121,7 @@ enum Step {
         from: PathBuf,
         to: PathBuf,
     },
-    /// Something was copied here or came out of the trash, and goes there: it may have been worked on
+    /// Something was made here or came out of the trash, and goes there: it may have been worked on
     /// since.
     Discard(PathBuf),
     Restore(Trashed),
@@ -157,6 +169,13 @@ pub(crate) enum Reason {
     Changed,
     /// It is in the trash with nothing to say where it was.
     Unplaced,
+    /// An archive that takes a password.
+    Locked,
+    NotAnArchive,
+    /// There is nothing in it.
+    Hollow,
+    /// `bsdtar` is not installed.
+    NoArchiver,
     /// Anything rarer, in the system's own words.
     Other(String),
 }
@@ -235,6 +254,22 @@ fn perform(request: Request, host: &mut dyn Host) -> Outcome {
         }
         Request::Move { sources, into } => job.transfer_all(&sources, &into, Errand::Move),
         Request::Drop { sources, into } => job.drop_all(&sources, &into),
+        Request::Extract { archives, into } => {
+            job.progress.total = archives.iter().map(|archive| size_of(archive)).sum();
+            job.each(&archives, PathBuf::as_path, |job, archive, more| {
+                job.extract(archive, &into, more)
+            });
+        }
+        Request::Compress {
+            sources,
+            into,
+            name,
+        } => {
+            job.progress.total = sources.iter().map(|source| size_of(source)).sum();
+            job.each(&[into.join(name)], PathBuf::as_path, |job, target, more| {
+                job.compress(&sources, target, more)
+            });
+        }
         Request::Permit { path, permissions } => {
             if let Err(reason) = job.permit(&path, permissions) {
                 job.problem(&path, reason);
@@ -338,6 +373,71 @@ impl Job<'_> {
             }
             Err(reason) => self.problem(path, reason),
         }
+    }
+
+    fn extract(&mut self, archive: &Path, into: &Path, more: bool) -> Result<(), Halt> {
+        // Out of sight until it is whole, like every other copy.
+        let staged = Staged::beside(&into.join("archive"));
+        fs::create_dir(&staged.0)?;
+        let before = self.progress.done;
+        let whole = archive::extract(archive, &staged.0, |read| self.is_at(before + read))?;
+        if !whole {
+            return Err(Halt::Stopped);
+        }
+        self.progress.done = before + size_of(archive);
+        let mut inside = fs::read_dir(&staged.0)?;
+        let first = inside.next().ok_or(Reason::Hollow)??;
+        let (from, name) = if inside.next().is_none() {
+            (first.path(), first.file_name())
+        } else {
+            let name = archive.file_name().ok_or(Reason::BadName)?;
+            (staged.0.clone(), split_name(name).0.to_owned())
+        };
+        self.arrive_beside(&from, into.join(name), more)
+    }
+
+    fn compress(&mut self, sources: &[PathBuf], target: &Path, more: bool) -> Result<(), Halt> {
+        let folder = sources
+            .first()
+            .and_then(|source| source.parent())
+            .ok_or(Reason::BadName)?;
+        let mut names = Vec::new();
+        for source in sources {
+            if source.parent() != Some(folder) {
+                return Err(Reason::BadName.into());
+            }
+            names.push(source.file_name().ok_or(Reason::BadName)?);
+        }
+        let staged = Staged::beside(target);
+        let total = self.progress.total;
+        let whole = archive::compress(folder, &names, &staged.0, |read| {
+            self.is_at(read.min(total))
+        })?;
+        if !whole {
+            return Err(Halt::Stopped);
+        }
+        self.arrive_beside(&staged.0, target.to_owned(), more)
+    }
+
+    /// Tells how far along it is, and whether to go on.
+    fn is_at(&mut self, done: u64) -> bool {
+        self.progress.done = done;
+        self.host.progress(self.progress);
+        !self.host.cancelled()
+    }
+
+    /// Gives something new its name, or the next one that is free.
+    fn arrive_beside(&mut self, from: &Path, target: PathBuf, more: bool) -> Result<(), Halt> {
+        let mut place = Place {
+            target,
+            replace: false,
+            keep_both: true,
+        };
+        if self.settle(&mut place, from, more)? && self.put(from, &mut place, from, more)? {
+            self.step(Step::Discard(place.target.clone()));
+            self.outcome.made.push(place.target);
+        }
+        Ok(())
     }
 
     /// Changes the nine bits and no other: what else a program was given is not anybody's to lose by

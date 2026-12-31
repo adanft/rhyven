@@ -10,6 +10,7 @@ use super::model::{Browser, Contents, SortKey, Step, ViewMode};
 use super::properties::Properties;
 use super::scene::{self, Job, Shown, Thumbnails, View, preview_lines};
 use super::sidebar::{self, Leads, Row};
+use crate::platform::archive;
 use crate::platform::details::{Inspection, Totals};
 use crate::platform::directory_watch::{DirectoryWatcher, RefreshDebounce};
 use crate::platform::drives::{Drive, DriveError, DriveId, DrivesUpdate, DrivesWorker};
@@ -458,6 +459,14 @@ impl FilesFeature {
             Command::Terminal => self.open_terminal(),
             Command::Undo => self.jobs.undo(),
             Command::Properties => self.show_properties(),
+            Command::Extract => {
+                if let Some(into) = self.browser.folder() {
+                    let archives = self.picked_paths();
+                    let into = into.to_owned();
+                    self.jobs.submit(Request::Extract { archives, into });
+                }
+            }
+            Command::Compress => self.compress(),
             Command::SelectAll => self.browser.select_all(),
             Command::Sort(key) => return self.sort(key),
             // Drawn as out of reach in a folder that did not open, and so it is.
@@ -477,6 +486,31 @@ impl FilesFeature {
             }
         }
         OverlayEffect::Redraw
+    }
+
+    /// One thing gives the archive its name, and several the folder they are in.
+    fn compress(&mut self) {
+        let sources = self.picked_paths();
+        let folder = self.browser.picked().next().map(FileEntry::is_directory);
+        let (Some(into), Some(first)) = (self.browser.folder(), sources.first()) else {
+            return;
+        };
+        let named = match sources.len() {
+            // A folder is called what it is called, dots and all.
+            1 if folder == Some(true) => first.file_name(),
+            1 => first.file_stem(),
+            _ => into.file_name(),
+        };
+        let name = named.map_or_else(
+            || tr(self.language, "Archive").to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let request = Request::Compress {
+            into: into.to_owned(),
+            name: format!("{name}.zip"),
+            sources,
+        };
+        self.jobs.submit(request);
     }
 
     /// Of what is picked, or of the folder when nothing is.
@@ -840,6 +874,10 @@ impl FilesFeature {
                 .browser
                 .selected_entry()
                 .is_some_and(FileEntry::is_directory),
+            picked_archives: self
+                .browser
+                .picked()
+                .all(|entry| !entry.is_directory() && archive::is_archive(&entry.name)),
             can_paste: self.clipboard.can_paste(),
             can_undo: self.jobs.can_undo(),
             sorted: (self.browser.sort, self.browser.descending),
@@ -1746,6 +1784,10 @@ fn describe(first: &Problem, count: usize, language: Language) -> String {
         Reason::Special => "This is not a file that can be copied",
         Reason::Changed => "It changed meanwhile, so the original was kept",
         Reason::Unplaced => "Nothing says where it was",
+        Reason::Locked => "It is protected with a password",
+        Reason::NotAnArchive => "This is not an archive, or it is damaged",
+        Reason::Hollow => "There is nothing in it",
+        Reason::NoArchiver => "bsdtar, from libarchive, is not installed",
         Reason::Other(message) => message,
     };
     let reason = match &first.reason {
@@ -2685,5 +2727,28 @@ mod tests {
         feature.browser.selection.clear();
         feature.run(Command::Properties);
         assert!(matches!(&feature.dialog, Some(Dialog::Properties(it)) if it.folder));
+    }
+
+    #[test]
+    fn an_archive_is_named_after_what_is_in_it() {
+        let folder = Folder::new("compress");
+        let mut feature = opened(&folder);
+        for (pick, name) in [(0..1, "inner.zip"), (1..2, "notes.zip")] {
+            feature.browser.selection.set(pick, None);
+            feature.run(Command::Compress);
+            work(&mut feature, |feature| !feature.jobs.busy());
+            assert!(folder.0.join(name).exists(), "{name}");
+            fs::remove_file(folder.0.join(name)).unwrap();
+        }
+        feature.browser.selection.set(1..3, None);
+        feature.run(Command::Compress);
+        work(&mut feature, |feature| !feature.jobs.busy());
+        let name = format!("{}.zip", folder.0.file_name().unwrap().display());
+        assert!(folder.0.join(&name).exists());
+        settle(&mut feature, |feature| feature.browser.count() == 4);
+        assert_eq!(picks(&feature), [name.as_str()], "picked once it is there");
+        feature.open_menu_from_keyboard();
+        let menu = feature.menu.take().unwrap();
+        assert!((0..9).any(|at| menu.command(at) == Some(Command::Extract)));
     }
 }

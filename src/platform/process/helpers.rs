@@ -14,6 +14,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const CAPACITY: usize = 4;
+/// Between two looks at a child that may take minutes.
+const SUPERVISION_STEP: Duration = Duration::from_millis(20);
 const CLEANUP_BUDGET: Duration = Duration::from_millis(25);
 
 #[derive(Default)]
@@ -205,6 +207,48 @@ impl Helpers {
         })();
         helper.cleanup();
         result
+    }
+
+    /// Runs a child for as long as it takes, asking `go_on` with its id at every step. None once it
+    /// said not to, or this owner is stopping, with the child killed. What it writes to its standard
+    /// error comes back up to `limit` bytes and is read past that, so it never waits to be heard.
+    /// Its standard input is the caller's to set.
+    pub(crate) fn supervise(
+        &self,
+        mut command: Command,
+        limit: usize,
+        mut go_on: impl FnMut(u32) -> bool,
+    ) -> io::Result<Option<(ExitStatus, Vec<u8>)>> {
+        command.stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut helper = self.spawn(command)?;
+        let child = helper.child.as_mut();
+        let (id, pipe) = child
+            .and_then(|child| Some((child.id(), child.stderr.take()?)))
+            .ok_or_else(|| io::Error::other("child stderr was not captured"))?;
+        if !descriptor::set_nonblocking(pipe.as_raw_fd()) {
+            return Err(io::Error::last_os_error());
+        }
+        let mut pipe = pipe;
+        let mut said = Vec::new();
+        let mut hear = |said: &mut Vec<u8>| {
+            let mut chunk = [0; 4096];
+            while let Ok(count @ 1..) = pipe.read(&mut chunk) {
+                let room = limit - said.len();
+                said.extend_from_slice(&chunk[..count.min(room)]);
+            }
+        };
+        loop {
+            let status = helper.try_wait()?;
+            hear(&mut said);
+            if let Some(status) = status {
+                return Ok(Some((status, said)));
+            }
+            if self.is_cancelled() || !go_on(id) {
+                helper.cleanup();
+                return Ok(None);
+            }
+            thread::sleep(SUPERVISION_STEP);
+        }
     }
 
     pub(crate) fn status_until(
@@ -548,5 +592,34 @@ mod tests {
                 .is_none()
         );
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_supervised_child_is_heard_to_the_end_or_stopped_at_once() {
+        let helpers = Helpers::default();
+        let sh = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]).stdin(Stdio::null());
+            command
+        };
+        // More than a pipe holds, and more than is kept.
+        let loud = sh("head -c 200000 /dev/zero | tr '\\0' x >&2; exit 3");
+        let (status, said) = helpers.supervise(loud, 10, |_| true).unwrap().unwrap();
+        assert_eq!(status.code(), Some(3));
+        assert_eq!(said, [b'x'; 10]);
+
+        let started = Instant::now();
+        let mut looks = 0;
+        let stopped = helpers.supervise(sh("sleep 30"), 10, |_| {
+            looks += 1;
+            looks < 3
+        });
+        assert!(stopped.unwrap().is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            helpers
+                .supervise(Command::new("/no/such"), 10, |_| true)
+                .is_err()
+        );
     }
 }

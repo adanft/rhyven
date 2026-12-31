@@ -27,6 +27,8 @@ pub(super) enum Command {
     Trash,
     NewFolder,
     Terminal,
+    Extract,
+    Compress,
     Restore,
     EmptyTrash,
     SelectAll,
@@ -46,6 +48,8 @@ impl Command {
             Self::Trash => "Move to Trash",
             Self::NewFolder => "New Folder",
             Self::Terminal => "Open Terminal Here",
+            Self::Extract => "Extract Here",
+            Self::Compress => "Compress",
             Self::Restore => "Restore",
             Self::EmptyTrash => "Empty Trash",
             Self::SelectAll => "Select All",
@@ -86,6 +90,8 @@ impl Command {
             Self::Trash => "\u{f1f8}",
             Self::NewFolder => "\u{f07b}",
             Self::Terminal => "\u{f120}",
+            Self::Extract => "\u{f0aeb}",
+            Self::Compress => "\u{f05c4}",
             Self::Restore => "\u{f0819}",
             Self::EmptyTrash => "\u{f05e9}",
             Self::SelectAll => "\u{f046}",
@@ -105,6 +111,8 @@ pub(super) struct Situation {
     pub(super) picked: usize,
     /// Whether the one picked is a folder.
     pub(super) picked_folder: bool,
+    /// Whether everything picked is an archive.
+    pub(super) picked_archives: bool,
     pub(super) can_paste: bool,
     pub(super) can_undo: bool,
     /// What the entries go by, and whether backwards.
@@ -131,6 +139,8 @@ impl Situation {
             Command::Terminal,
             !some || (self.picked == 1 && self.picked_folder),
         );
+        offer(Command::Extract, some && self.picked_archives);
+        offer(Command::Compress, some);
         offer(Command::Restore, some);
         offer(Command::EmptyTrash, !some && self.holds_any);
         offer(Command::SelectAll, !some);
@@ -267,6 +277,7 @@ mod tests {
             holds_any: false,
             picked: 0,
             picked_folder: false,
+            picked_archives: false,
             can_paste: false,
             can_undo: false,
             sorted: (SortKey::Name, false),
@@ -303,11 +314,11 @@ mod tests {
         );
         assert_eq!(
             offered(1, false, false),
-            [Open, Cut, Copy, Rename, Trash, Properties]
+            [Open, Cut, Copy, Rename, Trash, Compress, Properties]
         );
         assert_eq!(
             offered(3, false, false),
-            [Open, Cut, Copy, Trash, Properties]
+            [Open, Cut, Copy, Trash, Compress, Properties]
         );
 
         let folders = |picked| {
@@ -320,12 +331,24 @@ mod tests {
         };
         assert_eq!(
             folders(1),
-            [Open, Cut, Copy, Rename, Trash, Terminal, Properties]
+            [
+                Open, Cut, Copy, Rename, Trash, Terminal, Compress, Properties
+            ]
         );
         assert_eq!(
             folders(2),
-            [Open, Cut, Copy, Trash, Properties],
+            [Open, Cut, Copy, Trash, Compress, Properties],
             "one place at a time"
+        );
+
+        let archives = Situation {
+            picked: 2,
+            picked_archives: true,
+            ..nothing()
+        };
+        assert_eq!(
+            archives.commands(),
+            [Open, Cut, Copy, Trash, Extract, Compress, Properties]
         );
 
         let in_trash = |picked, holds_any| {

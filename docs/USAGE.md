@@ -583,6 +583,11 @@ gone when that window closes, unless a clipboard manager keeps it. Only files on
 computer can be pasted, and a sandboxed application may not be allowed to open what it is
 given.
 
+Extract Here and Compress, in the right-click menu, need `bsdtar`, from libarchive, which
+`pacman` already depends on. It opens zip, 7z, rar and the kinds of tar, and makes zip. What an
+archive holds arrives whole, as the one thing in it or in a folder of its name, beside what is
+already there and never over it. One that is protected with a password is refused.
+
 Properties, in the right-click menu, says what the picked files are and how much they hold,
 or the folder itself with nothing picked. A folder is counted in the background. Whoever owns
 a file can change who may read, write and execute it there, and Ctrl+Z takes it back.

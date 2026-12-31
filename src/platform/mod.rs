@@ -1,4 +1,5 @@
 pub mod apps;
+pub(crate) mod archive;
 pub mod audio;
 pub mod audio_worker;
 pub mod backlight;
